@@ -60,7 +60,7 @@ mod kafka;
 #[cfg(feature = "mongodb-cdc")]
 pub(crate) mod mongo;
 #[cfg(feature = "nats")]
-mod nats;
+pub(crate) mod nats;
 #[cfg(feature = "postgres-sink")]
 pub(crate) mod postgres;
 #[cfg(feature = "rabbitmq")]

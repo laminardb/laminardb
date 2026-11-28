@@ -181,6 +181,8 @@ futures-util = { version = "0.3" }
 # MongoDB CDC end-to-end tests read the source and every target directly.
 mongodb = "3"
 tokio-postgres = "0.7"
+# NATS end-to-end tests publish inputs directly.
+async-nats = "0.47"
 # RabbitMQ end-to-end tests publish inputs and read outputs directly.
 lapin = { version = "4.12.2", default-features = false, features = ["tokio", "rustls--aws_lc_rs", "rustls-webpki-roots-certs"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

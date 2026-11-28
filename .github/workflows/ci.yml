@@ -300,6 +300,37 @@ jobs:
         run: docker compose -f tests/docker/compose.yml logs --tail=200 rabbitmq
 
   # ============================================
+  # NATS JetStream replay source (live broker)
+  # ============================================
+  # The older `nats_integration` suite is not run here: its sink cases need a three-replica
+  # stream, which the single-server fixture cannot hold.
+  nats-integration:
+    name: NATS JetStream replay (live broker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nats
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config mold protobuf-compiler
+      - name: Start NATS
+        run: docker compose -f crates/laminar-connectors/tests/docker-compose.nats.yml up -d --wait nats
+      - name: Replay source against the broker
+        run: cargo test -p laminar-connectors --no-default-features --features nats --test nats_replay_integration -- --ignored --test-threads=1
+      - name: SQL end-to-end replay across a restart
+        run: cargo test -p laminar-db --no-default-features --features "nats files" --test nats_replay_e2e -- --test-threads=1
+        env:
+          LAMINAR_REQUIRE_NATS: "1"
+      - name: Broker logs
+        if: failure()
+        run: docker compose -f crates/laminar-connectors/tests/docker-compose.nats.yml logs --tail=200 nats
+
+  # ============================================
   # FIX source (QuickFIX C++ engine, local acceptor)
   # ============================================
   fix-source:
@@ -767,7 +798,7 @@ jobs:
   # ============================================
   ci-success:
     name: CI Success
-    needs: [fmt, clippy, build-and-test, postgres-cdc-integration, mongodb-cdc-integration, rabbitmq-integration, features, iceberg-integration, files-object-store-integration, dependency-generations, msrv, docs, audit, deny, soak-contract-scaffold]
+    needs: [fmt, clippy, build-and-test, postgres-cdc-integration, mongodb-cdc-integration, rabbitmq-integration, nats-integration, features, iceberg-integration, files-object-store-integration, dependency-generations, msrv, docs, audit, deny, soak-contract-scaffold]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -778,6 +809,7 @@ jobs:
              [[ "${{ needs.build-and-test.result }}" != "success" ]] || \
              [[ "${{ needs.postgres-cdc-integration.result }}" != "success" ]] || \
              [[ "${{ needs.mongodb-cdc-integration.result }}" != "success" ]] || \
+             [[ "${{ needs.nats-integration.result }}" != "success" ]] || \
              [[ "${{ needs.features.result }}" != "success" ]] || \
              [[ "${{ needs.iceberg-integration.result }}" != "success" ]] || \
              [[ "${{ needs.files-object-store-integration.result }}" != "success" ]] || \

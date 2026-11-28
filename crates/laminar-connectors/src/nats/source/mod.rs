@@ -1,6 +1,8 @@
-//! NATS source: `JetStream` pull consumer with bounded asynchronous acknowledgement, or core
-//! subscribe (at-most-once). Messages are acknowledged only after successful deserialization;
-//! the source remains explicitly ephemeral and does not couple broker acks to checkpoints.
+//! NATS source: a `JetStream` durable pull consumer with bounded asynchronous acknowledgement,
+//! or core subscribe (at-most-once). Messages are acknowledged only after successful
+//! deserialization; these modes stay ephemeral and do not couple broker acks to checkpoints.
+//! `consumer.mode=replay` instead keeps the stream position in the source's checkpoints, so the
+//! source is replayable.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -11,13 +13,14 @@ use async_nats::jetstream::{self, consumer::pull};
 use async_trait::async_trait;
 use bytes::Bytes;
 use crossfire::{mpsc, AsyncRx, MAsyncTx, TryRecvError};
-use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
-use tokio::sync::{mpsc as tokio_mpsc, watch, Notify};
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use super::config::{build_connect_options, AckPolicy, DeliverPolicy, Mode, NatsSourceConfig};
+use super::config::{
+    build_connect_options, AckPolicy, ConsumerMode, DeliverPolicy, Mode, NatsSourceConfig,
+};
 use super::metrics::NatsSourceMetrics;
 use super::setup::{
     classify_connect_error, classify_create_consumer_error, classify_get_stream_error,
@@ -27,19 +30,20 @@ use crate::checkpoint::SourceCheckpoint;
 use crate::config::ConnectorConfig;
 use crate::connector::{
     ConnectorTaskGuard, ConnectorTaskOwner, ConnectorTaskTracker, SourceBatch, SourceConnector,
-    SourceConsistency, SourceContract, SourceInputMode, SourcePosition, SourceStart,
-    SourceTopology,
+    SourceConsistency, SourceContract, SourceInputMode, SourcePosition,
+    SourceRowPositionCapability, SourceStart, SourceTopology,
 };
 use crate::error::ConnectorError;
 use crate::serde::{self, RecordDeserializer};
 
+mod acks;
 mod configuration;
+mod replay;
+use acks::{enqueue_acks, AckRuntime};
 use configuration::build_pull_config;
+use replay::ReplaySession;
 
-const ACK_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_ACK_CONCURRENCY: usize = 64;
-const MAX_ACK_BACKLOG: usize = 16_384;
 
 /// `ack` is `Some` only on the `JetStream` path.
 struct Incoming {
@@ -47,10 +51,10 @@ struct Incoming {
     ack: Option<jetstream::Message>,
 }
 
-struct AckRuntime {
-    tx: Option<tokio_mpsc::Sender<jetstream::Message>>,
-    shutdown: watch::Sender<bool>,
-    task: TrackedTask,
+/// An open source: acknowledging (durable `JetStream` consumer or core subscribe) or replaying.
+enum Session {
+    Acked(Running),
+    Replay(ReplaySession),
 }
 
 struct Running {
@@ -158,46 +162,13 @@ impl Drop for Running {
     }
 }
 
-impl AckRuntime {
-    fn spawn(
-        cfg: &NatsSourceConfig,
-        metrics: NatsSourceMetrics,
-        owner: &ConnectorTaskOwner,
-    ) -> Result<Self, ConnectorError> {
-        let (backlog, concurrency) = ack_runtime_limits(cfg);
-        let (tx, rx) = tokio_mpsc::channel(backlog);
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let task = TrackedTask::spawn(
-            owner,
-            "ack-worker",
-            run_ack_worker(rx, shutdown_rx, concurrency, metrics),
-        )?;
-        Ok(Self {
-            tx: Some(tx),
-            shutdown,
-            task,
-        })
-    }
-
-    fn request_shutdown(&mut self) {
-        self.shutdown.send_replace(true);
-        self.tx.take();
-    }
-}
-
-impl Drop for AckRuntime {
-    fn drop(&mut self) {
-        self.request_shutdown();
-    }
-}
-
 /// NATS source — core and `JetStream` modes.
 pub struct NatsSource {
     schema: SchemaRef,
     config: Option<NatsSourceConfig>,
     data_ready: Arc<Notify>,
     metrics: NatsSourceMetrics,
-    running: Option<Running>,
+    session: Option<Session>,
     task_owner: ConnectorTaskOwner,
     task_tracker: ConnectorTaskTracker,
 }
@@ -212,7 +183,7 @@ impl NatsSource {
             config: None,
             data_ready: Arc::new(Notify::new()),
             metrics: NatsSourceMetrics::new(registry),
-            running: None,
+            session: None,
             task_owner,
             task_tracker,
         }
@@ -235,23 +206,12 @@ impl NatsSource {
         cfg: &NatsSourceConfig,
         deserializer: Box<dyn RecordDeserializer>,
     ) -> Result<(), ConnectorError> {
-        let client = connect(cfg, &self.task_owner).await?;
-        let js = jetstream::new(client);
-
-        let stream_name = cfg
-            .stream
-            .as_deref()
-            .ok_or_else(|| err("stream name missing after validation"))?;
         let consumer_name = cfg
             .consumer
             .as_deref()
             .ok_or_else(|| err("consumer name missing after validation"))?;
-
         let pull_cfg = build_pull_config(cfg, consumer_name)?;
-        let stream = js
-            .get_stream(stream_name)
-            .await
-            .map_err(|error| classify_get_stream_error(&error, stream_name))?;
+        let stream = open_stream(cfg, &self.task_owner).await?;
         let consumer = stream
             .create_consumer(pull_cfg)
             .await
@@ -284,13 +244,13 @@ impl NatsSource {
         };
         let reader = TrackedTask::spawn(&self.task_owner, "jetstream-reader", reader.run())?;
 
-        self.running = Some(Running {
+        self.session = Some(Session::Acked(Running {
             deserializer,
             rx: Some(rx),
             shutdown,
             reader,
             ack_runtime,
-        });
+        }));
         Ok(())
     }
 
@@ -327,13 +287,13 @@ impl NatsSource {
         };
         let reader = TrackedTask::spawn(&self.task_owner, "core-reader", reader.run())?;
 
-        self.running = Some(Running {
+        self.session = Some(Session::Acked(Running {
             deserializer,
             rx: Some(rx),
             shutdown,
             reader,
             ack_runtime: None,
-        });
+        }));
         Ok(())
     }
 }
@@ -354,6 +314,27 @@ impl SourceConnector for NatsSource {
     }
 
     fn contract(&self, config: &ConnectorConfig) -> Result<SourceContract, ConnectorError> {
+        let consumer_mode = match config.get("consumer.mode") {
+            Some(value) => value.parse::<ConsumerMode>()?,
+            None => self
+                .config
+                .as_ref()
+                .map_or(ConsumerMode::Durable, |config| config.consumer_mode),
+        };
+        if consumer_mode == ConsumerMode::Replay {
+            if !config.properties().is_empty() {
+                NatsSourceConfig::from_config(config)?;
+            }
+            // Replay restarts at a committed stream sequence and holds nothing on the broker,
+            // so any one node may read the stream.
+            return Ok(SourceContract::new(
+                SourceConsistency::Replayable,
+                SourceTopology::Singleton,
+                SourceInputMode::AppendOnly,
+            )
+            .with_row_positions(SourceRowPositionCapability::OrderedDeterministic)
+            .with_cluster_singleton_placement());
+        }
         let format = match config.get("format") {
             Some(value) => serde::Format::parse(value)
                 .map_err(|error| ConnectorError::ConfigurationError(error.to_string()))?,
@@ -368,9 +349,8 @@ impl SourceConnector for NatsSource {
             SourceInputMode::AppendOnly
         };
 
-        // Neither Core NATS nor the current JetStream implementation can
-        // rewind an abandoned checkpoint attempt deterministically. Durable
-        // consumers alone are insufficient for LaminarDB replay semantics.
+        // Neither core NATS nor a durable consumer can rewind an abandoned checkpoint attempt:
+        // the broker owns the position and advances it by acks.
         Ok(SourceContract::new(
             SourceConsistency::Ephemeral,
             SourceTopology::Singleton,
@@ -379,20 +359,30 @@ impl SourceConnector for NatsSource {
     }
 
     async fn start(&mut self, request: SourceStart) -> Result<(), ConnectorError> {
+        // A cluster placement closes a replay source when another node takes it over, and
+        // starts it again if it comes back.
+        if self.session.is_some() {
+            return Err(ConnectorError::InvalidState {
+                expected: "a created or closed NATS source".into(),
+                actual: "an open NATS source".into(),
+            });
+        }
         let (config, position, _) = request.into_parts();
-        if matches!(&position, SourcePosition::Initialized { .. }) {
-            return Err(ConnectorError::ConfigurationError(
-                "NATS has no sealed topology startup contract".into(),
-            ));
-        }
-        if let SourcePosition::Resume { attempt, .. } = position {
-            return Err(ConnectorError::ConfigurationError(format!(
-                "NATS is an ephemeral source and cannot resume checkpoint attempt {attempt:?}"
-            )));
-        }
         let config = &config;
-
         let cfg = NatsSourceConfig::from_config(config)?;
+        if cfg.consumer_mode == ConsumerMode::Durable {
+            if matches!(&position, SourcePosition::Initialized { .. }) {
+                return Err(ConnectorError::ConfigurationError(
+                    "NATS starts sealed only with consumer.mode=replay".into(),
+                ));
+            }
+            if let SourcePosition::Resume { attempt, .. } = position {
+                return Err(ConnectorError::ConfigurationError(format!(
+                    "a NATS durable consumer cannot resume checkpoint attempt {attempt:?}; \
+                     consumer.mode=replay can"
+                )));
+            }
+        }
         // Keep the candidate schema local until network admission succeeds so
         // cancelling start leaves the existing instance unchanged.
         let explicit = config
@@ -410,9 +400,28 @@ impl SourceConnector for NatsSource {
         let candidate_schema = Arc::new(binding.logical);
         let deserializer = serde::create_deserializer(cfg.format)
             .map_err(|e| err(&format!("deserializer for format {:?}: {e}", cfg.format)))?;
-        match cfg.mode {
-            Mode::JetStream => self.open_jetstream(&cfg, deserializer).await?,
-            Mode::Core => self.open_core(&cfg, deserializer).await?,
+        match (cfg.mode, cfg.consumer_mode) {
+            (Mode::JetStream, ConsumerMode::Replay) => {
+                let cursor = match &position {
+                    SourcePosition::Initial => None,
+                    SourcePosition::Initialized { checkpoint }
+                    | SourcePosition::Resume { checkpoint, .. } => Some(checkpoint),
+                };
+                let session = ReplaySession::open(
+                    &cfg,
+                    cursor,
+                    deserializer,
+                    &self.task_owner,
+                    &self.data_ready,
+                    &self.metrics,
+                )
+                .await?;
+                self.session = Some(Session::Replay(session));
+            }
+            (Mode::JetStream, ConsumerMode::Durable) => {
+                self.open_jetstream(&cfg, deserializer).await?;
+            }
+            (Mode::Core, _) => self.open_core(&cfg, deserializer).await?,
         }
         self.schema = candidate_schema;
         self.config = Some(cfg);
@@ -423,8 +432,12 @@ impl SourceConnector for NatsSource {
         &mut self,
         max_records: usize,
     ) -> Result<Option<SourceBatch>, ConnectorError> {
-        let Some(running) = self.running.as_mut() else {
-            return Ok(None);
+        let running = match self.session.as_mut() {
+            None => return Ok(None),
+            Some(Session::Replay(session)) => {
+                return session.poll(max_records, &self.schema, &self.metrics);
+            }
+            Some(Session::Acked(running)) => running,
         };
 
         let mut payloads: Vec<Bytes> = Vec::new();
@@ -482,14 +495,22 @@ impl SourceConnector for NatsSource {
     }
 
     fn checkpoint(&self) -> SourceCheckpoint {
-        // Ephemeral sources deliberately expose no recovery cursor. JetStream acknowledgements
-        // are delivery progress, not checkpoint-owned state.
-        SourceCheckpoint::new()
+        match &self.session {
+            Some(Session::Replay(session)) => session.checkpoint(),
+            // Acknowledging sessions expose no recovery cursor: acks are delivery progress, not
+            // checkpoint-owned state.
+            Some(Session::Acked(_)) | None => SourceCheckpoint::new(),
+        }
     }
 
     async fn close(&mut self) -> Result<(), ConnectorError> {
-        let Some(mut running) = self.running.take() else {
-            return Ok(());
+        let mut running = match self.session.take() {
+            None => return Ok(()),
+            Some(Session::Replay(session)) => {
+                session.close().await;
+                return Ok(());
+            }
+            Some(Session::Acked(running)) => running,
         };
         let close_deadline = tokio::time::Instant::now() + CLOSE_DRAIN_TIMEOUT;
         running.request_shutdown();
@@ -527,6 +548,36 @@ impl SourceConnector for NatsSource {
     fn data_ready_notify(&self) -> Option<Arc<Notify>> {
         Some(Arc::clone(&self.data_ready))
     }
+
+    /// Only `consumer.mode=replay` starts sealed; resolving a durable source's start fails.
+    fn supports_initialized_start(&self) -> bool {
+        true
+    }
+
+    async fn resolve_initial_position(
+        &mut self,
+        config: &ConnectorConfig,
+    ) -> Result<SourceCheckpoint, ConnectorError> {
+        replay::resolve_sealed_start(&replay_config(config)?, &self.task_owner).await
+    }
+
+    async fn validate_initial_position(
+        &mut self,
+        config: &ConnectorConfig,
+        checkpoint: &SourceCheckpoint,
+    ) -> Result<(), ConnectorError> {
+        replay::validate_sealed_start(&replay_config(config)?, &self.task_owner, checkpoint).await
+    }
+}
+
+fn replay_config(config: &ConnectorConfig) -> Result<NatsSourceConfig, ConnectorError> {
+    let cfg = NatsSourceConfig::from_config(config)?;
+    if cfg.consumer_mode != ConsumerMode::Replay {
+        return Err(err(
+            "a NATS source added to a running cluster needs consumer.mode=replay",
+        ));
+    }
+    Ok(cfg)
 }
 
 // ── helpers ──
@@ -535,145 +586,36 @@ fn err(msg: &str) -> ConnectorError {
     ConnectorError::ConfigurationError(msg.to_string())
 }
 
-fn ack_runtime_limits(cfg: &NatsSourceConfig) -> (usize, usize) {
-    let broker_limit = usize::try_from(cfg.max_ack_pending)
-        .ok()
-        .filter(|limit| *limit > 0);
-    let fallback = cfg.fetch_batch.saturating_mul(2);
-    let backlog = broker_limit.unwrap_or(fallback).clamp(1, MAX_ACK_BACKLOG);
-    let concurrency = cfg.fetch_batch.clamp(1, MAX_ACK_CONCURRENCY).min(backlog);
-    (backlog, concurrency)
+/// Connect and look up the configured stream.
+async fn open_stream(
+    cfg: &NatsSourceConfig,
+    owner: &ConnectorTaskOwner,
+) -> Result<jetstream::stream::Stream, ConnectorError> {
+    let name = cfg
+        .stream
+        .as_deref()
+        .ok_or_else(|| err("stream name missing after validation"))?;
+    jetstream::new(connect(cfg, owner).await?)
+        .get_stream(name)
+        .await
+        .map_err(|error| classify_get_stream_error(&error, name))
 }
 
-fn enqueue_acks(
-    runtime: Option<&AckRuntime>,
-    messages: Vec<jetstream::Message>,
+/// Refresh the consumer-lag gauge once `interval` has passed since `last_poll`; a zero interval
+/// disables it.
+async fn poll_consumer_lag(
+    consumer: &jetstream::consumer::Consumer<pull::Config>,
+    interval: Duration,
+    last_poll: &mut Instant,
     metrics: &NatsSourceMetrics,
 ) {
-    if messages.is_empty() {
+    if interval.is_zero() || last_poll.elapsed() < interval {
         return;
     }
-    let Some(runtime) = runtime else {
-        metrics.record_ack_enqueue_errors(messages.len());
-        warn!(
-            rejected = messages.len(),
-            "JetStream ack worker is unavailable; broker will redeliver"
-        );
-        return;
-    };
-
-    let mut rejected = 0usize;
-    for message in messages {
-        // Increment before publication: a fast worker may complete immediately after try_send.
-        metrics.record_ack_enqueued();
-        if runtime
-            .tx
-            .as_ref()
-            .is_none_or(|tx| tx.try_send(message).is_err())
-        {
-            metrics.record_ack_error();
-            rejected += 1;
-        }
-    }
-    if rejected > 0 {
-        warn!(
-            rejected,
-            "JetStream ack backlog is full or closed; broker will redeliver"
-        );
-    }
-}
-
-async fn run_ack_worker(
-    rx: tokio_mpsc::Receiver<jetstream::Message>,
-    shutdown: watch::Receiver<bool>,
-    concurrency: usize,
-    metrics: NatsSourceMetrics,
-) {
-    // Ack calls stay scoped under the worker. Its single generation guard therefore proves that
-    // the receiver and every in-flight acknowledgement have all been dropped or completed.
-    let task_metrics = metrics.clone();
-    let abandoned = run_bounded_queue(rx, shutdown, concurrency, move |message| {
-        let metrics = task_metrics.clone();
-        async move {
-            acknowledge_message(message, &metrics).await;
-        }
-    })
-    .await;
-    if abandoned > 0 {
-        metrics.record_ack_abandoned(abandoned);
-        warn!(
-            abandoned,
-            "discarded queued JetStream acknowledgements during shutdown; broker will redeliver"
-        );
-    }
-}
-
-async fn run_bounded_queue<T, F, Fut>(
-    mut rx: tokio_mpsc::Receiver<T>,
-    mut shutdown: watch::Receiver<bool>,
-    concurrency: usize,
-    process: F,
-) -> usize
-where
-    T: Send + 'static,
-    F: Fn(T) -> Fut,
-    Fut: std::future::Future<Output = ()> + Send,
-{
-    debug_assert!(concurrency > 0);
-    let mut in_flight = FuturesUnordered::new();
-    'input: loop {
-        if shutdown_requested(&shutdown) || rx.is_closed() {
-            break;
-        }
-        while in_flight.len() >= concurrency {
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => break 'input,
-                _ = in_flight.next() => {}
-            }
-            if rx.is_closed() {
-                break 'input;
-            }
-        }
-
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            _ = in_flight.next(), if !in_flight.is_empty() => {}
-            message = rx.recv() => {
-                let Some(message) = message else {
-                    break;
-                };
-                in_flight.push(process(message));
-            }
-        }
-    }
-
-    // Closing the receiver makes queued-but-unstarted messages immediately eligible for broker
-    // redelivery. Only work already admitted to `in_flight` is allowed to consume the close budget.
-    rx.close();
-    let mut abandoned = 0usize;
-    while rx.try_recv().is_ok() {
-        abandoned = abandoned.saturating_add(1);
-    }
-    while in_flight.next().await.is_some() {}
-    abandoned
-}
-
-async fn acknowledge_message(message: jetstream::Message, metrics: &NatsSourceMetrics) {
-    match tokio::time::timeout(ACK_IO_TIMEOUT, message.double_ack()).await {
-        Ok(Ok(())) => metrics.record_ack(),
-        Ok(Err(error)) => {
-            metrics.record_ack_error();
-            warn!(%error, "JetStream ack failed; broker will redeliver");
-        }
-        Err(_) => {
-            metrics.record_ack_error();
-            warn!(
-                timeout_ms = ACK_IO_TIMEOUT.as_millis(),
-                "JetStream ack timed out; broker will redeliver"
-            );
-        }
+    *last_poll = Instant::now();
+    match consumer.get_info().await {
+        Ok(info) => metrics.set_consumer_lag(info.num_pending),
+        Err(error) => warn!(%error, "NATS consumer info failed; skipping lag update"),
     }
 }
 
@@ -747,7 +689,7 @@ struct JsReader {
 impl JsReader {
     async fn run(self) {
         let Self {
-            mut consumer,
+            consumer,
             tx,
             mut shutdown,
             consecutive_errors,
@@ -760,7 +702,6 @@ impl JsReader {
         } = self;
 
         let mut last_lag_poll = Instant::now();
-        let lag_poll_enabled = !lag_poll_interval.is_zero();
 
         loop {
             if shutdown_requested(&shutdown) {
@@ -844,13 +785,7 @@ impl JsReader {
                 }
             }
 
-            if lag_poll_enabled && last_lag_poll.elapsed() >= lag_poll_interval {
-                last_lag_poll = Instant::now();
-                match consumer.info().await {
-                    Ok(info) => metrics.set_consumer_lag(info.num_pending),
-                    Err(e) => warn!(error = %e, "consumer.info() failed; skipping lag update"),
-                }
-            }
+            poll_consumer_lag(&consumer, lag_poll_interval, &mut last_lag_poll, &metrics).await;
         }
     }
 }

@@ -4,15 +4,9 @@ pub(super) fn build_pull_config(
     cfg: &NatsSourceConfig,
     consumer_name: &str,
 ) -> Result<pull::Config, ConnectorError> {
-    let filter_subjects = if cfg.subject_filters.is_empty() {
-        cfg.subject.iter().cloned().collect()
-    } else {
-        cfg.subject_filters.clone()
-    };
-
     Ok(pull::Config {
         durable_name: Some(consumer_name.to_string()),
-        filter_subjects,
+        filter_subjects: filter_subjects(cfg),
         deliver_policy: map_deliver_policy(cfg)?,
         ack_policy: map_ack_policy(cfg.ack_policy),
         ack_wait: cfg.ack_wait,
@@ -22,7 +16,16 @@ pub(super) fn build_pull_config(
     })
 }
 
-fn map_deliver_policy(
+/// The subjects the source's consumer reads: `subject.filters`, else `subject`.
+pub(super) fn filter_subjects(cfg: &NatsSourceConfig) -> Vec<String> {
+    if cfg.subject_filters.is_empty() {
+        cfg.subject.iter().cloned().collect()
+    } else {
+        cfg.subject_filters.clone()
+    }
+}
+
+pub(super) fn map_deliver_policy(
     cfg: &NatsSourceConfig,
 ) -> Result<async_nats::jetstream::consumer::DeliverPolicy, ConnectorError> {
     use async_nats::jetstream::consumer::DeliverPolicy as Nats;

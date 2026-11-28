@@ -1,0 +1,215 @@
+use std::collections::HashMap;
+
+use async_nats::jetstream::stream::{self, RetentionPolicy};
+
+use super::cursor::StreamIncarnation;
+use super::*;
+use crate::config::ConnectorConfig;
+
+fn incarnation() -> StreamIncarnation {
+    StreamIncarnation {
+        name: "ORDERS".into(),
+        created_unix_nanos: 1_795_000_000_123_456_789,
+    }
+}
+
+fn state(first_sequence: u64, last_sequence: u64) -> StreamState {
+    StreamState {
+        incarnation: incarnation(),
+        first_sequence,
+        last_sequence,
+    }
+}
+
+fn replay_config(extra: &[(&str, &str)]) -> NatsSourceConfig {
+    let mut properties: HashMap<String, String> = [
+        ("servers", "nats://localhost:4222"),
+        ("stream", "ORDERS"),
+        ("subject", "orders.>"),
+        ("consumer.mode", "replay"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect();
+    for (key, value) in extra {
+        properties.insert((*key).to_owned(), (*value).to_owned());
+    }
+    NatsSourceConfig::from_config(&ConnectorConfig::with_properties("nats", properties)).unwrap()
+}
+
+#[test]
+fn cursor_round_trips_both_positions() {
+    for position in [ReplayPosition::Retained, ReplayPosition::Next(42)] {
+        let cursor = ReplayCursor {
+            stream: incarnation(),
+            position,
+        };
+        let checkpoint = cursor.to_checkpoint();
+        assert_eq!(
+            checkpoint.input_channels(),
+            Some(&[b"ORDERS@1795000000123456789".to_vec()][..])
+        );
+        assert_eq!(ReplayCursor::from_checkpoint(&checkpoint).unwrap(), cursor);
+    }
+}
+
+#[test]
+fn cursor_without_one_position_is_refused() {
+    let checkpoint = ReplayCursor {
+        stream: incarnation(),
+        position: ReplayPosition::Next(7),
+    }
+    .to_checkpoint();
+
+    let mut zero = checkpoint.clone();
+    zero.set_offset("next_sequence", "0");
+    assert!(ReplayCursor::from_checkpoint(&zero).is_err());
+
+    let mut both = checkpoint;
+    both.set_offset("start", "retained");
+    assert!(ReplayCursor::from_checkpoint(&both).is_err());
+
+    assert!(ReplayCursor::from_checkpoint(&SourceCheckpoint::new()).is_err());
+}
+
+#[test]
+fn position_moves_past_reads_and_never_back() {
+    assert_eq!(ReplayPosition::Retained.past(9), ReplayPosition::Next(10));
+    assert_eq!(ReplayPosition::Next(5).past(9), ReplayPosition::Next(10));
+    assert_eq!(ReplayPosition::Next(12).past(9), ReplayPosition::Next(12));
+}
+
+#[test]
+fn row_positions_order_by_stream_sequence() {
+    let positions = SourceRowPositions::of_sequences(b"ORDERS@1", &[3, 256, 70_000]).unwrap();
+    assert_eq!(positions.partition().value(2), b"ORDERS@1");
+    assert!(positions.order_key().value(0) < positions.order_key().value(1));
+    assert!(positions.order_key().value(1) < positions.order_key().value(2));
+    assert_eq!(positions.sub_offset().values(), &[0, 0, 0]);
+}
+
+#[test]
+fn retention_past_the_position_is_refused_and_a_retained_start_is_not() {
+    let trimmed = state(6, 10);
+    assert!(trimmed.require_retained(ReplayPosition::Next(6)).is_ok());
+    assert!(trimmed.require_retained(ReplayPosition::Next(11)).is_ok());
+    let error = trimmed
+        .require_retained(ReplayPosition::Next(2))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("starts at sequence 6"), "{error}");
+    assert!(trimmed.require_retained(ReplayPosition::Retained).is_ok());
+    assert!(state(0, 0)
+        .require_retained(ReplayPosition::Next(1))
+        .is_ok());
+}
+
+#[test]
+fn a_recreated_or_other_stream_is_refused() {
+    let recreated = StreamState {
+        incarnation: StreamIncarnation {
+            created_unix_nanos: incarnation().created_unix_nanos + 1,
+            ..incarnation()
+        },
+        ..state(1, 1)
+    };
+    let error = recreated
+        .require_incarnation(&incarnation())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("recreated"), "{error}");
+    let other = StreamIncarnation {
+        name: "TRADES".into(),
+        ..incarnation()
+    };
+    let error = state(1, 1)
+        .require_incarnation(&other)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("another stream"), "{error}");
+    assert!(state(1, 1).require_incarnation(&incarnation()).is_ok());
+}
+
+#[test]
+fn streams_that_remove_unread_messages_are_refused() {
+    let limits = stream::Config {
+        name: "ORDERS".into(),
+        retention: RetentionPolicy::Limits,
+        max_messages_per_subject: -1,
+        ..Default::default()
+    };
+    assert!(history::admit_settings(&limits).is_ok());
+    for refused in [
+        stream::Config {
+            retention: RetentionPolicy::Interest,
+            ..limits.clone()
+        },
+        stream::Config {
+            retention: RetentionPolicy::WorkQueue,
+            ..limits.clone()
+        },
+        stream::Config {
+            max_messages_per_subject: 1,
+            ..limits.clone()
+        },
+        stream::Config {
+            allow_rollup: true,
+            ..limits.clone()
+        },
+    ] {
+        let error = history::admit_settings(&refused).unwrap_err().to_string();
+        assert!(error.contains("LDB-5049"), "{error}");
+    }
+}
+
+#[test]
+fn sealed_start_resolves_from_stream_state_alone() {
+    let state = state(6, 10);
+    assert_eq!(
+        sealed_position(&replay_config(&[]), &state).unwrap(),
+        ReplayPosition::Retained
+    );
+    assert_eq!(
+        sealed_position(&replay_config(&[("deliver.policy", "new")]), &state).unwrap(),
+        ReplayPosition::Next(11)
+    );
+    assert_eq!(
+        sealed_position(
+            &replay_config(&[
+                ("deliver.policy", "by_start_sequence"),
+                ("start.sequence", "8"),
+            ]),
+            &state
+        )
+        .unwrap(),
+        ReplayPosition::Next(8)
+    );
+    let error = sealed_position(
+        &replay_config(&[
+            ("deliver.policy", "by_start_time"),
+            ("start.time", "2026-11-28T00:00:00Z"),
+        ]),
+        &state,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("LDB-5057"), "{error}");
+}
+
+#[test]
+fn consumer_is_ephemeral_without_acks_and_starts_at_the_position() {
+    let filters = vec!["orders.>".to_owned()];
+    let config = consumer_config(&filters, start_policy(ReplayPosition::Next(17)));
+    assert_eq!(config.durable_name, None);
+    assert_eq!(config.name, None);
+    assert_eq!(config.ack_policy, consumer::AckPolicy::None);
+    assert_eq!(config.filter_subjects, filters);
+    assert!(matches!(
+        config.deliver_policy,
+        NatsDeliverPolicy::ByStartSequence { start_sequence: 17 }
+    ));
+    assert!(matches!(
+        start_policy(ReplayPosition::Retained),
+        NatsDeliverPolicy::All
+    ));
+}

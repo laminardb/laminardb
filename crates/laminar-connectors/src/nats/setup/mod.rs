@@ -64,6 +64,16 @@ pub(super) fn classify_get_stream_error(
     )
 }
 
+pub(super) fn classify_stream_info_error(
+    error: &jetstream::stream::InfoError,
+    stream_name: &str,
+) -> ConnectorError {
+    setup_result(
+        format!("JetStream stream '{stream_name}' info: {error}"),
+        request_error_is_retryable(error),
+    )
+}
+
 pub(super) fn classify_create_consumer_error(
     error: &jetstream::stream::ConsumerError,
     consumer_name: &str,
@@ -136,6 +146,9 @@ fn request_error_is_retryable(error: &jetstream::context::RequestError) -> bool 
 fn classify_request_error_source(error: &(dyn StdError + 'static)) -> Option<bool> {
     if let Some(error) = error.downcast_ref::<jetstream::context::RequestError>() {
         return Some(request_error_is_retryable(error));
+    }
+    if let Some(error) = error.downcast_ref::<jetstream::Error>() {
+        return Some(broker_error_is_retryable(error));
     }
     if let Some(error) = error.downcast_ref::<async_nats::RequestError>() {
         return Some(match error.kind() {

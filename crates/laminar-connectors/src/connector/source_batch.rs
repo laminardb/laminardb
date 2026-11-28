@@ -520,6 +520,30 @@ impl SourceRowPositions {
         self.partition.len()
     }
 
+    /// One row per sequence, all on `channel`, ordered by the sequence. Replaying an equal
+    /// sequence must reproduce its row.
+    ///
+    /// # Errors
+    /// Never in practice: the three arrays are built with equal lengths.
+    pub fn of_sequences(channel: &[u8], sequences: &[u64]) -> Result<Self, ConnectorError> {
+        let rows = sequences.len();
+        let mut partitions = arrow_array::builder::BinaryBuilder::with_capacity(
+            rows,
+            channel.len().saturating_mul(rows),
+        );
+        let mut order_keys =
+            arrow_array::builder::BinaryBuilder::with_capacity(rows, 8_usize.saturating_mul(rows));
+        for sequence in sequences {
+            partitions.append_value(channel);
+            order_keys.append_value(sequence.to_be_bytes());
+        }
+        Self::try_new(
+            partitions.finish(),
+            order_keys.finish(),
+            UInt32Array::from(vec![0; rows]),
+        )
+    }
+
     /// Partition coordinate for each row.
     #[must_use]
     pub const fn partition(&self) -> &BinaryArray {

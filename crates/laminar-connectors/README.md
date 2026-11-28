@@ -16,7 +16,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 | Kafka | `kafka` | Replayable ALO with typed record metadata; exact-certified input for coordinated EO pipelines | Implemented |
 | PostgreSQL CDC | `postgres-cdc` | Logical replication of one table as typed keyed upserts or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and in a cluster on one node at a time | Implemented |
 | MongoDB CDC | `mongodb-cdc` | Change streams as history records or keyed document mutations; optional initial snapshot; replayable at-least-once, embedded/single-node, and without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
-| NATS | `nats` | Core or JetStream ingestion; ephemeral because acknowledgements are not checkpoint-owned | Implemented |
+| NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence, replayable at-least-once, embedded/single-node, and in a cluster on one node at a time ([replay](#nats-jetstream-replay)) | Implemented |
 | RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time ([guide](../../docs/RABBITMQ.md)) | Implemented |
 | IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set ([guide](../../docs/IBMMQ.md)) | Implemented |
 | OpenTelemetry (OTLP/gRPC) | `otel` | OTLP/gRPC receiver (traces, metrics, logs) via tonic | Implemented |
@@ -1090,6 +1090,43 @@ CREATE SOURCE landing (id BIGINT NOT NULL, payload VARCHAR) FROM FILES (
   windows over the source, set `[server] source_idle_timeout` so such a node counts as idle.
 - Exactly-once and adding the source to a running cluster are rejected. Without `splits`, cluster
   mode rejects the source.
+
+### NATS JetStream replay
+
+By default a JetStream source reads through a named durable consumer and acknowledges each message
+once it decodes, so the broker keeps the position and the source is ephemeral. With
+`consumer.mode = 'replay'` the source's checkpoint keeps the position instead, and every start
+reads from it through a new ephemeral consumer that sends no acknowledgements:
+
+```sql
+CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
+    'servers' = 'nats://nats-1:4222',
+    'stream' = 'ORDERS',
+    'subject' = 'orders.>',
+    'consumer.mode' = 'replay'
+) FORMAT JSON;
+```
+
+- The source is replayable at-least-once in embedded and single-node mode, and in a cluster it
+  runs on one node at a time, which moves at a rebalance or a node failure and reads on from the
+  committed sequence. Exactly-once is rejected.
+- `consumer`, `ack.policy`, `ack.wait.ms`, `max.deliver` and `max.ack.pending` do not apply and
+  are rejected, as are core mode and `format = 'debezium'`. Each message must decode to one row.
+- `deliver.policy` sets only the first start: `all` (the default) reads the oldest message the
+  stream retains when reading begins, `new` reads after the stream's last message at that start,
+  `by_start_sequence` reads from `start.sequence`, and `by_start_time` from the first message at or
+  after `start.time`. A source added to a running cluster cannot use `by_start_time`. With `new`, a
+  source that restarts before its first checkpoint commits resolves `new` again, so messages
+  published in between are not read.
+- The stream must remove messages only from its head: `limits` retention, no
+  `max_msgs_per_subject` and no rollup headers. Its retention must outlast the checkpoint interval
+  plus recovery; a source whose committed sequence retention has passed stops instead of skipping
+  ahead, as does a source whose reader falls behind retention or whose stream was deleted and
+  recreated. Deleting or purging unread messages by hand is not detected.
+- A message that does not decode stops the source with its stream sequence; recovery reads it
+  again. Delete the message, or start a new pipeline after it.
+- The source needs permission to read the stream's info and messages and to create consumers on
+  it. Each start leaves its consumer to the server, which removes it after 30 s idle.
 
 ### On-demand lookup sources (partial cache mode)
 

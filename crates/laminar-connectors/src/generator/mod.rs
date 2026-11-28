@@ -14,8 +14,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::builder::BinaryBuilder;
-use arrow_array::{Int64Array, RecordBatch, StringArray, UInt32Array};
+use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 
@@ -143,7 +142,7 @@ impl GeneratorSource {
                     .ok_or_else(|| ConnectorError::Internal("generator sequence overflow".into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        row_positions(&self.input_channel, &sequences)
+        SourceRowPositions::of_sequences(&self.input_channel, &sequences)
     }
 
     // Cast lints: see build_batch.
@@ -176,8 +175,10 @@ impl GeneratorSource {
         };
         let records = self.build_rows(sequences.iter().map(|&seq| seq as i64).collect())?;
         let split = self.split.as_ref().expect("the split input was read above");
-        let batch =
-            SourceBatch::positioned(records, row_positions(split.channel(channel), &sequences)?)?;
+        let batch = SourceBatch::positioned(
+            records,
+            SourceRowPositions::of_sequences(split.channel(channel), &sequences)?,
+        )?;
         if split.is_cluster() {
             return Ok(Some(batch.with_checkpoint(split.checkpoint())));
         }
@@ -189,21 +190,6 @@ impl GeneratorSource {
             ConnectorError::ConfigurationError("only a generator with splits drains".into())
         })
     }
-}
-
-fn row_positions(channel: &[u8], sequences: &[u64]) -> Result<SourceRowPositions, ConnectorError> {
-    let rows = sequences.len();
-    let mut partitions = BinaryBuilder::with_capacity(rows, channel.len().saturating_mul(rows));
-    let mut order_keys = BinaryBuilder::with_capacity(rows, 8_usize.saturating_mul(rows));
-    for sequence in sequences {
-        partitions.append_value(channel);
-        order_keys.append_value(sequence.to_be_bytes());
-    }
-    SourceRowPositions::try_new(
-        partitions.finish(),
-        order_keys.finish(),
-        UInt32Array::from(vec![0; rows]),
-    )
 }
 
 impl Default for GeneratorSource {
