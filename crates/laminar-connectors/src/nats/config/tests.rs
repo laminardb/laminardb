@@ -544,3 +544,12 @@ fn durable_mode_still_requires_a_consumer() {
     .to_string();
     assert!(err.contains("LDB-5041"), "got: {err}");
 }
+
+#[test]
+fn fetch_batch_has_a_ceiling() {
+    let err = NatsSourceConfig::from_config(&replay(&[("fetch.batch", "9223372036854775808")]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("fetch.batch must be at most"), "got: {err}");
+    assert!(NatsSourceConfig::from_config(&replay(&[("fetch.batch", "65536")])).is_ok());
+}

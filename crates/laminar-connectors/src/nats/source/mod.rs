@@ -314,12 +314,14 @@ impl SourceConnector for NatsSource {
     }
 
     fn contract(&self, config: &ConnectorConfig) -> Result<SourceContract, ConnectorError> {
+        // An empty configuration asks about the started source; any other describes itself.
         let consumer_mode = match config.get("consumer.mode") {
             Some(value) => value.parse::<ConsumerMode>()?,
-            None => self
+            None if config.properties().is_empty() => self
                 .config
                 .as_ref()
                 .map_or(ConsumerMode::Durable, |config| config.consumer_mode),
+            None => ConsumerMode::Durable,
         };
         if consumer_mode == ConsumerMode::Replay {
             if !config.properties().is_empty() {

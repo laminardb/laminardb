@@ -105,6 +105,26 @@ fn retention_past_the_position_is_refused_and_a_retained_start_is_not() {
 }
 
 #[test]
+fn a_fetch_may_lose_to_retention_only_what_it_delivered() {
+    let trimmed = state(12, 20);
+    // Delivered 10 and 11 one after another before retention removed them.
+    assert!(trimmed
+        .require_fetch_retained(ReplayPosition::Next(10), [10, 11, 12])
+        .is_ok());
+    // 10 was removed before the fetch delivered it.
+    assert!(trimmed
+        .require_fetch_retained(ReplayPosition::Next(10), [11, 12])
+        .is_err());
+    // Nothing delivered from 10 up to the new head.
+    assert!(trimmed
+        .require_fetch_retained(ReplayPosition::Next(10), [10])
+        .is_err());
+    assert!(trimmed
+        .require_fetch_retained(ReplayPosition::Retained, [])
+        .is_ok());
+}
+
+#[test]
 fn a_recreated_or_other_stream_is_refused() {
     let recreated = StreamState {
         incarnation: StreamIncarnation {
@@ -156,6 +176,10 @@ fn streams_that_remove_unread_messages_are_refused() {
             allow_rollup: true,
             ..limits.clone()
         },
+        stream::Config {
+            allow_message_ttl: true,
+            ..limits.clone()
+        },
     ] {
         let error = history::admit_settings(&refused).unwrap_err().to_string();
         assert!(error.contains("LDB-5049"), "{error}");
@@ -165,9 +189,14 @@ fn streams_that_remove_unread_messages_are_refused() {
 #[test]
 fn sealed_start_resolves_from_stream_state_alone() {
     let state = state(6, 10);
+    // `all` seals the first sequence, so installation refuses it once retention passes it.
     assert_eq!(
         sealed_position(&replay_config(&[]), &state).unwrap(),
-        ReplayPosition::Retained
+        ReplayPosition::Next(6)
+    );
+    assert_eq!(
+        sealed_position(&replay_config(&[]), &self::state(0, 0)).unwrap(),
+        ReplayPosition::Next(1)
     );
     assert_eq!(
         sealed_position(&replay_config(&[("deliver.policy", "new")]), &state).unwrap(),

@@ -127,7 +127,7 @@ fn three_node_nats_source_kill9_soak() {
         &unexpected[..unexpected.len().min(8)]
     );
     assert!(
-        readers.len() > 1,
+        settings.kills == 0 || readers.len() > 1,
         "only node {readers:?} ever read the stream: the source never moved"
     );
     let duplicates: u64 = observed.values().map(|count| u64::from(count - 1)).sum();

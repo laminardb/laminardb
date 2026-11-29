@@ -17,9 +17,11 @@ mod tests;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_nats::jetstream::consumer::{self, pull, DeliverPolicy as NatsDeliverPolicy};
-use async_nats::jetstream::{self, stream::RawMessageErrorKind};
+use async_nats::jetstream::stream::{ConsumerError, ConsumerErrorKind, RawMessageErrorKind};
+use async_nats::jetstream::{self, ErrorCode};
 use bytes::Bytes;
 use crossfire::{mpsc, AsyncRx, MAsyncTx, TryRecvError};
 use futures_util::StreamExt;
@@ -33,11 +35,11 @@ use super::{
 };
 use crate::checkpoint::SourceCheckpoint;
 use crate::connector::{ConnectorTaskOwner, SourceBatch, SourceRowPositions};
-use crate::error::ConnectorError;
+use crate::error::{ConnectorError, SerdeError};
 use crate::nats::config::{DeliverPolicy, NatsSourceConfig};
 use crate::nats::metrics::NatsSourceMetrics;
 use crate::nats::setup::classify_create_consumer_error;
-use crate::serde::RecordDeserializer;
+use crate::serde::{Format, RecordDeserializer};
 
 use cursor::{ReplayCursor, ReplayPosition};
 use history::StreamState;
@@ -47,6 +49,8 @@ use history::StreamState;
 const CONSUMER_INACTIVE_THRESHOLD: Duration = Duration::from_secs(30);
 /// Fetch failures in a row after which the reader replaces its consumer.
 const RECREATE_AFTER_FAILURES: u32 = 3;
+/// How long the reader waits to delete a consumer it stopped reading.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One item the reader hands over, in stream order.
 enum ReplayItem {
@@ -171,16 +175,26 @@ impl ReplaySession {
         sequences: &[u64],
         schema: &SchemaRef,
     ) -> Result<SourceBatch, ConnectorError> {
-        let batch = match self.deserializer.deserialize_batch(records, schema) {
-            Ok(batch) => batch,
-            Err(error) => return Err(self.decode_failure(records, sequences, schema, &error)),
+        let batch = match self.deserializer.format() {
+            // These decoders turn each payload into exactly one row, so a batch whose row count
+            // matches has its rows in message order.
+            Format::Json | Format::Raw => {
+                let batch = self
+                    .deserializer
+                    .deserialize_batch(records, schema)
+                    .map_err(|error| self.decode_failure(records, sequences, schema, &error))?;
+                if batch.num_rows() != records.len() {
+                    return Err(one_row_per_message(format!(
+                        "{} rows from {} messages",
+                        batch.num_rows(),
+                        records.len()
+                    )));
+                }
+                batch
+            }
+            // Other decoders read one payload at a time anyway; check each.
+            _ => self.decode_each(records, sequences, schema)?,
         };
-        if batch.num_rows() != records.len() {
-            return Err(ConnectorError::InvalidState {
-                expected: "one row per message in consumer.mode=replay".into(),
-                actual: format!("{} rows from {} messages", batch.num_rows(), records.len()),
-            });
-        }
         let channel = self.cursor.stream.channel();
         SourceBatch::positioned(
             batch,
@@ -188,14 +202,37 @@ impl ReplaySession {
         )
     }
 
-    /// Name the first message that does not decode. Replay reads it again on every recovery, so
-    /// the source stops until an operator removes it or starts a pipeline after it.
+    fn decode_each(
+        &self,
+        records: &[&[u8]],
+        sequences: &[u64],
+        schema: &SchemaRef,
+    ) -> Result<RecordBatch, ConnectorError> {
+        let mut batches = Vec::with_capacity(records.len());
+        for (record, sequence) in records.iter().zip(sequences) {
+            let batch = self
+                .deserializer
+                .deserialize(record, schema)
+                .map_err(|error| self.undecodable(&format!("sequence {sequence}"), &error))?;
+            if batch.num_rows() != 1 {
+                return Err(one_row_per_message(format!(
+                    "sequence {sequence} decoded to {} rows",
+                    batch.num_rows()
+                )));
+            }
+            batches.push(batch);
+        }
+        arrow_select::concat::concat_batches(schema, &batches)
+            .map_err(|error| ConnectorError::Internal(format!("concatenate NATS rows: {error}")))
+    }
+
+    /// Name the first message that does not decode.
     fn decode_failure(
         &self,
         records: &[&[u8]],
         sequences: &[u64],
         schema: &SchemaRef,
-        error: &crate::error::SerdeError,
+        error: &SerdeError,
     ) -> ConnectorError {
         let failed = records
             .iter()
@@ -205,6 +242,12 @@ impl ReplaySession {
                 || "a batch".to_owned(),
                 |(_, sequence)| format!("sequence {sequence}"),
             );
+        self.undecodable(&failed, error)
+    }
+
+    /// Replay reads an undecodable message again on every recovery, so the source stops until an
+    /// operator removes it or starts a pipeline after it.
+    fn undecodable(&self, failed: &str, error: &SerdeError) -> ConnectorError {
         ConnectorError::InvalidState {
             expected: format!("decodable messages in stream '{}'", self.cursor.stream.name),
             actual: format!("{failed} does not decode: {error}"),
@@ -243,13 +286,14 @@ fn restored_cursor(
     Ok(cursor)
 }
 
-/// The position a source starts sealed from, resolved from the stream's state alone.
+/// The position a source starts sealed from, resolved from the stream's state alone. `all` seals
+/// the stream's first sequence, so installation refuses it once retention has passed it.
 fn sealed_position(
     cfg: &NatsSourceConfig,
     state: &StreamState,
 ) -> Result<ReplayPosition, ConnectorError> {
     match cfg.deliver_policy {
-        DeliverPolicy::All => Ok(ReplayPosition::Retained),
+        DeliverPolicy::All => Ok(ReplayPosition::Next(state.first_sequence.max(1))),
         DeliverPolicy::New => Ok(ReplayPosition::Next(state.last_sequence + 1)),
         DeliverPolicy::ByStartSequence => {
             Ok(ReplayPosition::Next(cfg.start_sequence.unwrap_or(1).max(1)))
@@ -269,8 +313,12 @@ async fn configured_position(
     stream: &jetstream::stream::Stream,
     state: &StreamState,
 ) -> Result<ReplayPosition, ConnectorError> {
-    if cfg.deliver_policy != DeliverPolicy::ByStartTime {
-        return sealed_position(cfg, state);
+    match cfg.deliver_policy {
+        DeliverPolicy::All => return Ok(ReplayPosition::Retained),
+        DeliverPolicy::New | DeliverPolicy::ByStartSequence => {
+            return sealed_position(cfg, state);
+        }
+        DeliverPolicy::ByStartTime => {}
     }
     let probe = stream
         .create_consumer(consumer_config(
@@ -335,6 +383,21 @@ fn consumer_config(filters: &[String], deliver_policy: NatsDeliverPolicy) -> pul
         num_replicas: 1,
         ..Default::default()
     }
+}
+
+fn one_row_per_message(actual: String) -> ConnectorError {
+    ConnectorError::InvalidState {
+        expected: "one row per message in consumer.mode=replay".into(),
+        actual,
+    }
+}
+
+fn is_consumer_limit(error: &ConsumerError) -> bool {
+    matches!(
+        error.kind(),
+        ConsumerErrorKind::JetStream(error)
+            if error.error_code() == ErrorCode::MAXIMUM_CONSUMERS_LIMIT
+    )
 }
 
 /// How a consumer's reads ended.
@@ -420,8 +483,11 @@ impl ReplayReader {
             {
                 Ok(consumer) => consumer,
                 Err(error) => {
+                    // A stream at its consumer limit frees a slot once an earlier consumer, of
+                    // this source or another, is deleted or expires.
+                    let at_limit = is_consumer_limit(&error);
                     let error = classify_create_consumer_error(&error, "replay consumer");
-                    if !error.is_transient() {
+                    if !error.is_transient() && !at_limit {
                         self.hand_over(ReplayItem::Fault(error)).await;
                         return;
                     }
@@ -433,7 +499,9 @@ impl ReplayReader {
                     continue;
                 }
             };
-            match self.read(&consumer).await {
+            let end = self.read(&consumer).await;
+            self.release(&consumer).await;
+            match end {
                 Ok(ReadEnd::Recreate) => {}
                 Ok(ReadEnd::Shutdown) => return,
                 Err(fault) => {
@@ -490,7 +558,10 @@ impl ReplayReader {
                 Err(error) => return Err(error),
             };
             state.require_incarnation(&self.incarnation)?;
-            state.require_retained(started_at)?;
+            state.require_fetch_retained(
+                started_at,
+                fetched.messages.iter().map(|(sequence, _)| *sequence),
+            )?;
             failures = 0;
             if fetched.messages.is_empty() {
                 if fetched.intact && !self.scan_idle(&state).await? {
@@ -541,7 +612,11 @@ impl ReplayReader {
     /// source stopped listening.
     async fn scan_idle(&mut self, state: &StreamState) -> Result<bool, ConnectorError> {
         let ReplayPosition::Next(next) = self.position else {
-            return Ok(true);
+            // Reading has begun and found nothing that matches: from here on retention may not
+            // pass the stream's first sequence unread.
+            let below = state.first_sequence.saturating_sub(1);
+            self.position = self.position.past(below);
+            return Ok(self.hand_over(ReplayItem::ScannedThrough(below)).await);
         };
         if state.last_sequence < next {
             return Ok(true);
@@ -572,6 +647,17 @@ impl ReplayReader {
         Ok(self
             .hand_over(ReplayItem::ScannedThrough(state.last_sequence))
             .await)
+    }
+
+    /// Delete a consumer this reader stopped reading, so it holds no consumer slot of the stream
+    /// until the server expires it.
+    async fn release(&self, consumer: &consumer::Consumer<pull::Config>) {
+        let name = &consumer.cached_info().name;
+        match tokio::time::timeout(RELEASE_TIMEOUT, self.stream.delete_consumer(name)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => warn!(%error, "NATS replay consumer was not deleted"),
+            Err(_) => warn!("NATS replay consumer deletion timed out"),
+        }
     }
 
     /// `false` once the source stopped listening.

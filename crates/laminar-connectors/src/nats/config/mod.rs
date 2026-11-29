@@ -17,6 +17,9 @@ pub(super) const MAX_PENDING_PUBLISH_ACKS: usize = 4_096;
 /// deliberately an implementation ceiling rather than another deployment knob.
 pub(super) const MAX_NATS_IO_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// A fetch's messages are buffered twice over in memory, so its size has a fixed ceiling.
+const MAX_FETCH_BATCH: usize = 65_536;
+
 const NATS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NATS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -205,6 +208,11 @@ impl NatsSourceConfig {
         let max_deliver = require_positive_or_unlimited_i64(config, "max.deliver", 5)?;
         let max_ack_pending = require_positive_or_unlimited_i64(config, "max.ack.pending", 10_000)?;
         let fetch_batch = require_positive_usize(config, "fetch.batch", 500)?;
+        if fetch_batch > MAX_FETCH_BATCH {
+            return Err(cfg_err(&format!(
+                "fetch.batch must be at most {MAX_FETCH_BATCH}"
+            )));
+        }
         let fetch_max_wait =
             require_positive_duration(config, "fetch.max.wait.ms", Duration::from_millis(500))?;
         let lag_poll_interval =

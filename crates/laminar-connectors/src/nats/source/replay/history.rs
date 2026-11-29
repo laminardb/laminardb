@@ -45,6 +45,9 @@ pub(super) fn admit_settings(config: &stream::Config) -> Result<(), ConnectorErr
         RetentionPolicy::Limits if config.allow_rollup => {
             "allow_rollup_hdrs lets a publisher remove unread messages"
         }
+        RetentionPolicy::Limits if config.allow_message_ttl => {
+            "allow_msg_ttl lets a message expire before older ones are read"
+        }
         RetentionPolicy::Limits => return Ok(()),
     };
     Err(ConnectorError::ConfigurationError(format!(
@@ -110,5 +113,25 @@ impl StreamState {
             }
             ReplayPosition::Retained | ReplayPosition::Next(_) => Ok(()),
         }
+    }
+
+    /// Refuse a fetch that began at `started_at` when retention passed a sequence it did not
+    /// deliver. Sequences delivered one after another from `started_at` were read before
+    /// retention removed them.
+    pub(super) fn require_fetch_retained(
+        &self,
+        started_at: ReplayPosition,
+        delivered: impl IntoIterator<Item = u64>,
+    ) -> Result<(), ConnectorError> {
+        let ReplayPosition::Next(mut covered) = started_at else {
+            return Ok(());
+        };
+        for sequence in delivered {
+            if sequence != covered {
+                break;
+            }
+            covered += 1;
+        }
+        self.require_retained(ReplayPosition::Next(covered))
     }
 }

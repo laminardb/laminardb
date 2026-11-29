@@ -2,8 +2,10 @@
 //!
 //! ```text
 //! docker compose -f crates/laminar-connectors/tests/docker-compose.nats.yml up -d --wait
-//! cargo test --test nats_replay_integration --features nats -- --ignored
+//! cargo test --test nats_replay_integration --features nats -- --ignored --test-threads=1
 //! ```
+//!
+//! One thread, because one test restarts the broker the others use.
 //!
 //! Each test owns its stream. A cursor taken with `checkpoint()` stands for a committed
 //! checkpoint; dropping a source without one stands for a crash.
@@ -12,6 +14,7 @@
 #![allow(clippy::disallowed_types)] // test code: std::HashMap is fine
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -424,11 +427,15 @@ async fn an_all_start_on_a_stream_at_its_limit_reads_while_retention_turns_over(
     )
     .await;
     publish(&ctx, "replay.edge", 0..5).await;
+    // The publisher runs until the source has read enough, so retention turns over throughout.
+    let stop = Arc::new(AtomicBool::new(false));
     let publisher = {
-        let ctx = ctx.clone();
+        let (ctx, stop) = (ctx.clone(), Arc::clone(&stop));
         tokio::spawn(async move {
-            for id in 5..200 {
+            let mut id = 5;
+            while !stop.load(Ordering::Acquire) {
                 publish(&ctx, "replay.edge", id..id + 1).await;
+                id += 1;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -442,9 +449,14 @@ async fn an_all_start_on_a_stream_at_its_limit_reads_while_retention_turns_over(
     )
     .await;
     let read = drain(&mut source, 20).await;
+    stop.store(true, Ordering::Release);
     publisher.await.unwrap();
     assert!(read.len() >= 20, "read only {read:?}");
-    assert!(read.windows(2).all(|pair| pair[0] < pair[1]), "{read:?}");
+    // The first id read may be any retained one; after it, none may be skipped.
+    assert!(
+        read.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "{read:?}"
+    );
     source.close().await.unwrap();
 }
 

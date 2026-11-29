@@ -67,6 +67,35 @@ fn replay_contract_is_replayable_with_positions_and_cluster_placement() {
 }
 
 #[test]
+fn a_supplied_configuration_without_a_mode_is_durable_whatever_ran_before() {
+    let mut source = NatsSource::new(Arc::new(Schema::empty()), None);
+    let mut replay = ConnectorConfig::new("nats");
+    for (key, value) in [
+        ("servers", "nats://localhost:4222"),
+        ("stream", "ORDERS"),
+        ("subject", "orders.>"),
+        ("consumer.mode", "replay"),
+    ] {
+        replay.set(key, value);
+    }
+    source.config = Some(NatsSourceConfig::from_config(&replay).unwrap());
+    let mut durable = ConnectorConfig::new("nats");
+    durable.set("mode", "jetstream");
+    durable.set("consumer", "orders-reader");
+    assert_eq!(
+        source.contract(&durable).unwrap().consistency,
+        SourceConsistency::Ephemeral
+    );
+    assert_eq!(
+        source
+            .contract(&ConnectorConfig::new("nats"))
+            .unwrap()
+            .consistency,
+        SourceConsistency::Replayable
+    );
+}
+
+#[test]
 fn ephemeral_source_checkpoint_has_no_protocol_state() {
     let src = NatsSource::new(Arc::new(Schema::empty()), None);
     assert!(src.checkpoint().is_empty());

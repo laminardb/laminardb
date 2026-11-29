@@ -1115,16 +1115,22 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
 - `deliver.policy` sets only the first start: `all` (the default) reads the oldest message the
   stream retains when reading begins, `new` reads after the stream's last message at that start,
   `by_start_sequence` reads from `start.sequence`, and `by_start_time` from the first message at or
-  after `start.time`. A source added to a running cluster cannot use `by_start_time`. With `new`, a
+  after `start.time`. `all` starts at whatever the stream retains when the first fetch completes.
+  A source added to a running cluster starts `all` at the stream's first sequence when the
+  migration is sealed, and is refused if retention passes it before the source starts; it cannot
+  use `by_start_time`. With `new`, a
   source that restarts before its first checkpoint commits resolves `new` again, so messages
   published in between are not read.
 - The stream must remove messages only from its head: `limits` retention, no
-  `max_msgs_per_subject` and no rollup headers. Its retention must outlast the checkpoint interval
+  `max_msgs_per_subject`, no rollup headers and no per-message TTL. Its retention must outlast the checkpoint interval
   plus recovery; a source whose committed sequence retention has passed stops instead of skipping
   ahead, as does a source whose reader falls behind retention or whose stream was deleted and
   recreated. Deleting or purging unread messages by hand is not detected.
 - A message that does not decode stops the source with its stream sequence; recovery reads it
-  again. Delete the message, or start a new pipeline after it.
+  again. If the checkpoint's position is not the stream's first sequence, deleting the message
+  lets the source read on. If it is, deleting it moves the stream's start past the checkpoint and
+  the source refuses to resume: start a new pipeline after the message instead
+  (`deliver.policy = 'by_start_sequence'`).
 - The source needs permission to read the stream's info and messages and to create consumers on
   it. Each start leaves its consumer to the server, which removes it after 30 s idle.
 
