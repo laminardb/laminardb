@@ -14,23 +14,23 @@ use super::{block_on, setting, Destination, Observed, Oracle};
 const ORACLE_CONSUMER: &str = "soak-oracle";
 
 #[derive(Clone)]
-pub(super) struct Nats {
+pub(crate) struct Nats {
     url: String,
 }
 
 impl Nats {
-    pub(super) fn from_environment() -> Self {
+    pub(crate) fn from_environment() -> Self {
         Self {
             url: setting("LAMINAR_SOAK_NATS_URL", Some("nats://127.0.0.1:14222")),
         }
     }
 
-    async fn context(&self) -> Result<jetstream::Context, async_nats::ConnectError> {
+    pub(crate) async fn context(&self) -> Result<jetstream::Context, async_nats::ConnectError> {
         Ok(jetstream::new(async_nats::connect(&self.url).await?))
     }
 }
 
-fn subject(stream: &str) -> String {
+pub(crate) fn subject(stream: &str) -> String {
     format!("soak.sink.{stream}")
 }
 

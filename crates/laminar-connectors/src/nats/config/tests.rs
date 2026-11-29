@@ -479,3 +479,77 @@ fn auth_and_tls_on_sink() {
     assert!(matches!(parsed.auth, AuthMode::UserPass { .. }));
     assert!(parsed.tls.enabled);
 }
+
+// ── replay mode ──
+
+fn replay(extra: &[(&str, &str)]) -> ConnectorConfig {
+    let mut pairs = vec![
+        ("servers", "nats://a:4222"),
+        ("stream", "S"),
+        ("subject", "x.>"),
+        ("consumer.mode", "replay"),
+    ];
+    pairs.extend_from_slice(extra);
+    cfg(&pairs)
+}
+
+#[test]
+fn replay_needs_no_durable_consumer() {
+    let parsed = NatsSourceConfig::from_config(&replay(&[])).unwrap();
+    assert_eq!(parsed.consumer_mode, ConsumerMode::Replay);
+    assert_eq!(parsed.consumer, None);
+}
+
+#[test]
+fn replay_refuses_durable_consumer_settings() {
+    for key in DURABLE_CONSUMER_KEYS {
+        let value = if key == "ack.policy" { "explicit" } else { "1" };
+        let err = NatsSourceConfig::from_config(&replay(&[(key, value)]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("LDB-5046") && err.contains(key),
+            "{key}: {err}"
+        );
+    }
+}
+
+#[test]
+fn replay_refuses_core_mode_and_debezium() {
+    let err = NatsSourceConfig::from_config(&cfg(&[
+        ("servers", "nats://a:4222"),
+        ("mode", "core"),
+        ("subject", "x"),
+        ("consumer.mode", "replay"),
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("LDB-5047"), "got: {err}");
+
+    let err = NatsSourceConfig::from_config(&replay(&[("format", "debezium")]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("LDB-5048"), "got: {err}");
+}
+
+#[test]
+fn durable_mode_still_requires_a_consumer() {
+    let err = NatsSourceConfig::from_config(&cfg(&[
+        ("servers", "nats://a:4222"),
+        ("stream", "S"),
+        ("subject", "x.>"),
+        ("consumer.mode", "durable"),
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("LDB-5041"), "got: {err}");
+}
+
+#[test]
+fn fetch_batch_has_a_ceiling() {
+    let err = NatsSourceConfig::from_config(&replay(&[("fetch.batch", "9223372036854775808")]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("fetch.batch must be at most"), "got: {err}");
+    assert!(NatsSourceConfig::from_config(&replay(&[("fetch.batch", "65536")])).is_ok());
+}

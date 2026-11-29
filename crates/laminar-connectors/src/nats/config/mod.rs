@@ -17,6 +17,9 @@ pub(super) const MAX_PENDING_PUBLISH_ACKS: usize = 4_096;
 /// deliberately an implementation ceiling rather than another deployment knob.
 pub(super) const MAX_NATS_IO_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// A fetch's messages are buffered twice over in memory, so its size has a fixed ceiling.
+const MAX_FETCH_BATCH: usize = 65_536;
+
 const NATS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const NATS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -49,6 +52,31 @@ str_enum!(fromstr AckPolicy, lowercase, ConnectorError, "invalid ack.policy",
     Explicit => "explicit";
     None => "none"
 );
+
+/// Who owns a `JetStream` source's read position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConsumerMode {
+    /// A named durable consumer: the broker keeps the position, advanced by an ack per message.
+    #[default]
+    Durable,
+    /// The source's checkpoints keep the position, a stream sequence, and each open reads from
+    /// it through a new ephemeral consumer that sends no acks.
+    Replay,
+}
+
+str_enum!(fromstr ConsumerMode, lowercase, ConnectorError, "invalid consumer.mode",
+    Durable => "durable";
+    Replay => "replay"
+);
+
+/// Durable-consumer settings that a replay source would ignore, so it refuses them.
+const DURABLE_CONSUMER_KEYS: [&str; 5] = [
+    "consumer",
+    "ack.policy",
+    "ack.wait.ms",
+    "max.deliver",
+    "max.ack.pending",
+];
 
 /// `JetStream` consumer delivery policy — where to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -134,6 +162,7 @@ pub struct NatsSourceConfig {
     pub subject: Option<String>,
     pub subject_filters: Vec<String>,
     pub consumer: Option<String>,
+    pub consumer_mode: ConsumerMode,
     pub deliver_policy: DeliverPolicy,
     pub start_sequence: Option<u64>,
     pub start_time: Option<String>, // RFC3339; parsed against the NATS client's time type in open()
@@ -170,6 +199,7 @@ impl NatsSourceConfig {
             .map(split_csv)
             .unwrap_or_default();
         let consumer = config.get("consumer").map(str::to_string);
+        let consumer_mode = parse_or_default::<ConsumerMode>(config, "consumer.mode")?;
         let deliver_policy = parse_or_default::<DeliverPolicy>(config, "deliver.policy")?;
         let start_sequence = parse_opt_u64(config, "start.sequence")?;
         let start_time = config.get("start.time").map(str::to_string);
@@ -178,6 +208,11 @@ impl NatsSourceConfig {
         let max_deliver = require_positive_or_unlimited_i64(config, "max.deliver", 5)?;
         let max_ack_pending = require_positive_or_unlimited_i64(config, "max.ack.pending", 10_000)?;
         let fetch_batch = require_positive_usize(config, "fetch.batch", 500)?;
+        if fetch_batch > MAX_FETCH_BATCH {
+            return Err(cfg_err(&format!(
+                "fetch.batch must be at most {MAX_FETCH_BATCH}"
+            )));
+        }
         let fetch_max_wait =
             require_positive_duration(config, "fetch.max.wait.ms", Duration::from_millis(500))?;
         let lag_poll_interval =
@@ -194,6 +229,7 @@ impl NatsSourceConfig {
             subject,
             subject_filters,
             consumer,
+            consumer_mode,
             deliver_policy,
             start_sequence,
             start_time,
@@ -208,7 +244,37 @@ impl NatsSourceConfig {
             format,
         };
         cfg.validate()?;
+        if cfg.consumer_mode == ConsumerMode::Replay {
+            cfg.validate_replay(config)?;
+        }
         Ok(cfg)
+    }
+
+    /// A replay source keeps no broker-side state, so durable-consumer settings would be
+    /// ignored, and it reads append formats only.
+    fn validate_replay(&self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        if self.mode == Mode::Core {
+            return Err(cfg_err(
+                "[LDB-5047] consumer.mode=replay requires mode=jetstream: core NATS keeps no \
+                 history to replay",
+            ));
+        }
+        if let Some(key) = DURABLE_CONSUMER_KEYS
+            .into_iter()
+            .find(|key| config.get(key).is_some())
+        {
+            return Err(cfg_err(&format!(
+                "[LDB-5046] consumer.mode=replay creates its own ephemeral consumer and sends no \
+                 acks, so '{key}' does not apply"
+            )));
+        }
+        if self.format == Format::Debezium {
+            return Err(cfg_err(
+                "[LDB-5048] consumer.mode=replay reads append formats; format=debezium is not \
+                 supported",
+            ));
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), ConnectorError> {
@@ -219,7 +285,7 @@ impl NatsSourceConfig {
                         "[LDB-5040] jetstream mode requires 'stream' to be set",
                     ));
                 }
-                if self.consumer.is_none() {
+                if self.consumer.is_none() && self.consumer_mode == ConsumerMode::Durable {
                     return Err(cfg_err(
                         "[LDB-5041] jetstream mode requires 'consumer' (durable name) — \
                          ephemeral consumers are not supported",

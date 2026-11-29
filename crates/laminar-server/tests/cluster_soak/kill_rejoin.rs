@@ -27,6 +27,7 @@ use super::{
     feature = "rabbitmq",
     feature = "ibmmq",
     feature = "mongodb-cdc",
+    feature = "nats",
     feature = "postgres-cdc",
     feature = "delta-lake-s3"
 ))]
@@ -39,6 +40,7 @@ pub(super) const EVENTS_INGESTED: &str = "laminardb_events_ingested_total";
     feature = "rabbitmq",
     feature = "ibmmq",
     feature = "mongodb-cdc",
+    feature = "nats",
     feature = "delta-lake-s3",
     all(feature = "postgres-cdc", feature = "postgres-sink")
 ))]

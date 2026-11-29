@@ -4,6 +4,14 @@
 
 ### Added
 
+- The NATS JetStream source takes `consumer.mode = 'replay'`: its checkpoint keeps the stream
+  sequence, and every start reads from it through a new ephemeral consumer that sends no
+  acknowledgements, so the source is replayable at-least-once in embedded and single-node mode and
+  runs in a cluster on one node at a time, also when a topology migration adds it. The stream must
+  use `limits` retention without `max_msgs_per_subject`, rollups or per-message TTL. A source
+  stops, instead of skipping, when retention passes its position or the stream is recreated, and a
+  message that does not decode stops it with its sequence. Without the option the durable consumer
+  is unchanged. `fetch.batch` is now at most 65,536 in every mode.
 - In cluster mode the Kafka sink runs exactly-once (`delivery = exactly_once` with a
   `commit.topic`) when `partition.count` is set, so every node routes a key over the same
   partitions. Every node stages the rows it routed in its checkpoint; after the checkpoint commits,

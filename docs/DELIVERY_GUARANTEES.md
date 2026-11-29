@@ -44,6 +44,7 @@ key is admitted.
 | RabbitMQ | ALO | ALO |
 | IBM MQ | ALO | ALO |
 | NATS JetStream | BE | rejected |
+| NATS JetStream (replay) | ALO, BE | ALO |
 | WebSocket | BE | rejected |
 | OpenTelemetry | BE | rejected |
 | FIX TagValue | EO, ALO | rejected |
@@ -88,6 +89,7 @@ key is admitted.
 | RabbitMQ | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
 | IBM MQ | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
 | NATS JetStream | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
+| NATS JetStream (replay) | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
 | WebSocket | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
 | OpenTelemetry | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
 | FIX TagValue | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
@@ -112,6 +114,7 @@ key is admitted.
 | RabbitMQ | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | IBM MQ | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | NATS JetStream | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| NATS JetStream (replay) | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | WebSocket | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | OpenTelemetry | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | FIX TagValue | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
@@ -215,6 +218,13 @@ and keeps only the trades priced with their key's rate in a MongoDB sink, throug
 Every produced id must reach the output collection, so a trade joined to no rate or another one
 fails the run; ids never produced fail it, duplicates are counted, and more than one node must
 have opened the source.
+
+A NATS JetStream source with `consumer.mode = 'replay'` runs the same way and reads on from the
+committed stream sequence through a new ephemeral consumer, holding nothing on the broker.
+`nats_source::three_node_nats_source_kill9_soak` (candidate) publishes ids, each acknowledged by a
+file-backed stream with three replicas, and forwards every row through a stream to a NATS sink,
+through the same kills. Every acknowledged id must reach the output stream, ids never published
+fail the run, duplicates are counted, and more than one node must have read the stream.
 
 A PostgreSQL CDC source (`output.mode=upsert`, `snapshot.mode=never`) runs the same way, with the
 watermark on its `change.time.column` (each transaction's commit time). Its replication slot

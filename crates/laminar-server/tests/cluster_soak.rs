@@ -140,6 +140,9 @@ mod mongodb_source;
 #[cfg(feature = "kafka")]
 #[path = "cluster_soak/multi_writer_sinks/mod.rs"]
 mod multi_writer_sinks;
+#[cfg(all(feature = "kafka", feature = "nats"))]
+#[path = "cluster_soak/nats_source.rs"]
+mod nats_source;
 #[cfg(all(feature = "kafka", feature = "postgres-cdc", feature = "postgres-sink"))]
 #[path = "cluster_soak/postgres_changelog_source.rs"]
 mod postgres_changelog_source;

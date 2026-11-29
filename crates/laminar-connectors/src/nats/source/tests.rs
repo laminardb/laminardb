@@ -1,5 +1,7 @@
+use super::acks::run_bounded_queue;
 use super::*;
 use arrow_schema::Schema;
+use tokio::sync::mpsc as tokio_mpsc;
 
 struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -38,6 +40,62 @@ fn source_contract_is_ephemeral_even_for_jetstream_config() {
 }
 
 #[test]
+fn replay_contract_is_replayable_with_positions_and_cluster_placement() {
+    let source = NatsSource::new(Arc::new(Schema::empty()), None);
+    let mut config = ConnectorConfig::new("nats");
+    for (key, value) in [
+        ("servers", "nats://localhost:4222"),
+        ("stream", "ORDERS"),
+        ("subject", "orders.>"),
+        ("consumer.mode", "replay"),
+    ] {
+        config.set(key, value);
+    }
+    let contract = source.contract(&config).unwrap();
+    assert_eq!(contract.consistency, SourceConsistency::Replayable);
+    assert_eq!(contract.topology, SourceTopology::Singleton);
+    assert_eq!(contract.input_mode, SourceInputMode::AppendOnly);
+    assert_eq!(
+        contract.row_positions,
+        SourceRowPositionCapability::OrderedDeterministic
+    );
+    assert!(contract.supports_cluster_singleton_placement());
+    assert!(!contract.is_exact_delivery_certified());
+
+    config.set("consumer", "durable-name");
+    assert!(source.contract(&config).is_err());
+}
+
+#[test]
+fn a_supplied_configuration_without_a_mode_is_durable_whatever_ran_before() {
+    let mut source = NatsSource::new(Arc::new(Schema::empty()), None);
+    let mut replay = ConnectorConfig::new("nats");
+    for (key, value) in [
+        ("servers", "nats://localhost:4222"),
+        ("stream", "ORDERS"),
+        ("subject", "orders.>"),
+        ("consumer.mode", "replay"),
+    ] {
+        replay.set(key, value);
+    }
+    source.config = Some(NatsSourceConfig::from_config(&replay).unwrap());
+    let mut durable = ConnectorConfig::new("nats");
+    durable.set("mode", "jetstream");
+    durable.set("consumer", "orders-reader");
+    assert_eq!(
+        source.contract(&durable).unwrap().consistency,
+        SourceConsistency::Ephemeral
+    );
+    assert_eq!(
+        source
+            .contract(&ConnectorConfig::new("nats"))
+            .unwrap()
+            .consistency,
+        SourceConsistency::Replayable
+    );
+}
+
+#[test]
 fn ephemeral_source_checkpoint_has_no_protocol_state() {
     let src = NatsSource::new(Arc::new(Schema::empty()), None);
     assert!(src.checkpoint().is_empty());
@@ -67,13 +125,13 @@ fn task_tracker_notifies_waiters_on_another_runtime() {
                         let _ = release_rx.await;
                     })
                     .unwrap();
-                source.running = Some(Running {
+                source.session = Some(Session::Acked(Running {
                     deserializer: serde::create_deserializer(serde::Format::Raw).unwrap(),
                     rx: Some(rx),
                     shutdown,
                     reader,
                     ack_runtime: None,
-                });
+                }));
                 tracker_tx.send(terminal).unwrap();
                 drop(source);
                 owner_waiter.wait_terminated().await;
@@ -108,13 +166,13 @@ async fn disconnected_reader_drains_queued_payload_before_terminal_error() {
     drop(tx);
     let (shutdown, _) = watch::channel(false);
     let reader = TrackedTask::spawn(&src.task_owner, "test-reader", async {}).unwrap();
-    src.running = Some(Running {
+    src.session = Some(Session::Acked(Running {
         deserializer: serde::create_deserializer(serde::Format::Raw).unwrap(),
         rx: Some(rx),
         shutdown,
         reader,
         ack_runtime: None,
-    });
+    }));
 
     let final_batch = src.poll_batch(10).await.unwrap().unwrap();
     assert_eq!(final_batch.records.num_rows(), 1);
@@ -139,13 +197,13 @@ async fn dropping_source_signals_and_reaps_the_owned_reader() {
         let _ = task_shutdown.changed().await;
     })
     .unwrap();
-    source.running = Some(Running {
+    source.session = Some(Session::Acked(Running {
         deserializer: serde::create_deserializer(serde::Format::Raw).unwrap(),
         rx: Some(rx),
         shutdown,
         reader,
         ack_runtime: None,
-    });
+    }));
     started_rx.await.expect("reader task started");
 
     drop(source);
@@ -185,7 +243,7 @@ async fn normal_close_joins_reader_and_ack_tasks() {
     })
     .unwrap();
 
-    source.running = Some(Running {
+    source.session = Some(Session::Acked(Running {
         deserializer: serde::create_deserializer(serde::Format::Raw).unwrap(),
         rx: Some(rx),
         shutdown,
@@ -195,7 +253,7 @@ async fn normal_close_joins_reader_and_ack_tasks() {
             shutdown: ack_shutdown,
             task: ack_task,
         }),
-    });
+    }));
     reader_started_rx.await.expect("reader task started");
     ack_started_rx.await.expect("ack task started");
 
@@ -210,7 +268,7 @@ async fn normal_close_joins_reader_and_ack_tasks() {
             .unwrap_or_else(|_| panic!("{name} task was not joined"))
             .unwrap_or_else(|_| panic!("{name} drop signal closed"));
     }
-    assert!(source.running.is_none());
+    assert!(source.session.is_none());
 }
 
 #[tokio::test]
@@ -239,7 +297,7 @@ async fn cancelling_close_does_not_detach_reader_or_ack_tasks() {
         pending_task(ack_started_tx, ack_dropped_tx, ack_release_rx).await;
     })
     .unwrap();
-    source.running = Some(Running {
+    source.session = Some(Session::Acked(Running {
         deserializer: serde::create_deserializer(serde::Format::Raw).unwrap(),
         rx: Some(rx),
         shutdown,
@@ -249,7 +307,7 @@ async fn cancelling_close_does_not_detach_reader_or_ack_tasks() {
             shutdown: ack_shutdown,
             task: ack_task,
         }),
-    });
+    }));
     reader_started_rx.await.expect("reader task started");
     ack_started_rx.await.expect("ack task started");
 

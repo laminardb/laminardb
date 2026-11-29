@@ -1026,6 +1026,47 @@ fn rabbitmq_runs_in_cluster_on_one_node_at_least_once() {
     .is_err());
 }
 
+#[cfg(feature = "nats")]
+#[test]
+fn nats_replay_runs_in_cluster_on_one_node_at_least_once() {
+    use super::{admit_source_recovery_contract, cluster_assignment_scoped};
+
+    let registry = laminar_connectors::registry::ConnectorRegistry::new();
+    laminar_connectors::nats::register_nats_source(&registry).unwrap();
+    let mut config = laminar_connectors::config::ConnectorConfig::new("nats");
+    for (key, value) in [
+        ("servers", "nats://127.0.0.1:4222"),
+        ("stream", "ORDERS"),
+        ("subject", "orders.>"),
+        ("consumer.mode", "replay"),
+    ] {
+        config.set(key, value);
+    }
+    let source = registry.create_source(&config, None).unwrap();
+    let contract = source.contract(&config).unwrap();
+    assert!(cluster_assignment_scoped(contract));
+    let admit = |contract, delivery| {
+        admit_source_recovery_contract(contract, delivery, true, RuntimeMode::Cluster)
+    };
+    assert_eq!(admit(contract, DeliveryGuarantee::AtLeastOnce), Ok(()));
+    let error = admit(contract, DeliveryGuarantee::ExactlyOnce).unwrap_err();
+    assert!(error.contains("not production-certified"), "{error}");
+    for runtime in [RuntimeMode::Local, RuntimeMode::Cluster] {
+        assert_eq!(
+            admit_source_recovery_contract(contract, DeliveryGuarantee::AtLeastOnce, true, runtime),
+            Ok(())
+        );
+    }
+
+    // The durable consumer stays ephemeral and out of cluster.
+    let mut durable = config.clone();
+    durable.set("consumer.mode", "durable");
+    durable.set("consumer", "orders-reader");
+    let durable = source.contract(&durable).unwrap();
+    assert!(!cluster_assignment_scoped(durable));
+    assert!(admit(durable, DeliveryGuarantee::AtLeastOnce).is_err());
+}
+
 #[cfg(feature = "ibmmq")]
 #[test]
 fn ibmmq_runs_in_cluster_on_one_node_at_least_once() {

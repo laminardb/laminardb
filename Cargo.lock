@@ -5513,6 +5513,7 @@ dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
+ "async-nats",
  "async-trait",
  "bytes",
  "criterion",
