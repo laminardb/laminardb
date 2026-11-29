@@ -16,7 +16,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 | Kafka | `kafka` | Replayable ALO with typed record metadata; exact-certified input for coordinated EO pipelines | Implemented |
 | PostgreSQL CDC | `postgres-cdc` | Logical replication of one table as typed keyed upserts or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and in a cluster on one node at a time | Implemented |
 | MongoDB CDC | `mongodb-cdc` | Change streams as history records or keyed document mutations; optional initial snapshot; replayable at-least-once, embedded/single-node, and without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
-| NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence, replayable at-least-once, embedded/single-node, and in a cluster on one node at a time ([replay](#nats-jetstream-replay)) | Implemented |
+| NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence, replayable at-least-once, embedded/single-node, and in a cluster on one node at a time, or with `splits` one channel per subject partition on its vnode owner ([replay](#nats-jetstream-replay)) | Implemented |
 | RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time ([guide](../../docs/RABBITMQ.md)) | Implemented |
 | IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set ([guide](../../docs/IBMMQ.md)) | Implemented |
 | OpenTelemetry (OTLP/gRPC) | `otel` | OTLP/gRPC receiver (traces, metrics, logs) via tonic | Implemented |
@@ -1134,6 +1134,54 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
   the first would skip the uncommitted messages before it.
 - The source needs permission to read the stream's info and messages and to create consumers on
   it. Each start leaves its consumer to the server, which removes it after 30 s idle.
+
+#### Splits over the stream's subject partitions
+
+With `splits = n` a replay source reads the stream as `n` channels, one per partition token of the
+stream's subject transform, each with its own consumer and its own committed sequence. In a cluster
+each channel is read by the owner of the vnode it routes to, so several nodes read the stream at
+once and a channel moves at a rebalance or a node failure:
+
+```sql
+-- Stream ORDERS: subjects ["orders.*"], subject transform
+--   orders.*  ->  orders.{{partition(4,1)}}.{{wildcard(1)}}
+CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
+    'servers' = 'nats://nats-1:4222',
+    'stream' = 'ORDERS',
+    'subject' = 'orders.>',
+    'consumer.mode' = 'replay',
+    'splits' = '4'
+) FORMAT JSON;
+```
+
+- Channel `c` reads the destination with the partition token set to `c` (`orders.2.*` above). The
+  stream must store every message through its transform, and each check fails with `LDB-5059`
+  otherwise:
+  - the destination has exactly one whole-token `{{partition(n, …)}}`, with `n` equal to
+    `splits`;
+  - its other tokens are literals, `{{wildcard(k)}}` or `$k`, and an optional trailing `>`;
+  - every stream subject lies within the transform's source;
+  - the stream neither mirrors nor sources another stream, since such messages bypass the
+    transform;
+  - `max_consumers` is unlimited or at least `splits`;
+  - `subject` or `subject.filters` covers the partitioned subjects (`orders.>` above).
+- The source checks the transform after every fetch and stops if it changed. A checkpoint records
+  the destination it read, and resuming against another destination is refused. `splits` is part
+  of the source's identity: changing it, or adding or removing it, is an incompatible change that
+  needs a reset.
+- In a cluster each node resolves `deliver.policy` for its channels when it first opens the
+  source, so with `new` channels on different nodes start after different sequences.
+- Messages the stream stored before it had this transform match no channel and are not read:
+  give the stream its transform when you create it, or start the source after the change
+  (`deliver.policy = 'new'` or `by_start_sequence`).
+- A node whose channels receive no messages does not advance its watermark. For event-time
+  windows over the source, set `[server] source_idle_timeout` so such a node counts as idle.
+- At-least-once in every mode. Exactly-once is rejected, and so is adding a split source to a
+  running cluster (it has no sealed start).
+- Each owned channel buffers up to `2 × fetch.batch` messages and reads the stream's info after
+  every fetch. A channel that finds nothing while others receive messages also makes one lookup
+  and a second stream read per `fetch.max.wait.ms`. The consumer-lag gauge is the sum over the
+  channels' consumers.
 
 ### On-demand lookup sources (partial cache mode)
 

@@ -56,6 +56,7 @@ pub(super) fn record_consumers(nodes: &[Node], consumers: &mut BTreeSet<usize>) 
 /// Each node's `metric`, zero where a node does not report it.
 #[cfg(any(
     feature = "delta-lake-s3",
+    feature = "nats",
     all(feature = "postgres-cdc", feature = "postgres-sink")
 ))]
 pub(super) fn per_node(nodes: &[Node], metric: &str) -> Vec<f64> {
@@ -78,22 +79,43 @@ pub(super) fn growing_node(
     window: Duration,
     what: &str,
 ) -> usize {
-    let mut grower = None;
+    let grew = growing_nodes(nodes, live, settings, metric, window, what, |grew| {
+        grew.len() == 1
+    });
+    *grew.first().expect("the wait returned a node")
+}
+
+/// The nodes whose `metric` grows over one `window`, once `accept` takes them, as `what`
+/// describes the wait.
+#[cfg(any(
+    feature = "delta-lake-s3",
+    feature = "nats",
+    all(feature = "postgres-cdc", feature = "postgres-sink")
+))]
+pub(super) fn growing_nodes(
+    nodes: &[Node],
+    live: &mut dyn FnMut(),
+    settings: &SoakSettings,
+    metric: &str,
+    window: Duration,
+    what: &str,
+    accept: impl Fn(&BTreeSet<usize>) -> bool,
+) -> BTreeSet<usize> {
+    let mut grew = BTreeSet::new();
     wait_for(what, settings.recovery_ceiling, || {
         live();
         let before = per_node(nodes, metric);
         std::thread::sleep(window);
-        let grew: Vec<usize> = per_node(nodes, metric)
+        grew = per_node(nodes, metric)
             .iter()
             .zip(&before)
             .enumerate()
             .filter(|(_, (after, before))| after > before)
             .map(|(id, _)| id)
             .collect();
-        grower = (grew.len() == 1).then(|| grew[0]);
-        grower.is_some()
+        accept(&grew)
     });
-    grower.expect("the wait returned a node")
+    grew
 }
 
 pub(super) struct SoakSettings {

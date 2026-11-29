@@ -45,6 +45,7 @@ key is admitted.
 | IBM MQ | ALO | ALO |
 | NATS JetStream | BE | rejected |
 | NATS JetStream (replay) | ALO, BE | ALO |
+| NATS JetStream (replay, splits) | ALO, BE | ALO |
 | WebSocket | BE | rejected |
 | OpenTelemetry | BE | rejected |
 | FIX TagValue | EO, ALO | rejected |
@@ -90,6 +91,7 @@ key is admitted.
 | IBM MQ | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
 | NATS JetStream | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
 | NATS JetStream (replay) | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| NATS JetStream (replay, splits) | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
 | WebSocket | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
 | OpenTelemetry | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
 | FIX TagValue | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
@@ -115,6 +117,7 @@ key is admitted.
 | IBM MQ | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | NATS JetStream | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | NATS JetStream (replay) | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
+| NATS JetStream (replay, splits) | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | WebSocket | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | OpenTelemetry | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | FIX TagValue | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
@@ -254,6 +257,14 @@ puts objects of ids into an S3 prefix, seeded before the nodes start, and forwar
 a stream to a MongoDB sink, through the same kills. Every written id must reach the output
 collection, ids never written fail the run, duplicates are counted, and more than one node must
 have read the directory.
+
+A NATS JetStream replay source with `splits = n` reads one channel per partition token of the
+stream's subject transform, and each channel keeps its own committed stream sequence, so every
+node reads part of the stream. `nats_source::three_node_nats_split_source_kill9_soak` (candidate)
+publishes each id under its own key into a stream with 12 partitions, each publish acknowledged by
+three file-backed replicas, and forwards every row through a stream to a NATS sink, through the
+same kills. Every acknowledged id must reach the output stream, ids never published fail the run,
+duplicates are counted, and at least two nodes must read the stream at the same time.
 
 A Delta Lake change feed on object storage runs on one node at a time, the owner of the source's
 home vnode, because a changelog must reach each group in log order; the aggregates and views over

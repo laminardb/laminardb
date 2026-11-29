@@ -533,6 +533,30 @@ fn replay_refuses_core_mode_and_debezium() {
 }
 
 #[test]
+fn splits_need_replay_mode_and_a_positive_count() {
+    let parsed = NatsSourceConfig::from_config(&replay(&[("splits", "4")])).unwrap();
+    assert_eq!(parsed.splits.map(std::num::NonZeroU32::get), Some(4));
+    assert_eq!(
+        NatsSourceConfig::from_config(&replay(&[])).unwrap().splits,
+        None
+    );
+    let err = NatsSourceConfig::from_config(&cfg(&[
+        ("servers", "nats://a:4222"),
+        ("stream", "S"),
+        ("subject", "x.>"),
+        ("consumer", "durable-name"),
+        ("splits", "4"),
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("LDB-5058"), "got: {err}");
+    let err = NatsSourceConfig::from_config(&replay(&[("splits", "0")]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("splits must be > 0"), "got: {err}");
+}
+
+#[test]
 fn durable_mode_still_requires_a_consumer() {
     let err = NatsSourceConfig::from_config(&cfg(&[
         ("servers", "nats://a:4222"),

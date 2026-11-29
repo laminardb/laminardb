@@ -193,6 +193,19 @@ const SOURCES: &[Variant] = &[
         exact_properties: &[],
     },
     Variant {
+        label: "NATS JetStream (replay, splits)",
+        connector: "nats",
+        properties: &[
+            ("mode", "jetstream"),
+            ("servers", "nats://localhost:4222"),
+            ("subject", "orders.>"),
+            ("stream", "ORDERS"),
+            ("consumer.mode", "replay"),
+            ("splits", "4"),
+        ],
+        exact_properties: &[],
+    },
+    Variant {
         label: "WebSocket",
         connector: "websocket",
         properties: &[("url", "ws://localhost:8080/feed")],

@@ -1067,6 +1067,37 @@ fn nats_replay_runs_in_cluster_on_one_node_at_least_once() {
     assert!(admit(durable, DeliveryGuarantee::AtLeastOnce).is_err());
 }
 
+#[cfg(feature = "nats")]
+#[test]
+fn nats_replay_with_splits_runs_each_partition_on_its_vnode_owner_at_least_once() {
+    use super::{admit_source_recovery_contract, cluster_assignment_scoped};
+
+    let registry = laminar_connectors::registry::ConnectorRegistry::new();
+    laminar_connectors::nats::register_nats_source(&registry).unwrap();
+    let mut config = laminar_connectors::config::ConnectorConfig::new("nats");
+    for (key, value) in [
+        ("servers", "nats://127.0.0.1:4222"),
+        ("stream", "ORDERS"),
+        ("subject", "orders.>"),
+        ("consumer.mode", "replay"),
+        ("splits", "4"),
+    ] {
+        config.set(key, value);
+    }
+    let source = registry.create_source(&config, None).unwrap();
+    let contract = source.contract(&config).unwrap();
+    assert!(cluster_assignment_scoped(contract));
+    assert_eq!(
+        contract.placement.map(|placement| placement.channels.get()),
+        Some(4)
+    );
+    let admit =
+        |delivery| admit_source_recovery_contract(contract, delivery, true, RuntimeMode::Cluster);
+    assert_eq!(admit(DeliveryGuarantee::AtLeastOnce), Ok(()));
+    let error = admit(DeliveryGuarantee::ExactlyOnce).unwrap_err();
+    assert!(error.contains("not production-certified"), "{error}");
+}
+
 #[cfg(feature = "ibmmq")]
 #[test]
 fn ibmmq_runs_in_cluster_on_one_node_at_least_once() {

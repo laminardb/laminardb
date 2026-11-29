@@ -10,7 +10,6 @@ use async_nats::jetstream::stream::{self, RetentionPolicy};
 
 use super::cursor::{ReplayPosition, StreamIncarnation};
 use crate::error::ConnectorError;
-use crate::nats::setup::classify_stream_info_error;
 
 /// The stream's identity and the range of sequences it holds, read in one request.
 #[derive(Debug, Clone)]
@@ -18,18 +17,6 @@ pub(super) struct StreamState {
     pub(super) incarnation: StreamIncarnation,
     pub(super) first_sequence: u64,
     pub(super) last_sequence: u64,
-}
-
-/// Read the stream's state. A transient error may succeed when retried; any other means the
-/// stream is gone or no longer removes messages only from its head.
-pub(super) async fn observe(
-    stream: &async_nats::jetstream::stream::Stream,
-) -> Result<StreamState, ConnectorError> {
-    let info = stream
-        .get_info()
-        .await
-        .map_err(|error| classify_stream_info_error(&error, &stream.cached_info().config.name))?;
-    StreamState::from_info(&info)
 }
 
 /// Refuse a stream whose server removes messages other than from its head: on such a stream a
@@ -68,31 +55,6 @@ impl StreamState {
             },
             first_sequence: info.state.first_sequence,
             last_sequence: info.state.last_sequence,
-        })
-    }
-
-    /// Refuse a cursor written for another stream or another incarnation of this one.
-    pub(super) fn require_incarnation(
-        &self,
-        expected: &StreamIncarnation,
-    ) -> Result<(), ConnectorError> {
-        if self.incarnation == *expected {
-            return Ok(());
-        }
-        let actual = if self.incarnation.name == expected.name {
-            "it was deleted and recreated"
-        } else {
-            "the source reads another stream"
-        };
-        Err(ConnectorError::InvalidState {
-            expected: format!(
-                "stream '{}' created at {} ns",
-                expected.name, expected.created_unix_nanos
-            ),
-            actual: format!(
-                "stream '{}' created at {} ns: {actual}",
-                self.incarnation.name, self.incarnation.created_unix_nanos
-            ),
         })
     }
 

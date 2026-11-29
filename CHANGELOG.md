@@ -12,6 +12,15 @@
   stops, instead of skipping, when retention passes its position or the stream is recreated, and a
   message that does not decode stops it with its sequence. Without the option the durable consumer
   is unchanged. `fetch.batch` is now at most 65,536 in every mode.
+- A NATS JetStream replay source takes `splits = n`: it reads the stream as `n` channels, one per
+  partition token of the stream's subject transform (`{{partition(n, …)}}`), each through its own
+  consumer and with its own committed sequence. In a cluster each channel runs on the owner of the
+  vnode it routes to, at-least-once, and moves at a rebalance or a node failure. The source refuses
+  (`LDB-5059`) a stream whose transform writes another count or a token that may span several
+  subject tokens, that stores subjects outside the transform's source, that mirrors or sources
+  another stream, or that allows fewer consumers than channels. It stops when the transform
+  changes, and refuses to resume a checkpoint written for another transform. `splits` needs
+  `consumer.mode = 'replay'` (`LDB-5058`). Adding a split source to a running cluster is rejected.
 - In cluster mode the Kafka sink runs exactly-once (`delivery = exactly_once` with a
   `commit.topic`) when `partition.count` is set, so every node routes a key over the same
   partitions. Every node stages the rows it routed in its checkpoint; after the checkpoint commits,

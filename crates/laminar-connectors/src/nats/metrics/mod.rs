@@ -97,6 +97,36 @@ impl NatsSourceMetrics {
     pub fn set_consumer_lag(&self, n: u64) {
         self.consumer_lag.set(n as i64);
     }
+
+    /// One reader's part of the consumer-lag gauge, for a replay source whose readers share it.
+    pub(crate) fn consumer_lag_share(&self) -> ConsumerLagShare {
+        ConsumerLagShare {
+            gauge: self.consumer_lag.clone(),
+            reported: 0,
+        }
+    }
+}
+
+/// One reader's part of the consumer-lag gauge: a split replay source reads each channel through
+/// its own consumer, and the gauge is the sum of their pending counts. Dropping the share removes
+/// its part.
+pub(crate) struct ConsumerLagShare {
+    gauge: IntGauge,
+    reported: i64,
+}
+
+impl ConsumerLagShare {
+    pub(crate) fn set(&mut self, lag: u64) {
+        let lag = i64::try_from(lag).unwrap_or(i64::MAX);
+        self.gauge.add(lag.saturating_sub(self.reported));
+        self.reported = lag;
+    }
+}
+
+impl Drop for ConsumerLagShare {
+    fn drop(&mut self) {
+        self.gauge.sub(self.reported);
+    }
 }
 
 /// Prometheus counters for the NATS sink.
