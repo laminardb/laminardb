@@ -502,3 +502,24 @@ async fn reads_on_after_a_broker_restart_without_loss_or_fault() {
     assert_eq!(drain(&mut source, 5).await, (5..10).collect::<Vec<_>>());
     source.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker compose -f docker-compose.nats.yml up"]
+async fn a_message_that_is_not_one_row_halts_the_source_naming_it() {
+    let ctx = connect().await;
+    reset_stream(&ctx, stream_config("REPLAY_CSV", &["replay.csv"])).await;
+    for payload in ["1", "2\n3"] {
+        ctx.publish("replay.csv".to_owned(), payload.into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    let mut source = open(
+        config("REPLAY_CSV", "replay.csv", &[("format", "csv")]),
+        SourcePosition::Initial,
+    )
+    .await;
+    let error = poll_until_fault(&mut source).await;
+    assert!(error.contains("sequence 2"), "{error}");
+}

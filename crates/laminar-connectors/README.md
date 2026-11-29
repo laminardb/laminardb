@@ -1127,10 +1127,11 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
   ahead, as does a source whose reader falls behind retention or whose stream was deleted and
   recreated. Deleting or purging unread messages by hand is not detected.
 - A message that does not decode stops the source with its stream sequence; recovery reads it
-  again. If the checkpoint's position is not the stream's first sequence, deleting the message
-  lets the source read on. If it is, deleting it moves the stream's start past the checkpoint and
-  the source refuses to resume: start a new pipeline after the message instead
-  (`deliver.policy = 'by_start_sequence'`).
+  again. If the message is not the stream's first, delete it and the source reads on. If it is,
+  the checkpoint points at it, and deleting it moves the stream's start past the checkpoint, so
+  the source refuses to resume: delete it and start a new pipeline at the next sequence
+  (`deliver.policy = 'by_start_sequence'`). Starting a new pipeline after a message that is not
+  the first would skip the uncommitted messages before it.
 - The source needs permission to read the stream's info and messages and to create consumers on
   it. Each start leaves its consumer to the server, which removes it after 30 s idle.
 

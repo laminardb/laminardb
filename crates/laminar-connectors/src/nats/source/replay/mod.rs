@@ -476,11 +476,13 @@ impl ReplayReader {
     async fn run(mut self) {
         let mut failures = 0u32;
         while !shutdown_requested(&self.shutdown) {
-            let consumer = match self
-                .stream
-                .create_consumer(consumer_config(&self.filters, start_policy(self.position)))
-                .await
-            {
+            let config = consumer_config(&self.filters, start_policy(self.position));
+            let created = tokio::select! {
+                biased;
+                _ = self.shutdown.changed() => return,
+                created = self.stream.create_consumer(config) => created,
+            };
+            let consumer = match created {
                 Ok(consumer) => consumer,
                 Err(error) => {
                     // A stream at its consumer limit frees a slot once an earlier consumer, of
