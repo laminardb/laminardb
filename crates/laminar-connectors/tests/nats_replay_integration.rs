@@ -132,7 +132,10 @@ fn ids(batch: &RecordBatch) -> Vec<i64> {
 
 /// Read until `expected` ids arrived, then a little longer to catch any extra.
 async fn drain(source: &mut NatsSource, expected: usize) -> Vec<i64> {
-    drain_nodes(&mut [source], expected).await.remove(0)
+    drain_batches(&mut [source], expected)
+        .await
+        .remove(0)
+        .concat()
 }
 
 /// Poll until the source faults, returning the fault.
@@ -550,35 +553,77 @@ fn split_config(stream: &str, prefix: &str, splits: u32) -> ConnectorConfig {
     )
 }
 
-/// Read from every source until `expected` ids arrived in all, then a little longer. Each batch
-/// comes from one channel, whose ids the stream stored in order.
-async fn drain_nodes(sources: &mut [&mut NatsSource], expected: usize) -> Vec<Vec<i64>> {
+/// Each source's batches, read until `expected` ids arrived in all, then for a settle window that
+/// catches any extra. Ids are published in order, so a batch's ids ascend in stream order.
+async fn drain_batches(sources: &mut [&mut NatsSource], expected: usize) -> Vec<Vec<Vec<i64>>> {
     let mut read = vec![Vec::new(); sources.len()];
     let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
     let mut settle_until = None;
     loop {
         let now = tokio::time::Instant::now();
-        if settle_until.is_some_and(|until| now >= until) || now >= deadline {
+        let waited_out = match settle_until {
+            Some(until) => now >= until,
+            None => now >= deadline,
+        };
+        if waited_out {
             return read;
         }
         let mut polled = false;
         for (source, read) in sources.iter_mut().zip(&mut read) {
             if let Some(batch) = source.poll_batch(64).await.expect("poll") {
                 let ids = ids(&batch.records);
-                assert!(
-                    ids.is_sorted(),
-                    "a batch mixes channels or reorders one: {ids:?}"
-                );
-                read.extend(ids);
+                assert!(ids.is_sorted(), "a batch out of stream order: {ids:?}");
+                read.push(ids);
                 polled = true;
             }
         }
-        if settle_until.is_none() && read.iter().map(Vec::len).sum::<usize>() >= expected {
+        let total: usize = read.iter().flatten().map(Vec::len).sum();
+        if settle_until.is_none() && total >= expected {
             settle_until = Some(now + Duration::from_millis(500));
         }
         if !polled {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+}
+
+/// Each source's ids, read as `drain_batches` reads them.
+async fn drain_nodes(sources: &mut [&mut NatsSource], expected: usize) -> Vec<Vec<i64>> {
+    drain_batches(sources, expected)
+        .await
+        .into_iter()
+        .map(|batches| batches.concat())
+        .collect()
+}
+
+/// Require every batch to hold ids of one partition, as the stream stored them under
+/// `<prefix>.<partition>.<id>`.
+async fn assert_one_partition_per_batch(
+    ctx: &jetstream::Context,
+    stream: &str,
+    prefix: &str,
+    batches: &[Vec<i64>],
+) {
+    let stream = ctx.get_stream(stream).await.expect("stream");
+    let subjects: Vec<(String, usize)> = stream
+        .info_with_subjects(format!("{prefix}.>"))
+        .await
+        .expect("stream subjects")
+        .try_collect()
+        .await
+        .expect("stream subjects");
+    let partition_of: HashMap<i64, String> = subjects
+        .into_iter()
+        .filter_map(|(subject, _)| {
+            let (partition, id) = subject
+                .strip_prefix(&format!("{prefix}."))?
+                .split_once('.')?;
+            Some((id.parse().ok()?, partition.to_owned()))
+        })
+        .collect();
+    for batch in batches {
+        let partitions: BTreeSet<&String> = batch.iter().map(|id| &partition_of[id]).collect();
+        assert_eq!(partitions.len(), 1, "a batch mixes partitions: {batch:?}");
     }
 }
 
@@ -649,10 +694,9 @@ async fn a_split_source_reads_every_partition_once_across_a_crash() {
     let config = split_config("SPLIT_RESUME", "split.resume", 4);
 
     let mut first = open(config.clone(), SourcePosition::Initial).await;
-    assert_eq!(
-        sorted(drain(&mut first, 40).await),
-        (0..40).collect::<Vec<_>>()
-    );
+    let batches = drain_batches(&mut [&mut first], 40).await.remove(0);
+    assert_one_partition_per_batch(&ctx, "SPLIT_RESUME", "split.resume", &batches).await;
+    assert_eq!(sorted(batches.concat()), (0..40).collect::<Vec<_>>());
     let committed = first.checkpoint();
     assert_eq!(committed.offsets().len(), 4, "{:?}", committed.offsets());
     publish_keyed(&ctx, "split.resume", 40..80).await;
@@ -679,7 +723,9 @@ async fn split_channels_move_between_nodes_at_a_committed_drain() {
     let mut a = cluster_node(config.clone(), SourcePosition::Initial, &registry, 1).await;
     let mut b = cluster_node(config, SourcePosition::Initial, &registry, 2).await;
 
-    let read = drain_nodes(&mut [&mut a, &mut b], 40).await;
+    let batches = drain_batches(&mut [&mut a, &mut b], 40).await;
+    assert_one_partition_per_batch(&ctx, "SPLIT_MOVE", "split.move", &batches.concat()).await;
+    let read: Vec<Vec<i64>> = batches.into_iter().map(|node| node.concat()).collect();
     assert!(read.iter().all(|ids| !ids.is_empty()), "{read:?}");
     let a_ids: BTreeSet<i64> = read[0].iter().copied().collect();
     assert!(read[1].iter().all(|id| !a_ids.contains(id)), "{read:?}");

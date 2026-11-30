@@ -82,13 +82,15 @@ impl StreamPartitions {
             tokens,
             splits,
         };
-        let partitioned = partitions.subject(None);
-        if !filters.iter().any(|filter| covers(filter, &partitioned)) {
+        if let Some(uncovered) = (0..splits.get())
+            .map(|channel| partitions.channel_filter(channel))
+            .find(|channel| !filters.iter().any(|filter| covers(filter, channel)))
+        {
             return Err(refused(
                 &config.name,
                 &format!(
-                    "the configured subject filters {filters:?} do not cover its partitioned \
-                     subjects '{partitioned}'"
+                    "the configured subject filters {filters:?} do not cover the channel \
+                     '{uncovered}'"
                 ),
             ));
         }
@@ -108,9 +110,19 @@ impl StreamPartitions {
         }
     }
 
-    /// The subject filter of channel `channel`.
+    /// The subject filter of channel `channel`: the destination with its partition token set.
     pub(super) fn channel_filter(&self, channel: u32) -> String {
-        self.subject(Some(channel))
+        let tokens: Vec<String> = self
+            .tokens
+            .iter()
+            .map(|token| match token {
+                DestinationToken::Literal(literal) => literal.clone(),
+                DestinationToken::Wildcard => "*".to_owned(),
+                DestinationToken::Rest => ">".to_owned(),
+                DestinationToken::Partition(_) => channel.to_string(),
+            })
+            .collect();
+        tokens.join(".")
     }
 
     /// Refuse a stream whose layout changed since the source opened it: messages it stores from
@@ -127,23 +139,6 @@ impl StreamPartitions {
                 self.destination
             ),
         ))
-    }
-
-    /// The destination with the partition token set to `partition`, or `*` for every partition.
-    fn subject(&self, partition: Option<u32>) -> String {
-        let tokens: Vec<String> = self
-            .tokens
-            .iter()
-            .map(|token| match token {
-                DestinationToken::Literal(literal) => literal.clone(),
-                DestinationToken::Wildcard => "*".to_owned(),
-                DestinationToken::Rest => ">".to_owned(),
-                DestinationToken::Partition(_) => {
-                    partition.map_or_else(|| "*".to_owned(), |partition| partition.to_string())
-                }
-            })
-            .collect();
-        tokens.join(".")
     }
 }
 
@@ -362,7 +357,15 @@ mod tests {
             "orders.{{partition(4,1)}}.{{wildcard(1)}}",
         );
         assert!(refusal(&config, 8, &["orders.>"]).contains("writes 4 partitions"));
-        assert!(refusal(&config, 4, &["orders.0.*"]).contains("do not cover"));
+        assert!(
+            refusal(&config, 4, &["orders.0.*"]).contains("do not cover the channel 'orders.1.*'")
+        );
+        StreamPartitions::of_stream(
+            &config,
+            splits(4),
+            &filters(&["orders.0.*", "orders.1.*", "orders.2.*", "orders.3.>"]),
+        )
+        .unwrap();
         let mut limited = config.clone();
         limited.max_consumers = 3;
         assert!(refusal(&limited, 4, &["orders.>"]).contains("max_consumers = 3"));

@@ -320,6 +320,10 @@ impl SourceConnector for NatsSource {
     }
 
     fn contract(&self, config: &ConnectorConfig) -> Result<SourceContract, ConnectorError> {
+        // `splits` is valid only in replay mode, whatever mode the configuration names.
+        if config.get("splits").is_some() {
+            NatsSourceConfig::from_config(config)?;
+        }
         // An empty configuration asks about the started source; any other describes itself.
         let consumer_mode = match config.get("consumer.mode") {
             Some(value) => value.parse::<ConsumerMode>()?,

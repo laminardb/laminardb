@@ -179,13 +179,16 @@ impl SplitInput {
         settings: &Arc<ReaderSettings>,
         owner: &ConnectorTaskOwner,
     ) {
-        if change != OwnershipChange::Moved {
-            return;
+        match change {
+            OwnershipChange::Unchanged => return,
+            OwnershipChange::Rebound => {}
+            OwnershipChange::Moved => {
+                if let Err(error) = self.sync_readers(settings, owner) {
+                    self.ownership.fail(error.to_string());
+                }
+            }
         }
-        if let Err(error) = self.sync_readers(settings, owner) {
-            self.ownership.fail(error.to_string());
-        }
-        // Kept channels may hold messages that polls before the move did not take.
+        // Kept channels may hold messages that polls before the publication did not take.
         settings.data_ready.notify_one();
     }
 

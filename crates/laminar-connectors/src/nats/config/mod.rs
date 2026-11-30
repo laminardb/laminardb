@@ -249,16 +249,15 @@ impl NatsSourceConfig {
             queue_group,
             format,
         };
+        if cfg.consumer_mode == ConsumerMode::Durable && cfg.splits.is_some() {
+            return Err(cfg_err(
+                "[LDB-5058] 'splits' requires consumer.mode=replay: each channel keeps its own \
+                 stream position, which a durable consumer does not",
+            ));
+        }
         cfg.validate()?;
-        match cfg.consumer_mode {
-            ConsumerMode::Replay => cfg.validate_replay(config)?,
-            ConsumerMode::Durable if cfg.splits.is_some() => {
-                return Err(cfg_err(
-                    "[LDB-5058] 'splits' requires consumer.mode=replay: each channel keeps its own \
-                     stream position, which a durable consumer does not",
-                ));
-            }
-            ConsumerMode::Durable => {}
+        if cfg.consumer_mode == ConsumerMode::Replay {
+            cfg.validate_replay(config)?;
         }
         Ok(cfg)
     }

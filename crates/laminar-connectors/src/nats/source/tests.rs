@@ -89,6 +89,13 @@ fn split_replay_contract_places_each_channel_by_its_vnode() {
     assert!(!contract.supports_cluster_singleton_placement());
     assert!(!contract.is_exact_delivery_certified());
 
+    // A durable consumer refuses splits at admission, as it does at start.
+    let mut durable = config.clone();
+    durable.set("consumer.mode", "durable");
+    durable.set("consumer", "orders-reader");
+    let error = source.contract(&durable).unwrap_err().to_string();
+    assert!(error.contains("LDB-5058"), "{error}");
+
     // The started source answers an empty lookup with its own splits.
     source.config = Some(NatsSourceConfig::from_config(&config).unwrap());
     let started = source.contract(&ConnectorConfig::new("nats")).unwrap();
