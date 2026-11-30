@@ -280,7 +280,7 @@ fn soak(layout: InputLayout, delivery: JoinDelivery) {
         if let Output::Delta(table) = &*output.borrow() {
             // The publisher sends an id only after the stream acknowledged every lower one, so a
             // committed id is at most the count read afterwards.
-            let seen = table.assert_round_once(round, acknowledged.load(Ordering::Acquire) + 1);
+            let seen = table.assert_round_once(round, || acknowledged.load(Ordering::Acquire) + 1);
             eprintln!("soak round {round}: Delta holds {} ids once", seen.distinct);
         }
     }

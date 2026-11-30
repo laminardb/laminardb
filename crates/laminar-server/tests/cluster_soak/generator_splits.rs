@@ -220,7 +220,7 @@ sql = "SELECT seq, ts_ms FROM gen"
             latest,
         );
         latest = committed;
-        let seen = delta.assert_round_once(round, rows);
+        let seen = delta.assert_round_once(round, || rows);
         eprintln!(
             "soak round {round}: node {victim} rejoined; Delta holds {} of {rows} rows once",
             seen.distinct

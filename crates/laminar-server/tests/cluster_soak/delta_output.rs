@@ -31,8 +31,9 @@ impl DeltaOutput {
         }
     }
 
-    /// Require no id twice and none outside `0..rows` after kill round `round`.
-    pub fn assert_round_once(&self, round: u64, rows: u64) -> Seen {
+    /// Require no id twice and none outside `0..rows` after kill round `round`, with `rows` read
+    /// once the scan has returned, so it covers every id the scan saw.
+    pub fn assert_round_once(&self, round: u64, rows: impl FnOnce() -> u64) -> Seen {
         let seen = self
             .counts(rows)
             .unwrap_or_else(|error| panic!("read the Delta output after round {round}: {error}"));
@@ -46,7 +47,7 @@ impl DeltaOutput {
         let mut seen = None;
         let complete = wait_until(deadline, || {
             live();
-            seen = self.counts(rows).ok();
+            seen = self.counts(|| rows).ok();
             seen.as_ref().is_some_and(|seen| {
                 seen.assert_no_duplicates();
                 seen.distinct == rows
@@ -60,8 +61,9 @@ impl DeltaOutput {
         );
     }
 
-    fn counts(&self, rows: u64) -> Result<Seen, String> {
-        Seen::count(rows, self.ids()?)
+    fn counts(&self, rows: impl FnOnce() -> u64) -> Result<Seen, String> {
+        let ids = self.ids()?;
+        Seen::count(rows(), ids)
     }
 
     /// Every committed id, as often as the table holds it.

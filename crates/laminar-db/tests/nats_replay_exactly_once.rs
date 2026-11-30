@@ -188,12 +188,12 @@ async fn process_kills_commit_every_id_once(
     let published = publisher.await.expect("publisher");
 
     let deadline = Instant::now() + Duration::from_secs(120);
-    let got = loop {
+    loop {
         child.assert_running();
         let got = committed(&output).await;
         assert_committed_once(&got);
         if got.len() as i64 == published {
-            break got;
+            break;
         }
         assert!(
             Instant::now() < deadline,
@@ -201,8 +201,12 @@ async fn process_kills_commit_every_id_once(
             got.len()
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
-    };
+    }
+    // The child may still commit until it is gone, so the final table is read after it.
     drop(child);
+    let got = committed(&output).await;
+    assert_committed_once(&got);
+    assert_eq!(got.len() as i64, published, "the final table lost ids");
     let outside: Vec<_> = got
         .keys()
         .filter(|id| !(0..published).contains(*id))
