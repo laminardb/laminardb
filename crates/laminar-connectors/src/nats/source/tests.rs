@@ -60,7 +60,8 @@ fn replay_contract_is_replayable_with_positions_and_cluster_placement() {
         SourceRowPositionCapability::OrderedDeterministic
     );
     assert!(contract.supports_cluster_singleton_placement());
-    assert!(!contract.is_exact_delivery_certified());
+    assert!(contract.is_exact_delivery_certified());
+    assert!(contract.is_cluster_exact_delivery_certified());
 
     config.set("consumer", "durable-name");
     assert!(source.contract(&config).is_err());
@@ -87,7 +88,8 @@ fn split_replay_contract_places_each_channel_by_its_vnode() {
         Some(4)
     );
     assert!(!contract.supports_cluster_singleton_placement());
-    assert!(!contract.is_exact_delivery_certified());
+    assert!(contract.is_exact_delivery_certified());
+    assert!(contract.is_cluster_exact_delivery_certified());
 
     // A durable consumer refuses splits at admission, as it does at start.
     let mut durable = config.clone();

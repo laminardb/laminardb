@@ -12,6 +12,10 @@ use futures_util::StreamExt as _;
 use super::{block_on, setting, Destination, Observed, Oracle};
 
 const ORACLE_CONSUMER: &str = "soak-oracle";
+const DUPLICATE_WINDOW: Duration = Duration::from_secs(300);
+/// Longer than a soak, so nothing expires unread, and short enough that a replay source runs its
+/// checks for a stream with replicas and `max_age`.
+const MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone)]
 pub(crate) struct Nats {
@@ -60,6 +64,8 @@ subject = "{subject}"
     }
 
     /// Create `config` as a file-backed stream with three replicas, the sink's durability minimum.
+    /// Its duplicate window outlasts a publisher's retries of one message id, and its messages
+    /// expire after `MAX_AGE`.
     fn create_file_stream(&self, config: stream::Config) {
         block_on(async {
             self.context()
@@ -68,6 +74,8 @@ subject = "{subject}"
                 .create_stream(stream::Config {
                     storage: stream::StorageType::File,
                     num_replicas: 3,
+                    duplicate_window: DUPLICATE_WINDOW,
+                    max_age: MAX_AGE,
                     ..config
                 })
                 .await

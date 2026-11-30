@@ -57,7 +57,8 @@ impl StreamIncarnation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplayPosition {
     /// The oldest message the stream retains when reading begins. A `deliver.policy=all` start
-    /// stays here until its first fetch completes: nothing has been read before it.
+    /// stays here until a fetch delivers a match or an idle scan moves past the stream's end:
+    /// nothing has been read before it.
     Retained,
     /// Every message matching the filter with a lower stream sequence has been read.
     Next(u64),
@@ -71,6 +72,11 @@ impl ReplayPosition {
             Self::Next(current) if current >= next => self,
             Self::Retained | Self::Next(_) => Self::Next(next),
         }
+    }
+
+    /// Whether the message at `sequence` lies below the position, so it was read already.
+    pub(super) fn has_passed(self, sequence: u64) -> bool {
+        matches!(self, Self::Next(next) if sequence < next)
     }
 
     /// Store under the offset keys of `channel`, or of the whole filter without one.

@@ -116,6 +116,7 @@ impl ReplaySession {
             batch_size: cfg.fetch_batch,
             max_wait: cfg.fetch_max_wait,
             lag_poll_interval: cfg.lag_poll_interval,
+            replicated_max_age: state.replicated_max_age,
         });
         let input = match partitions {
             None => {
@@ -354,12 +355,19 @@ fn restored_cursor(
 }
 
 /// The position a source starts sealed from, resolved from the stream's state alone. `all` seals
-/// the stream's first sequence, so installation refuses it once retention has passed it.
+/// the stream's first sequence, so installation refuses it once retention has passed it. On a
+/// stream with replicas and `max_age` that sequence may already be gone from some servers, and
+/// the time that would place a start clear of them resolves only by creating a consumer.
 fn sealed_position(
     cfg: &NatsSourceConfig,
     state: &StreamState,
 ) -> Result<ReplayPosition, ConnectorError> {
     match cfg.deliver_policy {
+        DeliverPolicy::All if state.replicated_max_age.is_some() => Err(super::err(
+            "[LDB-5057] a NATS source added to a running cluster cannot start from \
+             deliver.policy=all on a stream with replicas and max_age: its oldest messages may \
+             already be gone from some of the stream's servers",
+        )),
         DeliverPolicy::All => Ok(ReplayPosition::Next(state.first_sequence.max(1))),
         DeliverPolicy::New => Ok(ReplayPosition::Next(state.last_sequence + 1)),
         DeliverPolicy::ByStartSequence => {

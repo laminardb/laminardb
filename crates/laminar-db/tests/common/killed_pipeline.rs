@@ -1,0 +1,74 @@
+//! An exactly-once pipeline in a child process, this test binary re-executed, that the parent
+//! kills without warning.
+
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use laminar_db::{DeliveryGuarantee, LaminarDB};
+
+/// `path` as a table location.
+pub fn location(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Child role: run `statements` exactly once with checkpoints every 200 ms under `storage` until
+/// the parent kills this process.
+pub async fn run_until_killed(storage: &Path, statements: &[String]) {
+    let db = LaminarDB::builder()
+        .storage_dir(storage)
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
+            interval_ms: Some(200),
+            ..Default::default()
+        })
+        .delivery_guarantee(DeliveryGuarantee::ExactlyOnce)
+        .build()
+        .await
+        .expect("open");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for statement in statements {
+        // The previous generation may still hold the checkpoint lock briefly.
+        while let Err(error) = db.execute(statement).await {
+            assert!(Instant::now() < deadline, "{statement}: {error}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    while let Err(error) = db.start().await {
+        assert!(Instant::now() < deadline, "start: {error}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    loop {
+        assert_eq!(db.last_fault(), None, "pipeline fault");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The child pipeline process, killed when dropped so a failed run leaves none behind.
+pub struct ChildPipeline(Child);
+
+impl ChildPipeline {
+    /// Run this binary's test `child_test` with `env`, which tells it what to run.
+    pub fn spawn(child_test: &str, env: &[(&str, &OsStr)]) -> Self {
+        Self(
+            Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", child_test, "--nocapture", "--test-threads=1"])
+                .envs(env.iter().copied())
+                .spawn()
+                .expect("spawn child pipeline"),
+        )
+    }
+
+    pub fn assert_running(&mut self) {
+        if let Some(status) = self.0.try_wait().expect("child status") {
+            panic!("the child pipeline exited: {status}");
+        }
+    }
+}
+
+impl Drop for ChildPipeline {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

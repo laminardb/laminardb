@@ -16,7 +16,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 | Kafka | `kafka` | Replayable ALO with typed record metadata; exact-certified input for coordinated EO pipelines | Implemented |
 | PostgreSQL CDC | `postgres-cdc` | Logical replication of one table as typed keyed upserts or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and in a cluster on one node at a time | Implemented |
 | MongoDB CDC | `mongodb-cdc` | Change streams as history records or keyed document mutations; optional initial snapshot; replayable at-least-once, embedded/single-node, and without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
-| NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence, replayable at-least-once, embedded/single-node, and in a cluster on one node at a time, or with `splits` one channel per subject partition on its vnode owner ([replay](#nats-jetstream-replay)) | Implemented |
+| NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence and the source is exactly-once certified, embedded/single-node, and in a cluster on one node at a time, or with `splits` one channel per subject partition on its vnode owner ([replay](#nats-jetstream-replay)) | Implemented |
 | RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time ([guide](../../docs/RABBITMQ.md)) | Implemented |
 | IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set ([guide](../../docs/IBMMQ.md)) | Implemented |
 | OpenTelemetry (OTLP/gRPC) | `otel` | OTLP/gRPC receiver (traces, metrics, logs) via tonic | Implemented |
@@ -1107,15 +1107,20 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
 ) FORMAT JSON;
 ```
 
-- The source is replayable at-least-once in embedded and single-node mode, and in a cluster it
-  runs on one node at a time, which moves at a rebalance or a node failure and reads on from the
-  committed sequence. Exactly-once is rejected.
+- The source is replayable in embedded and single-node mode, and in a cluster it runs on one node
+  at a time, which moves at a rebalance or a node failure and reads on from the committed
+  sequence. It is certified for exactly-once delivery in every mode: each checkpoint holds the
+  sequence after exactly the messages it covers, one row each, and recovery reads the messages
+  after it in stream order. In a cluster the exactly-once sinks are Delta Lake append on direct
+  S3/S3A, the REST-catalog Iceberg append sink and Kafka with `partition.count`; the Delta pairing
+  is soaked, the others rest on the sinks' certification.
 - `consumer`, `ack.policy`, `ack.wait.ms`, `max.deliver` and `max.ack.pending` do not apply and
   are rejected, as are core mode and `format = 'debezium'`. Each message must decode to one row.
 - `deliver.policy` sets only the first start: `all` (the default) reads the oldest message the
   stream retains when reading begins, `new` reads after the stream's last message at that start,
   `by_start_sequence` reads from `start.sequence`, and `by_start_time` from the first message at or
-  after `start.time`. `all` starts at whatever the stream retains when the first fetch completes.
+  after `start.time`. `all` starts at whatever the stream retains when reading begins: the first
+  fetch that delivers a match, or an idle scan that finds none up to the stream's end.
   A source added to a running cluster starts `all` at the stream's first sequence when the
   migration is sealed, and is refused if retention passes it before the source starts; it cannot
   use `by_start_time`. With `new`, a
@@ -1123,9 +1128,21 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
   published in between are not read.
 - The stream must remove messages only from its head: `limits` retention, no
   `max_msgs_per_subject`, no rollup headers and no per-message TTL. Its retention must outlast the checkpoint interval
-  plus recovery; a source whose committed sequence retention has passed stops instead of skipping
-  ahead, as does a source whose reader falls behind retention or whose stream was deleted and
+  plus recovery. A source whose committed sequence
+  retention has passed stops instead of skipping ahead, as does a source whose reader falls behind retention or whose stream was deleted and
   recreated. Deleting or purging unread messages by hand is not detected.
+- With `max_age` on a stream with replicas, each server expires messages by its own clock, while
+  the source checks retention on the stream leader and its consumer may read from another server.
+  The source therefore keeps 10 s from `max_age`, assuming the clocks of the stream's servers and
+  the source's node agree within 10 s:
+  - it stops when the oldest message it has not read is within 10 s of `max_age`, where another
+    server may already have removed it. While its last message read is within 20 s of `max_age`,
+    each fetch makes one extra lookup on the stream leader. Keep the read position well inside the
+    age limit;
+  - `deliver.policy = 'all'` starts at the oldest message more than 20 s from `max_age`, and a
+    source added to a running cluster cannot use `all` on such a stream (`LDB-5057`).
+  - a `max_age` of 20 s or less leaves no message clear of the clocks and is refused
+    (`LDB-5049`).
 - A message that does not decode stops the source with its stream sequence; recovery reads it
   again. If the message is not the stream's first, delete it and the source reads on. If it is,
   the checkpoint points at it, and deleting it moves the stream's start past the checkpoint, so
@@ -1184,8 +1201,8 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
   (`deliver.policy = 'new'` or `by_start_sequence`).
 - A node whose channels receive no messages does not advance its watermark. For event-time
   windows over the source, set `[server] source_idle_timeout` so such a node counts as idle.
-- At-least-once in every mode. Exactly-once is rejected, and so is adding a split source to a
-  running cluster (it has no sealed start).
+- Exactly-once certified in every mode, as without `splits`. Adding a split source to a running
+  cluster is rejected (it has no sealed start).
 - Each owned channel buffers up to `2 × fetch.batch` messages and reads the stream's info after
   every fetch. A channel that finds nothing while others receive messages also makes one lookup
   and a second stream read per `fetch.max.wait.ms`. The consumer-lag gauge is the sum over the

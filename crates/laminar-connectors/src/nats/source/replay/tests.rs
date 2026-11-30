@@ -3,6 +3,9 @@ use std::collections::HashMap;
 use async_nats::jetstream::stream::{self, RetentionPolicy};
 
 use std::num::NonZeroU32;
+use std::time::Duration;
+
+use time::OffsetDateTime;
 
 use async_nats::jetstream::consumer::{self, DeliverPolicy as NatsDeliverPolicy};
 
@@ -24,6 +27,7 @@ fn state(first_sequence: u64, last_sequence: u64) -> StreamState {
         incarnation: incarnation(),
         first_sequence,
         last_sequence,
+        replicated_max_age: None,
     }
 }
 
@@ -190,6 +194,13 @@ fn position_moves_past_reads_and_never_back() {
 }
 
 #[test]
+fn only_sequences_below_the_position_were_read() {
+    assert!(ReplayPosition::Next(10).has_passed(9));
+    assert!(!ReplayPosition::Next(10).has_passed(10));
+    assert!(!ReplayPosition::Retained.has_passed(1));
+}
+
+#[test]
 fn row_positions_order_by_stream_sequence() {
     let positions = SourceRowPositions::of_sequences(b"ORDERS@1", &[3, 256, 70_000]).unwrap();
     assert_eq!(positions.partition().value(2), b"ORDERS@1");
@@ -232,6 +243,45 @@ fn a_fetch_may_lose_to_retention_only_what_it_delivered() {
     assert!(trimmed
         .require_fetch_retained(ReplayPosition::Retained, [])
         .is_ok());
+    // A consumer that started below the position delivered 8 and 9 again before 10 and 11.
+    assert!(trimmed
+        .require_fetch_retained(ReplayPosition::Next(10), [8, 9, 10, 11])
+        .is_ok());
+}
+
+#[test]
+fn a_replicated_max_age_stream_refuses_a_fetch_near_the_age_limit() {
+    let at = |seconds| OffsetDateTime::from_unix_timestamp(seconds).unwrap();
+    let max_age = Some(Duration::from_secs(60));
+    let aged = StreamState {
+        replicated_max_age: max_age,
+        ..state(5, 20)
+    };
+    // 45 s old: 15 s from expiry, more than the margin.
+    assert!(aged
+        .require_clear_of_age_limit(10, at(100), at(145))
+        .is_ok());
+    // 55 s old: within 10 s of expiry, so a server whose clock runs ahead may have removed it.
+    let error = aged
+        .require_clear_of_age_limit(10, at(100), at(155))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("sequence 10"), "{error}");
+    // One replica, or no max_age: the leader is the only server, or nothing expires by age.
+    assert!(state(5, 20)
+        .require_clear_of_age_limit(10, at(100), at(155))
+        .is_ok());
+
+    // A lookup is needed once the last message read is within twice the margin of expiry, or
+    // nothing was read.
+    assert!(!history::may_near_age_limit(
+        max_age,
+        Some(at(100)),
+        at(139)
+    ));
+    assert!(history::may_near_age_limit(max_age, Some(at(100)), at(141)));
+    assert!(history::may_near_age_limit(max_age, None, at(100)));
+    assert!(!history::may_near_age_limit(None, None, at(100)));
 }
 
 #[test]
@@ -292,9 +342,28 @@ fn streams_that_remove_unread_messages_are_refused() {
             allow_message_ttl: true,
             ..limits.clone()
         },
+        stream::Config {
+            num_replicas: 3,
+            max_age: Duration::from_secs(20),
+            ..limits.clone()
+        },
     ] {
         let error = history::admit_settings(&refused).unwrap_err().to_string();
         assert!(error.contains("LDB-5049"), "{error}");
+    }
+    // One replica, or a max_age with room clear of the servers' clocks.
+    for admitted in [
+        stream::Config {
+            max_age: Duration::from_secs(20),
+            ..limits.clone()
+        },
+        stream::Config {
+            num_replicas: 3,
+            max_age: Duration::from_secs(21),
+            ..limits.clone()
+        },
+    ] {
+        assert!(history::admit_settings(&admitted).is_ok());
     }
 }
 
@@ -335,12 +404,23 @@ fn sealed_start_resolves_from_stream_state_alone() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("LDB-5057"), "{error}");
+    // On a stream with replicas and max_age the first sequence may already be gone from some
+    // servers.
+    let aged = StreamState {
+        replicated_max_age: Some(Duration::from_secs(60)),
+        ..state
+    };
+    let error = sealed_position(&replay_config(&[]), &aged)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("max_age"), "{error}");
 }
 
 #[test]
 fn consumer_is_ephemeral_without_acks_and_starts_at_the_position() {
     let filters = vec!["orders.>".to_owned()];
-    let config = consumer_config(&filters, start_policy(ReplayPosition::Next(17)));
+    let now = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
+    let config = consumer_config(&filters, start_policy(ReplayPosition::Next(17), None, now));
     assert_eq!(config.durable_name, None);
     assert_eq!(config.name, None);
     assert_eq!(config.ack_policy, consumer::AckPolicy::None);
@@ -350,7 +430,18 @@ fn consumer_is_ephemeral_without_acks_and_starts_at_the_position() {
         NatsDeliverPolicy::ByStartSequence { start_sequence: 17 }
     ));
     assert!(matches!(
-        start_policy(ReplayPosition::Retained),
+        start_policy(ReplayPosition::Retained, None, now),
         NatsDeliverPolicy::All
+    ));
+    // On a stream with replicas and max_age, a start that has read nothing skips the messages
+    // within twice the clock margin of expiry.
+    let start = start_policy(ReplayPosition::Retained, Some(Duration::from_secs(60)), now);
+    assert!(
+        matches!(start, NatsDeliverPolicy::ByStartTime { start_time } if start_time.unix_timestamp() == 960),
+        "{start:?}"
+    );
+    assert!(matches!(
+        start_policy(ReplayPosition::Next(17), Some(Duration::from_secs(60)), now),
+        NatsDeliverPolicy::ByStartSequence { start_sequence: 17 }
     ));
 }

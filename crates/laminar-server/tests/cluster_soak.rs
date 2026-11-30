@@ -111,6 +111,9 @@ mod bucket_view;
 #[cfg(all(feature = "kafka", feature = "delta-lake-s3"))]
 #[path = "cluster_soak/delta_cdf_source.rs"]
 mod delta_cdf_source;
+#[cfg(all(feature = "kafka", feature = "delta-lake-s3"))]
+#[path = "cluster_soak/delta_output.rs"]
+mod delta_output;
 #[cfg(all(feature = "kafka", feature = "files", feature = "mongodb-cdc"))]
 #[path = "cluster_soak/files_source.rs"]
 mod files_source;

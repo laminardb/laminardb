@@ -10,7 +10,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +17,11 @@ use std::time::{Duration, Instant};
 use arrow::array::{AsArray, Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema};
 use laminar_connectors::lakehouse::delta_io::open_or_create_table;
-use laminar_db::{DeliveryGuarantee, LaminarDB};
+
+#[path = "common/killed_pipeline.rs"]
+mod killed_pipeline;
+
+use killed_pipeline::{location, run_until_killed, ChildPipeline};
 
 const CHILD_DIR: &str = "LAMINAR_DELTA_EXACT_DIR";
 const KILLS: u64 = 4;
@@ -31,26 +34,12 @@ const COMMIT_INTERVAL: Duration = Duration::from_millis(150);
 /// How often each `(id, amount, weight)` change occurs.
 type Changes = BTreeMap<(i64, i64, i64), u32>;
 
-fn location(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
 /// Child role: run the pipeline until the parent kills this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn exact_child_pipeline() {
     let Some(dir) = std::env::var_os(CHILD_DIR).map(PathBuf::from) else {
         return;
     };
-    let db = LaminarDB::builder()
-        .storage_dir(dir.join("storage"))
-        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
-            interval_ms: Some(200),
-            ..Default::default()
-        })
-        .delivery_guarantee(DeliveryGuarantee::ExactlyOnce)
-        .build()
-        .await
-        .expect("open");
     let statements = [
         format!(
             "CREATE SOURCE feed FROM \"delta-lake\" ('table.path' = '{}', \
@@ -64,55 +53,11 @@ async fn exact_child_pipeline() {
             location(&dir.join("output"))
         ),
     ];
-    let deadline = Instant::now() + Duration::from_secs(60);
-    for statement in &statements {
-        // The previous generation may still hold the checkpoint lock briefly.
-        while let Err(error) = db.execute(statement).await {
-            assert!(Instant::now() < deadline, "{statement}: {error}");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-    while let Err(error) = db.start().await {
-        assert!(Instant::now() < deadline, "start: {error}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    loop {
-        assert_eq!(db.last_fault(), None, "pipeline fault");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    run_until_killed(&dir.join("storage"), &statements).await;
 }
 
-/// The child pipeline process, killed when dropped so a failed run leaves none behind.
-struct ChildPipeline(Child);
-
-impl ChildPipeline {
-    fn spawn(dir: &Path) -> Self {
-        Self(
-            Command::new(std::env::current_exe().expect("test binary"))
-                .args([
-                    "--exact",
-                    "exact_child_pipeline",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD_DIR, dir)
-                .spawn()
-                .expect("spawn child pipeline"),
-        )
-    }
-
-    fn assert_running(&mut self) {
-        if let Some(status) = self.0.try_wait().expect("child status") {
-            panic!("the child pipeline exited: {status}");
-        }
-    }
-}
-
-impl Drop for ChildPipeline {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+fn spawn_child(dir: &Path) -> ChildPipeline {
+    ChildPipeline::spawn("exact_child_pipeline", &[(CHILD_DIR, dir.as_os_str())])
 }
 
 fn rows(ids: std::ops::Range<i64>) -> RecordBatch {
@@ -293,7 +238,7 @@ async fn process_kills_commit_every_change_of_the_feed_exactly_once() {
     let dir = tempfile::tempdir().expect("dir");
     let (input, output) = (dir.path().join("input"), dir.path().join("output"));
     create_feed(&input).await;
-    let mut child = ChildPipeline::spawn(dir.path());
+    let mut child = spawn_child(dir.path());
     let stop = Arc::new(AtomicBool::new(false));
     let writer = tokio::spawn(write(input.clone(), Arc::clone(&stop)));
 
@@ -320,7 +265,7 @@ async fn process_kills_commit_every_change_of_the_feed_exactly_once() {
         drop(child);
         // Only what the next generation commits counts as its progress.
         seen = total(&committed(&output).await);
-        child = ChildPipeline::spawn(dir.path());
+        child = spawn_child(dir.path());
     }
     stop.store(true, Ordering::Release);
     let commits = writer.await.expect("writer");

@@ -499,6 +499,38 @@ jobs:
             visibility_slo_mode: certify
             services: seaweedfs nats nats-2 nats-3
             candidate: "true"
+          - label: Cluster EO NATS JetStream source (gossip)
+            test: nats_source::three_node_nats_source_delta_eo_kill9_soak
+            features: cluster,aws,kafka,nats,delta-lake-s3
+            delivery: eo
+            topology: cluster-nats-source-eo
+            discovery: gossip
+            emulator: "1"
+            # The same rounds exactly-once into Delta on S3 through a stream; after every round
+            # the table may hold no id twice, and at the end it holds every acknowledged id once.
+            checkpoint_ms: "2000"
+            rps: "250"
+            visibility_ms: "120000"
+            slo_mode: observe
+            visibility_slo_mode: observe
+            services: seaweedfs nats nats-2 nats-3
+            candidate: "true"
+          - label: Cluster EO NATS JetStream split source (gossip)
+            test: nats_source::three_node_nats_split_source_delta_eo_kill9_soak
+            features: cluster,aws,kafka,nats,delta-lake-s3
+            delivery: eo
+            topology: cluster-nats-split-source-eo
+            discovery: gossip
+            emulator: "1"
+            # The split rounds exactly-once into Delta on S3: 12 channels read by their vnode
+            # owners, and every acknowledged id in the table once.
+            checkpoint_ms: "2000"
+            rps: "250"
+            visibility_ms: "120000"
+            slo_mode: observe
+            visibility_slo_mode: observe
+            services: seaweedfs nats nats-2 nats-3
+            candidate: "true"
           - label: Cluster EO Kafka sink (gossip)
             test: multi_writer_sinks::three_node_kafka_exactly_once_sink_kill9_soak
             features: cluster,aws,kafka

@@ -333,7 +333,8 @@ before any connector I/O, and never downgrades it silently.
 
 Exactly-once is admitted for Kafka into Kafka, Delta Lake or Iceberg when embedded or on a single
 node, and for Kafka into Delta Lake (direct S3) or Iceberg (REST catalog on S3) in a cluster. A
-Delta Lake change feed is admitted into Delta Lake, on direct S3 in a cluster.
+Delta Lake change feed is admitted into Delta Lake, on direct S3 in a cluster. A NATS JetStream
+source with `consumer.mode = 'replay'` is admitted wherever Kafka is, with or without `splits`.
 [Delivery guarantees](docs/DELIVERY_GUARANTEES.md) has the full matrix and the test evidence
 behind each exactly-once composition.
 
@@ -345,9 +346,9 @@ behind each exactly-once composition.
 | Sinks | Kafka, NATS, PostgreSQL, MongoDB, Delta Lake, Iceberg, files and WebSocket. Optional builds add RabbitMQ and IBM MQ. |
 | Lookups | PostgreSQL, MongoDB, Delta Lake and Iceberg. |
 
-The NATS, WebSocket and OpenTelemetry sources and Iceberg snapshot reads are best-effort only, so
-the server's default at-least-once delivery rejects them; set `delivery = "best_effort"` to use
-them.
+The NATS source with a durable consumer, the WebSocket and OpenTelemetry sources and Iceberg
+snapshot reads are best-effort only, so the server's default at-least-once delivery rejects them;
+set `delivery = "best_effort"` to use them, or `consumer.mode = 'replay'` for NATS JetStream.
 
 RabbitMQ, IBM MQ, FIX and FpML are optional build features (`rabbitmq`, `ibmmq`, `fix`, `fpml`)
 and are not in the Docker image. Of the release binaries, x86_64 Linux (glibc) includes all

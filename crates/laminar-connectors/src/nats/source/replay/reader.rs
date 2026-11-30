@@ -5,11 +5,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream::consumer::{self, pull, DeliverPolicy as NatsDeliverPolicy};
-use async_nats::jetstream::stream::{ConsumerError, ConsumerErrorKind, RawMessageErrorKind};
+use async_nats::jetstream::message::StreamMessage;
+use async_nats::jetstream::stream::{
+    ConsumerError, ConsumerErrorKind, RawMessageError, RawMessageErrorKind,
+};
 use async_nats::jetstream::{self, ErrorCode};
 use bytes::Bytes;
 use crossfire::{mpsc, AsyncRx, MAsyncTx, TryRecvError};
 use futures_util::StreamExt;
+use time::OffsetDateTime;
 use tokio::sync::{watch, Notify};
 use tracing::warn;
 
@@ -18,7 +22,7 @@ use super::super::{
     CLOSE_DRAIN_TIMEOUT,
 };
 use super::cursor::{ReplayPosition, StreamIncarnation};
-use super::history::StreamState;
+use super::history::{clear_of_expiry_after, may_near_age_limit, StreamState};
 use super::partitions::StreamPartitions;
 use crate::connector::ConnectorTaskOwner;
 use crate::error::ConnectorError;
@@ -57,6 +61,8 @@ pub(super) struct ReaderSettings {
     pub(super) max_wait: Duration,
     /// `Duration::ZERO` disables the lag poll.
     pub(super) lag_poll_interval: Duration,
+    /// `max_age` of the stream when it has replicas, as the session opened it.
+    pub(super) replicated_max_age: Option<Duration>,
 }
 
 impl ReaderSettings {
@@ -76,6 +82,8 @@ impl ReaderSettings {
             tx,
             shutdown: shutdown_rx,
             lag: self.metrics.consumer_lag_share(),
+            replicated_max_age: self.replicated_max_age,
+            last_published: None,
         };
         let task = TrackedTask::spawn(owner, "jetstream-replay-reader", reader.run())?;
         Ok(ChannelReader { rx, shutdown, task })
@@ -96,6 +104,27 @@ impl ReaderSettings {
             partitions.require_unchanged(&info.config)?;
         }
         Ok(state)
+    }
+
+    /// The first message at or after `sequence` whose subject matches `subject`, read on the
+    /// stream leader.
+    async fn next_message(
+        &self,
+        sequence: u64,
+        subject: &str,
+    ) -> Result<Option<StreamMessage>, RawMessageError> {
+        let lookup = self
+            .stream
+            .raw_message_builder()
+            .sequence(sequence)
+            .next_by_subject(subject)
+            .send()
+            .await;
+        match lookup {
+            Ok(message) => Ok(Some(message)),
+            Err(error) if error.kind() == RawMessageErrorKind::NoMessageFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -175,10 +204,21 @@ pub(super) async fn close_readers(readers: impl IntoIterator<Item = ChannelReade
     }
 }
 
-pub(super) fn start_policy(position: ReplayPosition) -> NatsDeliverPolicy {
-    match position {
-        ReplayPosition::Retained => NatsDeliverPolicy::All,
-        ReplayPosition::Next(start_sequence) => {
+/// Where a consumer created `now` starts. One that has read nothing starts at the oldest message
+/// the stream retains, except on a stream with replicas and `max_age`, where a message that close to
+/// expiry may already be gone from the server the consumer reads: it starts after the messages
+/// within twice the clock margin of `max_age`.
+pub(super) fn start_policy(
+    position: ReplayPosition,
+    replicated_max_age: Option<Duration>,
+    now: OffsetDateTime,
+) -> NatsDeliverPolicy {
+    match (position, replicated_max_age) {
+        (ReplayPosition::Retained, None) => NatsDeliverPolicy::All,
+        (ReplayPosition::Retained, Some(max_age)) => NatsDeliverPolicy::ByStartTime {
+            start_time: clear_of_expiry_after(max_age, now),
+        },
+        (ReplayPosition::Next(start_sequence), _) => {
             NatsDeliverPolicy::ByStartSequence { start_sequence }
         }
     }
@@ -220,6 +260,8 @@ enum ReadEnd {
 struct Fetched {
     messages: Vec<(u64, Bytes)>,
     intact: bool,
+    /// When the stream stored the last of `messages`.
+    last_published: Option<OffsetDateTime>,
 }
 
 /// One fetch. A delivery error or a consumer-sequence gap ends it as not intact; the
@@ -238,23 +280,26 @@ async fn fetch(
         .await
         .map_err(|error| ConnectorError::ReadError(format!("NATS replay fetch: {error}")))?;
     let mut messages = Vec::with_capacity(batch_size);
+    let mut last_published = None;
     while let Some(delivery) = batch.next().await {
         let delivered = delivery.ok().and_then(|message| {
             let info = message.info().ok()?;
             let sequences = (info.consumer_sequence, info.stream_sequence);
-            Some((sequences, message.message.payload))
+            Some((sequences, info.published, message.message.payload))
         });
         match delivered {
-            Some(((consumer_sequence, stream_sequence), payload))
+            Some(((consumer_sequence, stream_sequence), published, payload))
                 if consumer_sequence == *next_consumer_sequence =>
             {
                 *next_consumer_sequence += 1;
                 messages.push((stream_sequence, payload));
+                last_published = Some(published);
             }
             _ => {
                 return Ok(Fetched {
                     messages,
                     intact: false,
+                    last_published,
                 })
             }
         }
@@ -262,6 +307,7 @@ async fn fetch(
     Ok(Fetched {
         messages,
         intact: true,
+        last_published,
     })
 }
 
@@ -273,13 +319,22 @@ struct ReplayReader {
     tx: MAsyncTx<mpsc::Array<ReplayItem>>,
     shutdown: watch::Receiver<bool>,
     lag: ConsumerLagShare,
+    /// `max_age` of the stream when it has replicas, as last read.
+    replicated_max_age: Option<Duration>,
+    /// When the stream stored the last message this reader handed over.
+    last_published: Option<OffsetDateTime>,
 }
 
 impl ReplayReader {
     async fn run(mut self) {
         let mut failures = 0u32;
         while !shutdown_requested(&self.shutdown) {
-            let config = consumer_config(&self.filters, start_policy(self.position));
+            let start = start_policy(
+                self.position,
+                self.replicated_max_age,
+                OffsetDateTime::now_utc(),
+            );
+            let config = consumer_config(&self.filters, start);
             let created = tokio::select! {
                 biased;
                 _ = self.shutdown.changed() => return,
@@ -353,7 +408,7 @@ impl ReplayReader {
             };
             // A consumer sends no message twice, so delivered messages that cannot be checked are
             // read again by the consumer that replaces this one, from the unmoved position.
-            let state = match self.settings.observe().await {
+            let state = match self.check_fetch(started_at, &fetched).await {
                 Ok(state) => state,
                 Err(error) if error.is_transient() => {
                     warn!(%error, "NATS replay stream check failed; replacing the consumer");
@@ -362,18 +417,16 @@ impl ReplayReader {
                 }
                 Err(error) => return Err(error),
             };
-            state.require_fetch_retained(
-                started_at,
-                fetched.messages.iter().map(|(sequence, _)| *sequence),
-            )?;
+            self.replicated_max_age = state.replicated_max_age;
             failures = 0;
             if fetched.messages.is_empty() {
                 if fetched.intact && !self.scan_idle(&state).await? {
                     return Ok(ReadEnd::Shutdown);
                 }
-            } else if !self.forward(fetched.messages).await? {
+            } else if !self.forward(fetched.messages).await {
                 return Ok(ReadEnd::Shutdown);
             }
+            self.last_published = fetched.last_published.or(self.last_published);
             if !fetched.intact {
                 return Ok(ReadEnd::Recreate);
             }
@@ -389,70 +442,106 @@ impl ReplayReader {
         }
     }
 
-    /// Hand over messages in order; `false` once the source stopped listening.
-    async fn forward(&mut self, messages: Vec<(u64, Bytes)>) -> Result<bool, ConnectorError> {
+    /// Hand over messages in order; `false` once the source stopped listening. A server starts a
+    /// consumer after the last message its copy of the stream holds when the start sequence lies
+    /// beyond it, so a consumer created on a replica that lags the stream leader can deliver
+    /// messages below the position, which were read already.
+    async fn forward(&mut self, messages: Vec<(u64, Bytes)>) -> bool {
         for (sequence, payload) in messages {
-            if let ReplayPosition::Next(next) = self.position {
-                if sequence < next {
-                    return Err(ConnectorError::Internal(format!(
-                        "NATS replay consumer delivered sequence {sequence} below position {next}"
-                    )));
-                }
+            if self.position.has_passed(sequence) {
+                continue;
             }
             self.position = self.position.past(sequence);
             if !self
                 .hand_over(ReplayItem::Message { sequence, payload })
                 .await
             {
-                return Ok(false);
+                return false;
             }
         }
         self.settings.data_ready.notify_one();
-        Ok(true)
+        true
     }
 
     /// On a fetch that found nothing, move the position past the stream's end when no match
     /// lies there. `state` was read after the fetch; a lookup from the position finds no match;
     /// a second read shows retention has not passed the position. Then every sequence up to
-    /// `state.last_sequence` existed during the lookup and none matched. `false` once the
-    /// source stopped listening.
+    /// `state.last_sequence` existed during the lookup and none matched. A start that has read
+    /// nothing scans from the oldest message the stream holds and needs no second read: what
+    /// retention removed before reading began was never part of it. `false` once the source
+    /// stopped listening.
     async fn scan_idle(&mut self, state: &StreamState) -> Result<bool, ConnectorError> {
-        let ReplayPosition::Next(next) = self.position else {
-            // Reading has begun and found nothing that matches: from here on retention may not
-            // pass the stream's first sequence unread.
-            let below = state.first_sequence.saturating_sub(1);
-            self.position = self.position.past(below);
-            return Ok(self.hand_over(ReplayItem::ScannedThrough(below)).await);
+        let next = match self.position {
+            ReplayPosition::Next(next) => next,
+            ReplayPosition::Retained => state.first_sequence.max(1),
         };
         if state.last_sequence < next {
             return Ok(true);
         }
         for filter in &self.filters {
-            let lookup = self
-                .settings
-                .stream
-                .raw_message_builder()
-                .sequence(next)
-                .next_by_subject(filter.clone())
-                .send()
-                .await;
-            match lookup {
-                Err(error) if error.kind() == RawMessageErrorKind::NoMessageFound => {}
-                Ok(_) | Err(_) => return Ok(true),
+            match self.settings.next_message(next, filter).await {
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) => return Ok(true),
             }
         }
-        let after = match self.settings.observe().await {
-            Ok(after) => after,
-            Err(error) if error.is_transient() => return Ok(true),
-            Err(error) => return Err(error),
-        };
-        if after.first_sequence > next {
-            return Ok(true);
+        if let ReplayPosition::Next(next) = self.position {
+            let after = match self.settings.observe().await {
+                Ok(after) => after,
+                Err(error) if error.is_transient() => return Ok(true),
+                Err(error) => return Err(error),
+            };
+            if after.first_sequence > next {
+                return Ok(true);
+            }
         }
         self.position = self.position.past(state.last_sequence);
         Ok(self
             .hand_over(ReplayItem::ScannedThrough(state.last_sequence))
             .await)
+    }
+
+    /// Check a fetch from `started_at` against the stream leader before its messages are handed
+    /// over: the stream is the one the session opened, retention has not passed a message the
+    /// fetch did not deliver, and on a stream with replicas and `max_age` the oldest unread message
+    /// is clear of expiry. The age lookup comes before the stream read: a message the leader
+    /// removes after the lookup fails the age check, and one it removed before fails the
+    /// retention check.
+    async fn check_fetch(
+        &self,
+        started_at: ReplayPosition,
+        fetched: &Fetched,
+    ) -> Result<StreamState, ConnectorError> {
+        let oldest_unread = match started_at {
+            ReplayPosition::Next(next)
+                if fetched
+                    .messages
+                    .iter()
+                    .any(|(sequence, _)| *sequence >= next)
+                    && may_near_age_limit(
+                        self.replicated_max_age,
+                        self.last_published,
+                        OffsetDateTime::now_utc(),
+                    ) =>
+            {
+                self.settings
+                    .next_message(next, ">")
+                    .await
+                    .map_err(|error| {
+                        ConnectorError::ReadError(format!("NATS replay age lookup: {error}"))
+                    })?
+                    .map(|message| (next, message.time))
+            }
+            ReplayPosition::Next(_) | ReplayPosition::Retained => None,
+        };
+        let state = self.settings.observe().await?;
+        state.require_fetch_retained(
+            started_at,
+            fetched.messages.iter().map(|(sequence, _)| *sequence),
+        )?;
+        if let Some((next, published)) = oldest_unread {
+            state.require_clear_of_age_limit(next, published, OffsetDateTime::now_utc())?;
+        }
+        Ok(state)
     }
 
     /// Delete a consumer this reader stopped reading, so it holds no consumer slot of the stream
