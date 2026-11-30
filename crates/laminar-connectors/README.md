@@ -1167,12 +1167,14 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
   - `subject` or `subject.filters` covers the partitioned subjects (`orders.>` above).
 - The source reads the transform after every fetch and stops if its destination changed. A
   checkpoint records the destination it read, and resuming against another destination is refused.
-  A change to the transform's source alone still stores each message under one channel. An edit
+  A change to the transform's source alone still stores each message under one channel, unless
+  it leaves a stream subject outside the source, which stops the source (`LDB-5059`). An edit
   undone between two of the source's reads is not detected, and messages stored under it are not
   read; like deletes and purges, such edits are outside the guarantee.
-- A channel's committed sequence can trail the stream's end by up to one `fetch.max.wait.ms` of
-  the other channels' messages. Retention must also hold that much, or the source stops instead
-  of skipping. `splits` is part
+- A channel's read position can trail the stream's end by up to one `fetch.max.wait.ms` of the
+  other channels' messages, and its committed sequence trails that by up to a checkpoint
+  interval. Size retention from the checkpoint interval plus recovery, as above, plus that fetch
+  wait; otherwise the source stops instead of skipping. `splits` is part
   of the source's identity: changing it, or adding or removing it, is an incompatible change that
   needs a reset.
 - In a cluster each node resolves `deliver.policy` for its channels when it first opens the
