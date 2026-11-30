@@ -57,7 +57,8 @@ impl StreamIncarnation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplayPosition {
     /// The oldest message the stream retains when reading begins. A `deliver.policy=all` start
-    /// stays here until its first fetch completes: nothing has been read before it.
+    /// stays here until a fetch delivers a match or an idle scan moves past the stream's end:
+    /// nothing has been read before it.
     Retained,
     /// Every message matching the filter with a lower stream sequence has been read.
     Next(u64),

@@ -10,7 +10,14 @@
   direct S3/S3A, the REST-catalog Iceberg append sink, and Kafka with `partition.count`). A replay
   reader also no longer stops when a replacement consumer on a NATS server whose copy of the
   stream lags behind its leader starts below the reader's position; it skips the messages it has
-  already read.
+  already read. On a stream with replicas and `max_age`, where each server expires messages by its
+  own clock, a replay source now stops when its oldest unread message is within 10 s of the age
+  limit instead of risking a message another server already removed; a `deliver.policy = 'all'`
+  start reads from the oldest message more than 20 s from the limit, and a source added to a
+  running cluster cannot use `all` on such a stream. A replay source started with `all` whose
+  filter matched nothing yet no longer stops when retention turns over on the stream's other
+  subjects; a source added to a running cluster still starts `all` at the stream's first sequence
+  and stops if retention passes it first.
 - The NATS JetStream source takes `consumer.mode = 'replay'`: its checkpoint keeps the stream
   sequence, and every start reads from it through a new ephemeral consumer that sends no
   acknowledgements, so the source is replayable at-least-once in embedded and single-node mode and

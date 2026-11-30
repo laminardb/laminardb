@@ -1119,7 +1119,8 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
 - `deliver.policy` sets only the first start: `all` (the default) reads the oldest message the
   stream retains when reading begins, `new` reads after the stream's last message at that start,
   `by_start_sequence` reads from `start.sequence`, and `by_start_time` from the first message at or
-  after `start.time`. `all` starts at whatever the stream retains when the first fetch completes.
+  after `start.time`. `all` starts at whatever the stream retains when reading begins: the first
+  fetch that delivers a match, or an idle scan that finds none up to the stream's end.
   A source added to a running cluster starts `all` at the stream's first sequence when the
   migration is sealed, and is refused if retention passes it before the source starts; it cannot
   use `by_start_time`. With `new`, a
@@ -1129,11 +1130,19 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
   `max_msgs_per_subject`, no rollup headers and no per-message TTL. Its retention must outlast the checkpoint interval
   plus recovery. A source whose committed sequence
   retention has passed stops instead of skipping ahead, as does a source whose reader falls behind retention or whose stream was deleted and
-  recreated. Deleting or purging unread messages by hand is not detected. With `max_age` on a
-  stream with replicas, each server expires messages by its own clock, while the source checks
-  retention on the stream leader and its consumer may read from another server: a message that
-  server expired before the leader did is skipped without a fault, so keep the read position well
-  inside the age limit.
+  recreated. Deleting or purging unread messages by hand is not detected.
+- With `max_age` on a stream with replicas, each server expires messages by its own clock, while
+  the source checks retention on the stream leader and its consumer may read from another server.
+  The source therefore keeps 10 s from `max_age`, assuming the clocks of the stream's servers and
+  the source's node agree within 10 s:
+  - it stops when the oldest message it has not read is within 10 s of `max_age`, where another
+    server may already have removed it. While its last message read is within 20 s of `max_age`,
+    each fetch makes one extra lookup on the stream leader. Keep the read position well inside the
+    age limit;
+  - `deliver.policy = 'all'` starts at the oldest message more than 20 s from `max_age`, and a
+    source added to a running cluster cannot use `all` on such a stream (`LDB-5057`).
+  - a `max_age` of 20 s or less leaves no message clear of the clocks and is refused
+    (`LDB-5049`).
 - A message that does not decode stops the source with its stream sequence; recovery reads it
   again. If the message is not the stream's first, delete it and the source reads on. If it is,
   the checkpoint points at it, and deleting it moves the stream's start past the checkpoint, so

@@ -277,6 +277,42 @@ async fn a_quiet_filter_beside_a_busy_subject_keeps_its_cursor_current() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs docker compose -f docker-compose.nats.yml up"]
+async fn a_quiet_filter_from_an_all_start_beside_a_busy_subject_reads_on() {
+    let ctx = connect().await;
+    reset_stream(
+        &ctx,
+        StreamConfig {
+            max_messages: 5,
+            ..stream_config("REPLAY_QUIET_ALL", &["quietall.>"])
+        },
+    )
+    .await;
+    publish(&ctx, "quietall.other", 0..5).await;
+    let config = config("REPLAY_QUIET_ALL", "quietall.read", &[]);
+
+    // Nothing matches when reading begins, and retention turns over on the busy subject during
+    // every fetch, by fewer messages than the stream holds.
+    let busy = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            for id in 100..130 {
+                publish(&ctx, "quietall.other", id..id + 1).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    });
+    let mut source = open(config, SourcePosition::Initial).await;
+    while !busy.is_finished() {
+        assert!(drain(&mut source, 0).await.is_empty());
+    }
+    busy.await.expect("busy publisher");
+    publish(&ctx, "quietall.read", 1..2).await;
+    assert_eq!(drain(&mut source, 1).await, vec![1]);
+    source.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker compose -f docker-compose.nats.yml up"]
 async fn a_deleted_consumer_is_replaced_without_duplicates() {
     let ctx = connect().await;
     reset_stream(&ctx, stream_config("REPLAY_DELETED", &["replay.deleted"])).await;
