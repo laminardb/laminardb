@@ -4,7 +4,7 @@
 //! `consumer.mode=replay` instead keeps the stream position in the source's checkpoints, so the
 //! source is replayable.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,7 @@ use arrow_schema::SchemaRef;
 use async_nats::jetstream::{self, consumer::pull};
 use async_trait::async_trait;
 use bytes::Bytes;
-use crossfire::{mpsc, AsyncRx, MAsyncTx, TryRecvError};
-use futures_util::StreamExt;
+use crossfire::{mpsc, AsyncRx, TryRecvError};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -28,20 +27,24 @@ use super::setup::{
 };
 use crate::checkpoint::SourceCheckpoint;
 use crate::config::ConnectorConfig;
+use crate::connector::split_ownership::{SplitAssignment, SPLIT_ROUTE};
 use crate::connector::{
-    ConnectorTaskGuard, ConnectorTaskOwner, ConnectorTaskTracker, SourceBatch, SourceConnector,
-    SourceConsistency, SourceContract, SourceInputMode, SourcePosition,
-    SourceRowPositionCapability, SourceStart, SourceTopology,
+    ConnectorTaskGuard, ConnectorTaskOwner, ConnectorTaskTracker, SourceBatch,
+    SourceChannelPlacement, SourceConnector, SourceConsistency, SourceContract, SourceDrainRequest,
+    SourceDrainSettlement, SourceInputMode, SourcePosition, SourceRowPositionCapability,
+    SourceStart, SourceTopology,
 };
 use crate::error::ConnectorError;
 use crate::serde::{self, RecordDeserializer};
 
+mod acked;
 mod acks;
 mod configuration;
 mod replay;
+use acked::{CoreReader, JsReader};
 use acks::{enqueue_acks, AckRuntime};
 use configuration::build_pull_config;
-use replay::ReplaySession;
+use replay::{ReplaySession, ReplayStart};
 
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -169,6 +172,8 @@ pub struct NatsSource {
     data_ready: Arc<Notify>,
     metrics: NatsSourceMetrics,
     session: Option<Session>,
+    /// Cluster ownership, installed before `start` for a replay source with `splits`.
+    assignment: Option<SplitAssignment>,
     task_owner: ConnectorTaskOwner,
     task_tracker: ConnectorTaskTracker,
 }
@@ -184,6 +189,7 @@ impl NatsSource {
             data_ready: Arc::new(Notify::new()),
             metrics: NatsSourceMetrics::new(registry),
             session: None,
+            assignment: None,
             task_owner,
             task_tracker,
         }
@@ -314,6 +320,10 @@ impl SourceConnector for NatsSource {
     }
 
     fn contract(&self, config: &ConnectorConfig) -> Result<SourceContract, ConnectorError> {
+        // `splits` is valid only in replay mode, whatever mode the configuration names.
+        if config.get("splits").is_some() {
+            NatsSourceConfig::from_config(config)?;
+        }
         // An empty configuration asks about the started source; any other describes itself.
         let consumer_mode = match config.get("consumer.mode") {
             Some(value) => value.parse::<ConsumerMode>()?,
@@ -324,18 +334,30 @@ impl SourceConnector for NatsSource {
             None => ConsumerMode::Durable,
         };
         if consumer_mode == ConsumerMode::Replay {
-            if !config.properties().is_empty() {
-                NatsSourceConfig::from_config(config)?;
-            }
+            let splits = if config.properties().is_empty() {
+                self.config.as_ref().and_then(|config| config.splits)
+            } else {
+                NatsSourceConfig::from_config(config)?.splits
+            };
             // Replay restarts at a committed stream sequence and holds nothing on the broker,
-            // so any one node may read the stream.
-            return Ok(SourceContract::new(
-                SourceConsistency::Replayable,
-                SourceTopology::Singleton,
-                SourceInputMode::AppendOnly,
-            )
-            .with_row_positions(SourceRowPositionCapability::OrderedDeterministic)
-            .with_cluster_singleton_placement());
+            // so any node may read the stream, or with `splits` any channel of it.
+            let replayable = |topology| {
+                SourceContract::new(
+                    SourceConsistency::Replayable,
+                    topology,
+                    SourceInputMode::AppendOnly,
+                )
+                .with_row_positions(SourceRowPositionCapability::OrderedDeterministic)
+            };
+            return Ok(match splits {
+                Some(channels) => {
+                    replayable(SourceTopology::Splittable).with_placement(SourceChannelPlacement {
+                        channels,
+                        route: SPLIT_ROUTE,
+                    })
+                }
+                None => replayable(SourceTopology::Singleton).with_cluster_singleton_placement(),
+            });
         }
         let format = match config.get("format") {
             Some(value) => serde::Format::parse(value)
@@ -402,16 +424,32 @@ impl SourceConnector for NatsSource {
         let candidate_schema = Arc::new(binding.logical);
         let deserializer = serde::create_deserializer(cfg.format)
             .map_err(|e| err(&format!("deserializer for format {:?}: {e}", cfg.format)))?;
+        if self.assignment.is_some() && cfg.splits.is_none() {
+            return Err(err(
+                "only a NATS replay source with splits takes a cluster vnode assignment",
+            ));
+        }
         match (cfg.mode, cfg.consumer_mode) {
             (Mode::JetStream, ConsumerMode::Replay) => {
                 let cursor = match &position {
                     SourcePosition::Initial => None,
+                    SourcePosition::Initialized { .. } if cfg.splits.is_some() => {
+                        return Err(no_sealed_split_start());
+                    }
                     SourcePosition::Initialized { checkpoint }
                     | SourcePosition::Resume { checkpoint, .. } => Some(checkpoint),
                 };
+                let start = ReplayStart {
+                    cursor,
+                    source_name: config
+                        .get("laminar.source.name")
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("nats"),
+                    assignment: self.assignment.clone(),
+                };
                 let session = ReplaySession::open(
                     &cfg,
-                    cursor,
+                    start,
                     deserializer,
                     &self.task_owner,
                     &self.data_ready,
@@ -437,7 +475,7 @@ impl SourceConnector for NatsSource {
         let running = match self.session.as_mut() {
             None => return Ok(None),
             Some(Session::Replay(session)) => {
-                return session.poll(max_records, &self.schema, &self.metrics);
+                return session.poll(max_records, &self.schema);
             }
             Some(Session::Acked(running)) => running,
         };
@@ -547,6 +585,63 @@ impl SourceConnector for NatsSource {
         Ok(())
     }
 
+    fn try_checkpoint(&self) -> Result<Option<SourceCheckpoint>, ConnectorError> {
+        if self.checkpoint_ready()? {
+            Ok(Some(self.checkpoint()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn checkpoint_ready(&self) -> Result<bool, ConnectorError> {
+        match &self.session {
+            Some(Session::Replay(session)) => session.ready(),
+            Some(Session::Acked(_)) | None => Ok(true),
+        }
+    }
+
+    fn drive_control_plane(&mut self) {
+        if let Some(Session::Replay(session)) = &mut self.session {
+            session.drive(&self.task_owner);
+        }
+    }
+
+    fn begin_drain(
+        &mut self,
+        request: &SourceDrainRequest,
+        _deadline: tokio::time::Instant,
+    ) -> Result<(), ConnectorError> {
+        self.replay_mut()?.begin_drain(request.round)
+    }
+
+    fn poll_drain_ready(
+        &mut self,
+        round: laminar_core::checkpoint::AssignmentDrainId,
+    ) -> Result<bool, ConnectorError> {
+        self.replay_mut()?.drain_ready(round)
+    }
+
+    async fn finish_drain(
+        &mut self,
+        settlement: SourceDrainSettlement,
+        _deadline: tokio::time::Instant,
+    ) -> Result<(), ConnectorError> {
+        let Some(Session::Replay(session)) = &mut self.session else {
+            return Err(only_split_replay_drains());
+        };
+        session.finish_drain(&settlement, &self.task_owner)
+    }
+
+    fn set_vnode_assignment(
+        &mut self,
+        source_identity: &str,
+        registry: Arc<laminar_core::state::VnodeRegistry>,
+        self_id: laminar_core::state::NodeId,
+    ) -> Result<(), ConnectorError> {
+        self.assignment = Some(SplitAssignment::new(source_identity, registry, self_id)?);
+        Ok(())
+    }
+
     fn data_ready_notify(&self) -> Option<Arc<Notify>> {
         Some(Arc::clone(&self.data_ready))
     }
@@ -572,12 +667,32 @@ impl SourceConnector for NatsSource {
     }
 }
 
+impl NatsSource {
+    fn replay_mut(&mut self) -> Result<&mut ReplaySession, ConnectorError> {
+        match &mut self.session {
+            Some(Session::Replay(session)) => Ok(session),
+            Some(Session::Acked(_)) | None => Err(only_split_replay_drains()),
+        }
+    }
+}
+
+fn only_split_replay_drains() -> ConnectorError {
+    err("only an open NATS replay source with splits drains")
+}
+
+fn no_sealed_split_start() -> ConnectorError {
+    err("a NATS source with splits has no sealed topology startup contract")
+}
+
 fn replay_config(config: &ConnectorConfig) -> Result<NatsSourceConfig, ConnectorError> {
     let cfg = NatsSourceConfig::from_config(config)?;
     if cfg.consumer_mode != ConsumerMode::Replay {
         return Err(err(
             "a NATS source added to a running cluster needs consumer.mode=replay",
         ));
+    }
+    if cfg.splits.is_some() {
+        return Err(no_sealed_split_start());
     }
     Ok(cfg)
 }
@@ -603,21 +718,23 @@ async fn open_stream(
         .map_err(|error| classify_get_stream_error(&error, name))
 }
 
-/// Refresh the consumer-lag gauge once `interval` has passed since `last_poll`; a zero interval
-/// disables it.
+/// The consumer's pending message count once `interval` has passed since `last_poll`; a zero
+/// interval disables the poll.
 async fn poll_consumer_lag(
     consumer: &jetstream::consumer::Consumer<pull::Config>,
     interval: Duration,
     last_poll: &mut Instant,
-    metrics: &NatsSourceMetrics,
-) {
+) -> Option<u64> {
     if interval.is_zero() || last_poll.elapsed() < interval {
-        return;
+        return None;
     }
     *last_poll = Instant::now();
     match consumer.get_info().await {
-        Ok(info) => metrics.set_consumer_lag(info.num_pending),
-        Err(error) => warn!(%error, "NATS consumer info failed; skipping lag update"),
+        Ok(info) => Some(info.num_pending),
+        Err(error) => {
+            warn!(%error, "NATS consumer info failed; skipping lag update");
+            None
+        }
     }
 }
 
@@ -672,172 +789,6 @@ fn entropy_now() -> u64 {
 
 fn shutdown_requested(shutdown: &watch::Receiver<bool>) -> bool {
     *shutdown.borrow() || shutdown.has_changed().is_err()
-}
-
-struct JsReader {
-    consumer: jetstream::consumer::Consumer<pull::Config>,
-    tx: MAsyncTx<mpsc::Array<Incoming>>,
-    shutdown: watch::Receiver<bool>,
-    consecutive_errors: Arc<AtomicU32>,
-    data_ready: Arc<Notify>,
-    metrics: NatsSourceMetrics,
-    batch_size: usize,
-    max_wait: Duration,
-    /// `Duration::ZERO` disables the poll.
-    lag_poll_interval: Duration,
-    requires_ack: bool,
-}
-
-impl JsReader {
-    async fn run(self) {
-        let Self {
-            consumer,
-            tx,
-            mut shutdown,
-            consecutive_errors,
-            data_ready,
-            metrics,
-            batch_size,
-            max_wait,
-            lag_poll_interval,
-            requires_ack,
-        } = self;
-
-        let mut last_lag_poll = Instant::now();
-
-        loop {
-            if shutdown_requested(&shutdown) {
-                break;
-            }
-            let fetch_result = tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                r = consumer.fetch().max_messages(batch_size).expires(max_wait).messages() => r,
-            };
-
-            let mut stream = match fetch_result {
-                Ok(s) => s,
-                Err(e) => {
-                    let errs = consecutive_errors.fetch_add(1, Ordering::AcqRel) + 1;
-                    metrics.record_fetch_error();
-                    warn!(
-                        error = %e,
-                        consecutive_errors = errs,
-                        "nats fetch() errored; backing off",
-                    );
-                    let backoff = fetch_backoff(errs, entropy_now());
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.changed() => break,
-                        () = tokio::time::sleep(backoff) => {}
-                    }
-                    continue;
-                }
-            };
-
-            let mut forwarded = 0usize;
-            let mut stream_errors = 0usize;
-            loop {
-                let msg_result = tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => return,
-                    r = stream.next() => match r {
-                        Some(r) => r,
-                        None => break,
-                    },
-                };
-                let msg = match msg_result {
-                    Ok(m) => m,
-                    Err(e) => {
-                        metrics.record_fetch_error();
-                        stream_errors += 1;
-                        warn!(error = %e, "nats message error");
-                        continue;
-                    }
-                };
-                let payload = msg.payload.clone();
-                let incoming = Incoming {
-                    payload,
-                    ack: requires_ack.then_some(msg),
-                };
-                let send_result = tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => return,
-                    result = tx.send(incoming) => result,
-                };
-                if send_result.is_err() {
-                    debug!("nats reader: downstream channel closed");
-                    return;
-                }
-                forwarded += 1;
-            }
-
-            // Reset on progress; an iteration with only errors counts
-            // as one failure; idle iterations don't bump.
-            if forwarded > 0 {
-                consecutive_errors.store(0, Ordering::Release);
-                data_ready.notify_one();
-            } else if stream_errors > 0 {
-                let errs = consecutive_errors.fetch_add(1, Ordering::AcqRel) + 1;
-                let backoff = fetch_backoff(errs, entropy_now());
-                tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => break,
-                    () = tokio::time::sleep(backoff) => {}
-                }
-            }
-
-            poll_consumer_lag(&consumer, lag_poll_interval, &mut last_lag_poll, &metrics).await;
-        }
-    }
-}
-
-struct CoreReader {
-    subscriber: async_nats::Subscriber,
-    tx: MAsyncTx<mpsc::Array<Incoming>>,
-    shutdown: watch::Receiver<bool>,
-    data_ready: Arc<Notify>,
-}
-
-impl CoreReader {
-    async fn run(self) {
-        let Self {
-            mut subscriber,
-            tx,
-            mut shutdown,
-            data_ready,
-        } = self;
-
-        loop {
-            if shutdown_requested(&shutdown) {
-                break;
-            }
-            let msg = tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                m = subscriber.next() => match m {
-                    Some(m) => m,
-                    None => break,
-                },
-            };
-            let incoming = Incoming {
-                payload: msg.payload,
-                ack: None,
-            };
-            let send_result = tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                result = tx.send(incoming) => result,
-            };
-            if send_result.is_err() {
-                break;
-            }
-            data_ready.notify_one();
-        }
-        // Wake the coordinator so it observes the now-disconnected channel immediately instead
-        // of treating a terminated Core subscription as an indefinitely idle source.
-        data_ready.notify_one();
-    }
 }
 
 #[cfg(test)]

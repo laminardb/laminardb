@@ -482,6 +482,23 @@ jobs:
             visibility_slo_mode: certify
             services: seaweedfs nats nats-2 nats-3
             candidate: "true"
+          - label: Cluster ALO NATS JetStream split source (gossip)
+            test: nats_source::three_node_nats_split_source_kill9_soak
+            features: cluster,aws,kafka,nats
+            delivery: alo
+            topology: cluster-nats-split-source
+            discovery: gossip
+            emulator: "0"
+            checkpoint_ms: "500"
+            # The stream's subject transform writes 12 partitions; splits = 12 channels are each
+            # read by their vnode owner from the committed sequence, on two nodes or more at once,
+            # through the kills and rejoins; the oracle requires every acknowledged id.
+            rps: "250"
+            visibility_ms: "10000"
+            slo_mode: observe
+            visibility_slo_mode: certify
+            services: seaweedfs nats nats-2 nats-3
+            candidate: "true"
           - label: Cluster EO Kafka sink (gossip)
             test: multi_writer_sinks::three_node_kafka_exactly_once_sink_kill9_soak
             features: cluster,aws,kafka

@@ -67,6 +67,43 @@ fn replay_contract_is_replayable_with_positions_and_cluster_placement() {
 }
 
 #[test]
+fn split_replay_contract_places_each_channel_by_its_vnode() {
+    let mut source = NatsSource::new(Arc::new(Schema::empty()), None);
+    let mut config = ConnectorConfig::new("nats");
+    for (key, value) in [
+        ("servers", "nats://localhost:4222"),
+        ("stream", "ORDERS"),
+        ("subject", "orders.>"),
+        ("consumer.mode", "replay"),
+        ("splits", "4"),
+    ] {
+        config.set(key, value);
+    }
+    let contract = source.contract(&config).unwrap();
+    assert_eq!(contract.consistency, SourceConsistency::Replayable);
+    assert_eq!(contract.topology, SourceTopology::Splittable);
+    assert_eq!(
+        contract.placement.map(|placement| placement.channels.get()),
+        Some(4)
+    );
+    assert!(!contract.supports_cluster_singleton_placement());
+    assert!(!contract.is_exact_delivery_certified());
+
+    // A durable consumer refuses splits at admission, as it does at start.
+    let mut durable = config.clone();
+    durable.set("consumer.mode", "durable");
+    durable.set("consumer", "orders-reader");
+    let error = source.contract(&durable).unwrap_err().to_string();
+    assert!(error.contains("LDB-5058"), "{error}");
+
+    // The started source answers an empty lookup with its own splits.
+    source.config = Some(NatsSourceConfig::from_config(&config).unwrap());
+    let started = source.contract(&ConnectorConfig::new("nats")).unwrap();
+    assert_eq!(started.topology, SourceTopology::Splittable);
+    assert_eq!(started.placement, contract.placement);
+}
+
+#[test]
 fn a_supplied_configuration_without_a_mode_is_durable_whatever_ran_before() {
     let mut source = NatsSource::new(Arc::new(Schema::empty()), None);
     let mut replay = ConnectorConfig::new("nats");

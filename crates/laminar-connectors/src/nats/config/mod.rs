@@ -1,11 +1,13 @@
 //! NATS source and sink configuration.
 
+use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::time::Duration;
 
 use async_nats::HeaderName;
 
 use crate::config::ConnectorConfig;
+use crate::connector::split_ownership::configured_split_count;
 use crate::error::ConnectorError;
 use crate::serde::Format;
 
@@ -163,6 +165,8 @@ pub struct NatsSourceConfig {
     pub subject_filters: Vec<String>,
     pub consumer: Option<String>,
     pub consumer_mode: ConsumerMode,
+    /// `consumer.mode=replay` only: read the stream's subject partitions as this many channels.
+    pub splits: Option<NonZeroU32>,
     pub deliver_policy: DeliverPolicy,
     pub start_sequence: Option<u64>,
     pub start_time: Option<String>, // RFC3339; parsed against the NATS client's time type in open()
@@ -200,6 +204,7 @@ impl NatsSourceConfig {
             .unwrap_or_default();
         let consumer = config.get("consumer").map(str::to_string);
         let consumer_mode = parse_or_default::<ConsumerMode>(config, "consumer.mode")?;
+        let splits = configured_split_count(config, "splits")?;
         let deliver_policy = parse_or_default::<DeliverPolicy>(config, "deliver.policy")?;
         let start_sequence = parse_opt_u64(config, "start.sequence")?;
         let start_time = config.get("start.time").map(str::to_string);
@@ -230,6 +235,7 @@ impl NatsSourceConfig {
             subject_filters,
             consumer,
             consumer_mode,
+            splits,
             deliver_policy,
             start_sequence,
             start_time,
@@ -243,6 +249,12 @@ impl NatsSourceConfig {
             queue_group,
             format,
         };
+        if cfg.consumer_mode == ConsumerMode::Durable && cfg.splits.is_some() {
+            return Err(cfg_err(
+                "[LDB-5058] 'splits' requires consumer.mode=replay: each channel keeps its own \
+                 stream position, which a durable consumer does not",
+            ));
+        }
         cfg.validate()?;
         if cfg.consumer_mode == ConsumerMode::Replay {
             cfg.validate_replay(config)?;

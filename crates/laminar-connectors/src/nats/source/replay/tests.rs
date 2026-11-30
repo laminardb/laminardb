@@ -2,9 +2,15 @@ use std::collections::HashMap;
 
 use async_nats::jetstream::stream::{self, RetentionPolicy};
 
-use super::cursor::StreamIncarnation;
+use std::num::NonZeroU32;
+
+use async_nats::jetstream::consumer::{self, DeliverPolicy as NatsDeliverPolicy};
+
+use super::cursor::{SplitLayout, StreamIncarnation};
+use super::reader::start_policy;
 use super::*;
 use crate::config::ConnectorConfig;
+use crate::connector::split_ownership::split_input_channels;
 
 fn incarnation() -> StreamIncarnation {
     StreamIncarnation {
@@ -72,6 +78,110 @@ fn cursor_without_one_position_is_refused() {
     assert!(ReplayCursor::from_checkpoint(&SourceCheckpoint::new()).is_err());
 }
 
+const DESTINATION: &str = "orders.{{partition(3,1)}}.{{wildcard(1)}}";
+
+fn split_layout(stream: &StreamIncarnation, splits: u32) -> SplitLayout<'_> {
+    SplitLayout {
+        stream,
+        partition_destination: DESTINATION,
+        splits: NonZeroU32::new(splits).unwrap(),
+    }
+}
+
+/// A cursor over every channel, as one node or a merged cluster cut holds it.
+fn split_cursor(positions: &[ReplayPosition]) -> (SourceCheckpoint, Vec<Vec<u8>>) {
+    let stream = incarnation();
+    let splits = u32::try_from(positions.len()).unwrap();
+    let channels = split_input_channels("orders", NonZeroU32::new(splits).unwrap()).unwrap();
+    let owned: std::collections::BTreeMap<u32, ReplayPosition> =
+        (0..).zip(positions.iter().copied()).collect();
+    let mut checkpoint = split_layout(&stream, splits).checkpoint(&owned);
+    checkpoint.set_input_channels(channels.clone()).unwrap();
+    (checkpoint, channels)
+}
+
+#[test]
+fn split_cursor_round_trips_every_channel() {
+    let positions = [
+        ReplayPosition::Retained,
+        ReplayPosition::Next(4),
+        ReplayPosition::Next(19),
+    ];
+    let (checkpoint, channels) = split_cursor(&positions);
+    let stream = incarnation();
+    assert_eq!(
+        split_layout(&stream, 3)
+            .positions(&checkpoint, &channels)
+            .unwrap(),
+        positions
+    );
+}
+
+#[test]
+fn a_cursor_across_adding_removing_or_changing_splits_is_refused() {
+    let (split, channels) = split_cursor(&[ReplayPosition::Next(4); 3]);
+    let stream = incarnation();
+    let error = ReplayCursor::from_checkpoint(&split)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("written with splits"), "{error}");
+
+    let unsplit = ReplayCursor {
+        stream: incarnation(),
+        position: ReplayPosition::Next(4),
+    }
+    .to_checkpoint();
+    let error = split_layout(&stream, 3)
+        .positions(&unsplit, &channels)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("has no splits"), "{error}");
+
+    let four = split_input_channels("orders", NonZeroU32::new(4).unwrap()).unwrap();
+    let error = split_layout(&stream, 4)
+        .positions(&split, &four)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("has 3 splits"), "{error}");
+}
+
+#[test]
+fn a_split_cursor_of_another_layout_or_incarnation_is_refused() {
+    let (checkpoint, channels) = split_cursor(&[ReplayPosition::Next(4); 3]);
+    let recreated = StreamIncarnation {
+        created_unix_nanos: 7,
+        ..incarnation()
+    };
+    assert!(split_layout(&recreated, 3)
+        .positions(&checkpoint, &channels)
+        .unwrap_err()
+        .to_string()
+        .contains("deleted and recreated"));
+
+    let stream = incarnation();
+    let repartitioned = SplitLayout {
+        partition_destination: "orders.{{partition(3,1)}}.x.{{wildcard(1)}}",
+        ..split_layout(&stream, 3)
+    };
+    assert!(repartitioned
+        .positions(&checkpoint, &channels)
+        .unwrap_err()
+        .to_string()
+        .contains("subject transform changed"));
+
+    let mut partial = checkpoint.clone();
+    partial.set_input_channels(channels[..2].to_vec()).unwrap();
+    assert!(split_layout(&stream, 3)
+        .positions(&partial, &channels)
+        .is_err());
+
+    let mut stray = checkpoint;
+    stray.set_offset("next_sequence", "4");
+    assert!(split_layout(&stream, 3)
+        .positions(&stray, &channels)
+        .is_err());
+}
+
 #[test]
 fn position_moves_past_reads_and_never_back() {
     assert_eq!(ReplayPosition::Retained.past(9), ReplayPosition::Next(10));
@@ -134,7 +244,8 @@ fn a_recreated_or_other_stream_is_refused() {
         ..state(1, 1)
     };
     let error = recreated
-        .require_incarnation(&incarnation())
+        .incarnation
+        .require(&incarnation())
         .unwrap_err()
         .to_string();
     assert!(error.contains("recreated"), "{error}");
@@ -143,11 +254,12 @@ fn a_recreated_or_other_stream_is_refused() {
         ..incarnation()
     };
     let error = state(1, 1)
-        .require_incarnation(&other)
+        .incarnation
+        .require(&other)
         .unwrap_err()
         .to_string();
     assert!(error.contains("another stream"), "{error}");
-    assert!(state(1, 1).require_incarnation(&incarnation()).is_ok());
+    assert!(state(1, 1).incarnation.require(&incarnation()).is_ok());
 }
 
 #[test]

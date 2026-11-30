@@ -1,6 +1,6 @@
 //! NATS JetStream through the public SQL path with `consumer.mode = 'replay'`: `CREATE SOURCE ...
 //! FROM NATS` with a watermark, a stream and a files sink, across a restart from the committed
-//! stream sequence.
+//! stream sequence, unsplit and with `splits` over the stream's subject partitions.
 //!
 //! Needs `crates/laminar-connectors/tests/docker-compose.nats.yml`; skips when the broker is
 //! unreachable unless `LAMINAR_REQUIRE_NATS=1`.
@@ -12,7 +12,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_nats::jetstream::{self, stream::Config as StreamConfig};
+use async_nats::jetstream::{
+    self,
+    stream::{Config as StreamConfig, SubjectTransform},
+};
 use laminar_db::{DeliveryGuarantee, LaminarDB};
 
 const NATS_URL: &str = "nats://127.0.0.1:4222";
@@ -31,10 +34,15 @@ async fn broker() -> Option<jetstream::Context> {
     }
 }
 
-async fn publish(ctx: &jetstream::Context, subject: &str, ids: std::ops::Range<i64>) {
+/// Publish each id to the subject `subject_of` gives it.
+async fn publish(
+    ctx: &jetstream::Context,
+    subject_of: &impl Fn(i64) -> String,
+    ids: std::ops::Range<i64>,
+) {
     for id in ids {
         let payload = format!(r#"{{"id":{id},"event_time":{}}}"#, 1_795_000_000_000 + id);
-        ctx.publish(subject.to_owned(), payload.into())
+        ctx.publish(subject_of(id), payload.into())
             .await
             .expect("publish")
             .await
@@ -55,14 +63,14 @@ async fn open(storage: &Path) -> Arc<LaminarDB> {
         .expect("open database")
 }
 
-async fn pipeline(db: &LaminarDB, stream: &str, subject: &str, out: &Path) {
+async fn pipeline(db: &LaminarDB, stream: &str, source_options: &str, out: &Path) {
     db.execute(&format!(
         "CREATE SOURCE events (
              id BIGINT NOT NULL,
              event_time TIMESTAMP NOT NULL,
              WATERMARK FOR event_time AS event_time - INTERVAL '1' SECOND
          ) FROM NATS (
-             'servers' = '{NATS_URL}', 'stream' = '{stream}', 'subject' = '{subject}',
+             'servers' = '{NATS_URL}', 'stream' = '{stream}', {source_options},
              'consumer.mode' = 'replay', 'fetch.max.wait.ms' = '200'
          ) FORMAT JSON"
     ))
@@ -112,50 +120,80 @@ async fn checkpoint_until(db: &LaminarDB, out: &Path, expected: std::ops::Range<
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn replay_source_resumes_from_the_committed_sequence_after_a_restart() {
-    let Some(ctx) = broker().await else {
-        return;
-    };
-    let stream = format!("E2E_REPLAY_{}", std::process::id());
-    let subject = format!("e2e.replay.{}", std::process::id());
-    let _ = ctx.delete_stream(&stream).await;
-    ctx.create_stream(StreamConfig {
-        name: stream.clone(),
-        subjects: vec![subject.clone()],
-        ..Default::default()
-    })
-    .await
-    .expect("create stream");
+/// Read ids 0..200 across a restart: every id reaches the sink, and none the checkpoint before
+/// the restart covered is read twice.
+async fn resumes_across_a_restart(
+    ctx: &jetstream::Context,
+    stream: StreamConfig,
+    subject_of: impl Fn(i64) -> String,
+    source_options: &str,
+) {
+    let name = stream.name.clone();
+    let _ = ctx.delete_stream(&name).await;
+    ctx.create_stream(stream).await.expect("create stream");
     let dir = tempfile::tempdir().unwrap();
     let (storage, out) = (dir.path().join("storage"), dir.path().join("out"));
     std::fs::create_dir_all(&out).unwrap();
 
-    publish(&ctx, &subject, 0..100).await;
+    publish(ctx, &subject_of, 0..100).await;
     {
         let db = open(&storage).await;
-        pipeline(&db, &stream, &subject, &out).await;
+        pipeline(&db, &name, source_options, &out).await;
         db.start().await.expect("start");
         checkpoint_until(&db, &out, 0..100).await;
         // Read after the last checkpoint: replayed after the restart.
-        publish(&ctx, &subject, 100..150).await;
+        publish(ctx, &subject_of, 100..150).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         db.shutdown().await.expect("shutdown");
     }
-    publish(&ctx, &subject, 150..200).await;
+    publish(ctx, &subject_of, 150..200).await;
     {
         let db = open(&storage).await;
-        pipeline(&db, &stream, &subject, &out).await;
+        pipeline(&db, &name, source_options, &out).await;
         db.start().await.expect("restart");
         checkpoint_until(&db, &out, 0..200).await;
         db.shutdown().await.expect("shutdown");
     }
     let ids = sink_ids(&out);
     assert!(ids.keys().all(|id| (0..200).contains(id)), "{ids:?}");
-    // The restart resumed at the committed sequence, so nothing before it was read twice.
+    // The restart resumed at the committed sequences, so nothing before them was read twice.
     assert!(
         (0..100).all(|id| ids[&id] == 1),
         "committed ids were replayed: {ids:?}"
     );
-    let _ = ctx.delete_stream(&stream).await;
+    let _ = ctx.delete_stream(&name).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_source_resumes_from_the_committed_sequence_after_a_restart() {
+    let Some(ctx) = broker().await else {
+        return;
+    };
+    let subject = format!("e2e.replay.{}", std::process::id());
+    let stream = StreamConfig {
+        name: format!("E2E_REPLAY_{}", std::process::id()),
+        subjects: vec![subject.clone()],
+        ..Default::default()
+    };
+    let options = format!("'subject' = '{subject}'");
+    resumes_across_a_restart(&ctx, stream, |_| subject.clone(), &options).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn split_replay_source_resumes_every_partition_after_a_restart() {
+    let Some(ctx) = broker().await else {
+        return;
+    };
+    let subject = format!("e2e.split.{}", std::process::id());
+    let stream = StreamConfig {
+        name: format!("E2E_SPLIT_{}", std::process::id()),
+        subjects: vec![format!("{subject}.*")],
+        subject_transform: Some(SubjectTransform {
+            source: format!("{subject}.*"),
+            destination: format!("{subject}.{{{{partition(4,1)}}}}.{{{{wildcard(1)}}}}"),
+        }),
+        ..Default::default()
+    };
+    let options = format!("'subject' = '{subject}.>', 'splits' = '4'");
+    resumes_across_a_restart(&ctx, stream, |id| format!("{subject}.{id}"), &options).await;
 }

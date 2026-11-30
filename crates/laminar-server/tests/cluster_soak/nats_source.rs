@@ -1,14 +1,20 @@
-//! Three-node at-least-once soak for a NATS JetStream source in `consumer.mode=replay`, which one
-//! node at a time reads. A publisher sends ids `0..` to a file-backed stream with three replicas,
-//! each publish acknowledged by the stream. The node that owns the source's home vnode reads the
-//! stream from the committed sequence through an ephemeral consumer; a stream forwards the rows to
-//! a NATS sink, and an independent oracle drains the output stream. The observed leader and each
-//! follower are killed inside a checkpoint and rejoin (`kill_rejoin`): when the reading node dies
-//! a survivor reads on from the committed sequence, and when the source moves at a rejoin the
-//! acquirer starts from the handoff cut.
+//! Three-node at-least-once soaks for a NATS JetStream source in `consumer.mode=replay`. A
+//! publisher sends ids `0..` to a file-backed stream with three replicas, each publish
+//! acknowledged by the stream. A stream forwards the rows to a NATS sink, and an independent
+//! oracle drains the output stream. The observed leader and each follower are killed inside a
+//! checkpoint and rejoin (`kill_rejoin`).
+//!
+//! - `three_node_nats_source_kill9_soak`: the node that owns the source's home vnode reads the
+//!   stream from the committed sequence through an ephemeral consumer. When the reading node dies
+//!   a survivor reads on from the committed sequence, and when the source moves at a rejoin the
+//!   acquirer starts from the handoff cut.
+//! - `three_node_nats_split_source_kill9_soak`: each id is published under its own key into a
+//!   stream whose subject transform writes `SPLITS` partition tokens; `splits = SPLITS` channels,
+//!   one per partition, are each read by the owner of the vnode the channel routes to.
 //!
 //! Every acknowledged id must reach the output and no other id may; duplicates are reported. More
-//! than one node must have read the stream, and every node must keep committing checkpoints.
+//! than one node must have read the stream (with splits, at the same time), and every node must
+//! keep committing checkpoints.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
@@ -32,8 +38,8 @@ use std::time::{Duration, Instant};
 use async_nats::jetstream::{self, message::PublishMessage};
 
 use super::kill_rejoin::{
-    boot, cluster_nodes, kill_round, record_consumers, steady_phase, SoakSettings,
-    CHECKPOINTS_COMPLETED,
+    boot, cluster_nodes, growing_nodes, kill_round, record_consumers, steady_phase, SoakSettings,
+    CHECKPOINTS_COMPLETED, EVENTS_INGESTED,
 };
 use super::multi_writer_sinks::nats::{subject, Nats};
 use super::multi_writer_sinks::{block_on, wait_for_delivery, Destination as _};
@@ -44,10 +50,42 @@ use super::{
 
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 const PUBLISH_ATTEMPTS: u32 = 40;
+/// Partitions of the split soak's stream, and its source's channels.
+const SPLITS: u32 = 12;
+/// How long every reading node's ingest counter must grow to count as reading at the same time.
+const CONCURRENT_READ_WINDOW: Duration = Duration::from_secs(2);
+
+/// How the input stream stores ids and how the source reads them.
+#[derive(Clone, Copy, Debug)]
+enum InputLayout {
+    /// One subject, read by one node at a time.
+    Single,
+    /// One subject per id, partitioned into `SPLITS` channels read by their vnode owners.
+    Partitioned,
+}
+
+impl InputLayout {
+    fn publish_subject(self, base: &str, id: u64) -> String {
+        match self {
+            Self::Single => base.to_owned(),
+            Self::Partitioned => format!("{base}.{id}"),
+        }
+    }
+}
 
 #[test]
 #[ignore = "spawns 3 real laminardb processes with S3 and NATS"]
 fn three_node_nats_source_kill9_soak() {
+    soak(InputLayout::Single);
+}
+
+#[test]
+#[ignore = "spawns 3 real laminardb processes with S3 and NATS"]
+fn three_node_nats_split_source_kill9_soak() {
+    soak(InputLayout::Partitioned);
+}
+
+fn soak(layout: InputLayout) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
             .unwrap_or_else(|error| panic!("invalid soak server executable: {error}")),
@@ -60,10 +98,13 @@ fn three_node_nats_source_kill9_soak() {
         scoped_soak_storage_url("LAMINAR_SOAK_CHECKPOINT_URL", &run_id, "checkpoints");
     let input = format!("SOAK_SOURCE_{}", run_id.replace('-', "_"));
     let output = nats.name(&run_id);
-    nats.create(&input);
+    match layout {
+        InputLayout::Single => nats.create(&input),
+        InputLayout::Partitioned => nats.create_partitioned(&input, SPLITS),
+    }
     nats.create(&output);
     let mut oracle = nats.spawn_oracle(&output);
-    let mut publisher = Publisher::spawn(nats.clone(), subject(&input), settings.rps);
+    let mut publisher = Publisher::spawn(nats.clone(), subject(&input), layout, settings.rps);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let log_dir: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("soak-{run_id}"));
@@ -76,7 +117,7 @@ fn three_node_nats_source_kill9_soak() {
         &settings,
         &checkpoint_url,
         "",
-        &workload(&nats, &input, &output),
+        &workload(&nats, &input, &output, layout),
     );
     let mut live = || {
         publisher.assert_running();
@@ -86,6 +127,19 @@ fn three_node_nats_source_kill9_soak() {
     let mut readers = BTreeSet::new();
     let mut latest = boot(&mut nodes, &mut live, &settings, CHECKPOINTS_COMPLETED);
     record_consumers(&nodes, &mut readers);
+    let concurrent = match layout {
+        InputLayout::Single => BTreeSet::new(),
+        // The channels spread over the nodes instead of moving between them.
+        InputLayout::Partitioned => growing_nodes(
+            &nodes,
+            &mut live,
+            &settings,
+            EVENTS_INGESTED,
+            CONCURRENT_READ_WINDOW,
+            "split channels read on two nodes at once",
+            |reading| reading.len() > 1,
+        ),
+    };
     let mut killed_followers = BTreeSet::new();
     for round in 0..settings.kills {
         (_, latest) = kill_round(
@@ -132,8 +186,9 @@ fn three_node_nats_source_kill9_soak() {
     );
     let duplicates: u64 = observed.values().map(|count| u64::from(count - 1)).sum();
     eprintln!(
-        "soak: NATS source across {NODES} nodes: published={published} lost=0 \
-         duplicates={duplicates} readers={readers:?} kills={} (followers {killed_followers:?})",
+        "soak: NATS source ({layout:?}) across {NODES} nodes: published={published} lost=0 \
+         duplicates={duplicates} readers={readers:?} concurrent={concurrent:?} kills={} \
+         (followers {killed_followers:?})",
         settings.kills
     );
     drop(nodes);
@@ -141,7 +196,17 @@ fn three_node_nats_source_kill9_soak() {
     nats.delete(&output);
 }
 
-fn workload(nats: &Nats, input: &str, output: &str) -> String {
+fn workload(nats: &Nats, input: &str, output: &str, layout: InputLayout) -> String {
+    let source = match layout {
+        InputLayout::Single => format!(
+            "{}\"consumer.mode\" = \"replay\"\n",
+            nats.sink_properties(input)
+        ),
+        InputLayout::Partitioned => format!(
+            "{}\"consumer.mode\" = \"replay\"\nsplits = \"{SPLITS}\"\n",
+            nats.stream_properties(input, &format!("{}.>", subject(input)))
+        ),
+    };
     format!(
         r#"
 [[source]]
@@ -149,8 +214,7 @@ name = "stream_input"
 connector = "nats"
 format = "json"
 [source.properties]
-{source}"consumer.mode" = "replay"
-[[source.schema]]
+{source}[[source.schema]]
 name = "id"
 type = "BIGINT"
 nullable = false
@@ -171,7 +235,6 @@ connector = "nats"
 format = "json"
 [sink.properties]
 {sink}"#,
-        source = nats.sink_properties(input),
         sink = nats.sink_properties(output),
     )
 }
@@ -184,11 +247,11 @@ struct Publisher {
 }
 
 impl Publisher {
-    fn spawn(nats: Nats, subject: String, rps: u64) -> Self {
+    fn spawn(nats: Nats, subject: String, layout: InputLayout, rps: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let handle = {
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || block_on(publish(&nats, &subject, rps, &stop)))
+            std::thread::spawn(move || block_on(publish(&nats, &subject, layout, rps, &stop)))
         };
         Self {
             stop,
@@ -246,7 +309,13 @@ async fn acknowledged(context: &jetstream::Context, subject: &str, id: u64) -> R
         .map(|_| ())
 }
 
-async fn publish(nats: &Nats, subject: &str, rps: u64, stop: &AtomicBool) -> u64 {
+async fn publish(
+    nats: &Nats,
+    subject: &str,
+    layout: InputLayout,
+    rps: u64,
+    stop: &AtomicBool,
+) -> u64 {
     // The client reconnects by itself, so one connection serves the whole run.
     let context = nats.context().await.expect("connect the NATS publisher");
     let start = tokio::time::Instant::now();
@@ -256,7 +325,8 @@ async fn publish(nats: &Nats, subject: &str, rps: u64, stop: &AtomicBool) -> u64
     while failures > 0 || !stop.load(Ordering::Acquire) {
         tokio::time::sleep_until(start + Duration::from_secs_f64(published as f64 / rps as f64))
             .await;
-        match acknowledged(&context, subject, published).await {
+        let subject = layout.publish_subject(subject, published);
+        match acknowledged(&context, &subject, published).await {
             Ok(()) => {
                 published += 1;
                 failures = 0;

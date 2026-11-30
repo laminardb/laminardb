@@ -28,6 +28,52 @@ impl Nats {
     pub(crate) async fn context(&self) -> Result<jetstream::Context, async_nats::ConnectError> {
         Ok(jetstream::new(async_nats::connect(&self.url).await?))
     }
+
+    /// Connector properties naming `stream` and the subject a connector publishes to or reads.
+    pub(crate) fn stream_properties(&self, stream: &str, subject: &str) -> String {
+        format!(
+            r#"servers = "{url}"
+mode = "jetstream"
+stream = "{stream}"
+subject = "{subject}"
+"#,
+            url = self.url,
+        )
+    }
+
+    /// A stream as `create` makes, whose subject transform stores `<subject>.<key>` as
+    /// `<subject>.<partition>.<key>` over `partitions` partitions.
+    pub(crate) fn create_partitioned(&self, stream: &str, partitions: u32) {
+        let keyed = format!("{}.*", subject(stream));
+        self.create_file_stream(stream::Config {
+            name: stream.to_owned(),
+            subjects: vec![keyed.clone()],
+            subject_transform: Some(stream::SubjectTransform {
+                destination: format!(
+                    "{}.{{{{partition({partitions},1)}}}}.{{{{wildcard(1)}}}}",
+                    subject(stream)
+                ),
+                source: keyed,
+            }),
+            ..stream::Config::default()
+        });
+    }
+
+    /// Create `config` as a file-backed stream with three replicas, the sink's durability minimum.
+    fn create_file_stream(&self, config: stream::Config) {
+        block_on(async {
+            self.context()
+                .await
+                .expect("connect to NATS")
+                .create_stream(stream::Config {
+                    storage: stream::StorageType::File,
+                    num_replicas: 3,
+                    ..config
+                })
+                .await
+                .expect("create the stream");
+        });
+    }
 }
 
 pub(crate) fn subject(stream: &str) -> String {
@@ -52,31 +98,14 @@ impl Destination for Nats {
     }
 
     fn sink_properties(&self, stream: &str) -> String {
-        format!(
-            r#"servers = "{url}"
-mode = "jetstream"
-stream = "{stream}"
-subject = "{subject}"
-"#,
-            url = self.url,
-            subject = subject(stream),
-        )
+        self.stream_properties(stream, &subject(stream))
     }
 
     fn create(&self, stream: &str) {
-        block_on(async {
-            self.context()
-                .await
-                .expect("connect to NATS")
-                .create_stream(stream::Config {
-                    name: stream.to_owned(),
-                    subjects: vec![subject(stream)],
-                    storage: stream::StorageType::File,
-                    num_replicas: 3,
-                    ..stream::Config::default()
-                })
-                .await
-                .expect("create the output stream");
+        self.create_file_stream(stream::Config {
+            name: stream.to_owned(),
+            subjects: vec![subject(stream)],
+            ..stream::Config::default()
         });
     }
 
