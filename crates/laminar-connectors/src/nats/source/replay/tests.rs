@@ -190,6 +190,13 @@ fn position_moves_past_reads_and_never_back() {
 }
 
 #[test]
+fn only_sequences_below_the_position_were_read() {
+    assert!(ReplayPosition::Next(10).has_passed(9));
+    assert!(!ReplayPosition::Next(10).has_passed(10));
+    assert!(!ReplayPosition::Retained.has_passed(1));
+}
+
+#[test]
 fn row_positions_order_by_stream_sequence() {
     let positions = SourceRowPositions::of_sequences(b"ORDERS@1", &[3, 256, 70_000]).unwrap();
     assert_eq!(positions.partition().value(2), b"ORDERS@1");
@@ -231,6 +238,10 @@ fn a_fetch_may_lose_to_retention_only_what_it_delivered() {
         .is_err());
     assert!(trimmed
         .require_fetch_retained(ReplayPosition::Retained, [])
+        .is_ok());
+    // A consumer that started below the position delivered 8 and 9 again before 10 and 11.
+    assert!(trimmed
+        .require_fetch_retained(ReplayPosition::Next(10), [8, 9, 10, 11])
         .is_ok());
 }
 

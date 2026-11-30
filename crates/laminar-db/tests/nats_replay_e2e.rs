@@ -12,27 +12,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_nats::jetstream::{
-    self,
-    stream::{Config as StreamConfig, SubjectTransform},
-};
+use async_nats::jetstream::{self, stream::Config as StreamConfig};
 use laminar_db::{DeliveryGuarantee, LaminarDB};
 
-const NATS_URL: &str = "nats://127.0.0.1:4222";
-const CONVERGE: Duration = Duration::from_secs(30);
+#[path = "common/nats.rs"]
+mod nats;
 
-async fn broker() -> Option<jetstream::Context> {
-    match tokio::time::timeout(Duration::from_secs(3), async_nats::connect(NATS_URL)).await {
-        Ok(Ok(client)) => Some(jetstream::new(client)),
-        _ if std::env::var("LAMINAR_REQUIRE_NATS").is_ok_and(|value| value == "1") => {
-            panic!("NATS is required but {NATS_URL} is unreachable")
-        }
-        _ => {
-            eprintln!("skipping: NATS not reachable");
-            None
-        }
-    }
-}
+use nats::{broker, partitioned_stream, NATS_URL};
+
+const CONVERGE: Duration = Duration::from_secs(30);
 
 /// Publish each id to the subject `subject_of` gives it.
 async fn publish(
@@ -185,15 +173,7 @@ async fn split_replay_source_resumes_every_partition_after_a_restart() {
         return;
     };
     let subject = format!("e2e.split.{}", std::process::id());
-    let stream = StreamConfig {
-        name: format!("E2E_SPLIT_{}", std::process::id()),
-        subjects: vec![format!("{subject}.*")],
-        subject_transform: Some(SubjectTransform {
-            source: format!("{subject}.*"),
-            destination: format!("{subject}.{{{{partition(4,1)}}}}.{{{{wildcard(1)}}}}"),
-        }),
-        ..Default::default()
-    };
+    let stream = partitioned_stream(format!("E2E_SPLIT_{}", std::process::id()), &subject, 4);
     let options = format!("'subject' = '{subject}.>', 'splits' = '4'");
     resumes_across_a_restart(&ctx, stream, |id| format!("{subject}.{id}"), &options).await;
 }

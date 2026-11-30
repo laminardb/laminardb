@@ -65,8 +65,8 @@ actionable error. No object-store sink was added because a safe remote sink need
 keys, conditional publication, content validation on retry, and a durable visibility manifest;
 POSIX rename semantics are not emulated over object storage.
 
-Cluster exact-delivery admission remains limited to Kafka, split generator or Delta Lake change
-feed input with an S3/S3A append-mode Delta sink, a REST-catalog Iceberg append sink backed by
+Cluster exact-delivery admission remains limited to Kafka, split generator, Delta Lake change
+feed or NATS JetStream replay input with an S3/S3A append-mode Delta sink, a REST-catalog Iceberg append sink backed by
 S3/S3A storage (not the change feed, whose changes carry retractions), or a Kafka sink with
 `partition.count` set (change feed input only into an upsert topic). Sink startup probes a custom
 S3 endpoint's atomic conditional create before new table creation; failure closes admission. Azure

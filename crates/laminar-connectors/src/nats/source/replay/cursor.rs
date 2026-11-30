@@ -73,6 +73,11 @@ impl ReplayPosition {
         }
     }
 
+    /// Whether the message at `sequence` lies below the position, so it was read already.
+    pub(super) fn has_passed(self, sequence: u64) -> bool {
+        matches!(self, Self::Next(next) if sequence < next)
+    }
+
     /// Store under the offset keys of `channel`, or of the whole filter without one.
     fn write(self, checkpoint: &mut SourceCheckpoint, channel: Option<u32>) {
         match self {

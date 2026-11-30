@@ -322,8 +322,8 @@ jobs:
         run: docker compose -f crates/laminar-connectors/tests/docker-compose.nats.yml up -d --wait nats
       - name: Replay source against the broker
         run: cargo test -p laminar-connectors --no-default-features --features nats --test nats_replay_integration -- --ignored --test-threads=1
-      - name: SQL end-to-end replay across a restart
-        run: cargo test -p laminar-db --no-default-features --features "nats files" --test nats_replay_e2e -- --test-threads=1
+      - name: SQL end-to-end replay across a restart and exactly once across process kills
+        run: cargo test -p laminar-db --no-default-features --features "nats files delta-lake" --test nats_replay_e2e --test nats_replay_exactly_once -- --test-threads=1
         env:
           LAMINAR_REQUIRE_NATS: "1"
       - name: Broker logs

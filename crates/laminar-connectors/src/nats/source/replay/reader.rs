@@ -371,7 +371,7 @@ impl ReplayReader {
                 if fetched.intact && !self.scan_idle(&state).await? {
                     return Ok(ReadEnd::Shutdown);
                 }
-            } else if !self.forward(fetched.messages).await? {
+            } else if !self.forward(fetched.messages).await {
                 return Ok(ReadEnd::Shutdown);
             }
             if !fetched.intact {
@@ -389,26 +389,25 @@ impl ReplayReader {
         }
     }
 
-    /// Hand over messages in order; `false` once the source stopped listening.
-    async fn forward(&mut self, messages: Vec<(u64, Bytes)>) -> Result<bool, ConnectorError> {
+    /// Hand over messages in order; `false` once the source stopped listening. A server starts a
+    /// consumer after the last message its copy of the stream holds when the start sequence lies
+    /// beyond it, so a consumer created on a replica that lags the stream leader can deliver
+    /// messages below the position, which were read already.
+    async fn forward(&mut self, messages: Vec<(u64, Bytes)>) -> bool {
         for (sequence, payload) in messages {
-            if let ReplayPosition::Next(next) = self.position {
-                if sequence < next {
-                    return Err(ConnectorError::Internal(format!(
-                        "NATS replay consumer delivered sequence {sequence} below position {next}"
-                    )));
-                }
+            if self.position.has_passed(sequence) {
+                continue;
             }
             self.position = self.position.past(sequence);
             if !self
                 .hand_over(ReplayItem::Message { sequence, payload })
                 .await
             {
-                return Ok(false);
+                return false;
             }
         }
         self.settings.data_ready.notify_one();
-        Ok(true)
+        true
     }
 
     /// On a fetch that found nothing, move the position past the stream's end when no match

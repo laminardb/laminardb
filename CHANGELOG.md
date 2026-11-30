@@ -4,6 +4,13 @@
 
 ### Added
 
+- A NATS JetStream replay source (`consumer.mode = 'replay'`, with or without `splits`) is
+  certified for exactly-once delivery in every mode: in embedded and single-node mode with any
+  exactly-once sink, and in a cluster with the cluster exactly-once sinks (Delta Lake append on
+  direct S3/S3A, the REST-catalog Iceberg append sink, and Kafka with `partition.count`). A replay
+  reader also no longer stops when a replacement consumer on a NATS server whose copy of the
+  stream lags behind its leader starts below the reader's position; it skips the messages it has
+  already read.
 - The NATS JetStream source takes `consumer.mode = 'replay'`: its checkpoint keeps the stream
   sequence, and every start reads from it through a new ephemeral consumer that sends no
   acknowledgements, so the source is replayable at-least-once in embedded and single-node mode and

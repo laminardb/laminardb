@@ -340,7 +340,10 @@ impl SourceConnector for NatsSource {
                 NatsSourceConfig::from_config(config)?.splits
             };
             // Replay restarts at a committed stream sequence and holds nothing on the broker,
-            // so any node may read the stream, or with `splits` any channel of it.
+            // so any node may read the stream, or with `splits` any channel of it. A cursor
+            // covers exactly the messages its batches returned, one row each, and a resume reads
+            // the messages after it in stream order, so the cut is exact on one node and across
+            // nodes.
             let replayable = |topology| {
                 SourceContract::new(
                     SourceConsistency::Replayable,
@@ -348,6 +351,8 @@ impl SourceConnector for NatsSource {
                     SourceInputMode::AppendOnly,
                 )
                 .with_row_positions(SourceRowPositionCapability::OrderedDeterministic)
+                .with_exact_delivery_certification()
+                .with_cluster_exact_delivery_certification()
             };
             return Ok(match splits {
                 Some(channels) => {

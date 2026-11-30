@@ -152,9 +152,8 @@ fn three_node_generator_splits_kill9_soak() {
 #[test]
 #[ignore = "spawns 3 real laminardb processes with S3 and a Delta sink"]
 fn three_node_generator_splits_delta_eo_kill9_soak() {
-    use super::{
-        delta_append_sink_config, delta_soak_table_uri, env_u64, wait_until, DeltaSoakStorage,
-    };
+    use super::delta_output::DeltaOutput;
+    use super::{delta_append_sink_config, delta_soak_table_uri, env_u64, DeltaSoakStorage};
 
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
@@ -200,7 +199,7 @@ sql = "SELECT seq, ts_ms FROM gen"
         &view(splits),
         &workload,
     );
-    let delta = delta::Rows::new(table_uri, &storage);
+    let delta = DeltaOutput::new(table_uri, "seq", &storage);
     let mut reader = LaneReader::spawn(splits);
 
     let mut latest = boot(
@@ -221,10 +220,7 @@ sql = "SELECT seq, ts_ms FROM gen"
             latest,
         );
         latest = committed;
-        let seen = delta
-            .counts(rows)
-            .unwrap_or_else(|error| panic!("read the Delta output after round {round}: {error}"));
-        seen.assert_no_duplicates();
+        let seen = delta.assert_round_once(round, rows);
         eprintln!(
             "soak round {round}: node {victim} rejoined; Delta holds {} of {rows} rows once",
             seen.distinct
@@ -232,22 +228,10 @@ sql = "SELECT seq, ts_ms FROM gen"
     }
 
     let deadline = settings.recovery_ceiling + Duration::from_secs(rows / settings.rps + 60);
-    let mut seen = None;
-    let complete = wait_until(deadline, || {
+    delta.wait_for_each_once(rows, deadline, || {
         assert_running_nodes(&mut nodes);
         reader.assert_running();
-        seen = delta.counts(rows).ok();
-        seen.as_ref().is_some_and(|seen| {
-            seen.assert_no_duplicates();
-            seen.distinct == rows
-        })
     });
-    let seen = seen.expect("the Delta output was never read");
-    assert!(
-        complete,
-        "Delta holds {} of the {rows} generated rows once, first missing {:?}",
-        seen.distinct, seen.first_missing
-    );
     // The prefix oracle already bounds every read, so a read holding every row holds each once.
     reader.newest_where(
         &mut nodes,
@@ -267,136 +251,6 @@ sql = "SELECT seq, ts_ms FROM gen"
         evidence.prefixes.len(),
         settings.kills
     );
-}
-
-#[cfg(feature = "delta-lake-s3")]
-mod delta {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use arrow_array::{Array as _, Int64Array};
-    use arrow_schema::DataType;
-
-    use super::super::DeltaSoakStorage;
-
-    /// Reads the generator rows committed to the Delta output.
-    pub(super) struct Rows {
-        table_uri: String,
-        options: HashMap<String, String>,
-        runtime: tokio::runtime::Runtime,
-    }
-
-    /// How often the table holds each `seq` of a sequence of `rows` rows.
-    pub(super) struct Seen {
-        pub distinct: u64,
-        pub first_missing: Option<u64>,
-        duplicates: Vec<u64>,
-        outside: Vec<i64>,
-    }
-
-    impl Seen {
-        pub fn assert_no_duplicates(&self) {
-            assert!(
-                self.duplicates.is_empty() && self.outside.is_empty(),
-                "Delta holds rows twice {:?} or outside the sequence {:?}",
-                &self.duplicates[..self.duplicates.len().min(8)],
-                &self.outside[..self.outside.len().min(8)]
-            );
-        }
-    }
-
-    impl Rows {
-        pub fn new(table_uri: String, storage: &DeltaSoakStorage) -> Self {
-            Self {
-                table_uri,
-                options: storage.options(),
-                runtime: tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("Delta reader runtime"),
-            }
-        }
-
-        pub fn counts(&self, rows: u64) -> Result<Seen, String> {
-            let batches = self.runtime.block_on(async {
-                let uri = deltalake::ensure_table_uri(&self.table_uri)
-                    .map_err(|error| format!("invalid Delta table URI: {error}"))?;
-                let table = deltalake::open_table_with_storage_options(uri, self.options.clone())
-                    .await
-                    .map_err(|error| format!("open Delta output: {error}"))?;
-                let context = deltalake::datafusion::prelude::SessionContext::new();
-                table
-                    .update_datafusion_session(&context.state())
-                    .map_err(|error| format!("register Delta object store: {error}"))?;
-                let provider = table
-                    .table_provider()
-                    .build()
-                    .await
-                    .map_err(|error| format!("build Delta table provider: {error}"))?;
-                context
-                    .register_table("generator_delta", Arc::new(provider))
-                    .map_err(|error| format!("register Delta output: {error}"))?;
-                context
-                    .sql("SELECT seq FROM generator_delta")
-                    .await
-                    .map_err(|error| format!("plan Delta scan: {error}"))?
-                    .collect()
-                    .await
-                    .map_err(|error| format!("scan Delta output: {error}"))
-            })?;
-            let mut seqs = Vec::new();
-            for batch in batches {
-                let column = arrow_cast::cast(batch.column(0), &DataType::Int64)
-                    .map_err(|error| format!("cast Delta seq: {error}"))?;
-                let column = column
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .ok_or("Delta seq did not cast to Int64")?;
-                seqs.extend((0..column.len()).map(|row| column.value(row)));
-            }
-            Seen::count(rows, seqs)
-        }
-    }
-
-    impl Seen {
-        pub fn count(rows: u64, seqs: impl IntoIterator<Item = i64>) -> Result<Self, String> {
-            let size = usize::try_from(rows).map_err(|_| "row count exceeds usize")?;
-            let mut counts = vec![0_u32; size];
-            let mut outside = Vec::new();
-            for seq in seqs {
-                match usize::try_from(seq).ok().filter(|seq| *seq < size) {
-                    Some(seq) => counts[seq] += 1,
-                    None => outside.push(seq),
-                }
-            }
-            Ok(Self {
-                distinct: counts.iter().filter(|count| **count > 0).count() as u64,
-                first_missing: counts
-                    .iter()
-                    .position(|count| *count == 0)
-                    .map(|seq| seq as u64),
-                duplicates: (0_u64..)
-                    .zip(&counts)
-                    .filter(|(_, count)| **count > 1)
-                    .map(|(seq, _)| seq)
-                    .collect(),
-                outside,
-            })
-        }
-    }
-
-    #[test]
-    fn delta_rows_are_counted_once_each() {
-        let once = Seen::count(4, [2, 0, 3, 1]).unwrap();
-        assert_eq!((once.distinct, once.first_missing), (4, None));
-        once.assert_no_duplicates();
-        let partial = Seen::count(4, [0, 2]).unwrap();
-        assert_eq!((partial.distinct, partial.first_missing), (2, Some(1)));
-        let doubled = Seen::count(4, [0, 1, 1]).unwrap();
-        assert!(std::panic::catch_unwind(|| doubled.assert_no_duplicates()).is_err());
-        let outside = Seen::count(4, [0, 4]).unwrap();
-        assert!(std::panic::catch_unwind(|| outside.assert_no_duplicates()).is_err());
-    }
 }
 
 /// Top-level server configuration declaring the view; it must precede every TOML table.

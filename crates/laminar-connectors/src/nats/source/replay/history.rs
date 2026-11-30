@@ -79,7 +79,7 @@ impl StreamState {
 
     /// Refuse a fetch that began at `started_at` when retention passed a sequence it did not
     /// deliver. Sequences delivered one after another from `started_at` were read before
-    /// retention removed them.
+    /// retention removed them; sequences below it were read before the fetch.
     pub(super) fn require_fetch_retained(
         &self,
         started_at: ReplayPosition,
@@ -89,6 +89,9 @@ impl StreamState {
             return Ok(());
         };
         for sequence in delivered {
+            if sequence < covered {
+                continue;
+            }
             if sequence != covered {
                 break;
             }
