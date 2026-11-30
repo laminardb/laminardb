@@ -3,11 +3,12 @@
 Status: approved 2026-09-21, re-approved 2026-10-21, zstd exceptions added 2026-10-27,
 re-approved 2026-10-31, two unmaintained-crate exceptions added 2026-11-05, instant and
 pin-utils exceptions removed 2026-11-10, chrono, chrono-tz and humantime exceptions added
-2026-11-17, re-approved 2026-11-23 with the zstd exceptions removed; all expire at
-2026-12-30 UTC (CI fails on that date).
+2026-11-17, re-approved 2026-11-23 with the zstd exceptions removed, a curve25519-dalek exception
+added 2026-11-30; all expire at 2026-12-30 UTC (CI fails on that date).
 Owner: LaminarDB maintainers responsible for [PR #600](https://github.com/laminardb/laminardb/pull/600).
 The four residual exceptions below were re-reviewed and accepted for this interval under S4; the
-chrono, chrono-tz and humantime exceptions joined them on 2026-11-17.
+chrono, chrono-tz and humantime exceptions joined them on 2026-11-17, and the curve25519-dalek
+exception on 2026-11-30.
 Machine-readable versions, sources, checksums and reasons are in `dependency-exceptions.json`.
 
 | Advisory | Pinned crate | Accepted residual risk |
@@ -19,6 +20,7 @@ Machine-readable versions, sources, checksums and reasons are in `dependency-exc
 | [RUSTSEC-2026-0542](https://rustsec.org/advisories/RUSTSEC-2026-0542.html) | humantime 2.3.0 | Unmaintained with chrono, no maintained release. Reached through deltalake-core, object_store 0.13 and humantime-serde (laminar-server's duration settings). |
 | [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | chrono 0.4.45 | Unmaintained, no maintained release. A foundational dependency of Arrow, DataFusion, Parquet, iceberg, Delta Lake and the workspace. |
 | [RUSTSEC-2026-0555](https://rustsec.org/advisories/RUSTSEC-2026-0555.html) | chrono-tz 0.10.4 | Unmaintained with chrono, no maintained release. Reached through arrow-array's time-zone support. |
+| [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) | curve25519-dalek 4.1.3 | AVX-512 backend scalar multiplication bug, patched only in 5.1.0. Reached through async-nats, nkeys 0.4.5 and ed25519-dalek 2.2 (`^4`); every nkeys release requires ed25519-dalek `^2`. Version 4.1.3 selects that backend only when built with a nightly compiler and run on an AVX-512 IFMA CPU; the workspace and releases build with stable Rust. |
 
 Thirteen zstd advisories published in October 2026 (RUSTSEC-2026-0391 and 0395 to 0406) were
 excepted from 2026-10-27 ([PR #637](https://github.com/laminardb/laminardb/pull/637)) to 2026-11-23,
