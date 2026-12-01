@@ -719,32 +719,54 @@ mod snapshot_read_cuts {
         transaction.commit(fixture.catalog.as_ref()).await.unwrap()
     }
 
+    /// Every data file of `table` is several pieces of `split_target` bytes and has row groups
+    /// for more than one of them.
+    async fn assert_every_file_spans_pieces(table: &Table, split_target: u64) {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let files = table
+            .scan()
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        for file in files {
+            let bytes = table
+                .file_io()
+                .new_input(file.data_file_path())
+                .unwrap()
+                .read()
+                .await
+                .unwrap();
+            let row_groups = SerializedFileReader::new(bytes)
+                .unwrap()
+                .metadata()
+                .num_row_groups();
+            assert!(row_groups >= 2, "{row_groups} row groups");
+            assert!(file.file_size_in_bytes() > 2 * split_target);
+        }
+    }
+
     /// Read a bootstrap and an append, cutting wherever the source allows, then resume a fresh
     /// source from every cut: the rows before the cut and the rows after it are every row once.
-    /// With `split_target`, every data file is read in several byte-range pieces.
+    /// With `split_target`, every data file is read in several byte-range pieces of its row groups.
     async fn every_cut_resumes_to_every_row_once(splits: Option<u32>, split_target: Option<u64>) {
-        let fixture = create_test_table(true).await;
+        let mut fixture = create_test_table(true).await;
         let empty = match split_target {
-            Some(bytes) => with_split_target(&fixture, &fixture.table, bytes).await,
+            Some(bytes) => {
+                // One row to a row group, so a file's pieces each hold some of its rows.
+                fixture.config.parquet_row_group_size_bytes = 1;
+                with_split_target(&fixture, &fixture.table, bytes).await
+            }
             None => fixture.table.clone(),
         };
         let first = append(&fixture, &empty, 1, 0..ROWS_PER_SNAPSHOT).await;
         if let Some(bytes) = split_target {
-            let smallest = first
-                .scan()
-                .build()
-                .unwrap()
-                .plan_files()
-                .await
-                .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-                .iter()
-                .map(iceberg::scan::FileScanTask::file_size_in_bytes)
-                .min()
-                .unwrap();
-            assert!(smallest > 2 * bytes, "{smallest}-byte files read whole");
+            assert_every_file_spans_pieces(&first, bytes).await;
         }
         let config = append_config(splits);
         let mut source = started(&fixture, &first, config.clone(), None);
