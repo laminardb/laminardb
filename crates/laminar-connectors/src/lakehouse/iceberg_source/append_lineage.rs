@@ -167,10 +167,7 @@ fn lineage_after(
     let mut visited = HashSet::new();
     while cursor.is_empty_table() || snapshot.snapshot_id() != cursor.snapshot_id {
         if reverse_lineage.len() == max_snapshots {
-            return Err(ConnectorError::ConfigurationError(
-                "[LDB-ICEBERG-APPEND-SNAPSHOT-LIMIT] lineage exceeded read.max.snapshots.per.poll"
-                    .into(),
-            ));
+            return Err(snapshot_limit_error());
         }
         if !visited.insert(snapshot.snapshot_id()) {
             return Err(ConnectorError::TransactionError(
@@ -195,6 +192,13 @@ fn lineage_after(
         })?;
         validate_snapshot_sequence(metadata.format_version(), &snapshot, &parent)?;
         snapshot = parent;
+    }
+    // A cursor inside its snapshot's appended files reads that snapshot first.
+    if cursor.reads_appended_files() {
+        if reverse_lineage.len() == max_snapshots {
+            return Err(snapshot_limit_error());
+        }
+        reverse_lineage.push(snapshot);
     }
     if cursor.is_empty_table() {
         validate_empty_origin(table, cursor, &reverse_lineage)?;
@@ -341,6 +345,12 @@ fn non_append_error(snapshot_id: i64, operation: &str) -> ConnectorError {
     ConnectorError::ConfigurationError(format!(
         "[LDB-ICEBERG-APPEND-NON-APPEND] snapshot {snapshot_id} contains {operation}; append mode cannot represent it"
     ))
+}
+
+fn snapshot_limit_error() -> ConnectorError {
+    ConnectorError::ConfigurationError(
+        "[LDB-ICEBERG-APPEND-SNAPSHOT-LIMIT] lineage exceeded read.max.snapshots.per.poll".into(),
+    )
 }
 
 fn file_limit_error() -> ConnectorError {

@@ -14,6 +14,8 @@ mod read_schema;
 mod split;
 #[cfg(feature = "iceberg-core")]
 mod start_position;
+#[cfg(feature = "iceberg-core")]
+mod unsplit;
 
 use std::sync::Arc;
 #[cfg(feature = "iceberg-core")]
@@ -25,8 +27,6 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 #[cfg(feature = "iceberg-core")]
 use iceberg::expr::Predicate;
-#[cfg(feature = "iceberg-core")]
-use iceberg::spec::SnapshotRef;
 #[cfg(feature = "iceberg-core")]
 use tracing::info;
 
@@ -42,26 +42,24 @@ use crate::connector::{
 };
 use crate::error::ConnectorError;
 
-#[cfg(feature = "iceberg-core")]
-use super::iceberg_config::IcebergReadBootstrap;
 use super::iceberg_config::{IcebergReadMode, IcebergSourceConfig};
 #[cfg(feature = "iceberg-core")]
 use metrics::IcebergSourceMetrics;
 #[cfg(feature = "iceberg-core")]
-use planner::{Completion, ScanOutput, ScanTask};
+use planner::{Progress, ScanOutput, ScanTask};
 #[cfg(feature = "iceberg-core")]
 use read_schema::ReadSchemaBinding;
 
 #[cfg(feature = "iceberg-core")]
-pub use cursor::{IcebergSourceCursorOriginV1, IcebergSourceCursorV1};
+pub use cursor::{IcebergSnapshotReadV1, IcebergSourceCursorOriginV1, IcebergSourceCursorV1};
 
 #[cfg(feature = "iceberg-core")]
-const PARTIAL_SCAN_ERROR: &str = "[LDB-ICEBERG-PARTIAL-SCAN] Iceberg scan failed after partial snapshot emission; recovery from the last durable cursor is required";
+const PARTIAL_SCAN_ERROR: &str = "[LDB-ICEBERG-PARTIAL-SCAN] Iceberg scan failed inside a partly emitted data file; recovery from the last durable cursor is required";
 
 #[cfg(feature = "iceberg-core")]
 struct PendingBatch {
     batch: RecordBatch,
-    completed: Option<Completion>,
+    reached: Option<Progress>,
 }
 
 /// Apache Iceberg source with bounded scan-to-ingestion backpressure.
@@ -185,8 +183,10 @@ impl IcebergSource {
     fn install_cursor(&mut self, cursor: IcebergSourceCursorV1) -> Result<(), ConnectorError> {
         let checkpoint = cursor.to_checkpoint()?;
         self.replay_unit_in_progress = false;
-        self.observe_processed(cursor.snapshot_id, cursor.sequence_number);
-        self.set_pending_snapshots(self.pending_snapshots.saturating_sub(1));
+        if cursor.reading.is_none() {
+            self.observe_processed(cursor.snapshot_id, cursor.sequence_number);
+            self.set_pending_snapshots(self.pending_snapshots.saturating_sub(1));
+        }
         self.checkpoint = checkpoint;
         self.cursor = Some(cursor);
         Ok(())
@@ -239,10 +239,10 @@ impl IcebergSource {
     }
 
     #[cfg(feature = "iceberg-core")]
-    fn install_completion(&mut self, completion: Completion) -> Result<(), ConnectorError> {
-        match completion {
-            Completion::Snapshot(cursor) => self.install_cursor(cursor),
-            Completion::Channel { channel, position } => {
+    fn install_progress(&mut self, progress: Progress) -> Result<(), ConnectorError> {
+        match progress {
+            Progress::Unsplit(cursor) => self.install_cursor(cursor),
+            Progress::Channel { channel, position } => {
                 self.install_channel_position(channel, position)
             }
         }
@@ -285,43 +285,14 @@ impl IcebergSource {
                 SourceBatch::new(emitted).with_checkpoint(self.checkpoint.clone()),
             ));
         }
-        if let Some(completion) = pending.completed {
-            self.install_completion(completion)?;
+        if let Some(progress) = pending.reached {
+            self.install_progress(progress)?;
         } else {
             self.replay_unit_in_progress = true;
         }
         Ok(Some(
             SourceBatch::new(pending.batch).with_checkpoint(self.checkpoint.clone()),
         ))
-    }
-
-    #[cfg(feature = "iceberg-core")]
-    fn selected_snapshot(
-        table: &iceberg::table::Table,
-        config: &IcebergSourceConfig,
-    ) -> Result<Option<SnapshotRef>, ConnectorError> {
-        if let Some(snapshot_id) = config.snapshot_id {
-            return table
-                .metadata()
-                .snapshot_by_id(snapshot_id)
-                .cloned()
-                .map(Some)
-                .ok_or_else(|| {
-                    ConnectorError::ReadError(format!(
-                        "[LDB-ICEBERG-SNAPSHOT-MISSING] snapshot {snapshot_id} does not exist"
-                    ))
-                });
-        }
-        if let Some(snapshot) = table.metadata().snapshot_for_ref(&config.table_ref) {
-            return Ok(Some(snapshot.clone()));
-        }
-        if config.table_ref == "main" && table.metadata().current_snapshot().is_none() {
-            return Ok(None);
-        }
-        Err(ConnectorError::ReadError(format!(
-            "[LDB-ICEBERG-REF-MISSING] table ref '{}' does not exist",
-            config.table_ref
-        )))
     }
 
     #[cfg(feature = "iceberg-core")]
@@ -364,116 +335,6 @@ impl IcebergSource {
         self.observe_table_head(head);
         self.metrics
             .observe_table(table.metadata(), &self.config.table_ref);
-    }
-
-    #[cfg(feature = "iceberg-core")]
-    fn start_initial_scan(&mut self) -> Result<(), ConnectorError> {
-        let table = self.loaded_table()?.clone();
-        let selected = Self::selected_snapshot(&table, &self.config)?;
-        if self.read_schema.is_none() {
-            let root_schema = match selected.as_ref() {
-                Some(snapshot) => snapshot.schema(table.metadata()).map_err(|error| {
-                    super::iceberg_scan::connector_scan_error(
-                        "resolve retained Iceberg snapshot schema",
-                        &error,
-                    )
-                })?,
-                None => table.current_schema_ref(),
-            };
-            self.bind_read_schema(&root_schema, None)?;
-        }
-        let Some(snapshot) = selected else {
-            if self.config.read_mode == IcebergReadMode::Snapshot {
-                self.bounded_snapshot_complete = true;
-                return Ok(());
-            }
-            let cursor = IcebergSourceCursorV1::from_empty_table(
-                &self.config,
-                &table,
-                self.read_schema()?.schema_id(),
-            )?;
-            return self.install_cursor(cursor);
-        };
-        let cursor = IcebergSourceCursorV1::from_snapshot(
-            &self.config,
-            &table,
-            &snapshot,
-            self.read_schema()?.schema_id(),
-        )?;
-        if self.config.read_mode == IcebergReadMode::Append {
-            append_lineage::validate_cursor_lineage(
-                &table,
-                &cursor,
-                self.config.max_snapshots_per_poll,
-            )?;
-        }
-        if self.config.read_mode == IcebergReadMode::Append
-            && self.config.bootstrap == IcebergReadBootstrap::None
-        {
-            return self.install_cursor(cursor);
-        }
-        self.set_pending_snapshots(1);
-        self.scan = Some(planner::full_snapshot_task(
-            table,
-            &self.config,
-            self.read_schema()?,
-            self.filter_predicate.clone(),
-            snapshot.snapshot_id(),
-        )?);
-        Ok(())
-    }
-
-    #[cfg(feature = "iceberg-core")]
-    async fn refresh_append(&mut self) -> Result<(), ConnectorError> {
-        if let Some(last_poll) = self.last_poll_time {
-            if last_poll.elapsed() < self.config.poll_interval {
-                return Ok(());
-            }
-        }
-        let poll_started = Instant::now();
-        let table = self.reload_table().await?;
-        if let Some(cursor) = self.cursor.as_ref() {
-            cursor.validate_binding(&self.config, &table)?;
-            let plans = self
-                .plan_within_request_timeout(|deadline| {
-                    append_lineage::plan_appends(&table, cursor, &self.config, deadline)
-                })
-                .await?;
-            let files = plans.iter().map(|plan| plan.added_files.len()).sum();
-            let manifests = plans.iter().map(|plan| plan.manifest_count).sum();
-            self.observe_planned(files, manifests, plans.len());
-            self.scan = planner::append_task(
-                table.clone(),
-                &self.config,
-                self.read_schema()?,
-                self.filter_predicate.clone(),
-                plans,
-            )?;
-        } else if let Some(snapshot) = Self::selected_snapshot(&table, &self.config)? {
-            if self.config.bootstrap == IcebergReadBootstrap::Initial {
-                self.scan = Some(planner::full_snapshot_task(
-                    table.clone(),
-                    &self.config,
-                    self.read_schema()?,
-                    self.filter_predicate.clone(),
-                    snapshot.snapshot_id(),
-                )?);
-            } else {
-                let cursor = IcebergSourceCursorV1::from_snapshot(
-                    &self.config,
-                    &table,
-                    &snapshot,
-                    self.read_schema()?.schema_id(),
-                )?;
-                self.install_cursor(cursor)?;
-            }
-        }
-        self.table = Some(table);
-        self.last_poll_time = Some(Instant::now());
-        self.metrics
-            .poll_duration
-            .observe(poll_started.elapsed().as_secs_f64());
-        Ok(())
     }
 
     #[cfg(feature = "iceberg-core")]
@@ -676,11 +537,11 @@ impl SourceConnector for IcebergSource {
                 }
                 if let Some(output) = self.next_scan_output().await? {
                     match output {
-                        ScanOutput::Batch { batch, completed } => {
+                        ScanOutput::Batch { batch, reached } => {
                             self.metrics.observe_batch(&batch);
-                            self.pending = Some(PendingBatch { batch, completed });
+                            self.pending = Some(PendingBatch { batch, reached });
                         }
-                        ScanOutput::Completed(completion) => self.install_completion(completion)?,
+                        ScanOutput::Reached(progress) => self.install_progress(progress)?,
                         ScanOutput::ReadMetrics {
                             files,
                             storage_bytes,

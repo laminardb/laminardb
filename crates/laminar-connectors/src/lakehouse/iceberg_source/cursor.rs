@@ -28,6 +28,49 @@ impl IcebergSourceCursorOriginV1 {
     }
 }
 
+/// A read of the cursor snapshot that stopped between two of its data files. A snapshot read
+/// takes its files in path order, so the next file names every file already read.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum IcebergSnapshotReadV1 {
+    /// Every data file of the snapshot, as a bootstrap reads it.
+    Bootstrap {
+        /// The next data file to read; none before the first is read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_data_file: Option<String>,
+    },
+    /// The data files the snapshot appended; the snapshots before it are read.
+    Append {
+        /// The next data file to read.
+        next_data_file: String,
+    },
+}
+
+impl IcebergSnapshotReadV1 {
+    pub(super) fn next_data_file(&self) -> Option<&str> {
+        match self {
+            Self::Bootstrap { next_data_file } => next_data_file.as_deref(),
+            Self::Append { next_data_file } => Some(next_data_file),
+        }
+    }
+}
+
+impl fmt::Debug for IcebergSnapshotReadV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let next_data_file = self
+            .next_data_file()
+            .map(|path| crate::security::sanitize_identity_value("next_data_file", path));
+        let name = match self {
+            Self::Bootstrap { .. } => "Bootstrap",
+            Self::Append { .. } => "Append",
+        };
+        formatter
+            .debug_struct(name)
+            .field("next_data_file", &next_data_file)
+            .finish()
+    }
+}
+
 /// Replay position for an Iceberg snapshot lineage.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +91,7 @@ pub struct IcebergSourceCursorV1 {
         skip_serializing_if = "IcebergSourceCursorOriginV1::is_snapshot"
     )]
     pub origin: IcebergSourceCursorOriginV1,
-    /// Last completely emitted snapshot.
+    /// Last completely emitted snapshot, or the snapshot `reading` is inside.
     pub snapshot_id: i64,
     /// Sequence number of that snapshot.
     pub sequence_number: i64,
@@ -56,6 +99,9 @@ pub struct IcebergSourceCursorV1 {
     pub read_schema_id: i32,
     /// Metadata file observed when the cursor was created.
     pub metadata_location: String,
+    /// The read of `snapshot_id` still in progress; none once every row of it is emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<IcebergSnapshotReadV1>,
 }
 
 impl fmt::Debug for IcebergSourceCursorV1 {
@@ -77,6 +123,7 @@ impl fmt::Debug for IcebergSourceCursorV1 {
             .field("sequence_number", &self.sequence_number)
             .field("read_schema_id", &self.read_schema_id)
             .field("metadata_location", &metadata_location)
+            .field("reading", &self.reading)
             .finish()
     }
 }
@@ -99,6 +146,7 @@ impl IcebergSourceCursorV1 {
             sequence_number: snapshot.sequence_number(),
             read_schema_id,
             metadata_location: durable_metadata_location(table)?.to_string(),
+            reading: None,
         };
         cursor.encoded_payload()?;
         Ok(cursor)
@@ -129,9 +177,26 @@ impl IcebergSourceCursorV1 {
             sequence_number: 0,
             read_schema_id,
             metadata_location: metadata_location.to_string(),
+            reading: None,
         };
         cursor.encoded_payload()?;
         Ok(cursor)
+    }
+
+    /// This cursor inside `reading`, or past its snapshot when `reading` is none.
+    pub(super) fn with_reading(
+        mut self,
+        reading: Option<IcebergSnapshotReadV1>,
+    ) -> Result<Self, ConnectorError> {
+        self.reading = reading;
+        self.encoded_payload()?;
+        Ok(self)
+    }
+
+    /// Whether the cursor snapshot's appended files are still being read, so the snapshot is
+    /// still part of the lineage to read.
+    pub(super) fn reads_appended_files(&self) -> bool {
+        matches!(self.reading, Some(IcebergSnapshotReadV1::Append { .. }))
     }
 
     pub(super) fn validate_binding(
@@ -278,6 +343,12 @@ impl IcebergSourceCursorV1 {
                 "empty-table cursor contains a snapshot or sequence position",
             ));
         }
+        if self.is_empty_table() && self.reading.is_some() {
+            return Err(cursor_error(
+                "LDB-ICEBERG-CURSOR-EMPTY-POSITION",
+                "empty-table cursor contains a snapshot read",
+            ));
+        }
         if self.is_empty_table() && self.table_ref != "main" {
             return Err(cursor_error(
                 "LDB-ICEBERG-CURSOR-EMPTY-REF",
@@ -326,14 +397,18 @@ impl IcebergSourceCursorV1 {
                 ));
             }
         }
-        if self.metadata_location.is_empty()
-            || self.metadata_location.chars().any(char::is_control)
-            || crate::security::value_contains_uri_secret(&self.metadata_location, false)
-        {
+        if !is_durable_location(&self.metadata_location) {
             return Err(cursor_error(
                 "LDB-ICEBERG-CURSOR-METADATA-LOCATION",
                 "cursor metadata location is not safe for durable state",
             ));
+        }
+        if let Some(path) = self
+            .reading
+            .as_ref()
+            .and_then(IcebergSnapshotReadV1::next_data_file)
+        {
+            validate_data_file_location(path)?;
         }
         Ok(())
     }
@@ -353,6 +428,24 @@ pub(super) fn durable_metadata_location(table: &Table) -> Result<&str, Connector
                 "loaded table has no durable metadata location",
             )
         })
+}
+
+/// A data file path a position may name: durable state never holds credentials or control
+/// characters.
+pub(super) fn validate_data_file_location(path: &str) -> Result<(), ConnectorError> {
+    if is_durable_location(path) {
+        return Ok(());
+    }
+    Err(cursor_error(
+        "LDB-ICEBERG-CURSOR-DATA-FILE",
+        "data file path is not safe for durable state",
+    ))
+}
+
+fn is_durable_location(location: &str) -> bool {
+    !location.is_empty()
+        && !location.chars().any(char::is_control)
+        && !crate::security::value_contains_uri_secret(location, false)
 }
 
 pub(super) fn cursor_error(code: &str, detail: &str) -> ConnectorError {
@@ -379,6 +472,7 @@ mod tests {
             sequence_number: 7,
             read_schema_id: 3,
             metadata_location: "s3://bucket/metadata/v7.json".into(),
+            reading: None,
         }
     }
 
@@ -430,6 +524,55 @@ mod tests {
         let error = IcebergSourceCursorV1::from_checkpoint(&unchecked_checkpoint(&empty))
             .expect_err("an empty cursor cannot invent a branch origin");
         assert!(error.to_string().contains("LDB-ICEBERG-CURSOR-EMPTY-REF"));
+    }
+
+    #[test]
+    fn a_snapshot_read_round_trips_and_a_boundary_cursor_omits_it() {
+        let boundary = serde_json::to_value(cursor()).unwrap();
+        assert!(boundary.get("reading").is_none());
+        let path = "s3://bucket/data/00001-a:b.parquet".to_string();
+        for reading in [
+            IcebergSnapshotReadV1::Bootstrap {
+                next_data_file: None,
+            },
+            IcebergSnapshotReadV1::Bootstrap {
+                next_data_file: Some(path.clone()),
+            },
+            IcebergSnapshotReadV1::Append {
+                next_data_file: path,
+            },
+        ] {
+            let inside = cursor().with_reading(Some(reading)).unwrap();
+            assert_eq!(
+                IcebergSourceCursorV1::from_checkpoint(&inside.to_checkpoint().unwrap()).unwrap(),
+                inside
+            );
+        }
+
+        let mut credentialed = cursor();
+        credentialed.reading = Some(IcebergSnapshotReadV1::Append {
+            next_data_file: "s3://user:do-not-echo@bucket/data/a.parquet".into(),
+        });
+        assert!(!format!("{credentialed:?}").contains("do-not-echo"));
+        let message = credentialed.to_checkpoint().unwrap_err().to_string();
+        assert!(
+            message.contains("LDB-ICEBERG-CURSOR-DATA-FILE"),
+            "{message}"
+        );
+        assert!(!message.contains("do-not-echo"));
+
+        let mut empty = cursor();
+        empty.origin = IcebergSourceCursorOriginV1::EmptyTable;
+        empty.snapshot_id = 0;
+        empty.sequence_number = 0;
+        empty.reading = Some(IcebergSnapshotReadV1::Bootstrap {
+            next_data_file: None,
+        });
+        assert!(empty
+            .to_checkpoint()
+            .unwrap_err()
+            .to_string()
+            .contains("LDB-ICEBERG-CURSOR-EMPTY-POSITION"));
     }
 
     #[test]

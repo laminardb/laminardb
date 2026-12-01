@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use futures_util::{StreamExt, TryStreamExt};
+use iceberg::arrow::{ArrowReader, ScanMetrics};
 use iceberg::expr::Predicate;
 use iceberg::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
 use iceberg::spec::{NameMapping, SchemaRef, SnapshotRef, TableProperties};
@@ -19,15 +19,20 @@ use crate::lakehouse::iceberg_scan::{
 };
 
 use super::append_lineage::{AddedDataFile, AppendSnapshotPlan, SplitAppendPlan};
-use super::cursor::IcebergSourceCursorV1;
+use super::cursor::{
+    cursor_error, validate_data_file_location, IcebergSnapshotReadV1, IcebergSourceCursorV1,
+};
 use super::read_schema::{ReadProjection, ReadSchemaBinding};
 use super::split::{data_file_channel, ChannelPosition, SnapshotPosition};
 
-/// The position a replay unit makes durable once all of its rows are emitted.
-pub(super) enum Completion {
-    /// A whole snapshot, for an unsplit source.
-    Snapshot(IcebergSourceCursorV1),
-    /// One channel's files of a snapshot.
+/// Batches each data file reads before its turn, so the next files' first reads overlap the
+/// file being emitted. A snapshot read holds at most `read.scan.concurrency` times this many.
+const READ_AHEAD_BATCHES: usize = 2;
+
+/// The position a source holds once the output carrying it is emitted: before the next data
+/// file of a snapshot read, or past the read after its last file.
+pub(super) enum Progress {
+    Unsplit(IcebergSourceCursorV1),
     Channel {
         channel: u32,
         position: ChannelPosition,
@@ -37,10 +42,10 @@ pub(super) enum Completion {
 pub(super) enum ScanOutput {
     Batch {
         batch: RecordBatch,
-        completed: Option<Completion>,
+        reached: Option<Progress>,
     },
-    /// A replay unit without rows.
-    Completed(Completion),
+    /// The end of a data file or snapshot read that left no row to carry its position.
+    Reached(Progress),
     ReadMetrics {
         files: u64,
         storage_bytes: u64,
@@ -54,32 +59,72 @@ pub(super) struct ScanTask {
 }
 
 enum ScanFiles {
+    /// Every data file of the snapshot: a bootstrap.
     All,
+    /// The data files the snapshot appended.
     Added(Vec<AddedDataFile>),
+}
+
+/// Whose position a snapshot read advances.
+enum ReadPosition {
+    /// The unsplit cursor, as it stands once the whole snapshot is read.
+    Unsplit(IcebergSourceCursorV1),
+    Channel {
+        channel: u32,
+        snapshot: SnapshotPosition,
+    },
+}
+
+impl ReadPosition {
+    /// The position once the files before `reading`'s next file are emitted, or once every file
+    /// is when `reading` is none.
+    fn at(&self, reading: Option<IcebergSnapshotReadV1>) -> Result<Progress, ConnectorError> {
+        match self {
+            Self::Unsplit(cursor) => Ok(Progress::Unsplit(cursor.clone().with_reading(reading)?)),
+            Self::Channel { channel, snapshot } => {
+                let position = match reading {
+                    None => ChannelPosition::After(*snapshot),
+                    Some(read) => ChannelPosition::Reading {
+                        snapshot: *snapshot,
+                        read,
+                    },
+                };
+                Ok(Progress::Channel {
+                    channel: *channel,
+                    position,
+                })
+            }
+        }
+    }
 }
 
 struct ScanPlan {
     snapshot_id: i64,
     files: ScanFiles,
-    completion: Completion,
+    position: ReadPosition,
+    /// The data file a resumed read starts at.
+    resume_at: Option<String>,
 }
 
 enum ScanStep {
     Unit(ScanPlan),
-    /// Plan a whole snapshot once and read each listed channel's files as its own replay unit.
+    /// Plan a whole snapshot once and read each listed channel's files, each channel from the
+    /// data file it resumes at.
     SplitBootstrap {
         snapshot: SnapshotPosition,
         splits: NonZeroU32,
-        channels: Vec<u32>,
+        channels: Vec<(u32, Option<String>)>,
     },
 }
 
+/// Read every data file of `snapshot_id`, from `resume_at` when a resumed bootstrap gives one.
 pub(super) fn full_snapshot_task(
     table: Table,
     config: &IcebergSourceConfig,
     read_schema: &ReadSchemaBinding,
     predicate: Option<Predicate>,
     snapshot_id: i64,
+    resume_at: Option<String>,
 ) -> Result<ScanTask, ConnectorError> {
     let snapshot = table
         .metadata()
@@ -99,17 +144,21 @@ pub(super) fn full_snapshot_task(
         vec![ScanStep::Unit(ScanPlan {
             snapshot_id,
             files: ScanFiles::All,
-            completion: Completion::Snapshot(cursor),
+            position: ReadPosition::Unsplit(cursor),
+            resume_at,
         })],
     ))
 }
 
+/// Read the appended files of each planned snapshot in lineage order, the first from
+/// `resume_at` when a resumed read gives one.
 pub(super) fn append_task(
     table: Table,
     config: &IcebergSourceConfig,
     read_schema: &ReadSchemaBinding,
     predicate: Option<Predicate>,
     plans: Vec<AppendSnapshotPlan>,
+    mut resume_at: Option<String>,
 ) -> Result<Option<ScanTask>, ConnectorError> {
     if plans.is_empty() {
         return Ok(None);
@@ -126,7 +175,8 @@ pub(super) fn append_task(
             Ok(ScanStep::Unit(ScanPlan {
                 snapshot_id: plan.snapshot.snapshot_id(),
                 files: ScanFiles::Added(plan.added_files),
-                completion: Completion::Snapshot(cursor),
+                position: ReadPosition::Unsplit(cursor),
+                resume_at: resume_at.take(),
             }))
         })
         .collect::<Result<Vec<_>, ConnectorError>>()?;
@@ -139,7 +189,8 @@ pub(super) fn append_task(
     )))
 }
 
-/// Read the files of `channels` in the whole `snapshot`, one replay unit per channel.
+/// Read the files of `channels` in the whole `snapshot`, each channel from the data file it
+/// resumes at.
 pub(super) fn split_bootstrap_task(
     table: Table,
     config: &IcebergSourceConfig,
@@ -147,7 +198,7 @@ pub(super) fn split_bootstrap_task(
     predicate: Option<Predicate>,
     snapshot: SnapshotPosition,
     splits: NonZeroU32,
-    channels: Vec<u32>,
+    channels: Vec<(u32, Option<String>)>,
 ) -> ScanTask {
     spawn_scan(
         table,
@@ -162,33 +213,31 @@ pub(super) fn split_bootstrap_task(
     )
 }
 
-/// Read each channel's added files of each snapshot as its own replay unit, in lineage order.
+/// Read each channel's added files of each snapshot in lineage order. A channel in
+/// `resume_at` reads its first snapshot from that data file.
 pub(super) fn split_append_task(
     table: Table,
     config: &IcebergSourceConfig,
     read_schema: &ReadSchemaBinding,
     predicate: Option<Predicate>,
     plans: Vec<SplitAppendPlan>,
+    mut resume_at: BTreeMap<u32, String>,
 ) -> Option<ScanTask> {
-    let steps: Vec<ScanStep> = plans
-        .into_iter()
-        .flat_map(|plan| {
-            let snapshot = SnapshotPosition {
-                snapshot_id: plan.snapshot.snapshot_id(),
-                sequence_number: plan.snapshot.sequence_number(),
-            };
-            plan.channels.into_iter().map(move |(channel, files)| {
-                ScanStep::Unit(ScanPlan {
-                    snapshot_id: snapshot.snapshot_id,
-                    files: ScanFiles::Added(files),
-                    completion: Completion::Channel {
-                        channel,
-                        position: ChannelPosition::After(snapshot),
-                    },
-                })
-            })
-        })
-        .collect();
+    let mut steps = Vec::new();
+    for plan in plans {
+        let snapshot = SnapshotPosition {
+            snapshot_id: plan.snapshot.snapshot_id(),
+            sequence_number: plan.snapshot.sequence_number(),
+        };
+        for (channel, files) in plan.channels {
+            steps.push(ScanStep::Unit(ScanPlan {
+                snapshot_id: snapshot.snapshot_id,
+                files: ScanFiles::Added(files),
+                position: ReadPosition::Channel { channel, snapshot },
+                resume_at: resume_at.remove(&channel),
+            }));
+        }
+    }
     if steps.is_empty() {
         return None;
     }
@@ -248,7 +297,7 @@ fn spawn_scan(
 struct ScanReader<'a> {
     table: &'a Table,
     concurrency: usize,
-    request_timeout: std::time::Duration,
+    request_timeout: Duration,
     max_planned_files: usize,
     metadata_limits: ManifestReadLimits,
     read_schema: &'a ReadSchemaBinding,
@@ -258,6 +307,15 @@ struct ScanReader<'a> {
 struct ResolvedSnapshot<'a> {
     snapshot: &'a SnapshotRef,
     schema: SchemaRef,
+    projection: Arc<ReadProjection>,
+}
+
+/// One snapshot read: its data files, whether it is a bootstrap, and whose position it advances.
+struct SnapshotRead {
+    tasks: Vec<FileScanTask>,
+    bootstrap: bool,
+    position: ReadPosition,
+    resume_at: Option<String>,
     projection: Arc<ReadProjection>,
 }
 
@@ -286,54 +344,12 @@ impl ScanReader<'_> {
         })
     }
 
-    async fn run_plan(
+    /// Every data file of a snapshot, planned in full.
+    async fn snapshot_tasks(
         &self,
+        resolved: &ResolvedSnapshot<'_>,
         predicate: Option<Predicate>,
-        plan: ScanPlan,
-    ) -> Result<(), ConnectorError> {
-        let ScanPlan {
-            snapshot_id,
-            files,
-            completion,
-        } = plan;
-        let resolved = self.resolve_snapshot(snapshot_id)?;
-        let tasks = match files {
-            ScanFiles::All => {
-                full_snapshot_tasks(
-                    self.table,
-                    resolved.snapshot,
-                    &resolved.projection,
-                    predicate,
-                    self.concurrency,
-                    self.max_planned_files,
-                    self.metadata_limits,
-                    self.request_timeout,
-                )
-                .await?
-            }
-            ScanFiles::Added(files) if files.is_empty() => {
-                return send(self.sender, ScanOutput::Completed(completion)).await;
-            }
-            ScanFiles::Added(files) => added_file_tasks(
-                self.table,
-                resolved.schema,
-                self.read_schema.field_ids(),
-                predicate.as_ref(),
-                files,
-            )?,
-        };
-        self.read(tasks, completion, resolved.projection).await
-    }
-
-    /// Plan the whole snapshot once, then read each channel's files as its own replay unit.
-    async fn run_split_bootstrap(
-        &self,
-        predicate: Option<Predicate>,
-        snapshot: SnapshotPosition,
-        splits: NonZeroU32,
-        channels: Vec<u32>,
-    ) -> Result<(), ConnectorError> {
-        let resolved = self.resolve_snapshot(snapshot.snapshot_id)?;
+    ) -> Result<Vec<FileScanTask>, ConnectorError> {
         let planned = full_snapshot_tasks(
             self.table,
             resolved.snapshot,
@@ -345,77 +361,273 @@ impl ScanReader<'_> {
             self.request_timeout,
         )
         .await?;
-        let planned: Vec<FileScanTask> =
-            tokio::time::timeout(self.request_timeout, planned.try_collect())
-                .await
-                .map_err(|_| scan_timeout(self.request_timeout))?
-                .map_err(|error| connector_scan_error("Iceberg scan planning failed", &error))?;
-        let mut by_channel: BTreeMap<u32, Vec<FileScanTask>> = channels
+        tokio::time::timeout(self.request_timeout, planned.try_collect())
+            .await
+            .map_err(|_| scan_timeout(self.request_timeout))?
+            .map_err(|error| connector_scan_error("Iceberg scan planning failed", &error))
+    }
+
+    async fn run_plan(
+        &self,
+        predicate: Option<Predicate>,
+        plan: ScanPlan,
+    ) -> Result<(), ConnectorError> {
+        let ScanPlan {
+            snapshot_id,
+            files,
+            position,
+            resume_at,
+        } = plan;
+        let resolved = self.resolve_snapshot(snapshot_id)?;
+        let (tasks, bootstrap) = match files {
+            ScanFiles::All => (self.snapshot_tasks(&resolved, predicate).await?, true),
+            ScanFiles::Added(files) => (
+                added_file_tasks(
+                    self.table,
+                    resolved.schema,
+                    self.read_schema.field_ids(),
+                    predicate.as_ref(),
+                    files,
+                )?,
+                false,
+            ),
+        };
+        self.read(SnapshotRead {
+            tasks,
+            bootstrap,
+            position,
+            resume_at,
+            projection: resolved.projection,
+        })
+        .await
+    }
+
+    /// Plan the whole snapshot once, then read each channel's files.
+    async fn run_split_bootstrap(
+        &self,
+        predicate: Option<Predicate>,
+        snapshot: SnapshotPosition,
+        splits: NonZeroU32,
+        channels: Vec<(u32, Option<String>)>,
+    ) -> Result<(), ConnectorError> {
+        let resolved = self.resolve_snapshot(snapshot.snapshot_id)?;
+        let planned = self.snapshot_tasks(&resolved, predicate).await?;
+        let mut by_channel: BTreeMap<u32, (Option<String>, Vec<FileScanTask>)> = channels
             .into_iter()
-            .map(|channel| (channel, Vec::new()))
+            .map(|(channel, resume_at)| (channel, (resume_at, Vec::new())))
             .collect();
         for task in planned {
-            if let Some(tasks) =
+            if let Some((_, tasks)) =
                 by_channel.get_mut(&data_file_channel(task.data_file_path(), splits))
             {
                 tasks.push(task);
             }
         }
-        for (channel, tasks) in by_channel {
-            let completion = Completion::Channel {
-                channel,
-                position: ChannelPosition::After(snapshot),
-            };
-            if tasks.is_empty() {
-                send(self.sender, ScanOutput::Completed(completion)).await?;
-                continue;
-            }
-            let tasks: FileScanTaskStream =
-                Box::pin(futures_util::stream::iter(tasks.into_iter().map(Ok)));
-            self.read(tasks, completion, Arc::clone(&resolved.projection))
-                .await?;
+        for (channel, (resume_at, tasks)) in by_channel {
+            self.read(SnapshotRead {
+                tasks,
+                bootstrap: true,
+                position: ReadPosition::Channel { channel, snapshot },
+                resume_at,
+                projection: Arc::clone(&resolved.projection),
+            })
+            .await?;
         }
         Ok(())
     }
 
-    async fn read(
-        &self,
-        tasks: FileScanTaskStream,
-        completion: Completion,
-        projection: Arc<ReadProjection>,
-    ) -> Result<(), ConnectorError> {
-        let read_files = Arc::new(AtomicU64::new(0));
-        let read_file_counter = Arc::clone(&read_files);
-        let counted_tasks: FileScanTaskStream = Box::pin(tasks.map_ok(move |task| {
-            read_file_counter.fetch_add(1, Ordering::Relaxed);
-            task
-        }));
-        let result = self
+    /// Read the files of `read` in path order, one file after another, with up to
+    /// `concurrency` files read ahead. The last batch of each file carries the position before
+    /// the next file, and the last file's the position past the read.
+    async fn read(&self, read: SnapshotRead) -> Result<(), ConnectorError> {
+        let SnapshotRead {
+            tasks,
+            bootstrap,
+            position,
+            resume_at,
+            projection,
+        } = read;
+        let tasks = in_read_order(tasks, resume_at.as_deref())?;
+        if tasks.is_empty() {
+            return send(self.sender, ScanOutput::Reached(position.at(None)?)).await;
+        }
+        let order: Vec<String> = tasks
+            .iter()
+            .map(|task| task.data_file_path().to_string())
+            .collect();
+        let reader = self
             .table
             .reader_builder()
             .with_batch_size(8_192)
-            .with_data_file_concurrency_limit(self.concurrency)
-            .build()
-            .read(counted_tasks)
-            .map_err(|error| connector_scan_error("Iceberg reader creation failed", &error))?;
-        let scan_metrics = result.metrics().clone();
-        send_stream(
-            result.stream(),
-            completion,
-            projection,
-            self.sender,
-            self.request_timeout,
-        )
-        .await?;
+            .with_data_file_concurrency_limit(1)
+            .build();
+        let timeout = self.request_timeout;
+        let mut opened = futures_util::stream::iter(tasks)
+            .map(move |task| open_data_file(reader.clone(), task, timeout))
+            .buffered(self.concurrency);
+        let mut storage_bytes = 0;
+        let mut index = 0;
+        while let Some(file) = opened.next().await {
+            index += 1;
+            let reading = order.get(index).map(|next| {
+                let next_data_file = next.clone();
+                if bootstrap {
+                    IcebergSnapshotReadV1::Bootstrap {
+                        next_data_file: Some(next_data_file),
+                    }
+                } else {
+                    IcebergSnapshotReadV1::Append { next_data_file }
+                }
+            });
+            let reached = position.at(reading)?;
+            storage_bytes += self.send_file(file?, reached, &projection).await?;
+        }
         send(
             self.sender,
             ScanOutput::ReadMetrics {
-                files: read_files.load(Ordering::Relaxed),
-                storage_bytes: scan_metrics.bytes_read(),
+                files: u64::try_from(order.len()).unwrap_or(u64::MAX),
+                storage_bytes,
             },
         )
         .await
     }
+
+    /// Send the rows of `file`, its last batch carrying `reached`; returns the storage bytes the
+    /// file took.
+    async fn send_file(
+        &self,
+        mut file: OpenedDataFile,
+        reached: Progress,
+        projection: &ReadProjection,
+    ) -> Result<u64, ConnectorError> {
+        let mut held = None;
+        while let Some(batch) = file.next_batch(self.request_timeout).await? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let batch = projection.align(&batch)?;
+            if let Some(batch) = held.replace(batch) {
+                send(
+                    self.sender,
+                    ScanOutput::Batch {
+                        batch,
+                        reached: None,
+                    },
+                )
+                .await?;
+            }
+        }
+        let output = match held {
+            Some(batch) => ScanOutput::Batch {
+                batch,
+                reached: Some(reached),
+            },
+            None => ScanOutput::Reached(reached),
+        };
+        send(self.sender, output).await?;
+        Ok(file.storage.bytes_read())
+    }
+}
+
+/// `tasks` in path order, from `resume_at` when a resumed read gives one. A position names a
+/// file by its path, so a snapshot read that plans one file twice, or that no longer plans the
+/// file a cut resumes at, fails.
+pub(super) fn in_read_order(
+    mut tasks: Vec<FileScanTask>,
+    resume_at: Option<&str>,
+) -> Result<Vec<FileScanTask>, ConnectorError> {
+    tasks.sort_by(|left, right| left.data_file_path().cmp(right.data_file_path()));
+    if tasks
+        .windows(2)
+        .any(|pair| pair[0].data_file_path() == pair[1].data_file_path())
+    {
+        return Err(ConnectorError::TransactionError(
+            "[LDB-ICEBERG-SCAN-DUPLICATE-FILE] a snapshot read plans one data file twice".into(),
+        ));
+    }
+    for task in &tasks {
+        validate_data_file_location(task.data_file_path())?;
+    }
+    let Some(resume_at) = resume_at else {
+        return Ok(tasks);
+    };
+    let first = tasks
+        .binary_search_by(|task| task.data_file_path().cmp(resume_at))
+        .map_err(|_| {
+            cursor_error(
+                "LDB-ICEBERG-CURSOR-DATA-FILE-MISSING",
+                "the data file the checkpoint resumes at is not planned for its snapshot",
+            )
+        })?;
+    tasks.drain(..first);
+    Ok(tasks)
+}
+
+/// A data file opened for reading, with its first batches read ahead of its turn.
+struct OpenedDataFile {
+    read_ahead: VecDeque<RecordBatch>,
+    /// The rest of the file; none once it is read.
+    rest: Option<ArrowRecordBatchStream>,
+    storage: ScanMetrics,
+}
+
+impl OpenedDataFile {
+    async fn next_batch(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<RecordBatch>, ConnectorError> {
+        if let Some(batch) = self.read_ahead.pop_front() {
+            return Ok(Some(batch));
+        }
+        let Some(rest) = self.rest.as_mut() else {
+            return Ok(None);
+        };
+        let batch = next_batch(rest, timeout).await?;
+        if batch.is_none() {
+            self.rest = None;
+        }
+        Ok(batch)
+    }
+}
+
+async fn open_data_file(
+    reader: ArrowReader,
+    task: FileScanTask,
+    timeout: Duration,
+) -> Result<OpenedDataFile, ConnectorError> {
+    let scan = reader
+        .read(Box::pin(futures_util::stream::iter([Ok(task)])))
+        .map_err(|error| connector_scan_error("Iceberg reader creation failed", &error))?;
+    let storage = scan.metrics().clone();
+    let mut stream = scan.stream();
+    let mut read_ahead = VecDeque::with_capacity(READ_AHEAD_BATCHES);
+    while read_ahead.len() < READ_AHEAD_BATCHES {
+        let Some(batch) = next_batch(&mut stream, timeout).await? else {
+            return Ok(OpenedDataFile {
+                read_ahead,
+                rest: None,
+                storage,
+            });
+        };
+        read_ahead.push_back(batch);
+    }
+    Ok(OpenedDataFile {
+        read_ahead,
+        rest: Some(stream),
+        storage,
+    })
+}
+
+/// The next batch of `stream`, which must make progress within `timeout`.
+async fn next_batch(
+    stream: &mut ArrowRecordBatchStream,
+    timeout: Duration,
+) -> Result<Option<RecordBatch>, ConnectorError> {
+    tokio::time::timeout(timeout, stream.next())
+        .await
+        .map_err(|_| scan_timeout(timeout))?
+        .transpose()
+        .map_err(|error| connector_scan_error("Iceberg data read failed", &error))
 }
 
 async fn full_snapshot_tasks(
@@ -426,7 +638,7 @@ async fn full_snapshot_tasks(
     concurrency: usize,
     max_planned_files: usize,
     metadata_limits: ManifestReadLimits,
-    request_timeout: std::time::Duration,
+    request_timeout: Duration,
 ) -> Result<FileScanTaskStream, ConnectorError> {
     let planning_deadline =
         crate::lakehouse::iceberg_io::checked_deadline(request_timeout, "storage.request_timeout")?;
@@ -458,7 +670,7 @@ fn added_file_tasks(
     field_ids: &[i32],
     predicate: Option<&Predicate>,
     files: Vec<AddedDataFile>,
-) -> Result<FileScanTaskStream, ConnectorError> {
+) -> Result<Vec<FileScanTask>, ConnectorError> {
     let bound_predicate = bind_filter(predicate, Arc::clone(&snapshot_schema))?;
     let name_mapping = table
         .metadata()
@@ -514,56 +726,12 @@ fn added_file_tasks(
             .with_case_sensitive(true)
             .build()
     });
-    Ok(Box::pin(futures_util::stream::iter(tasks)))
+    tasks
+        .collect::<Result<_, _>>()
+        .map_err(|error| connector_scan_error("Iceberg append task build failed", &error))
 }
 
-async fn send_stream(
-    mut stream: ArrowRecordBatchStream,
-    completion: Completion,
-    projection: Arc<ReadProjection>,
-    sender: &mpsc::Sender<Result<ScanOutput, ConnectorError>>,
-    request_timeout: std::time::Duration,
-) -> Result<(), ConnectorError> {
-    let mut pending = None;
-    loop {
-        let result = tokio::time::timeout(request_timeout, stream.next())
-            .await
-            .map_err(|_| scan_timeout(request_timeout))?;
-        let Some(result) = result else {
-            break;
-        };
-        let batch =
-            result.map_err(|error| connector_scan_error("Iceberg data read failed", &error))?;
-        if batch.num_rows() == 0 {
-            continue;
-        }
-        let batch = projection.align(&batch)?;
-        if let Some(batch) = pending.replace(batch) {
-            send(
-                sender,
-                ScanOutput::Batch {
-                    batch,
-                    completed: None,
-                },
-            )
-            .await?;
-        }
-    }
-    if let Some(batch) = pending {
-        send(
-            sender,
-            ScanOutput::Batch {
-                batch,
-                completed: Some(completion),
-            },
-        )
-        .await
-    } else {
-        send(sender, ScanOutput::Completed(completion)).await
-    }
-}
-
-fn scan_timeout(timeout: std::time::Duration) -> ConnectorError {
+fn scan_timeout(timeout: Duration) -> ConnectorError {
     ConnectorError::ReadError(format!(
         "[LDB-ICEBERG-STORAGE-TIMEOUT] Iceberg scan made no progress for {timeout:?}"
     ))

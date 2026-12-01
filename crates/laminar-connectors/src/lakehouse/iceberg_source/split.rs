@@ -12,8 +12,8 @@ use laminar_core::checkpoint::AssignmentDrainId;
 
 use super::append_lineage::{plan_split_appends, validate_cursor_lineage};
 use super::cursor::{
-    cursor_error, durable_metadata_location, IcebergSourceCursorOriginV1, IcebergSourceCursorV1,
-    CURSOR_VERSION,
+    cursor_error, durable_metadata_location, IcebergSnapshotReadV1, IcebergSourceCursorOriginV1,
+    IcebergSourceCursorV1, CURSOR_VERSION,
 };
 use super::{planner, IcebergSource};
 use crate::checkpoint::SourceCheckpoint;
@@ -52,10 +52,14 @@ pub(super) struct SnapshotPosition {
 pub(super) enum ChannelPosition {
     /// Before the table's first snapshot, observed in this metadata file.
     EmptyTable { metadata_location: String },
-    /// The channel's files of this whole snapshot are still to be read, then later appends.
-    Bootstrap(SnapshotPosition),
     /// The channel's files up to and including this snapshot are read.
     After(SnapshotPosition),
+    /// The channel's files of this snapshot are read up to the next data file of `read`, then
+    /// later appends.
+    Reading {
+        snapshot: SnapshotPosition,
+        read: IcebergSnapshotReadV1,
+    },
 }
 
 impl ChannelPosition {
@@ -70,7 +74,12 @@ impl ChannelPosition {
                 metadata_location: cursor.metadata_location.clone(),
             },
             (IcebergSourceCursorOriginV1::Snapshot, IcebergReadBootstrap::Initial) => {
-                Self::Bootstrap(snapshot)
+                Self::Reading {
+                    snapshot,
+                    read: IcebergSnapshotReadV1::Bootstrap {
+                        next_data_file: None,
+                    },
+                }
             }
             (IcebergSourceCursorOriginV1::Snapshot, IcebergReadBootstrap::None) => {
                 Self::After(snapshot)
@@ -78,21 +87,24 @@ impl ChannelPosition {
         }
     }
 
+    /// `empty:<metadata location>`, `after:<id>:<sequence>`, `bootstrap:<id>:<sequence>` with
+    /// `:<next data file>` once a file is read, or `appending:<id>:<sequence>:<next data file>`.
+    /// A path may hold `:`, so it comes last.
     fn encode(&self) -> String {
         match self {
             Self::EmptyTable { metadata_location } => format!("empty:{metadata_location}"),
-            Self::Bootstrap(snapshot) => {
-                format!(
-                    "bootstrap:{}:{}",
-                    snapshot.snapshot_id, snapshot.sequence_number
-                )
-            }
-            Self::After(snapshot) => {
-                format!(
-                    "after:{}:{}",
-                    snapshot.snapshot_id, snapshot.sequence_number
-                )
-            }
+            Self::After(snapshot) => format!("after:{}", snapshot.encode()),
+            Self::Reading {
+                snapshot,
+                read: IcebergSnapshotReadV1::Bootstrap { next_data_file },
+            } => match next_data_file {
+                None => format!("bootstrap:{}", snapshot.encode()),
+                Some(path) => format!("bootstrap:{}:{path}", snapshot.encode()),
+            },
+            Self::Reading {
+                snapshot,
+                read: IcebergSnapshotReadV1::Append { next_data_file },
+            } => format!("appending:{}:{next_data_file}", snapshot.encode()),
         }
     }
 
@@ -109,16 +121,31 @@ impl ChannelPosition {
                 metadata_location: rest.to_string(),
             });
         }
-        let (snapshot_id, sequence_number) = rest.split_once(':').ok_or_else(malformed)?;
+        let mut fields = rest.splitn(3, ':');
+        let mut number = || fields.next().and_then(|field| field.parse().ok());
         let snapshot = SnapshotPosition {
-            snapshot_id: snapshot_id.parse().map_err(|_| malformed())?,
-            sequence_number: sequence_number.parse().map_err(|_| malformed())?,
+            snapshot_id: number().ok_or_else(malformed)?,
+            sequence_number: number().ok_or_else(malformed)?,
         };
-        match kind {
-            "bootstrap" => Ok(Self::Bootstrap(snapshot)),
-            "after" => Ok(Self::After(snapshot)),
+        let next_data_file = fields.next().map(str::to_string);
+        match (kind, next_data_file) {
+            ("after", None) => Ok(Self::After(snapshot)),
+            ("bootstrap", next_data_file) => Ok(Self::Reading {
+                snapshot,
+                read: IcebergSnapshotReadV1::Bootstrap { next_data_file },
+            }),
+            ("appending", Some(next_data_file)) => Ok(Self::Reading {
+                snapshot,
+                read: IcebergSnapshotReadV1::Append { next_data_file },
+            }),
             _ => Err(malformed()),
         }
+    }
+}
+
+impl SnapshotPosition {
+    fn encode(self) -> String {
+        format!("{}:{}", self.snapshot_id, self.sequence_number)
     }
 }
 
@@ -189,7 +216,7 @@ impl SplitBinding {
         position: &ChannelPosition,
         table: &Table,
     ) -> Result<IcebergSourceCursorV1, ConnectorError> {
-        let (origin, snapshot, metadata_location) = match position {
+        let (origin, snapshot, metadata_location, reading) = match position {
             ChannelPosition::EmptyTable { metadata_location } => (
                 IcebergSourceCursorOriginV1::EmptyTable,
                 SnapshotPosition {
@@ -197,11 +224,19 @@ impl SplitBinding {
                     sequence_number: 0,
                 },
                 metadata_location.clone(),
+                None,
             ),
-            ChannelPosition::Bootstrap(snapshot) | ChannelPosition::After(snapshot) => (
+            ChannelPosition::After(snapshot) => (
                 IcebergSourceCursorOriginV1::Snapshot,
                 *snapshot,
                 durable_metadata_location(table)?.to_string(),
+                None,
+            ),
+            ChannelPosition::Reading { snapshot, read } => (
+                IcebergSourceCursorOriginV1::Snapshot,
+                *snapshot,
+                durable_metadata_location(table)?.to_string(),
+                Some(read.clone()),
             ),
         };
         let cursor = IcebergSourceCursorV1 {
@@ -215,6 +250,7 @@ impl SplitBinding {
             sequence_number: snapshot.sequence_number,
             read_schema_id: self.read_schema_id,
             metadata_location,
+            reading,
         };
         cursor.validate_payload()?;
         Ok(cursor)
@@ -538,22 +574,25 @@ impl IcebergSource {
         let Some(split) = &self.split else {
             return Ok(false);
         };
-        let bootstrap: Vec<(u32, SnapshotPosition)> = split
+        let bootstrap: Vec<(u32, SnapshotPosition, Option<String>)> = split
             .ownership
             .owned()
             .iter()
             .filter_map(|(channel, position)| match position {
-                ChannelPosition::Bootstrap(snapshot) => Some((*channel, *snapshot)),
+                ChannelPosition::Reading {
+                    snapshot,
+                    read: IcebergSnapshotReadV1::Bootstrap { next_data_file },
+                } => Some((*channel, *snapshot, next_data_file.clone())),
                 _ => None,
             })
             .collect();
-        let Some(&(_, snapshot)) = bootstrap.first() else {
+        let Some(&(_, snapshot, _)) = bootstrap.first() else {
             return Ok(false);
         };
         let channels = bootstrap
-            .iter()
-            .filter(|(_, waiting_for)| *waiting_for == snapshot)
-            .map(|(channel, _)| *channel)
+            .into_iter()
+            .filter(|(_, waiting_for, _)| *waiting_for == snapshot)
+            .map(|(channel, _, resume_at)| (channel, resume_at))
             .collect();
         let splits = split.ownership.count();
         self.set_pending_snapshots(1);
@@ -583,6 +622,14 @@ impl IcebergSource {
                 Ok((*channel, cursor))
             })
             .collect::<Result<BTreeMap<_, _>, ConnectorError>>()?;
+        let resume_at: BTreeMap<u32, String> = cursors
+            .iter()
+            .filter(|(_, cursor)| cursor.reads_appended_files())
+            .filter_map(|(channel, cursor)| {
+                let path = cursor.reading.as_ref()?.next_data_file()?;
+                Some((*channel, path.to_string()))
+            })
+            .collect();
         let splits = split.ownership.count();
         let plans = self
             .plan_within_request_timeout(|deadline| {
@@ -602,6 +649,7 @@ impl IcebergSource {
             self.read_schema()?,
             self.filter_predicate.clone(),
             plans,
+            resume_at,
         );
         Ok(())
     }
@@ -753,21 +801,58 @@ mod tests {
             ChannelPosition::EmptyTable {
                 metadata_location: "s3://wh/t/metadata/v1.json".into(),
             },
-            ChannelPosition::Bootstrap(SnapshotPosition {
-                snapshot_id: 7,
-                sequence_number: 2,
-            }),
+            ChannelPosition::Reading {
+                snapshot: SnapshotPosition {
+                    snapshot_id: 7,
+                    sequence_number: 2,
+                },
+                read: IcebergSnapshotReadV1::Bootstrap {
+                    next_data_file: None,
+                },
+            },
+            ChannelPosition::Reading {
+                snapshot: SnapshotPosition {
+                    snapshot_id: 7,
+                    sequence_number: 2,
+                },
+                read: IcebergSnapshotReadV1::Bootstrap {
+                    next_data_file: Some("s3://wh/t/data/a:b.parquet".into()),
+                },
+            },
             ChannelPosition::After(SnapshotPosition {
                 snapshot_id: -9,
                 sequence_number: 3,
             }),
+            ChannelPosition::Reading {
+                snapshot: SnapshotPosition {
+                    snapshot_id: -9,
+                    sequence_number: 3,
+                },
+                read: IcebergSnapshotReadV1::Append {
+                    next_data_file: "s3://wh/t/data/c.parquet".into(),
+                },
+            },
         ] {
             assert_eq!(
                 ChannelPosition::decode(&position.encode()).unwrap(),
                 position
             );
         }
-        for malformed in ["after:x:1", "later:1:2", "after:1", "bootstrap"] {
+        // Positions at a snapshot boundary keep the encoding older checkpoints hold.
+        for boundary in ["bootstrap:7:2", "after:-9:3"] {
+            assert_eq!(
+                ChannelPosition::decode(boundary).unwrap().encode(),
+                boundary
+            );
+        }
+        for malformed in [
+            "after:x:1",
+            "later:1:2",
+            "after:1",
+            "bootstrap",
+            "after:1:2:s3://wh/t/data/a.parquet",
+            "appending:1:2",
+        ] {
             assert!(ChannelPosition::decode(malformed).is_err(), "{malformed}");
         }
     }
