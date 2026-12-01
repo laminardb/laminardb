@@ -522,6 +522,10 @@ impl SourceConnector for FileSource {
         // Replayability is backed by an exact processed-path inventory plus an exact file/row
         // cursor for a partially emitted file. An object-store directory is reachable from every
         // node; a local one only from the node whose disk holds it.
+        //
+        // Exactly-once rests on that cursor being exact after every batch: a poll advances it
+        // with the slice it returns, the inventory is a set rather than a read-order mark, and a
+        // partly read file whose size or content changed fails its read instead of resuming.
         let is_remote = config
             .get("path")
             .map(|path| super::remote::RemoteDirectory::parse(path, config.get("glob_pattern")))
@@ -544,12 +548,16 @@ impl SourceConnector for FileSource {
             topology,
             SourceInputMode::AppendOnly,
         )
-        .with_locality(locality);
+        .with_locality(locality)
+        .with_exact_delivery_certification();
+        // Only a split source runs across nodes, and `splits` needs an object-store directory.
         Ok(match splits {
-            Some(channels) => contract.with_placement(SourceChannelPlacement {
-                channels,
-                route: SPLIT_ROUTE,
-            }),
+            Some(channels) => contract
+                .with_placement(SourceChannelPlacement {
+                    channels,
+                    route: SPLIT_ROUTE,
+                })
+                .with_cluster_exact_delivery_certification(),
             None => contract,
         })
     }
@@ -1524,15 +1532,30 @@ mod tests {
     }
 
     #[test]
-    fn only_a_local_directory_is_bound_to_one_node() {
-        let locality = |path: &str| {
+    fn only_a_split_object_store_directory_runs_exactly_once_across_nodes() {
+        let contract = |path: &str, splits: Option<&str>| {
             let mut config = ConnectorConfig::new("files");
             config.set("path", path);
             config.set("format", "json");
-            FileSource::new().contract(&config).unwrap().locality
+            if let Some(splits) = splits {
+                config.set("splits", splits);
+            }
+            FileSource::new().contract(&config).unwrap()
         };
-        assert_eq!(locality("/data/landing"), SourceLocality::LocalFiles);
-        assert_eq!(locality("s3://bucket/landing"), SourceLocality::Portable);
+        let local = contract("/data/landing", None);
+        assert_eq!(local.locality, SourceLocality::LocalFiles);
+        let remote = contract("s3://bucket/landing", None);
+        assert_eq!(remote.locality, SourceLocality::Portable);
+        let split = contract("s3://bucket/landing", Some("4"));
+        for (contract, across_nodes) in [(local, false), (remote, false), (split, true)] {
+            assert!(contract.is_exact_delivery_certified());
+            assert_eq!(
+                contract.is_cluster_exact_delivery_certified(),
+                across_nodes,
+                "{:?}",
+                contract.locality
+            );
+        }
     }
 
     /// A text source over `store` as the directory `s3://bucket/landing`.

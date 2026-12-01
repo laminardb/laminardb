@@ -49,7 +49,7 @@ current commit. “ALO” means at-least-once only in cluster mode.
 | Delta sink | URI/config; MinIO smoke; native job; S3/S3A cluster exact admission retained | URI/config; coordinated-publication emulator smoke job; native job; cluster ALO only | URI/config; emulator append/read/reopen smoke at ALO only; keyless native job enabled; no current native artifact; cluster ALO only | Supported; local coordinated delivery rules apply | MinIO smoke; S3/S3A cluster exact requires native ETag conditional put and a successful atomic conditional-create startup probe. Any configured `s3_locking_provider` and enabled unsafe-rename mode are rejected; a lock provider is not required. |
 | Iceberg source | REST + S3/file wiring; MinIO smoke; native job | **Experimental** `iceberg-azure`; native job; no current artifact | `iceberg-gcs`; native job; no current artifact | Supported by `iceberg` | MinIO smoke; compatibility tier only |
 | Iceberg sink | REST + S3/file wiring; existing direct-S3 admission retained; native job | **Experimental** `iceberg-azure`; ALO only; no current artifact | `iceberg-gcs`; ALO only; no current artifact | Supported; local coordinated delivery rules apply | MinIO smoke; no native certification claim |
-| Files source (Parquet/CSV/JSON) | CSV/JSON/text with declared columns; cluster ALO with `splits` | URI/config only; no emulator or native evidence | URI/config only; no emulator or native evidence | Supported | SeaweedFS end-to-end restart test and a three-node split soak leg; compatibility tier only |
+| Files source (Parquet/CSV/JSON) | CSV/JSON/text with declared columns; exactly-once certified; cluster EO and ALO with `splits` | URI/config only; no emulator or native evidence | URI/config only; no emulator or native evidence | Supported | SeaweedFS end-to-end restart and process-kill exactly-once tests, and three-node split soak legs at-least-once and exactly-once into Delta; compatibility tier only |
 | Files sink (Parquet/CSV/JSON) | Unsupported remote URL | Unsupported remote URL | Unsupported remote URL | Supported | Unsupported remote URL |
 
 The Files source reads an object-store directory: it lists the directory's direct children every
@@ -66,7 +66,7 @@ keys, conditional publication, content validation on retry, and a durable visibi
 POSIX rename semantics are not emulated over object storage.
 
 Cluster exact-delivery admission remains limited to Kafka, split generator, Delta Lake change
-feed or NATS JetStream replay input with an S3/S3A append-mode Delta sink, a REST-catalog Iceberg append sink backed by
+feed, NATS JetStream replay or split object-store files input with an S3/S3A append-mode Delta sink, a REST-catalog Iceberg append sink backed by
 S3/S3A storage (not the change feed, whose changes carry retractions), or a Kafka sink with
 `partition.count` set (change feed input only into an upsert topic). Sink startup probes a custom
 S3 endpoint's atomic conditional create before new table creation; failure closes admission. Azure

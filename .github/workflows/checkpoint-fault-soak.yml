@@ -355,6 +355,23 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs mongodb
+          - label: Cluster EO files split source to Delta (gossip)
+            test: files_source::three_node_files_source_delta_eo_kill9_soak
+            features: cluster,aws,kafka,files,mongodb-cdc,delta-lake-s3
+            delivery: eo
+            topology: cluster-files-source-eo
+            discovery: gossip
+            emulator: "1"
+            # The same rounds exactly-once into Delta on S3, with objects of more rows than one
+            # poll takes; after every round the table may hold no id twice, and at the end it
+            # holds every written id once.
+            checkpoint_ms: "2000"
+            rps: "1250"
+            visibility_ms: "120000"
+            slo_mode: observe
+            visibility_slo_mode: observe
+            services: seaweedfs
+            candidate: "true"
           - label: Cluster ALO PostgreSQL temporal source (gossip)
             test: postgres_source::three_node_postgres_temporal_kill9_soak
             features: cluster,aws,kafka,postgres-cdc,postgres-sink

@@ -1327,8 +1327,17 @@ fn files_source_is_admitted_only_locally() {
         Ok(())
     );
     assert_eq!(
+        admit(DeliveryGuarantee::ExactlyOnce, RuntimeMode::Local),
+        Ok(())
+    );
+    assert_eq!(
         admit(DeliveryGuarantee::AtLeastOnce, RuntimeMode::Cluster),
         Err("cluster sources cannot read files from one node's local filesystem")
+    );
+    let error = admit(DeliveryGuarantee::ExactlyOnce, RuntimeMode::Cluster).unwrap_err();
+    assert!(
+        error.contains(laminar_core::error_codes::EXACTLY_ONCE_SOURCE_UNCERTIFIED),
+        "{error}"
     );
 
     // Every node can reach an object-store directory, but one directory is one stream.
@@ -1337,19 +1346,26 @@ fn files_source_is_admitted_only_locally() {
     assert_eq!(contract.locality, SourceLocality::Portable);
     let admit =
         |delivery, runtime| admit_source_recovery_contract(contract, delivery, true, runtime);
-    assert_eq!(
-        admit(DeliveryGuarantee::AtLeastOnce, RuntimeMode::Local),
-        Ok(())
-    );
+    for delivery in [
+        DeliveryGuarantee::AtLeastOnce,
+        DeliveryGuarantee::ExactlyOnce,
+    ] {
+        assert_eq!(admit(delivery, RuntimeMode::Local), Ok(()), "{delivery:?}");
+    }
     assert_eq!(
         admit(DeliveryGuarantee::AtLeastOnce, RuntimeMode::Cluster),
         Err("cluster singleton sources require a connector that one node at a time may run")
+    );
+    let error = admit(DeliveryGuarantee::ExactlyOnce, RuntimeMode::Cluster).unwrap_err();
+    assert!(
+        error.contains(laminar_core::error_codes::EXACTLY_ONCE_SOURCE_UNCERTIFIED),
+        "{error}"
     );
 }
 
 #[cfg(all(feature = "cluster", feature = "files"))]
 #[test]
-fn a_split_object_store_files_source_runs_in_cluster_at_least_once() {
+fn a_split_object_store_files_source_runs_in_cluster_exactly_once() {
     use super::{admit_source_recovery_contract, cluster_assignment_scoped};
 
     let registry = laminar_connectors::registry::ConnectorRegistry::new();
@@ -1364,11 +1380,7 @@ fn a_split_object_store_files_source_runs_in_cluster_at_least_once() {
     let admit =
         |delivery| admit_source_recovery_contract(contract, delivery, true, RuntimeMode::Cluster);
     assert_eq!(admit(DeliveryGuarantee::AtLeastOnce), Ok(()));
-    let error = admit(DeliveryGuarantee::ExactlyOnce).unwrap_err();
-    assert!(
-        error.contains(laminar_core::error_codes::EXACTLY_ONCE_SOURCE_UNCERTIFIED),
-        "{error}"
-    );
+    assert_eq!(admit(DeliveryGuarantee::ExactlyOnce), Ok(()));
 }
 
 /// The rejection follows the source's state, not its topology, so it holds for a splittable

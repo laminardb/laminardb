@@ -44,16 +44,13 @@ use std::time::{Duration, Instant};
 
 use async_nats::jetstream::{self, message::PublishMessage};
 
+use super::forwarded_output::ForwardedOutput;
 use super::kill_rejoin::{
     boot, cluster_nodes, growing_nodes, kill_round, record_consumers, steady_phase, SoakSettings,
     CHECKPOINTS_COMPLETED, EVENTS_INGESTED,
 };
 use super::multi_writer_sinks::nats::{subject, Nats};
-use super::multi_writer_sinks::{block_on, wait_for_delivery, Destination as _, Oracle};
-#[cfg(feature = "delta-lake-s3")]
-use super::{
-    delta_append_sink_config, delta_output::DeltaOutput, delta_soak_table_uri, DeltaSoakStorage,
-};
+use super::multi_writer_sinks::{block_on, Destination as _};
 use super::{
     scoped_soak_storage_url, soak_run_id, wait_for_converged_durable_checkpoint, JoinDelivery,
     ResolvedExecutable, NODES,
@@ -112,96 +109,6 @@ fn three_node_nats_split_source_delta_eo_kill9_soak() {
     soak(InputLayout::Partitioned, JoinDelivery::ExactlyOnce);
 }
 
-/// Where the forwarded rows go, and how the soak checks them.
-enum Output {
-    /// A NATS stream an oracle drains, at least once.
-    Nats { stream: String, oracle: Oracle },
-    /// A Delta table on S3, exactly once.
-    #[cfg(feature = "delta-lake-s3")]
-    Delta(DeltaOutput),
-}
-
-impl Output {
-    /// The output for `delivery` and the sink that writes `stream_forwarded` to it.
-    fn create(delivery: JoinDelivery, nats: &Nats, run_id: &str) -> (Self, String) {
-        match delivery {
-            JoinDelivery::AtLeastOnce => {
-                let stream = nats.name(run_id);
-                nats.create(&stream);
-                let sink = format!(
-                    r#"
-[[sink]]
-name = "stream_output"
-pipeline = "stream_forwarded"
-connector = "nats"
-format = "json"
-[sink.properties]
-{}"#,
-                    nats.sink_properties(&stream)
-                );
-                let oracle = nats.spawn_oracle(&stream);
-                (Self::Nats { stream, oracle }, sink)
-            }
-            #[cfg(feature = "delta-lake-s3")]
-            JoinDelivery::ExactlyOnce => {
-                let storage = DeltaSoakStorage::from_environment();
-                let table_uri = delta_soak_table_uri(run_id, "nats-source");
-                let sink = delta_append_sink_config(
-                    "stream_output",
-                    "stream_forwarded",
-                    &table_uri,
-                    &storage,
-                );
-                (
-                    Self::Delta(DeltaOutput::new(table_uri, "id", &storage)),
-                    sink,
-                )
-            }
-            #[cfg(not(feature = "delta-lake-s3"))]
-            JoinDelivery::ExactlyOnce => unreachable!("exactly-once legs need delta-lake-s3"),
-        }
-    }
-
-    fn assert_running(&mut self) {
-        match self {
-            Self::Nats { oracle, .. } => oracle.assert_running(),
-            #[cfg(feature = "delta-lake-s3")]
-            Self::Delta(_) => {}
-        }
-    }
-
-    /// Wait for every id of `0..published` and return how many ids arrived more than once.
-    fn finish(self, nats: &Nats, published: u64, recovery_ceiling: Duration) -> u64 {
-        match self {
-            Self::Nats { stream, oracle } => {
-                let observed = wait_for_delivery(oracle, 0..published, recovery_ceiling);
-                nats.delete(&stream);
-                let unexpected: Vec<u64> = observed
-                    .keys()
-                    .copied()
-                    .filter(|id| *id >= published)
-                    .collect();
-                assert!(
-                    unexpected.is_empty(),
-                    "the output holds {} ids that were never published, first {:?}",
-                    unexpected.len(),
-                    &unexpected[..unexpected.len().min(8)]
-                );
-                observed.values().map(|count| u64::from(count - 1)).sum()
-            }
-            #[cfg(feature = "delta-lake-s3")]
-            Self::Delta(table) => {
-                table.wait_for_each_once(
-                    published,
-                    recovery_ceiling + Duration::from_secs(60),
-                    || {},
-                );
-                0
-            }
-        }
-    }
-}
-
 fn soak(layout: InputLayout, delivery: JoinDelivery) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
@@ -218,7 +125,14 @@ fn soak(layout: InputLayout, delivery: JoinDelivery) {
         InputLayout::Single => nats.create(&input),
         InputLayout::Partitioned => nats.create_partitioned(&input, SPLITS),
     }
-    let (output, sink) = Output::create(delivery, &nats, &run_id);
+    let (output, sink) = ForwardedOutput::create(
+        delivery,
+        || nats.clone(),
+        &run_id,
+        "nats-source",
+        "stream_output",
+        "stream_forwarded",
+    );
     // The rounds check the output while the liveness check holds it.
     let output = RefCell::new(output);
     let acknowledged = Arc::new(AtomicU64::new(0));
@@ -276,13 +190,12 @@ fn soak(layout: InputLayout, delivery: JoinDelivery) {
             latest,
         );
         record_consumers(&nodes, &mut readers);
+        // The publisher sends an id only after the stream acknowledged every lower one, so a
+        // committed id is at most the count read afterwards.
         #[cfg(feature = "delta-lake-s3")]
-        if let Output::Delta(table) = &*output.borrow() {
-            // The publisher sends an id only after the stream acknowledged every lower one, so a
-            // committed id is at most the count read afterwards.
-            let seen = table.assert_round_once(round, || acknowledged.load(Ordering::Acquire) + 1);
-            eprintln!("soak round {round}: Delta holds {} ids once", seen.distinct);
-        }
+        output
+            .borrow()
+            .assert_round(round, || acknowledged.load(Ordering::Acquire) + 1);
     }
     steady_phase(
         &mut nodes,
@@ -301,7 +214,7 @@ fn soak(layout: InputLayout, delivery: JoinDelivery) {
     let published = publisher.stop();
     let duplicates = output
         .into_inner()
-        .finish(&nats, published, settings.recovery_ceiling);
+        .finish(published, settings.recovery_ceiling);
     assert!(
         settings.kills == 0 || readers.len() > 1,
         "only node {readers:?} ever read the stream: the source never moved"
