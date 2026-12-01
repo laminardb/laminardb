@@ -275,7 +275,13 @@ async fn an_exactly_once_bootstrap_commits_with_checkpoints_bounded_below_its_re
         Some(LIVENESS_CHECKPOINT_TIMEOUT),
     );
     let written = LIVENESS_SNAPSHOTS * ROWS_PER_SNAPSHOT;
-    assert_every_id_once(child, &output, written).await;
+    let first_commit = assert_every_id_once(child, &output, written).await;
+    // A commit before the bootstrap ended shows a checkpoint completed inside it, whatever the
+    // machine's speed.
+    assert!(
+        (first_commit as i64) < written,
+        "the first commit held the whole bootstrap"
+    );
     eprintln!(
         "exactly-once Iceberg bootstrap of {written} ids committed in {:?} with every checkpoint \
          bounded at {LIVENESS_CHECKPOINT_TIMEOUT:?}",

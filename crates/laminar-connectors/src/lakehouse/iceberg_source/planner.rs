@@ -387,6 +387,11 @@ impl ScanReader<'_> {
             position,
             resume_at,
         } = plan;
+        // A channel with no file in a snapshot advances without binding the filter, which may
+        // name a column the snapshot's schema renamed.
+        if matches!(&files, ScanFiles::Added(files) if files.is_empty()) && resume_at.is_none() {
+            return send(self.sender, ScanOutput::Reached(position.at(None)?)).await;
+        }
         let resolved = self.resolve_snapshot(snapshot_id)?;
         let (tasks, kind) = match files {
             ScanFiles::All => (
@@ -404,8 +409,8 @@ impl ScanReader<'_> {
                 ReadKind::Append,
             ),
         };
-        let pieces = self.pieces_in_read_order(tasks, kind, &position, resume_at.as_deref())?;
-        self.read(pieces, &position, &resolved.projection).await
+        let files = Self::files_in_read_order(tasks, kind, &position, resume_at.as_deref())?;
+        self.read(files, &position, &resolved.projection).await
     }
 
     /// Plan the whole snapshot once, then read each channel's files.
@@ -431,60 +436,53 @@ impl ScanReader<'_> {
         }
         for (channel, (resume_at, tasks)) in by_channel {
             let position = ReadPosition::Channel { channel, snapshot };
-            let pieces = self.pieces_in_read_order(
+            let files = Self::files_in_read_order(
                 tasks,
                 ReadKind::Bootstrap,
                 &position,
                 resume_at.as_deref(),
             )?;
-            self.read(pieces, &position, &resolved.projection).await?;
+            self.read(files, &position, &resolved.projection).await?;
         }
         Ok(())
     }
 
-    /// The pieces of a snapshot read's data files in read order, each file's last piece paired
-    /// with the position once the file is emitted: before the next file, or past the read.
-    fn pieces_in_read_order(
-        &self,
+    /// A snapshot read's data files in read order, each paired with the position once it is
+    /// emitted: before the next file, or past the read.
+    fn files_in_read_order(
         tasks: Vec<FileScanTask>,
         kind: ReadKind,
         position: &ReadPosition,
         resume_at: Option<&str>,
-    ) -> Result<Vec<(FileScanTask, Option<Progress>)>, ConnectorError> {
+    ) -> Result<Vec<(FileScanTask, Progress)>, ConnectorError> {
         let mut files = in_read_order(tasks, resume_at)?.into_iter().peekable();
         let mut read_order = Vec::new();
         while let Some(file) = files.next() {
             let reading = files
                 .peek()
                 .map(|next| kind.stopped_before(next.data_file_path()));
-            let reached = position.at(reading)?;
-            read_order.extend(
-                split_into_pieces(file, self.split_target_bytes)?
-                    .into_iter()
-                    .map(|piece| (piece, None)),
-            );
-            if let Some((_, last)) = read_order.last_mut() {
-                *last = Some(reached);
-            }
+            read_order.push((file, position.at(reading)?));
         }
         Ok(read_order)
     }
 
-    /// Read `pieces` in order, up to `concurrency` of them at once, each piece's batches in turn.
-    /// A file's position goes on its last batch, or on its own when the file had no row.
+    /// Read `files` in order, in byte-range pieces, up to `concurrency` pieces at once and each
+    /// piece's batches in turn. A file's position goes on its last batch, or on its own when the
+    /// file had no row.
     async fn read(
         &self,
-        pieces: Vec<(FileScanTask, Option<Progress>)>,
+        files: Vec<(FileScanTask, Progress)>,
         position: &ReadPosition,
         projection: &ReadProjection,
     ) -> Result<(), ConnectorError> {
-        if pieces.is_empty() {
+        if files.is_empty() {
             return send(self.sender, ScanOutput::Reached(position.at(None)?)).await;
         }
-        let files = pieces
-            .iter()
-            .filter(|(_, reached)| reached.is_some())
-            .count();
+        let file_count = files.len();
+        let target = self.split_target_bytes;
+        let mut unread = files
+            .into_iter()
+            .flat_map(|(file, reached)| split_into_pieces(file, target, reached));
         // Each read takes one piece, so this bounds only the delete files a read loads at once.
         let reader = self
             .table
@@ -495,14 +493,14 @@ impl ScanReader<'_> {
         // Dropping the set when the scan ends or is aborted aborts every piece still being read.
         let mut readers = JoinSet::new();
         let mut ahead = VecDeque::with_capacity(self.concurrency);
-        let mut unread = pieces.into_iter();
         let (mut held, mut storage_bytes) = (None, 0);
         loop {
             while readers.try_join_next().is_some() {}
             while ahead.len() < self.concurrency {
-                let Some((piece, reached)) = unread.next() else {
+                let Some(next) = unread.next() else {
                     break;
                 };
+                let (piece, reached) = next?;
                 let piece = PieceRead::start(&mut readers, &reader, piece, self.request_timeout)?;
                 ahead.push_back((piece, reached));
             }
@@ -537,7 +535,7 @@ impl ScanReader<'_> {
         send(
             self.sender,
             ScanOutput::ReadMetrics {
-                files: u64::try_from(files).unwrap_or(u64::MAX),
+                files: u64::try_from(file_count).unwrap_or(u64::MAX),
                 storage_bytes,
             },
         )

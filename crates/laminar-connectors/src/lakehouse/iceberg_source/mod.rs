@@ -255,7 +255,12 @@ impl IcebergSource {
         if let Some((snapshot_id, sequence_number)) = snapshot {
             self.metrics.current_snapshot_id.set(snapshot_id);
             self.current_sequence_number = Some(sequence_number);
-            if let Some(cursor) = &self.cursor {
+            // A cursor inside a snapshot has not completed its sequence number.
+            if let Some(cursor) = self
+                .cursor
+                .as_ref()
+                .filter(|cursor| cursor.reading.is_none())
+            {
                 self.metrics
                     .sequence_lag
                     .set(sequence_number.saturating_sub(cursor.sequence_number));

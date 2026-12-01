@@ -857,6 +857,19 @@ mod tests {
         assert!(contract.is_exact_delivery_certified());
         assert!(contract.is_cluster_exact_delivery_certified());
 
+        // A configuration built in code is checked too, before any certification.
+        let mut typed = source_config(4, IcebergReadBootstrap::Initial);
+        typed.read_mode = crate::lakehouse::iceberg_config::IcebergReadMode::Snapshot;
+        let error = IcebergSource::new(typed, None)
+            .contract(&ConnectorConfig::new("iceberg"))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("only valid when read.mode=append"),
+            "{error}"
+        );
+
         let mut snapshot = connector_config("4");
         snapshot.set("read.mode", "snapshot");
         for (config, expected) in [

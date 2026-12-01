@@ -114,11 +114,8 @@ impl IcebergSource {
                 expected: "Iceberg append source with a cursor".into(),
                 actual: "no cursor installed".into(),
             })?;
-        // A bootstrap reads the snapshot its cursor names, which the table loaded at start holds.
-        let table = match cursor.reading {
-            Some(IcebergSnapshotReadV1::Bootstrap { .. }) => self.loaded_table()?.clone(),
-            _ => self.reload_table().await?,
-        };
+        // A retried bootstrap must see whether its snapshot has expired since the last load.
+        let table = self.reload_table().await?;
         cursor.validate_binding(&self.config, &table)?;
         self.scan =
             if let Some(IcebergSnapshotReadV1::Bootstrap { next_data_file }) = &cursor.reading {

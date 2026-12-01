@@ -22,6 +22,9 @@ const READ_AHEAD_BATCHES: usize = 2;
 const SPLIT_TARGET_PROPERTY: &str = "read.split.target-size";
 /// Iceberg's default `read.split.target-size`, and its default Parquet row group size.
 const DEFAULT_SPLIT_TARGET_BYTES: u64 = 128 * 1024 * 1024;
+/// Pieces one data file is read in at most, whatever `read.split.target-size` says: pieces
+/// beyond `read.scan.concurrency` add no parallelism, only a footer read each.
+const MAX_PIECES_PER_FILE: u64 = 64;
 
 /// `tasks` in path order, from `resume_at` when a resumed read gives one. A position names a
 /// file by its path, so a snapshot read that plans one file twice, or that no longer plans the
@@ -68,25 +71,31 @@ pub(super) fn split_target_bytes(table: &Table) -> u64 {
         .unwrap_or(DEFAULT_SPLIT_TARGET_BYTES)
 }
 
-/// `task` in pieces of at most `target` bytes, so the row groups of one large file are fetched
-/// in parallel. A piece reads the row groups whose midpoint lies in its range, so the pieces
-/// read each row group of the file once, in file order.
-pub(super) fn split_into_pieces(
-    task: FileScanTask,
+/// `file` in pieces of about `target` bytes, at most `MAX_PIECES_PER_FILE`, built as the read
+/// reaches them, so the row groups of one large file are fetched in parallel. A piece reads the
+/// row groups whose midpoint lies in its range, so the pieces read each row group of the file
+/// once, in file order. The last piece carries `reached`.
+pub(super) fn split_into_pieces<P>(
+    file: FileScanTask,
     target: u64,
-) -> Result<Vec<FileScanTask>, ConnectorError> {
-    let size = task.file_size_in_bytes();
-    if size <= target {
-        return Ok(vec![task]);
-    }
-    let mut pieces = Vec::new();
-    let mut start = 0;
-    while start < size {
-        let length = target.min(size - start);
-        pieces.push(byte_range(&task, start, length)?);
-        start += length;
-    }
-    Ok(pieces)
+    reached: P,
+) -> impl Iterator<Item = Result<(FileScanTask, Option<P>), ConnectorError>> {
+    let size = file.file_size_in_bytes();
+    let target = target.max(size.div_ceil(MAX_PIECES_PER_FILE));
+    let count = size.div_ceil(target).max(1);
+    let mut reached = Some(reached);
+    (0..count).map(move |index| {
+        let start = index * target;
+        let piece = byte_range(&file, start, target.min(size - start))?;
+        Ok((
+            piece,
+            if index + 1 == count {
+                reached.take()
+            } else {
+                None
+            },
+        ))
+    })
 }
 
 /// `task` narrowed to `start..start + length`. It copies every field, so a field the vendored
@@ -215,18 +224,25 @@ mod tests {
                 .unwrap()
         };
         let ranges = |size, target| {
-            super::split_into_pieces(task(size), target)
-                .unwrap()
-                .iter()
-                .map(|piece| (piece.start(), piece.length()))
+            super::split_into_pieces(task(size), target, "reached")
+                .map(Result::unwrap)
+                .map(|(piece, reached)| (piece.start(), piece.length(), reached.is_some()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ranges(100, 100), [(0, 100)]);
-        assert_eq!(ranges(250, 100), [(0, 100), (100, 100), (200, 50)]);
-        let whole = super::split_into_pieces(task(250), 100).unwrap();
-        assert!(whole
-            .iter()
-            .all(|piece| piece.data_file_path() == "s3://wh/t/data/a.parquet"
-                && piece.file_size_in_bytes() == 250));
+        assert_eq!(ranges(100, 100), [(0, 100, true)]);
+        assert_eq!(
+            ranges(250, 100),
+            [(0, 100, false), (100, 100, false), (200, 50, true)]
+        );
+        // A one-byte target cannot make more than 64 pieces of a file.
+        let capped = ranges(6_400, 1);
+        assert_eq!(capped.len(), 64);
+        assert_eq!(capped[63], (6_300, 100, true));
+        assert!(super::split_into_pieces(task(250), 100, ())
+            .map(Result::unwrap)
+            .all(
+                |(piece, _)| piece.data_file_path() == "s3://wh/t/data/a.parquet"
+                    && piece.file_size_in_bytes() == 250
+            ));
     }
 }

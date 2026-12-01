@@ -22,7 +22,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 | OpenTelemetry (OTLP/gRPC) | `otel` | OTLP/gRPC receiver (traces, metrics, logs) via tonic | Implemented |
 | WebSocket Client | `websocket` | tokio-tungstenite | Implemented |
 | Delta Lake Source | `delta-lake` | Change data feed and snapshots through the Delta kernel as a retractable changelog, replayed at commit/file boundaries; a change feed is exactly-once certified, embedded/single-node and, on object storage, in a cluster on one node at a time; snapshot reads are at-least-once | Implemented |
-| Iceberg Source | `iceberg` | Bounded snapshot scans or replayable append-lineage reads, exactly-once certified; `read.splits` reads appends in parallel, across cluster nodes too; changelog fails closed | Implemented |
+| Iceberg Source | `iceberg` | Bounded snapshot scans (best effort) or replayable append-lineage reads (exactly-once certified); `read.splits` reads appends in parallel, across cluster nodes too; changelog fails closed | Implemented |
 | File Auto-Loader | `files` | Local directory watch/glob discovery (Parquet/CSV/JSON), or a listed S3/GCS/Azure directory (CSV/JSON/text) | Implemented |
 | FpML documents | `fpml` | `FORMAT FPML` on the files, Kafka, RabbitMQ, and IBM MQ sources, and `fpml.field` on the FIX source: schema-validated FpML 5.13 documents projected to typed rows by profiles; embedded/single-node ([guide](../../docs/FPML_SOURCE.md)) | Implemented |
 
@@ -1044,8 +1044,8 @@ batch; lookups are separate.
 With `read.mode = 'append'`, the source reads each snapshot's data files (all of the starting
 snapshot with `read.bootstrap = 'initial'`, then the files each later snapshot appends) in path
 order, one file whole before the next. A file larger than the table's `read.split.target-size`
-(default 128 MiB) is read in byte ranges of whole row groups, and up to `read.scan.concurrency`
-files or ranges are read at once. The checkpoint names the snapshot and the next data file to read,
+(default 128 MiB) is read in byte ranges of whole row groups, at most 64 to a file, and up to
+`read.scan.concurrency` files or ranges are read at once. The checkpoint names the snapshot and the next data file to read,
 so a checkpoint barrier waits for one data file at most, and a resume continues at that file. The cursor is exact between any two files,
 so the read is certified exactly-once on one node, and with `read.splits` also in a cluster.
 
