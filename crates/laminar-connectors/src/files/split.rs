@@ -423,7 +423,8 @@ mod tests {
             contract.placement.map(|placement| placement.channels.get()),
             Some(4)
         );
-        assert!(!contract.is_exact_delivery_certified());
+        assert!(contract.is_exact_delivery_certified());
+        assert!(contract.is_cluster_exact_delivery_certified());
 
         let mut local = config(Some(4));
         local.set("path", "/data/landing");
@@ -434,6 +435,36 @@ mod tests {
                 .contains("needs an object-store directory"),
             "{error}"
         );
+    }
+
+    /// Resuming from the checkpoint taken after any batch reads exactly the rows not yet
+    /// emitted, including inside a partly read object.
+    #[tokio::test]
+    async fn every_batch_ends_at_an_exact_cut() {
+        for splits in [None, Some(4)] {
+            let store = Arc::new(InMemory::new());
+            put_objects(&store, 0..6, 5).await;
+            let all = lines(0..6, 5);
+            let mut source = start(&store, splits, SourcePosition::Initial, None)
+                .await
+                .unwrap();
+            let mut emitted = Vec::new();
+            let mut cuts = Vec::new();
+            while emitted.len() < all.len() {
+                emitted.extend(next_lines(&mut source, 2).await);
+                cuts.push((emitted.len(), source.checkpoint()));
+            }
+            source.close().await.unwrap();
+
+            for (before, cut) in cuts {
+                let mut resumed = start(&store, splits, resume_from(cut), None).await.unwrap();
+                let mut rows = emitted[..before].to_vec();
+                rows.extend(read_lines(&mut resumed).await);
+                rows.sort_unstable();
+                assert_eq!(rows, all, "a cut after {before} rows ({splits:?})");
+                resumed.close().await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]

@@ -39,8 +39,8 @@ key is admitted.
 | Iceberg (snapshot read) | BE | rejected |
 | Iceberg (append read) | ALO, BE | rejected |
 | Iceberg (append read, splits) | ALO, BE | ALO |
-| Files | ALO, BE | rejected |
-| Files (object store, splits) | ALO, BE | ALO |
+| Files | EO, ALO, BE | rejected |
+| Files (object store, splits) | EO, ALO, BE | EO, ALO |
 | RabbitMQ | ALO | ALO |
 | IBM MQ | ALO | ALO |
 | NATS JetStream | BE | rejected |
@@ -85,8 +85,8 @@ key is admitted.
 | Iceberg (snapshot read) | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
 | Iceberg (append read) | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
 | Iceberg (append read, splits) | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| Files | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| Files (object store, splits) | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| Files | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| Files (object store, splits) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
 | RabbitMQ | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
 | IBM MQ | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
 | NATS JetStream | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
@@ -112,7 +112,7 @@ key is admitted.
 | Iceberg (append read) | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | Iceberg (append read, splits) | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | Files | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
-| Files (object store, splits) | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
+| Files (object store, splits) | EO | EO | EO | ALO | — | EO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | RabbitMQ | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | IBM MQ | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | NATS JetStream | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
@@ -141,12 +141,15 @@ evidence behind each admitted exactly-once composition and exactly what that evi
 | NATS JetStream (replay) → Delta Lake append (S3/S3A) | Cluster | `nats_source::three_node_nats_source_delta_eo_kill9_soak` (candidate): the at-least-once replay leg's rounds (`kill -9` of the leader and each follower inside a checkpoint, each restarted and rejoining) with the rows forwarded through a stream to a Delta table on S3 instead of a NATS sink. One node at a time reads the stream, a file-backed stream with three replicas, and the reading node moves through the kills. After every round the table may hold no acknowledged id twice; at the end it must hold every acknowledged id once. Emulated S3 (SeaweedFS). |
 | NATS JetStream (replay, splits) → Delta Lake append (S3/S3A) | Cluster | `nats_source::three_node_nats_split_source_delta_eo_kill9_soak` (candidate): the same rounds and oracle over a stream with 12 subject partitions, each channel read by the owner of its vnode, so several nodes read the stream at once. |
 | NATS JetStream (replay, with or without splits) → Iceberg append (REST + S3), Kafka | Cluster | Admitted through the sinks' certification (the Kafka → Iceberg and Kafka → Kafka rows); no leg writes a NATS source to them. |
+| Files (object store, splits) → Delta Lake append (S3/S3A) | Cluster | `files_source::three_node_files_source_delta_eo_kill9_soak` (candidate): the at-least-once files leg's rounds (`kill -9` of the leader and each follower inside a checkpoint, each restarted and rejoining) with objects of 2,500 ids, more than one poll takes, forwarded through a stream to a Delta table on S3 instead of a MongoDB sink. After every round the table may hold no written id twice; at the end it must hold every written id once. Emulated S3 (SeaweedFS). |
+| Files (object store, splits) → Iceberg append (REST + S3), Kafka | Cluster | Admitted through the sinks' certification (the Kafka → Iceberg and Kafka → Kafka rows); no leg writes a files source to them. |
 | Kafka → Kafka | Cluster | `multi_writer_sinks::three_node_kafka_exactly_once_sink_kill9_soak`: a Kafka source feeds a projection that every node stages for a Kafka sink with `partition.count` and a `commit.topic`. `kill -9` of the leader and each follower inside a checkpoint, each restarted and rejoining, then the leader frozen with `SIGSTOP` before the committed index and before the sink's external commit, resumed after a successor commits; the stale leader must fence itself and exit. A `read_committed` oracle must find every produced row exactly once. `crates/laminar-connectors/tests/kafka_exactly_once.rs` adds several participants in one commit, participants routed over different partition counts, and a resumed committer re-driving a published cut while its successor's transaction is open. `multi_writer_sinks::three_node_kafka_exactly_once_sink_topology_migration_soak` adds a stream and a second exactly-once Kafka sink over it through the public topology API while the sink runs: the migration must go live on every node and two checkpoints after its cut must commit; the kept sink must hold every produced row exactly once, and the added sink every row produced after activation exactly once. Generator (splits), Delta Lake change feed and Kafka (Debezium) into Kafka, and Kafka upsert on input placed by its key, are admitted through the same sink certification. |
 | Kafka → Delta Lake append | Embedded / single-node | `single_node_eo_join_kill9_soak`: repeated `kill -9` of the server inside checkpoints; frozen-input oracles require every output row exactly once. Emulated S3 (SeaweedFS). |
 | Kafka → Kafka | Embedded / single-node | `crates/laminar-connectors/tests/kafka_exactly_once.rs`, `crates/laminar-db/tests/kafka_exactly_once_e2e.rs` |
 | FIX → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/fix_source_exactly_once.rs` |
 | Delta Lake change feed → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/delta_change_feed_exactly_once.rs`: a child process forwards a change feed (inserts of several polls each, updates and deletes) through a stream into a local append table and is killed four times; the table must hold every change of the feed, read independently through delta-rs, exactly once. Object-store tables rest on the Delta sink's own certification. The feed carries retractions, so the Iceberg append sink, which takes no changelog, rejects it even where the matrix pairs the contracts. |
 | NATS JetStream (replay, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/nats_replay_exactly_once.rs`: while ids are published to a stream, a child process forwards them through a stream into a local append table and is killed four times, unsplit and with `splits = 4` over the stream's subject partitions. After every kill the table may hold no id twice; at the end it must hold every acknowledged id once. Other exactly-once sinks rest on their own certification. |
+| Files (local or object-store directory, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/files_exactly_once.rs`: while JSON-lines files of 2,500 ids are written (eight before the first child starts; local files are renamed in whole), a child process forwards them through a stream into a local append table and is killed four times; every written id must be committed once. Runs over a local directory and over an S3 directory unsplit and with `splits = 4` (SeaweedFS). The same test at at-least-once commits ids twice, the first of them inside a file. |
 | Generator (splits) → managed state | Embedded / single-node | `local_exact_source_state_kill9_soak` with `LAMINAR_SOAK_SPLITS=4`: `kill -9` inside a checkpoint while the finite source moves and three times after it is exhausted; each recovery must restore the exact aggregate of the finite prefix, from a cursor with one offset per split, without replaying input. `crates/laminar-db/tests/generator_splits.rs` restarts an embedded split generator under exactly-once. |
 
 ## Evidence for cluster at-least-once sinks
@@ -261,6 +264,12 @@ puts objects of ids into an S3 prefix, seeded before the nodes start, and forwar
 a stream to a MongoDB sink, through the same kills. Every written id must reach the output
 collection, ids never written fail the run, duplicates are counted, and more than one node must
 have read the directory.
+
+Exactly once, the files source rests on its cursor being exact after every batch: the processed
+files and the next row of each partly read file. A file must be complete and must not change once
+it is in the directory: write a local file elsewhere and rename it in (an object-store put is
+atomic). A partly read file whose size or content changed stops the source; a file rewritten after
+it was read whole is not read again, at any delivery level.
 
 A NATS JetStream replay source with `splits = n` reads one channel per partition token of the
 stream's subject transform, and each channel keeps its own committed stream sequence, so every

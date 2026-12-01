@@ -117,6 +117,12 @@ mod delta_output;
 #[cfg(all(feature = "kafka", feature = "files", feature = "mongodb-cdc"))]
 #[path = "cluster_soak/files_source.rs"]
 mod files_source;
+#[cfg(all(
+    feature = "kafka",
+    any(feature = "nats", all(feature = "files", feature = "mongodb-cdc"))
+))]
+#[path = "cluster_soak/forwarded_output.rs"]
+mod forwarded_output;
 #[cfg(all(feature = "kafka", feature = "ibmmq"))]
 #[path = "cluster_soak/ibmmq_source.rs"]
 mod ibmmq_source;

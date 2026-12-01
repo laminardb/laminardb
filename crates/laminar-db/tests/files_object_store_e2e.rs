@@ -11,51 +11,21 @@ use std::time::Duration;
 use arrow::array::{Array, Int64Array};
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{ExecuteResult, LaminarDB};
-use object_store::aws::AmazonS3Builder;
-use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
 
-const ENDPOINT: &str = "http://localhost:9000";
-const BUCKET: &str = "warehouse";
+#[path = "common/s3_bucket.rs"]
+mod s3_bucket;
+
+use s3_bucket::{bucket, files_source_options, put_ids};
+
 const CONVERGE: Duration = Duration::from_secs(30);
 
-fn bucket() -> Arc<dyn ObjectStore> {
-    Arc::new(
-        AmazonS3Builder::new()
-            .with_bucket_name(BUCKET)
-            .with_endpoint(ENDPOINT)
-            .with_access_key_id("minioadmin")
-            .with_secret_access_key("minioadmin")
-            .with_region("us-east-1")
-            .with_allow_http(true)
-            .build()
-            .expect("S3 client"),
-    )
-}
-
-async fn put_ids(store: &dyn ObjectStore, key: &str, ids: &[i64]) {
-    let body: String = ids.iter().map(|id| format!("{{\"id\":{id}}}\n")).collect();
-    store
-        .put(&ObjectPath::from(key), PutPayload::from(body.into_bytes()))
-        .await
-        .expect("put object");
-}
-
 fn statements(prefix: &str, splits: Option<u32>) -> Vec<String> {
-    let splits = splits.map_or_else(String::new, |splits| {
-        format!(",\n                'splits' = '{splits}'")
-    });
+    let splits = splits.map_or_else(String::new, |splits| format!(", 'splits' = '{splits}'"));
     vec![
         format!(
-            "CREATE SOURCE events (id BIGINT NOT NULL) FROM FILES (
-                'path' = 's3://{BUCKET}/{prefix}',
-                'poll_interval' = '50ms',
-                'storage.aws_endpoint' = '{ENDPOINT}',
-                'storage.aws_access_key_id' = 'minioadmin',
-                'storage.aws_secret_access_key' = '${{E2E_S3_SECRET}}',
-                'storage.aws_region' = 'us-east-1',
-                'storage.aws_allow_http' = 'true'{splits}
-             ) FORMAT JSON"
+            "CREATE SOURCE events (id BIGINT NOT NULL) FROM FILES ({}, 'poll_interval' = '50ms'\
+             {splits}) FORMAT JSON",
+            files_source_options(prefix, "E2E_S3_SECRET")
         ),
         "CREATE MATERIALIZED VIEW deliveries AS \
          SELECT id, COUNT(*) AS deliveries FROM events GROUP BY id"
@@ -157,9 +127,9 @@ async fn reads_each_object_once_across_a_checkpointed_restart(splits: Option<u32
         .expect("clock")
         .as_nanos();
     let prefix = format!("files-e2e/{nanos}");
-    put_ids(store.as_ref(), &format!("{prefix}/a.json"), &[1, 2, 3]).await;
-    put_ids(store.as_ref(), &format!("{prefix}/b.json"), &[4, 5]).await;
-    put_ids(store.as_ref(), &format!("{prefix}/nested/x.json"), &[99]).await;
+    put_ids(store.as_ref(), &format!("{prefix}/a.json"), [1, 2, 3]).await;
+    put_ids(store.as_ref(), &format!("{prefix}/b.json"), [4, 5]).await;
+    put_ids(store.as_ref(), &format!("{prefix}/nested/x.json"), [99]).await;
     let dir = tempfile::tempdir().expect("dir");
     let storage = dir.path().join("storage");
     let ddl = statements(&prefix, splits);
@@ -171,7 +141,7 @@ async fn reads_each_object_once_across_a_checkpointed_restart(splits: Option<u32
     db.shutdown().await.expect("shutdown");
     drop(db);
 
-    put_ids(store.as_ref(), &format!("{prefix}/c.json"), &[6]).await;
+    put_ids(store.as_ref(), &format!("{prefix}/c.json"), [6]).await;
     let db = reopen(&storage, &ddl).await;
     db.start().await.expect("restart");
     wait_for_ids(&db, 1..=6).await;

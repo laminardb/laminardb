@@ -4,6 +4,13 @@
 
 ### Added
 
+- The files source is certified for exactly-once delivery: from a local or object-store directory,
+  with or without `splits`, in embedded and single-node mode with any exactly-once sink, and from
+  an object-store directory with `splits` in a cluster with the cluster exactly-once sinks (Delta
+  Lake append on direct S3/S3A, the REST-catalog Iceberg append sink, and Kafka with
+  `partition.count`). Its checkpoint after any batch names exactly the rows read, down to the next
+  row of a partly read file. A file must be complete and unchanged once it is in the directory:
+  write a local file elsewhere and rename it in.
 - A NATS JetStream replay source (`consumer.mode = 'replay'`, with or without `splits`) is
   certified for exactly-once delivery in every mode: in embedded and single-node mode with any
   exactly-once sink, and in a cluster with the cluster exactly-once sinks (Delta Lake append on
@@ -216,6 +223,12 @@
 
 ### Fixed
 
+- On macOS, a files source over a local directory reached through a symbolic link (any directory
+  under `/var` or `/tmp`) could read a file twice: the file-system watcher reported a new file under
+  the link's target while the directory scan reported it under the configured path, so the two
+  spellings counted as different files, and a restart read again every file the watcher had
+  reported. New files now take the configured directory's spelling. A checkpoint taken before this
+  fix may still name a file the watcher reported; such a file is read once more after the upgrade.
 - In cluster mode a topology migration now completes on a pipeline with an exactly-once sink
   (Kafka, Delta Lake or Iceberg). Such a leader always holds the sink epoch of its next
   checkpoint, and a migration request could not be admitted beside it: the request timed out, or,

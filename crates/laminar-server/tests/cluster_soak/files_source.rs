@@ -1,27 +1,37 @@
-//! Three-node at-least-once soak for a files source split over an S3 directory. A writer puts
-//! JSON-lines objects of ids `0..` into a run-scoped prefix. The source hashes each object's key
-//! into one of `splits = <vnodes>` channels, each read by the owner of the vnode the engine's
-//! channel route gives it, so every node reads part of the directory. A stream forwards each id to
-//! a MongoDB sink, and an independent oracle counts the ids in the output collection. The observed
-//! leader and each follower are killed inside a checkpoint and rejoin (`kill_rejoin`): survivors
-//! resume a dead node's channels from the committed cut, and channels moved at a rejoin resume
-//! from the handoff cut.
+//! Three-node soaks for a files source split over an S3 directory. A writer puts JSON-lines
+//! objects of ids `0..` into a run-scoped prefix. The source hashes each object's key into one of
+//! `splits = <vnodes>` channels, each read by the owner of the vnode the engine's channel route
+//! gives it, so every node reads part of the directory. The observed leader and each follower are
+//! killed inside a checkpoint and rejoin (`kill_rejoin`): survivors resume a dead node's channels
+//! from the committed cut, and channels moved at a rejoin resume from the handoff cut.
 //!
-//! Every written id must reach the output and no other id may; duplicates are reported. More than
-//! one node must have read the directory, and every node must keep committing checkpoints.
+//! - `three_node_files_source_kill9_soak`: at least once, a stream forwards each id to a MongoDB
+//!   sink, and an independent oracle counts the ids in the output collection; duplicates are
+//!   reported.
+//! - `three_node_files_source_delta_eo_kill9_soak`: exactly once into a Delta table on S3, with
+//!   objects of more rows than one poll takes, so a cut can fall inside an object. After every
+//!   round the table may hold no id twice, and at the end it must hold every written id once.
+//!
+//! Every written id must reach the output and no other id may. More than one node must have read
+//! the directory, and every node must keep committing checkpoints.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
 //!   --features cluster,aws,kafka,files,mongodb-cdc --test cluster_soak \
 //!   files_source::three_node_files_source_kill9_soak -- --ignored --exact --nocapture
+//! cargo test --profile soak -p laminar-server --no-default-features \
+//!   --features cluster,aws,kafka,files,mongodb-cdc,delta-lake-s3 --test cluster_soak \
+//!   files_source::three_node_files_source_delta_eo_kill9_soak -- --ignored --exact --nocapture
 //! ```
 //!
 //! The input directory is a run-scoped prefix of the shared `LAMINAR_SOAK_CHECKPOINT_URL`, written
 //! and read with the `LAMINAR_SOAK_S3_*` settings. It also reads `LAMINAR_SOAK_KEY_GROUPS`,
 //! `LAMINAR_SOAK_INTERVAL_MS`, `LAMINAR_SOAK_MAX_RECOVERY_MS`, `LAMINAR_SOAK_DISCOVERY`,
 //! `LAMINAR_SOAK_KILLS` (default 4), `LAMINAR_SOAK_SECONDS` (steady phase after the kills, default
-//! 30), `LAMINAR_SOAK_RPS` (default 400) and the output database of the MongoDB sink soak.
+//! 30) and `LAMINAR_SOAK_RPS` (default 400). The at-least-once leg reads the output database of the
+//! MongoDB sink soak; the exactly-once leg reads `LAMINAR_SOAK_DELTA_BUCKET`.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,18 +42,22 @@ use std::time::{Duration, Instant};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStoreExt as _, PutPayload};
 
+use super::forwarded_output::ForwardedOutput;
 use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, record_consumers, steady_phase, SoakSettings,
     CHECKPOINTS_COMPLETED,
 };
+use super::multi_writer_sinks::block_on;
 use super::multi_writer_sinks::mongo::MongoDb;
-use super::multi_writer_sinks::{block_on, wait_for_delivery, Destination as _};
 use super::{
     scoped_soak_storage_url, soak_run_id, wait_for, wait_for_converged_durable_checkpoint,
     JoinDelivery, ResolvedExecutable, NODES,
 };
 
+/// Objects the at-least-once writer puts each second.
 const OBJECTS_PER_SECOND: u64 = 4;
+/// Ids in each object of the exactly-once leg: more than one poll takes (1,024 rows).
+const EXACT_IDS_PER_OBJECT: u64 = 2_500;
 /// Objects the writer puts before any node starts.
 const SEED_OBJECTS: u64 = 8;
 const PUT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -52,25 +66,48 @@ const PUT_ATTEMPTS: u32 = 20;
 #[test]
 #[ignore = "spawns 3 real laminardb processes with S3 and MongoDB"]
 fn three_node_files_source_kill9_soak() {
+    soak(JoinDelivery::AtLeastOnce);
+}
+
+#[cfg(feature = "delta-lake-s3")]
+#[test]
+#[ignore = "spawns 3 real laminardb processes with S3 and a Delta sink"]
+fn three_node_files_source_delta_eo_kill9_soak() {
+    soak(JoinDelivery::ExactlyOnce);
+}
+
+fn soak(delivery: JoinDelivery) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
             .unwrap_or_else(|error| panic!("invalid soak server executable: {error}")),
     );
     executable.describe();
-    let settings = SoakSettings::from_environment(JoinDelivery::AtLeastOnce);
-    let sink = MongoDb::from_environment();
+    let settings = SoakSettings::from_environment(delivery);
     let run_id = soak_run_id();
     let checkpoint_url =
         scoped_soak_storage_url("LAMINAR_SOAK_CHECKPOINT_URL", &run_id, "checkpoints");
     let input = Input::from_environment(&run_id);
-    let output = sink.name(&run_id);
-    sink.create(&output);
-    let mut oracle = sink.spawn_oracle(&output);
+    let (output, sink) = ForwardedOutput::create(
+        delivery,
+        MongoDb::from_environment,
+        &run_id,
+        "files-source",
+        "files_output",
+        "files_forwarded",
+    );
+    // The rounds check the output while the liveness check holds it.
+    let output = RefCell::new(output);
 
-    let mut writer = Writer::spawn(input.clone(), settings.rps);
+    let ids_per_object = match delivery {
+        JoinDelivery::AtLeastOnce => (settings.rps / OBJECTS_PER_SECOND).max(1),
+        JoinDelivery::ExactlyOnce => EXACT_IDS_PER_OBJECT,
+    };
+    let object_interval =
+        Duration::from_secs(ids_per_object) / u32::try_from(settings.rps).unwrap();
+    let mut writer = Writer::spawn(input.clone(), object_interval, ids_per_object);
     wait_for(
         "the writer to seed the input directory",
-        settings.recovery_ceiling,
+        settings.recovery_ceiling + object_interval * u32::try_from(SEED_OBJECTS).unwrap(),
         || {
             writer.assert_running();
             writer.objects() >= SEED_OBJECTS
@@ -88,12 +125,14 @@ fn three_node_files_source_kill9_soak() {
         &settings,
         &checkpoint_url,
         "",
-        &workload(&input, settings.key_groups, &sink.sink_properties(&output)),
+        &workload(&input, settings.key_groups, &sink),
     );
 
+    #[cfg(feature = "delta-lake-s3")]
+    let objects_put = Arc::clone(&writer.objects);
     let mut live = || {
         writer.assert_running();
-        oracle.assert_running();
+        output.borrow_mut().assert_running();
     };
     let mut consumers = BTreeSet::new();
     let mut latest = boot(&mut nodes, &mut live, &settings, CHECKPOINTS_COMPLETED);
@@ -110,6 +149,11 @@ fn three_node_files_source_kill9_soak() {
             latest,
         );
         record_consumers(&nodes, &mut consumers);
+        // Objects are put one at a time, so no id of a later object can be in the table yet.
+        #[cfg(feature = "delta-lake-s3")]
+        output.borrow().assert_round(round, || {
+            (objects_put.load(Ordering::Acquire) + 1) * ids_per_object
+        });
     }
     steady_phase(
         &mut nodes,
@@ -126,27 +170,20 @@ fn three_node_files_source_kill9_soak() {
     record_consumers(&nodes, &mut consumers);
 
     let (written, objects) = writer.stop();
-    let observed = wait_for_delivery(oracle, 0..written, settings.recovery_ceiling);
-    let unexpected: Vec<u64> = observed.range(written..).map(|(id, _)| *id).collect();
-    assert!(
-        unexpected.is_empty(),
-        "the output holds {} ids that were never written, first {:?}",
-        unexpected.len(),
-        &unexpected[..unexpected.len().min(8)]
-    );
+    let duplicates = output
+        .into_inner()
+        .finish(written, settings.recovery_ceiling);
     assert!(
         consumers.len() > 1,
         "only node {consumers:?} ever read the directory: the splits never spread"
     );
-    let duplicates: u64 = observed.values().map(|count| u64::from(count - 1)).sum();
     eprintln!(
-        "soak: files source across {NODES} nodes: {} splits, written={written} in {objects} \
-         objects, lost=0 duplicates={duplicates} consumers={consumers:?} kills={} (followers \
-         {killed_followers:?})",
+        "soak: files source ({delivery:?}) across {NODES} nodes: {} splits, written={written} in \
+         {objects} objects, lost=0 duplicates={duplicates} consumers={consumers:?} kills={} \
+         (followers {killed_followers:?})",
         settings.key_groups, settings.kills
     );
     drop(nodes);
-    sink.delete(&output);
 }
 
 /// The input directory: a run-scoped prefix beside the checkpoints, on the same S3 endpoint.
@@ -209,12 +246,6 @@ nullable = false
 [[pipeline]]
 name = "files_forwarded"
 sql = "SELECT id FROM files_input"
-
-[[sink]]
-name = "files_output"
-pipeline = "files_forwarded"
-connector = "mongodb-sink"
-[sink.properties]
 {sink}"#,
         url = input.url,
     )
@@ -229,12 +260,15 @@ struct Writer {
 }
 
 impl Writer {
-    fn spawn(input: Input, rps: u64) -> Self {
+    /// Put an object of `ids_per_object` ids every `interval`.
+    fn spawn(input: Input, interval: Duration, ids_per_object: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let objects = Arc::new(AtomicU64::new(0));
         let handle = {
             let (stop, objects) = (Arc::clone(&stop), Arc::clone(&objects));
-            std::thread::spawn(move || block_on(write(&input, rps, &stop, &objects)))
+            std::thread::spawn(move || {
+                block_on(write(&input, interval, ids_per_object, &stop, &objects))
+            })
         };
         Self {
             stop,
@@ -277,16 +311,20 @@ impl Drop for Writer {
     }
 }
 
-async fn write(input: &Input, rps: u64, stop: &AtomicBool, objects: &AtomicU64) -> (u64, u64) {
+async fn write(
+    input: &Input,
+    interval: Duration,
+    ids_per_object: u64,
+    stop: &AtomicBool,
+    objects: &AtomicU64,
+) -> (u64, u64) {
     let store = super::topology_baseline::objects_for_namespace(&input.url);
-    let per_object = (rps / OBJECTS_PER_SECOND).max(1);
-    let interval = Duration::from_secs(1) / u32::try_from(OBJECTS_PER_SECOND).unwrap();
     let start = tokio::time::Instant::now();
     let (mut written, mut put, mut failures) = (0_u64, 0_u64, 0_u32);
     // A failed put is retried even after the stop, so the written ids stay a prefix.
     while failures > 0 || !stop.load(Ordering::Acquire) {
         tokio::time::sleep_until(start + interval * u32::try_from(put).unwrap()).await;
-        let body: String = (written..written + per_object)
+        let body: String = (written..written + ids_per_object)
             .map(|id| format!("{{\"id\":{id}}}\n"))
             .collect();
         let key = ObjectPath::from(format!("{put:010}.json"));
@@ -297,7 +335,7 @@ async fn write(input: &Input, rps: u64, stop: &AtomicBool, objects: &AtomicU64) 
         .await;
         match result {
             Ok(Ok(_)) => {
-                written += per_object;
+                written += ids_per_object;
                 put += 1;
                 objects.store(put, Ordering::Release);
                 failures = 0;

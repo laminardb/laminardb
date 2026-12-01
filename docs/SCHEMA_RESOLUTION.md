@@ -89,8 +89,8 @@ always emit JSON and reject `FORMAT` settings in both server and client mode.
 Embedded and single-node deployments use these contracts within their existing
 delivery constraints. Cluster admission remains fail-closed: whole-node reference
 tables/materialized views and unsupported distributed SQL remain rejected.
-Cluster exactly-once still requires Kafka, split generator, Delta Lake change feed or NATS
-JetStream replay input and the certified direct S3/S3A append Delta sink, REST-catalog/direct-S3
+Cluster exactly-once still requires Kafka, split generator, Delta Lake change feed, NATS
+JetStream replay or split object-store files input and the certified direct S3/S3A append Delta sink, REST-catalog/direct-S3
 append Iceberg sink, or a Kafka sink with `partition.count` set. Schema discovery alone cannot
 certify any composition.
 

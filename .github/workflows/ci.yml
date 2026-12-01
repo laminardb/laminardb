@@ -591,8 +591,8 @@ jobs:
         run: |
           docker compose -p laminardb-files-ci -f tests/docker/iceberg-compose.yml up -d --wait seaweedfs
           docker compose -p laminardb-files-ci -f tests/docker/iceberg-compose.yml run --rm seaweedfs-init
-      - name: Run files source on S3 end-to-end test
-        run: cargo test -p laminar-db --no-default-features --features files,aws --test files_object_store_e2e -- --ignored --nocapture
+      - name: Run files source on S3 end-to-end tests
+        run: cargo test -p laminar-db --no-default-features --features files,aws,delta-lake --test files_object_store_e2e --test files_exactly_once -- --ignored --nocapture --test-threads=1
       - name: Capture service logs after failure
         if: failure()
         continue-on-error: true

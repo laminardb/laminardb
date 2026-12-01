@@ -640,7 +640,7 @@ struct AddedSink {
 
 /// Require `observed` to hold only produced ids and, under exactly-once, none twice; returns the
 /// duplicate count.
-fn assert_produced_ids_only(
+pub(crate) fn assert_produced_ids_only(
     observed: &BTreeMap<u64, u32>,
     produced: u64,
     exactly_once: bool,

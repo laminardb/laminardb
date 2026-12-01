@@ -6,7 +6,7 @@
 //! - **Event mode**: `notify::recommended_watcher()` for local filesystems
 //! - **Poll mode**: `notify::PollWatcher` for NFS/CIFS/FUSE mounts
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -339,7 +339,7 @@ async fn local_discovery_loop(
     }
 
     // Channel from notify watcher → our async loop.
-    let (notify_tx, notify_rx) = mpsc::bounded_async::<String>(512);
+    let (notify_tx, notify_rx) = mpsc::bounded_async::<PathBuf>(512);
 
     // Start the appropriate watcher.
     // Both RecommendedWatcher and PollWatcher are Send, but `dyn Watcher` is not.
@@ -360,9 +360,7 @@ async fn local_discovery_loop(
             move |result: Result<notify::Event, notify::Error>| {
                 if let Ok(event) = result {
                     for path in event.paths {
-                        if let Some(s) = path.to_str() {
-                            let _ = notify_tx_clone.send(s.to_string());
-                        }
+                        let _ = notify_tx_clone.send(path);
                     }
                 }
             },
@@ -387,9 +385,7 @@ async fn local_discovery_loop(
                     match event.kind {
                         EventKind::Create(_) | EventKind::Modify(_) => {
                             for path in event.paths {
-                                if let Some(s) = path.to_str() {
-                                    let _ = notify_tx_clone.send(s.to_string());
-                                }
+                                let _ = notify_tx_clone.send(path);
                             }
                         }
                         _ => {}
@@ -431,7 +427,9 @@ async fn local_discovery_loop(
     loop {
         // Drain new events.
         while let Ok(path) = notify_rx.try_recv() {
-            stage_candidate(path, glob_matcher.as_ref(), &known, &mut pending);
+            if let Some(path) = spelled_under(Path::new(&watch_dir), &path) {
+                stage_candidate(path, glob_matcher.as_ref(), &known, &mut pending);
+            }
         }
 
         // Check stabilised files.
@@ -462,6 +460,18 @@ async fn local_discovery_loop(
 
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// An event's path as the scan of `watched` spells it. The watch is not recursive, so an event
+/// names a direct child, or the directory itself, which then matches no file. A watcher may report
+/// it under another spelling of the directory (macOS reports `/private/var/...` for a watch on
+/// `/var/...`), and the inventory and the processed-file manifest match paths exactly.
+fn spelled_under(watched: &Path, event_path: &Path) -> Option<String> {
+    watched
+        .join(event_path.file_name()?)
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 fn scan_initial_inventory(
@@ -584,6 +594,21 @@ mod tests {
     use super::*;
     use crate::connector::ConnectorTaskOwner;
     use crate::files::manifest::FileIngestionManifest;
+
+    #[test]
+    fn an_event_path_takes_the_spelling_of_the_watched_directory() {
+        let watched = Path::new("/var/folders/t/landing");
+        let scanned = watched.join("a.json").to_str().map(str::to_owned);
+        assert_eq!(
+            spelled_under(watched, Path::new("/private/var/folders/t/landing/a.json")),
+            scanned
+        );
+        assert_eq!(
+            spelled_under(watched, Path::new("/var/folders/t/landing/a.json")),
+            scanned
+        );
+        assert_eq!(spelled_under(watched, Path::new("/")), None);
+    }
 
     #[test]
     fn test_split_dir_and_glob() {
