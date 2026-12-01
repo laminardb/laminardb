@@ -387,7 +387,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs postgres
-            candidate: "true"
           - label: Cluster ALO keyed PostgreSQL, MongoDB and Kafka sinks (gossip)
             test: keyed_sinks::three_node_postgres_keyed_sinks_kill9_soak
             features: cluster,aws,kafka,postgres-cdc,postgres-sink,mongodb-cdc
@@ -405,7 +404,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs redpanda postgres mongodb
-            candidate: "true"
           - label: Cluster ALO PostgreSQL upsert copy into an interval join (gossip)
             test: postgres_upsert_copy_source::three_node_postgres_upsert_copy_interval_kill9_soak
             features: cluster,aws,kafka,postgres-cdc,postgres-sink
@@ -422,7 +420,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs redpanda postgres
-            candidate: "true"
           - label: Cluster ALO PostgreSQL sink (gossip)
             test: multi_writer_sinks::three_node_postgres_sink_kill9_soak
             features: cluster,aws,kafka,postgres-sink
@@ -547,7 +544,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs redpanda
-            candidate: "true"
           - label: Cluster EO Kafka sink topology migration (gossip)
             test: multi_writer_sinks::three_node_kafka_exactly_once_sink_topology_migration_soak
             features: cluster,aws,kafka
@@ -565,7 +561,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs redpanda
-            candidate: "true"
           - label: Cluster ALO split generator (gossip)
             test: generator_splits::three_node_generator_splits_kill9_soak
             features: cluster,aws,kafka
@@ -597,7 +592,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs
-            candidate: "true"
           - label: Cluster EO Delta change feed to Delta (gossip)
             test: delta_cdf_source::three_node_delta_cdf_delta_eo_kill9_soak
             features: cluster,aws,kafka,delta-lake-s3
@@ -613,7 +607,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs
-            candidate: "true"
           - label: Cluster EO split generator to Delta (gossip)
             test: generator_splits::three_node_generator_splits_delta_eo_kill9_soak
             features: cluster,aws,kafka,delta-lake-s3
