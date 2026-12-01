@@ -598,13 +598,14 @@ mod tests {
     #[test]
     fn an_event_path_takes_the_spelling_of_the_watched_directory() {
         let watched = Path::new("/var/folders/t/landing");
+        let scanned = watched.join("a.json").to_str().map(str::to_owned);
         assert_eq!(
             spelled_under(watched, Path::new("/private/var/folders/t/landing/a.json")),
-            Some("/var/folders/t/landing/a.json".to_owned())
+            scanned
         );
         assert_eq!(
             spelled_under(watched, Path::new("/var/folders/t/landing/a.json")),
-            Some("/var/folders/t/landing/a.json".to_owned())
+            scanned
         );
         assert_eq!(spelled_under(watched, Path::new("/")), None);
     }

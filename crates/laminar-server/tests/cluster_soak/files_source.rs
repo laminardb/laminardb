@@ -102,10 +102,12 @@ fn soak(delivery: JoinDelivery) {
         JoinDelivery::AtLeastOnce => (settings.rps / OBJECTS_PER_SECOND).max(1),
         JoinDelivery::ExactlyOnce => EXACT_IDS_PER_OBJECT,
     };
-    let mut writer = Writer::spawn(input.clone(), settings.rps, ids_per_object);
+    let object_interval =
+        Duration::from_secs(ids_per_object) / u32::try_from(settings.rps).unwrap();
+    let mut writer = Writer::spawn(input.clone(), object_interval, ids_per_object);
     wait_for(
         "the writer to seed the input directory",
-        settings.recovery_ceiling,
+        settings.recovery_ceiling + object_interval * u32::try_from(SEED_OBJECTS).unwrap(),
         || {
             writer.assert_running();
             writer.objects() >= SEED_OBJECTS
@@ -258,14 +260,14 @@ struct Writer {
 }
 
 impl Writer {
-    /// Put objects of `ids_per_object` ids at `rps` ids a second.
-    fn spawn(input: Input, rps: u64, ids_per_object: u64) -> Self {
+    /// Put an object of `ids_per_object` ids every `interval`.
+    fn spawn(input: Input, interval: Duration, ids_per_object: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let objects = Arc::new(AtomicU64::new(0));
         let handle = {
             let (stop, objects) = (Arc::clone(&stop), Arc::clone(&objects));
             std::thread::spawn(move || {
-                block_on(write(&input, rps, ids_per_object, &stop, &objects))
+                block_on(write(&input, interval, ids_per_object, &stop, &objects))
             })
         };
         Self {
@@ -311,13 +313,12 @@ impl Drop for Writer {
 
 async fn write(
     input: &Input,
-    rps: u64,
+    interval: Duration,
     ids_per_object: u64,
     stop: &AtomicBool,
     objects: &AtomicU64,
 ) -> (u64, u64) {
     let store = super::topology_baseline::objects_for_namespace(&input.url);
-    let interval = Duration::from_secs(ids_per_object) / u32::try_from(rps).unwrap();
     let start = tokio::time::Instant::now();
     let (mut written, mut put, mut failures) = (0_u64, 0_u64, 0_u32);
     // A failed put is retried even after the stop, so the written ids stay a prefix.

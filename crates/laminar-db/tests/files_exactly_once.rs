@@ -118,8 +118,12 @@ fn spawn_child(dir: &Path, source_options: &str) -> ChildPipeline {
 }
 
 /// Kill the child pipeline `KILLS` times while files are written, then require every written id
-/// in the output exactly once.
-async fn process_kills_commit_every_id_once(input: InputDirectory, source_options: &str) {
+/// in the output exactly once; `case` names the run in the report.
+async fn process_kills_commit_every_id_once(
+    case: &str,
+    input: InputDirectory,
+    source_options: &str,
+) {
     let dir = tempfile::tempdir().expect("dir");
     let output = output_table(dir.path());
     let stop = Arc::new(AtomicBool::new(false));
@@ -129,8 +133,7 @@ async fn process_kills_commit_every_id_once(input: InputDirectory, source_option
     let written = writer.await.expect("writer");
     assert_every_id_once(child, &output, written).await;
     eprintln!(
-        "exactly-once files process-kill run ({source_options}): {KILLS} kills, {written} ids \
-         committed once"
+        "exactly-once files process-kill run ({case}): {KILLS} kills, {written} ids committed once"
     );
 }
 
@@ -147,20 +150,34 @@ async fn process_kills_commit_every_local_file_row_exactly_once() {
         "'path' = '{}', 'stabilisation_delay' = '50ms'",
         location(&directory)
     );
-    process_kills_commit_every_id_once(InputDirectory::Local { directory, staging }, &options)
-        .await;
+    process_kills_commit_every_id_once(
+        "local directory",
+        InputDirectory::Local { directory, staging },
+        &options,
+    )
+    .await;
 }
 
-/// The S3 case over the prefix `name`, with `splits` when given.
+/// The S3 case over a fresh prefix named after `name`, with `splits` when given.
 #[cfg(feature = "aws")]
 async fn process_kills_commit_every_object_row_once(name: &str, splits: Option<u32>) {
-    let prefix = format!("files-exactly-once/{name}-{}", std::process::id());
+    // A persistent bucket may still hold an earlier run's objects under a reused process id.
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_nanos();
+    let prefix = format!("files-exactly-once/{name}-{}-{started}", std::process::id());
     let splits = splits.map_or_else(String::new, |splits| format!(", 'splits' = '{splits}'"));
     let options = format!(
         "{}{splits}",
         s3_bucket::files_source_options(&prefix, CHILD_S3_SECRET)
     );
-    process_kills_commit_every_id_once(InputDirectory::S3 { prefix }, &options).await;
+    process_kills_commit_every_id_once(
+        &format!("S3 {name}"),
+        InputDirectory::S3 { prefix },
+        &options,
+    )
+    .await;
 }
 
 #[cfg(feature = "aws")]

@@ -69,8 +69,9 @@ Cluster exact-delivery admission remains limited to Kafka, split generator, Delt
 feed, NATS JetStream replay or split object-store files input with an S3/S3A append-mode Delta sink, a REST-catalog Iceberg append sink backed by
 S3/S3A storage (not the change feed, whose changes carry retractions), or a Kafka sink with
 `partition.count` set (change feed input only into an upsert topic). Sink startup probes a custom
-S3 endpoint's atomic conditional create before new table creation; failure closes admission. Azure
-and GCS remain at-least-once in cluster mode.
+S3 endpoint's atomic conditional create before new table creation; failure closes admission.
+Delta Lake and Iceberg sinks on Azure and GCS remain at-least-once in cluster mode; sources on them
+(the Delta change feed and split files) are certified across nodes into those S3 sinks.
 
 ## Locations and canonicalisation
 
