@@ -963,7 +963,7 @@ different partition counts (nothing becomes visible), a resumed committer re-dri
 cut while its successor's transaction is open (the successor's transaction is aborted and the cut
 is not published again), and upsert tombstones. It passes on Redpanda 26.1.13 and Apache Kafka
 4.1.1. In a cluster, `multi_writer_sinks::three_node_kafka_exactly_once_sink_kill9_soak`
-(candidate) kills the leader and each follower inside a checkpoint, then freezes the leader
+kills the leader and each follower inside a checkpoint, then freezes the leader
 before the committed index and before the sink's external commit until a successor commits; a
 `read_committed` oracle must find every produced row exactly once.
 
