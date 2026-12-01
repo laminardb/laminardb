@@ -11,6 +11,7 @@ use iceberg::scan::{ArrowRecordBatchStream, FileScanTask, FileScanTaskStream};
 use iceberg::spec::{NameMapping, SchemaRef, SnapshotRef, TableProperties};
 use iceberg::table::Table;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::error::ConnectorError;
 use crate::lakehouse::iceberg_config::IcebergSourceConfig;
@@ -25,8 +26,8 @@ use super::cursor::{
 use super::read_schema::{ReadProjection, ReadSchemaBinding};
 use super::split::{data_file_channel, ChannelPosition, SnapshotPosition};
 
-/// Batches each data file reads before its turn, so the next files' first reads overlap the
-/// file being emitted. A snapshot read holds at most `read.scan.concurrency` times this many.
+/// Batches each data file reads ahead of its turn, so the next files' reads overlap the file
+/// being emitted. A snapshot read holds about `read.scan.concurrency` times this many.
 const READ_AHEAD_BATCHES: usize = 2;
 
 /// The position a source holds once the output carrying it is emitted: before the next data
@@ -437,7 +438,7 @@ impl ScanReader<'_> {
     }
 
     /// Read the files of `read` in path order, one file after another, with up to
-    /// `concurrency` files read ahead. The last batch of each file carries the position before
+    /// `concurrency` files read at once. The last batch of each file carries the position before
     /// the next file, and the last file's the position past the read.
     async fn read(&self, read: SnapshotRead) -> Result<(), ConnectorError> {
         let SnapshotRead {
@@ -461,13 +462,28 @@ impl ScanReader<'_> {
             .with_batch_size(8_192)
             .with_data_file_concurrency_limit(1)
             .build();
-        let timeout = self.request_timeout;
-        let mut opened = futures_util::stream::iter(tasks)
-            .map(move |task| open_data_file(reader.clone(), task, timeout))
-            .buffered(self.concurrency);
+        // Dropping the set when the scan ends or is aborted aborts every file still being read.
+        let mut readers = JoinSet::new();
+        let mut ahead = VecDeque::with_capacity(self.concurrency);
+        let mut unread = tasks.into_iter();
         let mut storage_bytes = 0;
         let mut index = 0;
-        while let Some(file) = opened.next().await {
+        loop {
+            while readers.try_join_next().is_some() {}
+            while ahead.len() < self.concurrency {
+                let Some(task) = unread.next() else {
+                    break;
+                };
+                ahead.push_back(read_ahead(
+                    &mut readers,
+                    &reader,
+                    task,
+                    self.request_timeout,
+                )?);
+            }
+            let Some(file) = ahead.pop_front() else {
+                break;
+            };
             index += 1;
             let reading = order.get(index).map(|next| {
                 let next_data_file = next.clone();
@@ -480,7 +496,7 @@ impl ScanReader<'_> {
                 }
             });
             let reached = position.at(reading)?;
-            storage_bytes += self.send_file(file?, reached, &projection).await?;
+            storage_bytes += self.send_file(file, reached, &projection).await?;
         }
         send(
             self.sender,
@@ -496,12 +512,12 @@ impl ScanReader<'_> {
     /// file took.
     async fn send_file(
         &self,
-        mut file: OpenedDataFile,
+        mut file: DataFileRead,
         reached: Progress,
         projection: &ReadProjection,
     ) -> Result<u64, ConnectorError> {
         let mut held = None;
-        while let Some(batch) = file.next_batch(self.request_timeout).await? {
+        while let Some(batch) = file.next_batch().await? {
             if batch.num_rows() == 0 {
                 continue;
             }
@@ -563,59 +579,48 @@ pub(super) fn in_read_order(
     Ok(tasks)
 }
 
-/// A data file opened for reading, with its first batches read ahead of its turn.
-struct OpenedDataFile {
-    read_ahead: VecDeque<RecordBatch>,
-    /// The rest of the file; none once it is read.
-    rest: Option<ArrowRecordBatchStream>,
+/// A data file read by its own task ahead of its turn, at most `READ_AHEAD_BATCHES` batches
+/// ahead of the scan.
+struct DataFileRead {
+    /// The file's batches, then `None` once the file is read.
+    batches: mpsc::Receiver<Result<Option<RecordBatch>, ConnectorError>>,
     storage: ScanMetrics,
 }
 
-impl OpenedDataFile {
-    async fn next_batch(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<Option<RecordBatch>, ConnectorError> {
-        if let Some(batch) = self.read_ahead.pop_front() {
-            return Ok(Some(batch));
-        }
-        let Some(rest) = self.rest.as_mut() else {
-            return Ok(None);
-        };
-        let batch = next_batch(rest, timeout).await?;
-        if batch.is_none() {
-            self.rest = None;
-        }
-        Ok(batch)
+impl DataFileRead {
+    async fn next_batch(&mut self) -> Result<Option<RecordBatch>, ConnectorError> {
+        self.batches.recv().await.unwrap_or_else(|| {
+            Err(ConnectorError::Internal(
+                "an Iceberg data file reader stopped before the end of its file".into(),
+            ))
+        })
     }
 }
 
-async fn open_data_file(
-    reader: ArrowReader,
+/// Start reading `task` in a task of `readers`.
+fn read_ahead(
+    readers: &mut JoinSet<()>,
+    reader: &ArrowReader,
     task: FileScanTask,
     timeout: Duration,
-) -> Result<OpenedDataFile, ConnectorError> {
+) -> Result<DataFileRead, ConnectorError> {
     let scan = reader
+        .clone()
         .read(Box::pin(futures_util::stream::iter([Ok(task)])))
         .map_err(|error| connector_scan_error("Iceberg reader creation failed", &error))?;
     let storage = scan.metrics().clone();
     let mut stream = scan.stream();
-    let mut read_ahead = VecDeque::with_capacity(READ_AHEAD_BATCHES);
-    while read_ahead.len() < READ_AHEAD_BATCHES {
-        let Some(batch) = next_batch(&mut stream, timeout).await? else {
-            return Ok(OpenedDataFile {
-                read_ahead,
-                rest: None,
-                storage,
-            });
-        };
-        read_ahead.push_back(batch);
-    }
-    Ok(OpenedDataFile {
-        read_ahead,
-        rest: Some(stream),
-        storage,
-    })
+    let (sender, batches) = mpsc::channel(READ_AHEAD_BATCHES);
+    readers.spawn(async move {
+        loop {
+            let next = next_batch(&mut stream, timeout).await;
+            let file_ended = !matches!(next, Ok(Some(_)));
+            if sender.send(next).await.is_err() || file_ended {
+                return;
+            }
+        }
+    });
+    Ok(DataFileRead { batches, storage })
 }
 
 /// The next batch of `stream`, which must make progress within `timeout`.

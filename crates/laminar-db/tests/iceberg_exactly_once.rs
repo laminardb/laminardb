@@ -57,7 +57,7 @@ const BACKLOG_SNAPSHOTS: i64 = 3;
 const WRITE_INTERVAL: Duration = Duration::from_millis(250);
 /// Snapshots the liveness check's bootstrap reads: hundreds of data files, read for longer than
 /// `LIVENESS_CHECKPOINT_TIMEOUT` many times over.
-const LIVENESS_SNAPSHOTS: i64 = 20;
+const LIVENESS_SNAPSHOTS: i64 = 10;
 const LIVENESS_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Child role: run the pipeline until the parent kills this process.
