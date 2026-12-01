@@ -5,6 +5,8 @@ mod append_lineage;
 #[cfg(feature = "iceberg-core")]
 mod cursor;
 #[cfg(feature = "iceberg-core")]
+mod file_read;
+#[cfg(feature = "iceberg-core")]
 mod metrics;
 #[cfg(feature = "iceberg-core")]
 mod planner;
@@ -667,34 +669,30 @@ impl SourceConnector for IcebergSource {
             IcebergSourceConfig::from_config(config)?
         };
         super::iceberg::capabilities::validate_source(&parsed)?;
-        // An append read cuts only between data files, where its cursor is exact. Only a split
-        // read runs across nodes.
-        if let Some(channels) = parsed.splits {
-            return Ok(SourceContract::new(
+        // An append read cuts only between data files, where its cursor is exact.
+        let append = |topology| {
+            SourceContract::new(
                 SourceConsistency::Replayable,
-                SourceTopology::Splittable,
+                topology,
                 SourceInputMode::AppendOnly,
             )
-            .with_placement(SourceChannelPlacement {
-                channels,
-                route: SPLIT_ROUTE,
-            })
             .with_exact_delivery_certification()
-            .with_cluster_exact_delivery_certification());
-        }
-        if parsed.read_mode == IcebergReadMode::Append {
-            return Ok(SourceContract::new(
-                SourceConsistency::Replayable,
+        };
+        Ok(match (parsed.splits, parsed.read_mode) {
+            // Only a split read runs across nodes; `read.splits` needs `read.mode = append`.
+            (Some(channels), _) => append(SourceTopology::Splittable)
+                .with_placement(SourceChannelPlacement {
+                    channels,
+                    route: SPLIT_ROUTE,
+                })
+                .with_cluster_exact_delivery_certification(),
+            (None, IcebergReadMode::Append) => append(SourceTopology::Singleton),
+            (None, IcebergReadMode::Snapshot | IcebergReadMode::Changelog) => SourceContract::new(
+                SourceConsistency::Ephemeral,
                 SourceTopology::Singleton,
                 SourceInputMode::AppendOnly,
-            )
-            .with_exact_delivery_certification());
-        }
-        Ok(SourceContract::new(
-            SourceConsistency::Ephemeral,
-            SourceTopology::Singleton,
-            SourceInputMode::AppendOnly,
-        ))
+            ),
+        })
     }
 
     async fn close(&mut self) -> Result<(), ConnectorError> {

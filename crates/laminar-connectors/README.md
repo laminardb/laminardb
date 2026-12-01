@@ -22,7 +22,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 | OpenTelemetry (OTLP/gRPC) | `otel` | OTLP/gRPC receiver (traces, metrics, logs) via tonic | Implemented |
 | WebSocket Client | `websocket` | tokio-tungstenite | Implemented |
 | Delta Lake Source | `delta-lake` | Change data feed and snapshots through the Delta kernel as a retractable changelog, replayed at commit/file boundaries; a change feed is exactly-once certified, embedded/single-node and, on object storage, in a cluster on one node at a time; snapshot reads are at-least-once | Implemented |
-| Iceberg Source | `iceberg` | Bounded snapshot scans or replayable append-lineage reads; `read.splits` reads appends in parallel, across cluster nodes too; changelog fails closed | Implemented |
+| Iceberg Source | `iceberg` | Bounded snapshot scans or replayable append-lineage reads, exactly-once certified; `read.splits` reads appends in parallel, across cluster nodes too; changelog fails closed | Implemented |
 | File Auto-Loader | `files` | Local directory watch/glob discovery (Parquet/CSV/JSON), or a listed S3/GCS/Azure directory (CSV/JSON/text) | Implemented |
 | FpML documents | `fpml` | `FORMAT FPML` on the files, Kafka, RabbitMQ, and IBM MQ sources, and `fpml.field` on the FIX source: schema-validated FpML 5.13 documents projected to typed rows by profiles; embedded/single-node ([guide](../../docs/FPML_SOURCE.md)) | Implemented |
 
@@ -1039,12 +1039,28 @@ batch; lookups are separate.
 - A local `table.path`, a Glue catalog name, `read.mode = 'snapshot'`, and adding the source to a
   running cluster are rejected in a cluster.
 
+### Iceberg append reads
+
+With `read.mode = 'append'`, the source reads each snapshot's data files (all of the starting
+snapshot with `read.bootstrap = 'initial'`, then the files each later snapshot appends) in path
+order, one file whole before the next. A file larger than the table's `read.split.target-size`
+(default 128 MiB) is read in byte ranges of whole row groups, and up to `read.scan.concurrency`
+files or ranges are read at once. The checkpoint names the snapshot and the next data file to read,
+so a checkpoint barrier waits for one data file at most, and a resume continues at that file. The cursor is exact between any two files,
+so the read is certified exactly-once on one node, and with `read.splits` also in a cluster.
+
+- A resume re-plans the snapshot its checkpoint names. If that snapshot has expired, or its next
+  data file is no longer planned (for example after `filter` changed), the source stops instead
+  of skipping files.
+- Checkpoints taken at a snapshot boundary keep their earlier encoding, so they resume after an
+  upgrade. A checkpoint taken inside a snapshot is refused by a release before this one.
+
 ### Iceberg append splits
 
 With `read.mode = 'append'`, `read.splits = n` hashes each data file's path into one of `n` input
 channels, and each channel keeps its own position in the table's snapshot lineage. One node reads
 every channel; in a cluster each channel is read by the node that owns its vnode, so several nodes
-read one table, at-least-once.
+read one table, at-least-once or exactly-once.
 
 - `n` is part of the source's identity: changing it is an incompatible change that needs a reset.
 - A new source starts each channel where an unsplit source would (`read.bootstrap`). With
@@ -1052,7 +1068,7 @@ read one table, at-least-once.
   different snapshots.
 - A node whose channels receive no new data files does not advance its watermark. For event-time
   windows over the source, set `[server] source_idle_timeout` so such a node counts as idle.
-- Exactly-once and adding the source to a running cluster are rejected.
+- Adding the source to a running cluster is rejected, and so is an unsplit append read in a cluster.
 
 ### Files on object storage
 

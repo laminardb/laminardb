@@ -216,7 +216,7 @@ impl SplitBinding {
         position: &ChannelPosition,
         table: &Table,
     ) -> Result<IcebergSourceCursorV1, ConnectorError> {
-        let (origin, snapshot, metadata_location, reading) = match position {
+        let (origin, snapshot, metadata_location) = match position {
             ChannelPosition::EmptyTable { metadata_location } => (
                 IcebergSourceCursorOriginV1::EmptyTable,
                 SnapshotPosition {
@@ -224,20 +224,16 @@ impl SplitBinding {
                     sequence_number: 0,
                 },
                 metadata_location.clone(),
-                None,
             ),
-            ChannelPosition::After(snapshot) => (
+            ChannelPosition::After(snapshot) | ChannelPosition::Reading { snapshot, .. } => (
                 IcebergSourceCursorOriginV1::Snapshot,
                 *snapshot,
                 durable_metadata_location(table)?.to_string(),
-                None,
             ),
-            ChannelPosition::Reading { snapshot, read } => (
-                IcebergSourceCursorOriginV1::Snapshot,
-                *snapshot,
-                durable_metadata_location(table)?.to_string(),
-                Some(read.clone()),
-            ),
+        };
+        let reading = match position {
+            ChannelPosition::Reading { read, .. } => Some(read.clone()),
+            ChannelPosition::EmptyTable { .. } | ChannelPosition::After(_) => None,
         };
         let cursor = IcebergSourceCursorV1 {
             version: CURSOR_VERSION,
@@ -622,14 +618,6 @@ impl IcebergSource {
                 Ok((*channel, cursor))
             })
             .collect::<Result<BTreeMap<_, _>, ConnectorError>>()?;
-        let resume_at: BTreeMap<u32, String> = cursors
-            .iter()
-            .filter(|(_, cursor)| cursor.reads_appended_files())
-            .filter_map(|(channel, cursor)| {
-                let path = cursor.reading.as_ref()?.next_data_file()?;
-                Some((*channel, path.to_string()))
-            })
-            .collect();
         let splits = split.ownership.count();
         let plans = self
             .plan_within_request_timeout(|deadline| {
@@ -639,7 +627,7 @@ impl IcebergSource {
         let files = plans
             .iter()
             .flat_map(|plan| &plan.channels)
-            .map(|(_, files)| files.len())
+            .map(|append| append.added_files.len())
             .sum();
         let manifests = plans.iter().map(|plan| plan.manifest_count).sum();
         self.observe_planned(files, manifests, plans.len());
@@ -649,7 +637,6 @@ impl IcebergSource {
             self.read_schema()?,
             self.filter_predicate.clone(),
             plans,
-            resume_at,
         );
         Ok(())
     }

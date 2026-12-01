@@ -107,7 +107,6 @@ impl IcebergSource {
             }
         }
         let poll_started = Instant::now();
-        let table = self.reload_table().await?;
         let cursor = self
             .cursor
             .clone()
@@ -115,9 +114,14 @@ impl IcebergSource {
                 expected: "Iceberg append source with a cursor".into(),
                 actual: "no cursor installed".into(),
             })?;
+        // A bootstrap reads the snapshot its cursor names, which the table loaded at start holds.
+        let table = match cursor.reading {
+            Some(IcebergSnapshotReadV1::Bootstrap { .. }) => self.loaded_table()?.clone(),
+            _ => self.reload_table().await?,
+        };
         cursor.validate_binding(&self.config, &table)?;
-        self.scan = match &cursor.reading {
-            Some(IcebergSnapshotReadV1::Bootstrap { next_data_file }) => {
+        self.scan =
+            if let Some(IcebergSnapshotReadV1::Bootstrap { next_data_file }) = &cursor.reading {
                 let scan = planner::full_snapshot_task(
                     table.clone(),
                     &self.config,
@@ -128,12 +132,7 @@ impl IcebergSource {
                 )?;
                 self.set_pending_snapshots(1);
                 Some(scan)
-            }
-            reading => {
-                let resume_at = reading
-                    .as_ref()
-                    .and_then(IcebergSnapshotReadV1::next_data_file)
-                    .map(str::to_string);
+            } else {
                 let plans = self
                     .plan_within_request_timeout(|deadline| {
                         append_lineage::plan_appends(&table, &cursor, &self.config, deadline)
@@ -148,10 +147,8 @@ impl IcebergSource {
                     self.read_schema()?,
                     self.filter_predicate.clone(),
                     plans,
-                    resume_at,
                 )?
-            }
-        };
+            };
         self.table = Some(table);
         self.last_poll_time = Some(Instant::now());
         self.metrics

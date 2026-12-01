@@ -193,10 +193,13 @@ impl IcebergSourceCursorV1 {
         Ok(self)
     }
 
-    /// Whether the cursor snapshot's appended files are still being read, so the snapshot is
-    /// still part of the lineage to read.
-    pub(super) fn reads_appended_files(&self) -> bool {
-        matches!(self.reading, Some(IcebergSnapshotReadV1::Append { .. }))
+    /// The data file a read of the cursor snapshot's appended files resumes at; none unless the
+    /// cursor is inside that read, which keeps the snapshot in the lineage still to read.
+    pub(super) fn appended_files_from(&self) -> Option<&str> {
+        match &self.reading {
+            Some(IcebergSnapshotReadV1::Append { next_data_file }) => Some(next_data_file),
+            _ => None,
+        }
     }
 
     pub(super) fn validate_binding(

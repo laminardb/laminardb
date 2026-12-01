@@ -706,11 +706,46 @@ mod snapshot_read_cuts {
             .any(|position| position.contains(".parquet"))
     }
 
+    /// `table` with `read.split.target-size` set to `bytes`.
+    async fn with_split_target(fixture: &TestTable, table: &Table, bytes: u64) -> Table {
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+
+        let transaction = Transaction::new(table);
+        let transaction = transaction
+            .update_table_properties()
+            .set("read.split.target-size".into(), bytes.to_string())
+            .apply(transaction)
+            .unwrap();
+        transaction.commit(fixture.catalog.as_ref()).await.unwrap()
+    }
+
     /// Read a bootstrap and an append, cutting wherever the source allows, then resume a fresh
     /// source from every cut: the rows before the cut and the rows after it are every row once.
-    async fn every_cut_resumes_to_every_row_once(splits: Option<u32>) {
+    /// With `split_target`, every data file is read in several byte-range pieces.
+    async fn every_cut_resumes_to_every_row_once(splits: Option<u32>, split_target: Option<u64>) {
         let fixture = create_test_table(true).await;
-        let first = append(&fixture, &fixture.table, 1, 0..ROWS_PER_SNAPSHOT).await;
+        let empty = match split_target {
+            Some(bytes) => with_split_target(&fixture, &fixture.table, bytes).await,
+            None => fixture.table.clone(),
+        };
+        let first = append(&fixture, &empty, 1, 0..ROWS_PER_SNAPSHOT).await;
+        if let Some(bytes) = split_target {
+            let smallest = first
+                .scan()
+                .build()
+                .unwrap()
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .iter()
+                .map(iceberg::scan::FileScanTask::file_size_in_bytes)
+                .min()
+                .unwrap();
+            assert!(smallest > 2 * bytes, "{smallest}-byte files read whole");
+        }
         let config = append_config(splits);
         let mut source = started(&fixture, &first, config.clone(), None);
         let mut cuts = vec![(Vec::new(), source.try_checkpoint().unwrap().unwrap())];
@@ -770,12 +805,18 @@ mod snapshot_read_cuts {
 
     #[tokio::test]
     async fn every_cut_of_an_unsplit_read_resumes_to_every_row_once() {
-        every_cut_resumes_to_every_row_once(None).await;
+        every_cut_resumes_to_every_row_once(None, None).await;
     }
 
     #[tokio::test]
     async fn every_cut_of_a_split_read_resumes_to_every_row_once() {
-        every_cut_resumes_to_every_row_once(Some(4)).await;
+        every_cut_resumes_to_every_row_once(Some(4), None).await;
+    }
+
+    #[tokio::test]
+    async fn every_cut_of_a_read_in_byte_range_pieces_resumes_to_every_row_once() {
+        every_cut_resumes_to_every_row_once(None, Some(64)).await;
+        every_cut_resumes_to_every_row_once(Some(4), Some(64)).await;
     }
 
     #[tokio::test]
@@ -795,7 +836,7 @@ mod snapshot_read_cuts {
                 .unwrap()
         };
         let paths = |tasks: Vec<iceberg::scan::FileScanTask>| -> Vec<String> {
-            planner::in_read_order(tasks, None)
+            file_read::in_read_order(tasks, None)
                 .unwrap()
                 .iter()
                 .map(|task| task.data_file_path().to_string())
@@ -810,7 +851,7 @@ mod snapshot_read_cuts {
 
         let mut twice = plan().await;
         twice.push(twice[0].clone());
-        let error = planner::in_read_order(twice, None).unwrap_err();
+        let error = file_read::in_read_order(twice, None).unwrap_err();
         assert!(
             error
                 .to_string()
