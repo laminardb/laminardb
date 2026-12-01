@@ -340,6 +340,24 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs mongodb
+          - label: Cluster EO Iceberg split source to Delta (gossip)
+            test: iceberg_source::three_node_iceberg_source_delta_eo_kill9_soak
+            features: cluster,aws,kafka,iceberg,mongodb-cdc,delta-lake-s3
+            iceberg: "1"
+            delivery: eo
+            topology: cluster-iceberg-source-eo
+            discovery: gossip
+            emulator: "1"
+            # The same rounds exactly-once into Delta on S3, with 32 data files a snapshot over 8
+            # channels, so a cut can fall between a channel's files of one snapshot; after every
+            # round the table may hold no id twice, and at the end it holds every appended id once.
+            checkpoint_ms: "2000"
+            rps: "1250"
+            visibility_ms: "120000"
+            slo_mode: observe
+            visibility_slo_mode: observe
+            services: seaweedfs
+            candidate: "true"
           - label: Cluster ALO files split source (gossip)
             test: files_source::three_node_files_source_kill9_soak
             features: cluster,aws,kafka,files,mongodb-cdc

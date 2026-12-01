@@ -336,7 +336,8 @@ node, and for Kafka into Delta Lake (direct S3) or Iceberg (REST catalog on S3) 
 Delta Lake change feed is admitted into Delta Lake, on direct S3 in a cluster. A NATS JetStream
 source with `consumer.mode = 'replay'` is admitted wherever Kafka is, with or without `splits`. A
 files source is admitted from a local or object-store directory on one node, and from an
-object-store directory with `splits` in a cluster.
+object-store directory with `splits` in a cluster. An Iceberg append read is admitted on one node,
+and with `read.splits` in a cluster.
 [Delivery guarantees](docs/DELIVERY_GUARANTEES.md) has the full matrix and the test evidence
 behind each exactly-once composition.
 

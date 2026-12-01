@@ -1,31 +1,42 @@
-//! Three-node at-least-once soak for an Iceberg append read split by data file. A writer appends
-//! snapshots of ids `0..` to a REST-catalog table on S3. The source hashes each data file into
-//! one of `read.splits = <vnodes>` channels, each read by the owner of the vnode the engine's
-//! channel route gives it, so every node reads part of the table. A stream forwards each id to a
-//! MongoDB sink, and an independent oracle counts the ids in the output collection. The observed
-//! leader and each follower are killed inside a checkpoint and rejoin (`kill_rejoin`): survivors
-//! resume a dead node's channels from the committed cut, and channels moved at a rejoin resume
-//! from the handoff cut.
+//! Three-node soaks for an Iceberg append read split by data file. A writer appends snapshots of
+//! ids `0..` to a REST-catalog table on S3. The source hashes each data file into one of
+//! `read.splits` channels, each read by the owner of the vnode the engine's channel route gives
+//! it, so every node reads part of the table. The observed leader and each follower are killed
+//! inside a checkpoint and rejoin (`kill_rejoin`): survivors resume a dead node's channels from
+//! the committed cut, and channels moved at a rejoin resume from the handoff cut.
+//!
+//! - `three_node_iceberg_source_kill9_soak`: at least once, one data file per snapshot and one
+//!   channel per vnode; a stream forwards each id to a MongoDB sink, and an independent oracle
+//!   counts the ids in the output collection; duplicates are reported.
+//! - `three_node_iceberg_source_delta_eo_kill9_soak`: exactly once into a Delta table on S3. The
+//!   table buckets ids into 32 partitions and the read has 8 channels, so a channel reads several
+//!   files of each snapshot and a cut can fall between them. After every round the table may hold
+//!   no id twice, and at the end it must hold every appended id once.
 //!
 //! The writer seeds snapshots before any node starts, so every node first reads its channels'
 //! files of the snapshot it starts at (`read.bootstrap = initial`), then the appends after it.
 //!
-//! Every appended id must reach the output and no other id may; duplicates are reported. More than
-//! one node must have read the table, and every node must keep committing checkpoints.
+//! Every appended id must reach the output and no other id may. More than one node must have read
+//! the table, and every node must keep committing checkpoints.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
 //!   --features cluster,aws,kafka,iceberg,mongodb-cdc --test cluster_soak \
 //!   iceberg_source::three_node_iceberg_source_kill9_soak -- --ignored --exact --nocapture
+//! cargo test --profile soak -p laminar-server --no-default-features \
+//!   --features cluster,aws,kafka,iceberg,mongodb-cdc,delta-lake-s3 --test cluster_soak \
+//!   iceberg_source::three_node_iceberg_source_delta_eo_kill9_soak -- --ignored --exact --nocapture
 //! ```
 //!
 //! It reads the shared `LAMINAR_SOAK_CHECKPOINT_URL`, `LAMINAR_SOAK_S3_*`,
 //! `LAMINAR_SOAK_KEY_GROUPS`, `LAMINAR_SOAK_INTERVAL_MS`, `LAMINAR_SOAK_MAX_RECOVERY_MS` and
 //! `LAMINAR_SOAK_DISCOVERY` knobs, plus `LAMINAR_SOAK_KILLS` (default 4), `LAMINAR_SOAK_SECONDS`
-//! (steady phase after the kills, default 30), `LAMINAR_SOAK_RPS` (default 400), the Iceberg leg's
-//! `LAMINAR_SOAK_ICEBERG_*` settings (`tests/docker/iceberg-compose.yml` by default) and the output
-//! database of the MongoDB sink soak.
+//! (steady phase after the kills, default 30), `LAMINAR_SOAK_RPS` (default 400) and the Iceberg
+//! leg's `LAMINAR_SOAK_ICEBERG_*` settings (`tests/docker/iceberg-compose.yml` by default). The
+//! at-least-once leg reads the output database of the MongoDB sink soak; the exactly-once leg
+//! reads `LAMINAR_SOAK_DELTA_BUCKET`.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,12 +52,13 @@ use laminar_connectors::error::ConnectorError;
 use laminar_connectors::lakehouse::iceberg::IcebergSink;
 use laminar_connectors::lakehouse::iceberg_config::IcebergSinkConfig;
 
+use super::forwarded_output::ForwardedOutput;
 use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, record_consumers, steady_phase, SoakSettings,
     CHECKPOINTS_COMPLETED,
 };
+use super::multi_writer_sinks::block_on;
 use super::multi_writer_sinks::mongo::MongoDb;
-use super::multi_writer_sinks::{block_on, wait_for_delivery, Destination as _};
 use super::{
     scoped_soak_storage_url, soak_run_id, wait_for, wait_for_converged_durable_checkpoint,
     JoinDelivery, ResolvedExecutable, NODES,
@@ -60,26 +72,54 @@ const SNAPSHOTS_PER_SECOND: u64 = 2;
 const SEED_SNAPSHOTS: u64 = 3;
 const APPEND_TIMEOUT: Duration = Duration::from_secs(30);
 const APPEND_ATTEMPTS: u32 = 20;
+/// Channels of the exactly-once leg's read, and partitions of its table: about four data files
+/// of each snapshot per channel.
+const EXACT_SPLITS: u32 = 8;
+const EXACT_BUCKETS: u32 = 32;
 
 #[test]
 #[ignore = "spawns 3 real laminardb processes with S3, an Iceberg REST catalog and MongoDB"]
 fn three_node_iceberg_source_kill9_soak() {
+    soak(JoinDelivery::AtLeastOnce);
+}
+
+#[cfg(feature = "delta-lake-s3")]
+#[test]
+#[ignore = "spawns 3 real laminardb processes with S3, an Iceberg REST catalog and a Delta sink"]
+fn three_node_iceberg_source_delta_eo_kill9_soak() {
+    soak(JoinDelivery::ExactlyOnce);
+}
+
+fn soak(delivery: JoinDelivery) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
             .unwrap_or_else(|error| panic!("invalid soak server executable: {error}")),
     );
     executable.describe();
-    let settings = SoakSettings::from_environment(JoinDelivery::AtLeastOnce);
-    let sink = MongoDb::from_environment();
+    let settings = SoakSettings::from_environment(delivery);
     let run_id = soak_run_id();
     let checkpoint_url =
         scoped_soak_storage_url("LAMINAR_SOAK_CHECKPOINT_URL", &run_id, "checkpoints");
-    let table = Table::from_environment(&run_id);
-    let output = sink.name(&run_id);
-    sink.create(&output);
-    let mut oracle = sink.spawn_oracle(&output);
+    let (table, splits) = match delivery {
+        JoinDelivery::AtLeastOnce => (Table::from_environment(&run_id, None), settings.key_groups),
+        JoinDelivery::ExactlyOnce => (
+            Table::from_environment(&run_id, Some(EXACT_BUCKETS)),
+            EXACT_SPLITS,
+        ),
+    };
+    let (output, sink) = ForwardedOutput::create(
+        delivery,
+        MongoDb::from_environment,
+        &run_id,
+        "iceberg-source",
+        "iceberg_output",
+        "iceberg_forwarded",
+    );
+    // The rounds check the output while the liveness check holds it.
+    let output = RefCell::new(output);
 
-    let mut writer = Writer::spawn(table.clone(), settings.rps);
+    let ids_per_snapshot = (settings.rps / SNAPSHOTS_PER_SECOND).max(1);
+    let mut writer = Writer::spawn(table.clone(), delivery, ids_per_snapshot);
     wait_for(
         "the writer to seed the input table",
         settings.recovery_ceiling,
@@ -100,12 +140,14 @@ fn three_node_iceberg_source_kill9_soak() {
         &settings,
         &checkpoint_url,
         "",
-        &workload(&table, settings.key_groups, &sink.sink_properties(&output)),
+        &workload(&table, splits, &sink),
     );
 
+    #[cfg(feature = "delta-lake-s3")]
+    let snapshots = Arc::clone(&writer.snapshots);
     let mut live = || {
         writer.assert_running();
-        oracle.assert_running();
+        output.borrow_mut().assert_running();
     };
     let mut consumers = BTreeSet::new();
     let mut latest = boot(&mut nodes, &mut live, &settings, CHECKPOINTS_COMPLETED);
@@ -122,6 +164,11 @@ fn three_node_iceberg_source_kill9_soak() {
             latest,
         );
         record_consumers(&nodes, &mut consumers);
+        // Snapshots are appended one at a time, so no id of a later one can be in the table yet.
+        #[cfg(feature = "delta-lake-s3")]
+        output.borrow().assert_round(round, || {
+            (snapshots.load(Ordering::Acquire) + 1) * ids_per_snapshot
+        });
     }
     steady_phase(
         &mut nodes,
@@ -138,27 +185,20 @@ fn three_node_iceberg_source_kill9_soak() {
     record_consumers(&nodes, &mut consumers);
 
     let (written, snapshots) = writer.stop();
-    let observed = wait_for_delivery(oracle, 0..written, settings.recovery_ceiling);
-    let unexpected: Vec<u64> = observed.range(written..).map(|(id, _)| *id).collect();
-    assert!(
-        unexpected.is_empty(),
-        "the output holds {} ids that were never appended, first {:?}",
-        unexpected.len(),
-        &unexpected[..unexpected.len().min(8)]
-    );
+    let duplicates = output
+        .into_inner()
+        .finish(written, settings.recovery_ceiling);
     assert!(
         consumers.len() > 1,
         "only node {consumers:?} ever read the table: the splits never spread"
     );
-    let duplicates: u64 = observed.values().map(|count| u64::from(count - 1)).sum();
     eprintln!(
-        "soak: Iceberg source across {NODES} nodes: {} splits, written={written} in {snapshots} \
-         snapshots, lost=0 duplicates={duplicates} consumers={consumers:?} kills={} (followers \
-         {killed_followers:?})",
-        settings.key_groups, settings.kills
+        "soak: Iceberg source ({delivery:?}) across {NODES} nodes: {splits} splits, \
+         written={written} in {snapshots} snapshots, lost=0 duplicates={duplicates} \
+         consumers={consumers:?} kills={} (followers {killed_followers:?})",
+        settings.kills
     );
     drop(nodes);
-    sink.delete(&output);
 }
 
 /// The input table on the REST catalog and its S3 warehouse.
@@ -169,10 +209,12 @@ struct Table {
     bucket: String,
     access_key: String,
     name: String,
+    /// Partitions the table buckets ids into; unpartitioned when none.
+    buckets: Option<u32>,
 }
 
 impl Table {
-    fn from_environment(run_id: &str) -> Self {
+    fn from_environment(run_id: &str, buckets: Option<u32>) -> Self {
         let setting =
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
         let secret = std::env::var(SECRET_ENV)
@@ -184,6 +226,7 @@ impl Table {
             bucket: setting("LAMINAR_SOAK_ICEBERG_S3_BUCKET", "warehouse"),
             access_key: setting("LAMINAR_SOAK_ICEBERG_S3_ACCESS_KEY", "minioadmin"),
             name: format!("source_{}", run_id.replace('-', "_")),
+            buckets,
         }
     }
 
@@ -212,6 +255,14 @@ impl Table {
         }
         config.set("auto.create", "true");
         config.set("_arrow_schema", encode_arrow_schema_ipc(&schema()));
+        if let Some(buckets) = self.buckets {
+            config.set(
+                "partition.spec",
+                format!(
+                    r#"[{{"source": "id", "name": "id_bucket", "transform": "bucket[{buckets}]"}}]"#
+                ),
+            );
+        }
         config
     }
 }
@@ -220,6 +271,7 @@ fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
 }
 
+/// The source and the stream it feeds; `sink` writes the stream to the output.
 fn workload(table: &Table, splits: u32, sink: &str) -> String {
     let properties: String = table
         .properties(&format!("$${{{SECRET_ENV}}}"))
@@ -240,19 +292,14 @@ connector = "iceberg"
 [[pipeline]]
 name = "iceberg_forwarded"
 sql = "SELECT id FROM iceberg_input"
-
-[[sink]]
-name = "iceberg_output"
-pipeline = "iceberg_forwarded"
-connector = "mongodb-sink"
-[sink.properties]
 {sink}"#
     )
 }
 
-/// Paced writer of one snapshot of ids at a time. A snapshot is retried until it commits, so the
-/// appended ids are the prefix `0..written` (a retry after an unacknowledged commit may append some
-/// twice) and no later id reaches the table.
+/// Paced writer of one snapshot of ids at a time, so the appended ids are the prefix `0..written`
+/// and no later id reaches the table. At least once, a failed snapshot is retried until it commits
+/// (a retry after an unacknowledged commit may append some ids twice); exactly once, a failed
+/// snapshot fails the run instead, since a duplicate input id would read as a duplicate output.
 struct Writer {
     stop: Arc<AtomicBool>,
     snapshots: Arc<AtomicU64>,
@@ -260,12 +307,18 @@ struct Writer {
 }
 
 impl Writer {
-    fn spawn(table: Table, rps: u64) -> Self {
+    fn spawn(table: Table, delivery: JoinDelivery, ids_per_snapshot: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let snapshots = Arc::new(AtomicU64::new(0));
+        let attempts = match delivery {
+            JoinDelivery::AtLeastOnce => APPEND_ATTEMPTS,
+            JoinDelivery::ExactlyOnce => 1,
+        };
         let handle = {
             let (stop, snapshots) = (Arc::clone(&stop), Arc::clone(&snapshots));
-            std::thread::spawn(move || block_on(write(&table, rps, &stop, &snapshots)))
+            std::thread::spawn(move || {
+                block_on(write(&table, ids_per_snapshot, attempts, &stop, &snapshots))
+            })
         };
         Self {
             stop,
@@ -308,9 +361,14 @@ impl Drop for Writer {
     }
 }
 
-async fn write(table: &Table, rps: u64, stop: &AtomicBool, snapshots: &AtomicU64) -> (u64, u64) {
+async fn write(
+    table: &Table,
+    per_snapshot: u64,
+    attempts: u32,
+    stop: &AtomicBool,
+    snapshots: &AtomicU64,
+) -> (u64, u64) {
     let config = table.sink_config();
-    let per_snapshot = (rps / SNAPSHOTS_PER_SECOND).max(1);
     let interval = Duration::from_secs(1) / u32::try_from(SNAPSHOTS_PER_SECOND).unwrap();
     let start = tokio::time::Instant::now();
     let mut sink = None;
@@ -330,7 +388,7 @@ async fn write(table: &Table, rps: u64, stop: &AtomicBool, snapshots: &AtomicU64
                 sink = None;
                 failures += 1;
                 assert!(
-                    failures < APPEND_ATTEMPTS,
+                    failures < attempts,
                     "Iceberg never committed ids from {written}: {error}"
                 );
                 tokio::time::sleep(Duration::from_millis(500)).await;
