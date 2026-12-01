@@ -120,18 +120,13 @@ pub async fn kill_generations(
 }
 
 /// Wait until the table holds every id of `0..written` once and no other id, then read it again
-/// once `child` is gone, since it may commit until then. Returns how many ids the first read
-/// that found any held.
-pub async fn assert_every_id_once(mut child: ChildPipeline, output: &Path, written: i64) -> usize {
+/// once `child` is gone, since it may commit until then.
+pub async fn assert_every_id_once(mut child: ChildPipeline, output: &Path, written: i64) {
     let deadline = Instant::now() + CATCH_UP;
-    let mut first_commit = None;
     loop {
         child.assert_running();
         let got = committed(output).await;
         assert_committed_once(&got);
-        if !got.is_empty() {
-            first_commit.get_or_insert(got.len());
-        }
         if got.len() as i64 == written {
             break;
         }
@@ -151,5 +146,4 @@ pub async fn assert_every_id_once(mut child: ChildPipeline, output: &Path, writt
         .filter(|id| !(0..written).contains(*id))
         .collect();
     assert!(outside.is_empty(), "ids never written: {outside:?}");
-    first_commit.unwrap_or(got.len())
 }

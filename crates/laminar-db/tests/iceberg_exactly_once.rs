@@ -251,6 +251,34 @@ async fn process_kills_commit_every_split_appended_row_exactly_once() {
     process_kills_commit_every_id_once("split", Some(4)).await;
 }
 
+/// The rows of the first commit that added any to the local Delta table at `output`, from the
+/// row counts its log records for each added file.
+fn first_commit_rows(output: &Path) -> i64 {
+    let mut commits: Vec<PathBuf> = std::fs::read_dir(output.join("_delta_log"))
+        .expect("read the output's Delta log")
+        .map(|entry| entry.expect("Delta log entry").path())
+        .filter(|path| path.extension() == Some(OsStr::new("json")))
+        .collect();
+    commits.sort();
+    commits
+        .iter()
+        .map(|commit| {
+            let log = std::fs::read_to_string(commit).expect("read a Delta commit");
+            log.lines()
+                .map(|action| serde_json::from_str::<serde_json::Value>(action).expect("action"))
+                .filter_map(|action| action["add"]["stats"].as_str().map(str::to_owned))
+                .map(|stats| {
+                    let stats: serde_json::Value = serde_json::from_str(&stats).expect("stats");
+                    stats["numRecords"]
+                        .as_i64()
+                        .expect("an added file's row count")
+                })
+                .sum::<i64>()
+        })
+        .find(|rows| *rows > 0)
+        .expect("a commit added rows")
+}
+
 /// With every checkpoint bounded well below the time the bootstrap takes to read, an
 /// exactly-once read still commits through it: a barrier waits for one data file at most. A
 /// barrier that waited for the whole bootstrap would time out, fault the pipeline and recover to
@@ -275,16 +303,17 @@ async fn an_exactly_once_bootstrap_commits_with_checkpoints_bounded_below_its_re
         Some(LIVENESS_CHECKPOINT_TIMEOUT),
     );
     let written = LIVENESS_SNAPSHOTS * ROWS_PER_SNAPSHOT;
-    let first_commit = assert_every_id_once(child, &output, written).await;
-    // A commit before the bootstrap ended shows a checkpoint completed inside it, whatever the
+    assert_every_id_once(child, &output, written).await;
+    // A checkpoint that committed part of the bootstrap completed inside it, whatever the
     // machine's speed.
+    let first_commit = first_commit_rows(&output);
     assert!(
-        (first_commit as i64) < written,
-        "the first commit held the whole bootstrap"
+        (1..written).contains(&first_commit),
+        "the first commit held {first_commit} of the bootstrap's {written} ids"
     );
     eprintln!(
         "exactly-once Iceberg bootstrap of {written} ids committed in {:?} with every checkpoint \
-         bounded at {LIVENESS_CHECKPOINT_TIMEOUT:?}",
+         bounded at {LIVENESS_CHECKPOINT_TIMEOUT:?}, the first commit holding {first_commit}",
         started.elapsed()
     );
 }
