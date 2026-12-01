@@ -667,6 +667,8 @@ impl SourceConnector for IcebergSource {
             IcebergSourceConfig::from_config(config)?
         };
         super::iceberg::capabilities::validate_source(&parsed)?;
+        // An append read cuts only between data files, where its cursor is exact. Only a split
+        // read runs across nodes.
         if let Some(channels) = parsed.splits {
             return Ok(SourceContract::new(
                 SourceConsistency::Replayable,
@@ -676,14 +678,20 @@ impl SourceConnector for IcebergSource {
             .with_placement(SourceChannelPlacement {
                 channels,
                 route: SPLIT_ROUTE,
-            }));
+            })
+            .with_exact_delivery_certification()
+            .with_cluster_exact_delivery_certification());
+        }
+        if parsed.read_mode == IcebergReadMode::Append {
+            return Ok(SourceContract::new(
+                SourceConsistency::Replayable,
+                SourceTopology::Singleton,
+                SourceInputMode::AppendOnly,
+            )
+            .with_exact_delivery_certification());
         }
         Ok(SourceContract::new(
-            if parsed.read_mode == IcebergReadMode::Append {
-                SourceConsistency::Replayable
-            } else {
-                SourceConsistency::Ephemeral
-            },
+            SourceConsistency::Ephemeral,
             SourceTopology::Singleton,
             SourceInputMode::AppendOnly,
         ))

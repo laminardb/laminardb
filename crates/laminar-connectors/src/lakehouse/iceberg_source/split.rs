@@ -867,7 +867,8 @@ mod tests {
             contract.placement.map(|placement| placement.channels.get()),
             Some(4)
         );
-        assert!(!contract.is_exact_delivery_certified());
+        assert!(contract.is_exact_delivery_certified());
+        assert!(contract.is_cluster_exact_delivery_certified());
 
         let mut snapshot = connector_config("4");
         snapshot.set("read.mode", "snapshot");

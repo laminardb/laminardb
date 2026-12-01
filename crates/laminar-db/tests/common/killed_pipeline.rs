@@ -13,13 +13,20 @@ pub fn location(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Child role: run `statements` exactly once with checkpoints every 200 ms under `storage` until
-/// the parent kills this process.
-pub async fn run_until_killed(storage: &Path, statements: &[String]) {
+/// Child role: run `statements` exactly once with checkpoints every 200 ms under `storage`, each
+/// bounded by `checkpoint_timeout` when one is given, until the parent kills this process.
+pub async fn run_until_killed(
+    storage: &Path,
+    statements: &[String],
+    checkpoint_timeout: Option<Duration>,
+) {
+    let timeout_ms = checkpoint_timeout
+        .map(|timeout| u64::try_from(timeout.as_millis()).expect("checkpoint timeout in ms"));
     let db = LaminarDB::builder()
         .storage_dir(storage)
         .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
             interval_ms: Some(200),
+            timeout_ms,
             ..Default::default()
         })
         .delivery_guarantee(DeliveryGuarantee::ExactlyOnce)

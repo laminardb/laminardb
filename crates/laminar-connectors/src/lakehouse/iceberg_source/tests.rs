@@ -146,6 +146,9 @@ fn contracts_match_typed_read_modes() {
     let append = source.contract(&append_config).unwrap();
     assert_eq!(append.consistency, SourceConsistency::Replayable);
     assert_eq!(append.input_mode, SourceInputMode::AppendOnly);
+    assert!(!snapshot.is_exact_delivery_certified());
+    assert!(append.is_exact_delivery_certified());
+    assert!(!append.is_cluster_exact_delivery_certified());
 }
 
 #[cfg(feature = "iceberg-core")]

@@ -113,6 +113,7 @@ pub async fn kill_generations(
         drop(child);
         // Only what the next generation commits counts as its progress.
         seen = total(&committed(output).await);
+        eprintln!("kill {kill}: {seen} ids committed");
         child = spawn();
     }
     child

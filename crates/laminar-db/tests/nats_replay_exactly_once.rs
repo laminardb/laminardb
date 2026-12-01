@@ -51,7 +51,7 @@ async fn exact_child_pipeline() {
          FORMAT JSON"
     )];
     statements.extend(forward_ids_to_output(&dir));
-    run_until_killed(&dir.join("storage"), &statements).await;
+    run_until_killed(&dir.join("storage"), &statements, None).await;
 }
 
 fn spawn_child(dir: &Path, source_options: &str) -> ChildPipeline {
