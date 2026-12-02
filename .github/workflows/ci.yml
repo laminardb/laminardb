@@ -601,6 +601,32 @@ jobs:
         if: always()
         run: docker compose -p laminardb-files-ci -f tests/docker/iceberg-compose.yml down -v
 
+  # A separate job for the same reason: laminar-db with Iceberg and Delta Lake shares no other
+  # job's feature set.
+  iceberg-source-exactly-once:
+    name: Iceberg source exactly once
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: iceberg-source-exactly-once
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libelf-dev zlib1g-dev libcurl4-openssl-dev cmake pkg-config libsasl2-dev libclang-dev libudev-dev mold protobuf-compiler
+      - name: Start Iceberg REST and SeaweedFS
+        run: docker compose -p laminardb-iceberg-eo-ci -f tests/docker/iceberg-compose.yml up -d --wait
+      - name: Run Iceberg exactly-once process-kill tests
+        run: cargo test -p laminar-db --no-default-features --features iceberg,delta-lake --test iceberg_exactly_once -- --ignored --nocapture --test-threads=1
+      - name: Capture service logs after failure
+        if: failure()
+        continue-on-error: true
+        run: docker compose -p laminardb-iceberg-eo-ci -f tests/docker/iceberg-compose.yml logs --no-color
+      - name: Stop Iceberg REST and SeaweedFS
+        if: always()
+        run: docker compose -p laminardb-iceberg-eo-ci -f tests/docker/iceberg-compose.yml down -v
+
   dependency-generations:
     name: Analytical Dependency Generations
     runs-on: ubuntu-latest
@@ -798,7 +824,7 @@ jobs:
   # ============================================
   ci-success:
     name: CI Success
-    needs: [fmt, clippy, build-and-test, postgres-cdc-integration, mongodb-cdc-integration, rabbitmq-integration, nats-integration, features, iceberg-integration, files-object-store-integration, dependency-generations, msrv, docs, audit, deny, soak-contract-scaffold]
+    needs: [fmt, clippy, build-and-test, postgres-cdc-integration, mongodb-cdc-integration, rabbitmq-integration, nats-integration, features, iceberg-integration, files-object-store-integration, iceberg-source-exactly-once, dependency-generations, msrv, docs, audit, deny, soak-contract-scaffold]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -813,6 +839,7 @@ jobs:
              [[ "${{ needs.features.result }}" != "success" ]] || \
              [[ "${{ needs.iceberg-integration.result }}" != "success" ]] || \
              [[ "${{ needs.files-object-store-integration.result }}" != "success" ]] || \
+             [[ "${{ needs.iceberg-source-exactly-once.result }}" != "success" ]] || \
              [[ "${{ needs.dependency-generations.result }}" != "success" ]] || \
              [[ "${{ needs.msrv.result }}" != "success" ]] || \
              [[ "${{ needs.docs.result }}" != "success" ]] || \

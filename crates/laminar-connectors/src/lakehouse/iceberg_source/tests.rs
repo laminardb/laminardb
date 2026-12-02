@@ -1,5 +1,7 @@
 use super::*;
 use crate::config::ConnectorConfig;
+#[cfg(feature = "iceberg-core")]
+use crate::lakehouse::iceberg_config::IcebergReadBootstrap;
 
 fn connector_config() -> ConnectorConfig {
     let mut config = ConnectorConfig::new("iceberg");
@@ -27,6 +29,7 @@ fn replay_cursor(snapshot_id: i64) -> IcebergSourceCursorV1 {
         sequence_number: snapshot_id,
         read_schema_id: 0,
         metadata_location: "s3://test/wh/test/events/metadata/v1.json".into(),
+        reading: None,
     }
 }
 
@@ -143,6 +146,9 @@ fn contracts_match_typed_read_modes() {
     let append = source.contract(&append_config).unwrap();
     assert_eq!(append.consistency, SourceConsistency::Replayable);
     assert_eq!(append.input_mode, SourceInputMode::AppendOnly);
+    assert!(!snapshot.is_exact_delivery_certified());
+    assert!(append.is_exact_delivery_certified());
+    assert!(!append.is_cluster_exact_delivery_certified());
 }
 
 #[cfg(feature = "iceberg-core")]
@@ -156,9 +162,20 @@ async fn failed_append_refresh_can_retry_without_waiting_for_poll_interval() {
     let mut config = test_source_config();
     config.read_mode = IcebergReadMode::Append;
     config.poll_interval = Duration::from_secs(3_600);
+    let table = &fixture.table;
+    let cursor = IcebergSourceCursorV1::from_empty_table(
+        &config,
+        table,
+        table.metadata().current_schema_id(),
+    )
+    .unwrap();
     config.catalog.table_name = "missing".into();
     let mut source = IcebergSource::new(config, None);
     source.catalog = Some(Arc::clone(&fixture.catalog));
+    source
+        .bind_read_schema(&table.current_schema_ref(), None)
+        .unwrap();
+    source.install_cursor(cursor).unwrap();
 
     source
         .refresh_append()
@@ -189,7 +206,7 @@ fn split_snapshot_batches_block_barriers_until_the_completed_cursor() {
             vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
         )
         .unwrap(),
-        completed: Some(Completion::Snapshot(replay_cursor(2))),
+        reached: Some(Progress::Unsplit(replay_cursor(2))),
     });
 
     for expected_snapshot in [1, 1] {
@@ -592,4 +609,276 @@ async fn append_schema_binding_ignores_later_nullable_columns() {
         root_schema_id
     );
     source.close().await.unwrap();
+}
+
+/// A snapshot read takes its data files in path order and resumes at the file a cut names.
+#[cfg(feature = "iceberg-core")]
+mod snapshot_read_cuts {
+    use std::num::NonZeroU32;
+    use std::ops::Range;
+    use std::time::Duration;
+
+    use arrow_array::Int64Array;
+    use futures_util::TryStreamExt;
+    use iceberg::table::Table;
+    use laminar_core::checkpoint::CheckpointAttempt;
+
+    use super::*;
+    use crate::lakehouse::iceberg::test_support::{append_rows, create_test_table, TestTable};
+
+    /// Data files each snapshot appends, three rows to a file.
+    const FILES_PER_SNAPSHOT: i64 = 16;
+    const ROWS_PER_SNAPSHOT: i64 = 3 * FILES_PER_SNAPSHOT;
+
+    /// Append `ids` as one snapshot, three to a partition and so three to a data file.
+    async fn append(fixture: &TestTable, table: &Table, epoch: u64, ids: Range<i64>) -> Table {
+        let categories: Vec<String> = ids.clone().map(|id| format!("c{}", id / 3)).collect();
+        let values: Vec<(i64, Option<&str>)> = ids
+            .zip(&categories)
+            .map(|(id, category)| (id, Some(category.as_str())))
+            .collect();
+        append_rows(fixture, table, epoch, &values).await.0
+    }
+
+    fn append_config(splits: Option<u32>) -> IcebergSourceConfig {
+        let mut config = test_source_config();
+        config.read_mode = IcebergReadMode::Append;
+        config.bootstrap = IcebergReadBootstrap::Initial;
+        config.poll_interval = Duration::from_millis(1);
+        config.splits = splits.map(|splits| NonZeroU32::new(splits).unwrap());
+        config
+    }
+
+    fn started(
+        fixture: &TestTable,
+        table: &Table,
+        config: IcebergSourceConfig,
+        resume: Option<&SourceCheckpoint>,
+    ) -> IcebergSource {
+        let mut source = IcebergSource::new(config, None);
+        source.catalog = Some(Arc::clone(&fixture.catalog));
+        source.table = Some(table.clone());
+        source
+            .bind_read_schema(&table.current_schema_ref(), None)
+            .unwrap();
+        let position = resume.map_or(SourcePosition::Initial, |checkpoint| {
+            SourcePosition::Resume {
+                attempt: CheckpointAttempt::canonical(1),
+                checkpoint: checkpoint.clone(),
+            }
+        });
+        let start = source.decode_start(&position, "ice").unwrap();
+        source.install_start(start, "ice").unwrap();
+        source.drive_control_plane();
+        source
+    }
+
+    /// The rows emitted before a cut, and the cut.
+    type Cut = (Vec<i64>, SourceCheckpoint);
+
+    /// Poll two rows at a time until the source stays idle, adding the rows to `emitted` and a
+    /// cut wherever the source offers a checkpoint.
+    async fn read(source: &mut IcebergSource, emitted: &mut Vec<i64>, cuts: &mut Vec<Cut>) {
+        let mut idle = 0;
+        while idle < 10 {
+            let Some(batch) = source.poll_batch(2).await.unwrap() else {
+                idle += 1;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            };
+            idle = 0;
+            let ids = batch
+                .records
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>();
+            emitted.extend(ids.unwrap().values());
+            if let Some(checkpoint) = source.try_checkpoint().unwrap() {
+                cuts.push((emitted.clone(), checkpoint));
+            }
+        }
+    }
+
+    fn is_inside_a_snapshot_read(checkpoint: &SourceCheckpoint) -> bool {
+        checkpoint
+            .offsets()
+            .values()
+            .any(|position| position.contains(".parquet"))
+    }
+
+    /// `table` with `read.split.target-size` set to `bytes`.
+    async fn with_split_target(fixture: &TestTable, table: &Table, bytes: u64) -> Table {
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+
+        let transaction = Transaction::new(table);
+        let transaction = transaction
+            .update_table_properties()
+            .set("read.split.target-size".into(), bytes.to_string())
+            .apply(transaction)
+            .unwrap();
+        transaction.commit(fixture.catalog.as_ref()).await.unwrap()
+    }
+
+    /// Every data file of `table` is several pieces of `split_target` bytes and has row groups
+    /// for more than one of them.
+    async fn assert_every_file_spans_pieces(table: &Table, split_target: u64) {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let files = table
+            .scan()
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        for file in files {
+            let bytes = table
+                .file_io()
+                .new_input(file.data_file_path())
+                .unwrap()
+                .read()
+                .await
+                .unwrap();
+            let row_groups = SerializedFileReader::new(bytes)
+                .unwrap()
+                .metadata()
+                .num_row_groups();
+            assert!(row_groups >= 2, "{row_groups} row groups");
+            assert!(file.file_size_in_bytes() > 2 * split_target);
+        }
+    }
+
+    /// Read a bootstrap and an append, cutting wherever the source allows, then resume a fresh
+    /// source from every cut: the rows before the cut and the rows after it are every row once.
+    /// With `split_target`, every data file is read in several byte-range pieces of its row groups.
+    async fn every_cut_resumes_to_every_row_once(splits: Option<u32>, split_target: Option<u64>) {
+        let mut fixture = create_test_table(true).await;
+        let empty = match split_target {
+            Some(bytes) => {
+                // One row to a row group, so a file's pieces each hold some of its rows.
+                fixture.config.parquet_row_group_size_bytes = 1;
+                with_split_target(&fixture, &fixture.table, bytes).await
+            }
+            None => fixture.table.clone(),
+        };
+        let first = append(&fixture, &empty, 1, 0..ROWS_PER_SNAPSHOT).await;
+        if let Some(bytes) = split_target {
+            assert_every_file_spans_pieces(&first, bytes).await;
+        }
+        let config = append_config(splits);
+        let mut source = started(&fixture, &first, config.clone(), None);
+        let mut cuts = vec![(Vec::new(), source.try_checkpoint().unwrap().unwrap())];
+        let mut emitted = Vec::new();
+        read(&mut source, &mut emitted, &mut cuts).await;
+        let all = 0..2 * ROWS_PER_SNAPSHOT;
+        let second = append(&fixture, &first, 2, ROWS_PER_SNAPSHOT..all.end).await;
+        read(&mut source, &mut emitted, &mut cuts).await;
+        emitted.sort_unstable();
+        assert_eq!(emitted, all.clone().collect::<Vec<_>>());
+        let inside = cuts
+            .iter()
+            .filter(|(_, checkpoint)| is_inside_a_snapshot_read(checkpoint))
+            .count();
+        if splits.is_none() {
+            // Each snapshot read stops before each of its files but the first.
+            assert_eq!(inside, 2 * (FILES_PER_SNAPSHOT as usize - 1));
+        } else {
+            assert!(inside > 0, "no cut fell inside a channel's snapshot read");
+        }
+
+        for (before, checkpoint) in &cuts {
+            let mut resumed = started(&fixture, &second, config.clone(), Some(checkpoint));
+            let mut rows = before.clone();
+            read(&mut resumed, &mut rows, &mut Vec::new()).await;
+            rows.sort_unstable();
+            assert_eq!(
+                rows,
+                all.clone().collect::<Vec<_>>(),
+                "resume from the cut after {} rows",
+                before.len()
+            );
+        }
+
+        let (_, inside_cut) = cuts
+            .iter()
+            .find(|(_, checkpoint)| is_inside_a_snapshot_read(checkpoint))
+            .unwrap();
+        let mut unplanned = inside_cut.clone();
+        for (key, position) in inside_cut.offsets() {
+            unplanned.set_offset(key.clone(), position.replace(".parquet", "-gone.parquet"));
+        }
+        let mut resumed = started(&fixture, &second, config, Some(&unplanned));
+        let error = loop {
+            match resumed.poll_batch(2).await {
+                Err(error) => break error,
+                Ok(batch) => assert!(batch.is_none(), "an unplanned resume file emitted rows"),
+            }
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("LDB-ICEBERG-CURSOR-DATA-FILE-MISSING"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_cut_of_an_unsplit_read_resumes_to_every_row_once() {
+        every_cut_resumes_to_every_row_once(None, None).await;
+    }
+
+    #[tokio::test]
+    async fn every_cut_of_a_split_read_resumes_to_every_row_once() {
+        every_cut_resumes_to_every_row_once(Some(4), None).await;
+    }
+
+    #[tokio::test]
+    async fn every_cut_of_a_read_in_byte_range_pieces_resumes_to_every_row_once() {
+        every_cut_resumes_to_every_row_once(None, Some(64)).await;
+        every_cut_resumes_to_every_row_once(Some(4), Some(64)).await;
+    }
+
+    #[tokio::test]
+    async fn two_plans_of_one_snapshot_read_its_files_in_one_order() {
+        let fixture = create_test_table(true).await;
+        let table = append(&fixture, &fixture.table, 1, 0..ROWS_PER_SNAPSHOT).await;
+        let plan = || async {
+            table
+                .scan()
+                .build()
+                .unwrap()
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        };
+        let paths = |tasks: Vec<iceberg::scan::FileScanTask>| -> Vec<String> {
+            file_read::in_read_order(tasks, None)
+                .unwrap()
+                .iter()
+                .map(|task| task.data_file_path().to_string())
+                .collect()
+        };
+        let mut reversed = plan().await;
+        reversed.reverse();
+        let first = paths(plan().await);
+        assert_eq!(first.len(), FILES_PER_SNAPSHOT as usize);
+        assert!(first.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(paths(reversed), first);
+
+        let mut twice = plan().await;
+        twice.push(twice[0].clone());
+        let error = file_read::in_read_order(twice, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("LDB-ICEBERG-SCAN-DUPLICATE-FILE"),
+            "{error}"
+        );
+    }
 }

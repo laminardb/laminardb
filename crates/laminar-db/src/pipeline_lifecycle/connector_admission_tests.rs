@@ -1174,7 +1174,7 @@ fn a_mongodb_change_stream_runs_in_cluster_on_one_node_at_least_once() {
 
 #[cfg(all(feature = "cluster", feature = "iceberg"))]
 #[test]
-fn a_split_iceberg_append_read_runs_in_cluster_at_least_once() {
+fn an_iceberg_append_read_runs_exactly_once_on_one_node_and_split_in_cluster() {
     use laminar_connectors::lakehouse::iceberg_config::IcebergSourceConfig;
     use laminar_connectors::lakehouse::IcebergSource;
 
@@ -1187,33 +1187,51 @@ fn a_split_iceberg_append_read_runs_in_cluster_at_least_once() {
         ("catalog.warehouse", "s3://warehouse/root"),
         ("namespace", "app"),
         ("table.name", "orders"),
-        ("read.mode", "append"),
     ] {
         config.set(key, value);
     }
     let source = IcebergSource::new(IcebergSourceConfig::from_config(&config).unwrap(), None);
-    let admit = |config: &ConnectorConfig, delivery| {
-        admit_source_recovery_contract(
-            source.contract(config).unwrap(),
-            delivery,
-            true,
-            RuntimeMode::Cluster,
-        )
+    let admit = |config: &ConnectorConfig, delivery, runtime| {
+        admit_source_recovery_contract(source.contract(config).unwrap(), delivery, true, runtime)
     };
+    let uncertified = |config: &ConnectorConfig, runtime| {
+        let error = admit(config, DeliveryGuarantee::ExactlyOnce, runtime).unwrap_err();
+        assert!(
+            error.contains(laminar_core::error_codes::EXACTLY_ONCE_SOURCE_UNCERTIFIED),
+            "{error}"
+        );
+    };
+    // A snapshot read has no cursor to resume from.
+    uncertified(&config, RuntimeMode::Local);
+
+    config.set("read.mode", "append");
+    for delivery in [
+        DeliveryGuarantee::AtLeastOnce,
+        DeliveryGuarantee::ExactlyOnce,
+    ] {
+        assert_eq!(admit(&config, delivery, RuntimeMode::Local), Ok(()));
+    }
     // Without splits an append read is one stream that no node may share.
     assert_eq!(
-        admit(&config, DeliveryGuarantee::AtLeastOnce),
+        admit(
+            &config,
+            DeliveryGuarantee::AtLeastOnce,
+            RuntimeMode::Cluster
+        ),
         Err("cluster singleton sources require a connector that one node at a time may run")
     );
+    uncertified(&config, RuntimeMode::Cluster);
 
     config.set("read.splits", "4");
     assert!(cluster_assignment_scoped(source.contract(&config).unwrap()));
-    assert_eq!(admit(&config, DeliveryGuarantee::AtLeastOnce), Ok(()));
-    let error = admit(&config, DeliveryGuarantee::ExactlyOnce).unwrap_err();
-    assert!(
-        error.contains(laminar_core::error_codes::EXACTLY_ONCE_SOURCE_UNCERTIFIED),
-        "{error}"
-    );
+    for runtime in [RuntimeMode::Local, RuntimeMode::Cluster] {
+        for delivery in [
+            DeliveryGuarantee::AtLeastOnce,
+            DeliveryGuarantee::ExactlyOnce,
+        ] {
+            assert_eq!(admit(&config, delivery, runtime), Ok(()), "{runtime:?}");
+        }
+    }
 }
 
 #[cfg(feature = "postgres-cdc")]

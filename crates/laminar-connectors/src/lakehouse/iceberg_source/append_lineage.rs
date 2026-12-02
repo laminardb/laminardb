@@ -25,6 +25,8 @@ pub(super) struct AppendSnapshotPlan {
     pub snapshot: SnapshotRef,
     pub added_files: Vec<AddedDataFile>,
     pub manifest_count: usize,
+    /// The data file a resumed read of `added_files` starts at.
+    pub resume_at: Option<String>,
 }
 
 pub(super) async fn plan_appends(
@@ -37,6 +39,8 @@ pub(super) async fn plan_appends(
     let limits = ManifestReadLimits::from_source(config);
     let mut remaining_files = config.max_planned_files;
     let mut plans = Vec::with_capacity(snapshots.len());
+    // A cursor inside a snapshot's appended files resumes the first snapshot planned.
+    let mut resume_at = cursor.appended_files_from().map(str::to_string);
     for snapshot in snapshots {
         let (added_files, manifest_count) =
             added_files_for_snapshot(table, &snapshot, remaining_files, limits, deadline).await?;
@@ -47,6 +51,7 @@ pub(super) async fn plan_appends(
             snapshot,
             added_files,
             manifest_count,
+            resume_at: resume_at.take(),
         });
     }
     Ok(plans)
@@ -57,8 +62,17 @@ pub(super) async fn plan_appends(
 #[derive(Debug)]
 pub(super) struct SplitAppendPlan {
     pub snapshot: SnapshotRef,
-    pub channels: Vec<(u32, Vec<AddedDataFile>)>,
+    pub channels: Vec<ChannelAppend>,
     pub manifest_count: usize,
+}
+
+/// One channel's added files of a snapshot.
+#[derive(Debug)]
+pub(super) struct ChannelAppend {
+    pub channel: u32,
+    pub added_files: Vec<AddedDataFile>,
+    /// The data file a resumed read of `added_files` starts at.
+    pub resume_at: Option<String>,
 }
 
 /// Plan the appends after every channel's cursor. Every channel follows the same ref, so each
@@ -86,7 +100,7 @@ pub(super) async fn plan_split_appends(
     else {
         return Ok(Vec::new());
     };
-    let first_unread_index: Vec<(u32, usize)> = lineages
+    let first_unread_index: BTreeMap<u32, usize> = lineages
         .iter()
         .map(|(channel, lineage)| {
             let first = base.len() - lineage.len();
@@ -111,7 +125,7 @@ pub(super) async fn plan_split_appends(
             .ok_or_else(file_limit_error)?;
         let mut channels: BTreeMap<u32, Vec<AddedDataFile>> = first_unread_index
             .iter()
-            .filter(|(_, first_unread)| index >= *first_unread)
+            .filter(|(_, first_unread)| index >= **first_unread)
             .map(|(channel, _)| (*channel, Vec::new()))
             .collect();
         for added in added_files {
@@ -121,9 +135,20 @@ pub(super) async fn plan_split_appends(
                 files.push(added);
             }
         }
+        // A channel's first snapshot is the one its cursor may be inside.
+        let channels = channels
+            .into_iter()
+            .map(|(channel, added_files)| ChannelAppend {
+                channel,
+                added_files,
+                resume_at: (first_unread_index[&channel] == index)
+                    .then(|| cursors[&channel].appended_files_from().map(str::to_string))
+                    .flatten(),
+            })
+            .collect();
         plans.push(SplitAppendPlan {
             snapshot,
-            channels: channels.into_iter().collect(),
+            channels,
             manifest_count,
         });
     }
@@ -167,10 +192,7 @@ fn lineage_after(
     let mut visited = HashSet::new();
     while cursor.is_empty_table() || snapshot.snapshot_id() != cursor.snapshot_id {
         if reverse_lineage.len() == max_snapshots {
-            return Err(ConnectorError::ConfigurationError(
-                "[LDB-ICEBERG-APPEND-SNAPSHOT-LIMIT] lineage exceeded read.max.snapshots.per.poll"
-                    .into(),
-            ));
+            return Err(snapshot_limit_error());
         }
         if !visited.insert(snapshot.snapshot_id()) {
             return Err(ConnectorError::TransactionError(
@@ -195,6 +217,13 @@ fn lineage_after(
         })?;
         validate_snapshot_sequence(metadata.format_version(), &snapshot, &parent)?;
         snapshot = parent;
+    }
+    // A cursor inside its snapshot's appended files reads that snapshot first.
+    if cursor.appended_files_from().is_some() {
+        if reverse_lineage.len() == max_snapshots {
+            return Err(snapshot_limit_error());
+        }
+        reverse_lineage.push(snapshot);
     }
     if cursor.is_empty_table() {
         validate_empty_origin(table, cursor, &reverse_lineage)?;
@@ -341,6 +370,12 @@ fn non_append_error(snapshot_id: i64, operation: &str) -> ConnectorError {
     ConnectorError::ConfigurationError(format!(
         "[LDB-ICEBERG-APPEND-NON-APPEND] snapshot {snapshot_id} contains {operation}; append mode cannot represent it"
     ))
+}
+
+fn snapshot_limit_error() -> ConnectorError {
+    ConnectorError::ConfigurationError(
+        "[LDB-ICEBERG-APPEND-SNAPSHOT-LIMIT] lineage exceeded read.max.snapshots.per.poll".into(),
+    )
 }
 
 fn file_limit_error() -> ConnectorError {

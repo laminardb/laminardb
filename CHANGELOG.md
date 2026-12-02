@@ -4,6 +4,17 @@
 
 ### Added
 
+- The Iceberg append read (`read.mode = 'append'`) is certified for exactly-once delivery: unsplit
+  or with `read.splits` in embedded and single-node mode with any exactly-once sink, and with
+  `read.splits` in a cluster with the cluster exactly-once sinks (Delta Lake append on direct
+  S3/S3A, the REST-catalog Iceberg append sink, and Kafka with `partition.count`). It now reads each
+  snapshot's data files in path order, one file whole before the next (a file larger than the
+  table's `read.split.target-size` in byte ranges of whole row groups, several at once), and its
+  checkpoint names the next file to read, so a checkpoint barrier waits for one data file instead
+  of a whole snapshot, or a whole bootstrap of the table, at every delivery level. A resume whose
+  next data file is no longer planned for its snapshot stops the source. Checkpoints taken at a
+  snapshot boundary still resume; a checkpoint taken inside a snapshot cannot be read by an earlier
+  release.
 - The files source is certified for exactly-once delivery: from a local or object-store directory,
   with or without `splits`, in embedded and single-node mode with any exactly-once sink, and from
   an object-store directory with `splits` in a cluster with the cluster exactly-once sinks (Delta

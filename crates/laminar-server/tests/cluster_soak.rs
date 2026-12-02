@@ -119,7 +119,10 @@ mod delta_output;
 mod files_source;
 #[cfg(all(
     feature = "kafka",
-    any(feature = "nats", all(feature = "files", feature = "mongodb-cdc"))
+    any(
+        feature = "nats",
+        all(any(feature = "files", feature = "iceberg"), feature = "mongodb-cdc")
+    )
 ))]
 #[path = "cluster_soak/forwarded_output.rs"]
 mod forwarded_output;

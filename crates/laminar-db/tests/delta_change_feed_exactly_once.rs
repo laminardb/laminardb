@@ -53,7 +53,7 @@ async fn exact_child_pipeline() {
             location(&dir.join("output"))
         ),
     ];
-    run_until_killed(&dir.join("storage"), &statements).await;
+    run_until_killed(&dir.join("storage"), &statements, None).await;
 }
 
 fn spawn_child(dir: &Path) -> ChildPipeline {

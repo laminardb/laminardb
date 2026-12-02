@@ -55,7 +55,7 @@ async fn exact_child_pipeline() {
          'poll_interval' = '50ms') FORMAT JSON"
     )];
     statements.extend(forward_ids_to_output(&dir));
-    run_until_killed(&dir.join("storage"), &statements).await;
+    run_until_killed(&dir.join("storage"), &statements, None).await;
 }
 
 /// Where the parent writes the input files.

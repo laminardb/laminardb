@@ -101,6 +101,12 @@ fn direct_s3_warehouse(warehouse: &str) -> bool {
 
 pub(crate) fn validate_source(config: &IcebergSourceConfig) -> Result<(), ConnectorError> {
     config.validate_read_limits()?;
+    // Parsing refuses this too; a configuration built in code reaches here unparsed.
+    if config.splits.is_some() && config.read_mode != IcebergReadMode::Append {
+        return Err(ConnectorError::ConfigurationError(
+            "read.splits is only valid when read.mode=append".into(),
+        ));
+    }
     if config.read_mode == IcebergReadMode::Changelog {
         return Err(ConnectorError::FeatureUnsupported(
             CHANGELOG_MISSING_RECONCILIATION.into(),
