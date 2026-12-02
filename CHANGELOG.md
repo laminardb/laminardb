@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.45.0]
+
 ### Added
 
 - The Iceberg append read (`read.mode = 'append'`) is certified for exactly-once delivery: unsplit
