@@ -15,7 +15,7 @@ cluster = ["laminar-core/cluster"]
 
 [dependencies]
 # Core dependency
-laminar-core = { path = "../laminar-core", version = "0.40.2" }
+laminar-core = { path = "../laminar-core", version = "0.45.0" }
 
 # DataFusion for SQL processing
 datafusion = { workspace = true }
