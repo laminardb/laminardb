@@ -2,7 +2,10 @@
 
 ## [Unreleased]
 
-## [0.45.0]
+## [0.45.1]
+
+0.45.0 was tagged but its release did not complete, so this is the first release since 0.40.2
+and carries everything below.
 
 ### Added
 
@@ -236,6 +239,11 @@
 
 ### Fixed
 
+- In cluster mode, coordinated recovery no longer stalls with intake shut after a node that owns no
+  vnodes (such as a restarted node waiting for its vnodes) reports a fault while an assignment
+  change is in progress. Recovery rolls the change back, and the leader then waits for every
+  stopped process to adopt the rolled-back assignment before it starts a successor round; it never
+  counted the report of a process that owns nothing in that assignment, so it waited forever.
 - On macOS, a files source over a local directory reached through a symbolic link (any directory
   under `/var` or `/tmp`) could read a file twice: the file-system watcher reported a new file under
   the link's target while the directory scan reported it under the configured path, so the two
