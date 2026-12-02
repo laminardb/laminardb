@@ -1658,6 +1658,72 @@ async fn stopped_recovery_evidence_participant_publishes_an_ownerless_abort_topo
 }
 
 #[tokio::test]
+async fn stopped_prepare_hands_off_once_an_ownerless_evidence_boot_reports_the_abort_rollback() {
+    let (db, controller, registry, current, target, round, kv, _checkpoint_dir) =
+        stopped_recovery_ownerless_abort_fixture(EvidenceStoppedReport::Exact).await;
+    db.adopt_assignment_snapshot(
+        target.clone(),
+        tokio::time::Instant::now() + Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let target_fence = target.assignment_fence().unwrap();
+    let adoption = |participant: CheckpointParticipant, fence: &CheckpointAssignmentFence| {
+        CheckpointAssignmentAdoption {
+            participant,
+            assignment_version: fence.assignment_version,
+            partitioning_abi_version: fence.partitioning_abi_version,
+            vnode_count: fence.vnode_count,
+            assignment_digest: fence.assignment_digest,
+            vnode_state_ready: false,
+        }
+    };
+    let owner = current.participants[0];
+    kv.seed(
+        NodeId(owner.node_id),
+        "control:adopted-assignment",
+        serde_json::to_string(&adoption(owner, &target_fence)).unwrap(),
+    );
+    let evidence = CheckpointParticipant {
+        node_id: controller.instance_id().0,
+        boot_incarnation: controller.recovery_incarnation(),
+    };
+    controller
+        .announce_adopted_assignment(&adoption(evidence, &current.assignment_fence().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::coordinated_recovery::recovery_prepare_supersession_fence_after_assignment_settlement(
+            &db,
+            &controller,
+            &round,
+        )
+        .await
+        .unwrap(),
+        None,
+        "an evidence boot still on the predecessor map keeps the stopped Prepare"
+    );
+
+    let evidence_report = db
+        .publish_local_vnode_state_report(&controller, &registry.versioned_snapshot(), false)
+        .await
+        .unwrap();
+    assert!(!evidence_report.matches_fence(&target_fence));
+    assert_eq!(
+        crate::coordinated_recovery::recovery_prepare_supersession_fence_after_assignment_settlement(
+            &db,
+            &controller,
+            &round,
+        )
+        .await
+        .unwrap(),
+        Some(target_fence),
+        "an evidence boot outside the rollback's owner roster reports the rollback map, which \
+         must release the stopped Prepare to a successor round"
+    );
+}
+
+#[tokio::test]
 async fn stopped_recovery_ownerless_abort_requires_an_exact_evidence_stopped_report() {
     for report in [EvidenceStoppedReport::Missing, EvidenceStoppedReport::Stale] {
         let (db, _controller, registry, current, target, _round, _kv, _checkpoint_dir) =

@@ -3532,6 +3532,9 @@ async fn driver_controls_prepare(controller: &ClusterController, round: &Recover
     )
 }
 
+/// Whether every current boot on the round's roster reports the target's owner map. An evidence
+/// boot, or an owner the target removes, owns nothing in the target and cannot report its exact
+/// fence; callers hold the target's owners to the exact fence with `assignment_adoptions_match`.
 async fn current_stopped_roster_has_adopted_target(
     controller: &ClusterController,
     round: &RecoveryRound,
@@ -3556,7 +3559,7 @@ async fn current_stopped_roster_has_adopted_target(
             continue;
         }
         if reported.get(&participant.node_id).is_none_or(|adoption| {
-            adoption.participant != participant || !adoption.matches_fence(target)
+            adoption.participant != participant || !adoption.matches_assignment_map(target)
         }) {
             return Ok(false);
         }

@@ -84,13 +84,20 @@ impl CheckpointAssignmentAdoption {
             && self.assignment_digest != [0; 32]
     }
 
-    /// Whether this report adopted the same map identity as `fence`.
+    /// Whether this report adopted the same versioned owner map as `fence`, whether or not the
+    /// reporter owns vnodes in it.
     #[must_use]
-    pub fn matches_fence(&self, fence: &CheckpointAssignmentFence) -> bool {
+    pub fn matches_assignment_map(&self, fence: &CheckpointAssignmentFence) -> bool {
         self.assignment_version == fence.assignment_version
             && self.partitioning_abi_version == fence.partitioning_abi_version
             && self.vnode_count == fence.vnode_count
             && self.assignment_digest == fence.assignment_digest
+    }
+
+    /// Whether this report adopted the same map identity as `fence` from one of its participants.
+    #[must_use]
+    pub fn matches_fence(&self, fence: &CheckpointAssignmentFence) -> bool {
+        self.matches_assignment_map(fence)
             && fence.participant_incarnation(self.participant.node_id)
                 == Some(self.participant.boot_incarnation)
     }
