@@ -357,7 +357,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs
-            candidate: "true"
           - label: Cluster ALO files split source (gossip)
             test: files_source::three_node_files_source_kill9_soak
             features: cluster,aws,kafka,files,mongodb-cdc
@@ -389,7 +388,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs
-            candidate: "true"
           - label: Cluster ALO PostgreSQL temporal source (gossip)
             test: postgres_source::three_node_postgres_temporal_kill9_soak
             features: cluster,aws,kafka,postgres-cdc,postgres-sink
@@ -513,7 +511,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs nats nats-2 nats-3
-            candidate: "true"
           - label: Cluster ALO NATS JetStream split source (gossip)
             test: nats_source::three_node_nats_split_source_kill9_soak
             features: cluster,aws,kafka,nats
@@ -530,7 +527,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs nats nats-2 nats-3
-            candidate: "true"
           - label: Cluster EO NATS JetStream source (gossip)
             test: nats_source::three_node_nats_source_delta_eo_kill9_soak
             features: cluster,aws,kafka,nats,delta-lake-s3
@@ -546,7 +542,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs nats nats-2 nats-3
-            candidate: "true"
           - label: Cluster EO NATS JetStream split source (gossip)
             test: nats_source::three_node_nats_split_source_delta_eo_kill9_soak
             features: cluster,aws,kafka,nats,delta-lake-s3
@@ -562,7 +557,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs nats nats-2 nats-3
-            candidate: "true"
           - label: Cluster EO Kafka sink (gossip)
             test: multi_writer_sinks::three_node_kafka_exactly_once_sink_kill9_soak
             features: cluster,aws,kafka
