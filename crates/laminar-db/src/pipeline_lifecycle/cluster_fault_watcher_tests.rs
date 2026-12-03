@@ -973,6 +973,70 @@ async fn assignment_closure_wins_while_startup_waits_to_open_intake() {
     );
     assert!(db.cluster_intake_fenced());
     assert_eq!(controller.checkpoint_assignment_fence(1), None);
+
+    let (shutdown, watcher) = spawn_assignment_watcher(&db, &controller);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.cluster_intake_fenced() || controller.is_recovering() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the watcher must finish a startup whose assignment was withdrawn");
+    shutdown.cancel();
+    watcher.await.unwrap();
+}
+
+fn spawn_assignment_watcher(
+    db: &Arc<LaminarDB>,
+    controller: &Arc<ClusterController>,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let watcher = crate::rebalance::spawn_snapshot_watcher(
+        Arc::clone(db),
+        db.assignment_snapshot_store.lock().clone().unwrap(),
+        db.vnode_registry.lock().clone().unwrap(),
+        shutdown.clone(),
+        crate::rebalance::RebalanceConfig::test_defaults(),
+        Some(Arc::clone(controller)),
+    );
+    (shutdown, watcher)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_waits_for_the_watcher_to_certify_its_assignment_again() {
+    let (db, controller, _kv, _members, round, _manifest_store, _proof, _deployment_id) =
+        startup_db().await;
+    db.set_source_gate(true);
+    controller.publish_checkpoint_assignment_fence(None);
+    db.suspend_shuffle_assignment_fence();
+    let starting = {
+        let db = Arc::clone(&db);
+        tokio::spawn(async move {
+            db.finish_cluster_startup(tokio::time::Instant::now() + Duration::from_secs(10))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!starting.is_finished());
+
+    let (shutdown, watcher) = spawn_assignment_watcher(&db, &controller);
+    starting.await.unwrap().unwrap();
+    assert_eq!(
+        controller.checkpoint_assignment_fence(1),
+        Some(round.assignment_fence)
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.cluster_intake_fenced() || controller.is_recovering() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup must open intake once its assignment is certified again");
+    shutdown.cancel();
+    watcher.await.unwrap();
 }
 
 #[tokio::test]
