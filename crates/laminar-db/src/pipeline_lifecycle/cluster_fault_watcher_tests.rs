@@ -537,12 +537,19 @@ async fn mismatched_prestart_artifact_audit_falls_back_to_durable_inventory() {
     assert_ne!(db.pending_recovery_fault.load(Ordering::Acquire), 0);
 }
 
-#[tokio::test]
-async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
+async fn ownerless_startup_db() -> (
+    Arc<LaminarDB>,
+    Arc<ClusterController>,
+    Arc<InMemoryKv>,
+    tokio::sync::watch::Sender<Vec<NodeInfo>>,
+    AssignmentSnapshot,
+    Arc<laminar_core::shuffle::ShuffleSender>,
+) {
     let local = StateNodeId(7);
     let owner = StateNodeId(8);
     let owner_boot = uuid::Uuid::from_u128(88);
-    let kv: Arc<dyn ClusterKv> = Arc::new(InMemoryKv::new(local));
+    let kv = Arc::new(InMemoryKv::new(local));
+    let controller_kv: Arc<dyn ClusterKv> = kv.clone();
     let owner_member = NodeInfo {
         id: NodeId(owner.0),
         name: "owner".into(),
@@ -551,13 +558,13 @@ async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
         metadata: NodeMetadata::default(),
         last_heartbeat_ms: 0,
     };
-    let (_members_tx, members_rx) = tokio::sync::watch::channel(vec![owner_member]);
+    let (members_tx, members_rx) = tokio::sync::watch::channel(vec![owner_member]);
     let objects: Arc<dyn object_store::ObjectStore> =
         Arc::new(object_store::memory::InMemory::new());
     let assignment_store = Arc::new(AssignmentSnapshotStore::new(Arc::clone(&objects)));
     let controller = Arc::new(ClusterController::new(
         local,
-        kv,
+        controller_kv,
         Some(Arc::clone(&assignment_store)),
         members_rx,
     ));
@@ -615,8 +622,7 @@ async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
         )
         .unwrap();
     assignment_store.save_if_absent(&assignment).await.unwrap();
-    let fence = assignment.assignment_fence().unwrap();
-    controller.publish_checkpoint_assignment_fence(Some(fence.clone()));
+    controller.publish_checkpoint_assignment_fence(Some(assignment.assignment_fence().unwrap()));
     let sender = Arc::new(laminar_core::shuffle::ShuffleSender::new(
         local.0,
         controller.recovery_incarnation(),
@@ -640,6 +646,13 @@ async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
         .build()
         .await
         .unwrap();
+    (db, controller, kv, members_tx, assignment, sender)
+}
+
+#[tokio::test]
+async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
+    let (db, controller, _kv, _members, assignment, sender) = ownerless_startup_db().await;
+    let fence = assignment.assignment_fence().unwrap();
     let checkpoint_dir = tempfile::tempdir().unwrap();
     let mut coordinator = crate::checkpoint_coordinator::CheckpointCoordinator::new(
         crate::checkpoint_coordinator::CheckpointConfig::default(),
@@ -652,7 +665,7 @@ async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
                 "",
             )
             .with_key_group_count(laminar_core::state::KeyGroupCount::try_from(1_u16).unwrap())
-            .with_participant_id(local.0),
+            .with_participant_id(controller.instance_id().0),
         ),
     )
     .unwrap();
@@ -694,6 +707,82 @@ async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
         controller.read_fault_reports().await.unwrap().is_empty(),
         "an ownerless process must not turn active owners' artifacts into a recovery fault"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownerless_startup_finishes_idle_without_a_certificate() {
+    let (db, controller, _kv, _members, _assignment, _sender) = ownerless_startup_db().await;
+
+    db.fence_cluster_startup();
+    assert_eq!(
+        finish_startup_while_its_assignment_is_withdrawn(&db, &controller).await,
+        ClusterStartupDisposition::Idle
+    );
+    assert!(db.cluster_intake_fenced());
+    assert!(!controller.is_recovering());
+
+    db.fence_cluster_startup();
+    assert_eq!(
+        db.finish_cluster_startup(tokio::time::Instant::now() + Duration::from_millis(100))
+            .await
+            .unwrap(),
+        ClusterStartupDisposition::Idle
+    );
+    assert!(db.cluster_intake_fenced());
+    assert!(!controller.is_recovering());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_reports_whether_an_ownerless_process_runs_outside_recovery() {
+    let (db, controller, kv, _members, assignment, _sender) = ownerless_startup_db().await;
+    let fence = assignment.assignment_fence().unwrap();
+    let owner = fence.participants[0];
+    kv.seed(
+        NodeId(owner.node_id),
+        "control:recovery-incarnation",
+        owner.boot_incarnation.to_string(),
+    );
+    let registry = db.vnode_registry.lock().clone().unwrap();
+    let mut owner_report = db
+        .local_vnode_state_report(&controller, &registry.versioned_snapshot(), true)
+        .unwrap();
+    owner_report.participant = owner;
+    kv.seed(
+        NodeId(owner.node_id),
+        "control:adopted-assignment",
+        serde_json::to_string(&owner_report).unwrap(),
+    );
+    controller.publish_checkpoint_assignment_fence(None);
+    DbState::Running.store(&db.state);
+
+    let (shutdown, watcher) = spawn_assignment_watcher(&db, &controller);
+    let reports = |ready: bool| {
+        let controller = Arc::clone(&controller);
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let reports = controller.read_adopted_assignments().await.unwrap();
+                    if reports.iter().any(|(node, report)| {
+                        *node == controller.instance_id() && report.vnode_state_ready == ready
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+    };
+    assert!(reports(true).await);
+    db.fence_coordinated_recovery_lifecycle();
+    assert!(reports(false).await);
+    db.release_coordinated_recovery_lifecycle();
+    assert!(reports(true).await);
+    assert_eq!(controller.checkpoint_assignment_fence(1), Some(fence));
+    assert!(db.cluster_intake_fenced());
+    shutdown.cancel();
+    watcher.await.unwrap();
 }
 
 #[tokio::test]
@@ -943,9 +1032,32 @@ async fn late_startup_owner_terminalizes_after_its_original_waiter_times_out() {
 async fn assignment_closure_wins_while_startup_waits_to_open_intake() {
     let (db, controller, _kv, _members, _round, _manifest_store, _proof, _deployment_id) =
         startup_db().await;
+    assert_eq!(
+        finish_startup_while_its_assignment_is_withdrawn(&db, &controller).await,
+        ClusterStartupDisposition::RecoveryFenced
+    );
+    assert!(db.cluster_intake_fenced());
+    assert_eq!(controller.checkpoint_assignment_fence(1), None);
+
+    let (shutdown, watcher) = spawn_assignment_watcher(&db, &controller);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.cluster_intake_fenced() || controller.is_recovering() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the watcher must finish a startup whose assignment was withdrawn");
+    shutdown.cancel();
+    watcher.await.unwrap();
+}
+
+async fn finish_startup_while_its_assignment_is_withdrawn(
+    db: &Arc<LaminarDB>,
+    controller: &Arc<ClusterController>,
+) -> ClusterStartupDisposition {
     let execution = Arc::clone(&db.rotation_execution_fence).read_owned().await;
     let starting = {
-        let db = Arc::clone(&db);
+        let db = Arc::clone(db);
         tokio::spawn(async move {
             db.finish_cluster_startup(tokio::time::Instant::now() + Duration::from_secs(2))
                 .await
@@ -966,24 +1078,7 @@ async fn assignment_closure_wins_while_startup_waits_to_open_intake() {
     controller.publish_checkpoint_assignment_fence(None);
     db.suspend_shuffle_assignment_fence();
     drop(execution);
-
-    assert_eq!(
-        starting.await.unwrap().unwrap(),
-        ClusterStartupDisposition::RecoveryFenced
-    );
-    assert!(db.cluster_intake_fenced());
-    assert_eq!(controller.checkpoint_assignment_fence(1), None);
-
-    let (shutdown, watcher) = spawn_assignment_watcher(&db, &controller);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while db.cluster_intake_fenced() || controller.is_recovering() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the watcher must finish a startup whose assignment was withdrawn");
-    shutdown.cancel();
-    watcher.await.unwrap();
+    starting.await.unwrap().unwrap()
 }
 
 fn spawn_assignment_watcher(
