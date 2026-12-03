@@ -7,8 +7,11 @@ use laminar_core::cluster::control::{
 };
 use laminar_core::state::VnodeRegistry;
 
-use super::{abort_predecessor_checkpoint_for_recovery, try_suspend_recovery_assignment_authority};
-use crate::db::{DbState, LaminarDB};
+use super::{
+    abort_predecessor_checkpoint_for_recovery, audit_assignment_snapshot_authority_outcome,
+    try_suspend_recovery_assignment_authority,
+};
+use crate::db::{recovery_round_stopping_this_process, DbState, LaminarDB};
 
 /// Close this node's assignment authority for a recovery to `recovery_target`, fencing every
 /// process it removes: first its process lease, then its key-partitioned sink writers.
@@ -78,9 +81,11 @@ pub(super) async fn ensure_local_recovery_fault(
 
 pub(super) async fn require_recovery_cold_bootstrap(
     db: &Arc<LaminarDB>,
+    store: &AssignmentSnapshotStore,
     controller: &ClusterController,
     registry: &VnodeRegistry,
     snapshot: &AssignmentSnapshot,
+    deadline: tokio::time::Instant,
 ) -> Result<(), String> {
     let target_owners = snapshot
         .to_vnode_vec(registry.vnode_count())
@@ -91,27 +96,66 @@ pub(super) async fn require_recovery_cold_bootstrap(
         .iter()
         .zip(current_owners.iter())
         .any(|(target, current)| *target == local && *current != local);
-    if !acquires_vnodes {
+    let lost_owned_state = current_owners.contains(&local)
+        && graph_stopped_without_fault(db)
+        && !stopped_by_recovery_round(store, controller, snapshot, deadline).await?;
+    let is_cold = || {
+        matches!(
+            DbState::load(&db.state),
+            DbState::Created | DbState::Faulted
+        ) && db.installed_vnode_state.lock().is_none()
+    };
+    if !lost_owned_state && (!acquires_vnodes || is_cold()) {
         return Ok(());
     }
-    let mut state = DbState::load(&db.state);
-    if matches!(state, DbState::Created | DbState::Faulted)
-        && db.installed_vnode_state.lock().is_none()
-    {
+    if crate::coordinated_recovery::fault_for_recovery_assignment(db).await && is_cold() {
         return Ok(());
-    }
-    if crate::coordinated_recovery::fault_for_recovery_assignment(db).await {
-        state = DbState::load(&db.state);
-        if matches!(state, DbState::Created | DbState::Faulted)
-            && db.installed_vnode_state.lock().is_none()
-        {
-            return Ok(());
-        }
     }
     Err(format!(
-        "recovery assignment {} vnode acquisition must wait for a faulted cold bootstrap; local graph is {state:?}",
-        snapshot.version
+        "recovery assignment {} must wait for a faulted cold bootstrap; local graph is {:?}",
+        snapshot.version,
+        DbState::load(&db.state)
     ))
+}
+
+/// Whether the graph's start failed, or a topology migration retired it and did not install the
+/// target.
+fn graph_stopped_without_fault(db: &LaminarDB) -> bool {
+    matches!(
+        DbState::load(&db.state),
+        DbState::Created | DbState::ShuttingDown
+    ) && db.installed_vnode_state.lock().is_none()
+}
+
+/// Whether an active recovery round stops this process. It publishes `snapshot` here once this
+/// process has reported that it stopped.
+async fn stopped_by_recovery_round(
+    store: &AssignmentSnapshotStore,
+    controller: &ClusterController,
+    snapshot: &AssignmentSnapshot,
+    deadline: tokio::time::Instant,
+) -> Result<bool, String> {
+    let audited = tokio::time::timeout_at(
+        deadline,
+        audit_assignment_snapshot_authority_outcome(store, Some(controller), snapshot),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "recovery assignment {} authority audit timed out",
+            snapshot.version
+        )
+    })??;
+    let (Some(predecessor), Some(proof)) = (
+        audited.predecessor(),
+        audited.active_recovery_leader_proof(),
+    ) else {
+        return Ok(false);
+    };
+    recovery_round_stopping_this_process(controller, predecessor, Some(proof), deadline)
+        .await
+        .map(|round| round.is_some())
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +225,7 @@ pub(super) fn prepare_recovery_assignment_adoption<'a>(
         }
         ensure_local_recovery_fault(db, controller).await?;
         abort_predecessor_checkpoint_for_recovery(store, controller, snapshot, deadline).await?;
-        require_recovery_cold_bootstrap(db, controller, registry, snapshot).await
+        require_recovery_cold_bootstrap(db, store, controller, registry, snapshot, deadline).await
     })
 }
 
@@ -203,7 +247,7 @@ pub(super) async fn prepare_watched_recovery_adoption(
                 "snapshot watcher: could not settle predecessor checkpoint for recovery: {error}"
             )
         })?;
-    require_recovery_cold_bootstrap(db, controller, registry, snapshot)
+    require_recovery_cold_bootstrap(db, store, controller, registry, snapshot, deadline)
         .await
         .map_err(|error| {
             format!("snapshot watcher: recovery assignment waits for compute retirement: {error}")

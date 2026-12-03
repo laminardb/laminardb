@@ -19,7 +19,15 @@
   an earlier release can refuse such a change.
 - Cluster: a source that cannot start is refused before the cluster pauses. A Kafka source without
   `startup.mode = 'earliest'` or `'latest'` held intake in `cut_prepared` for three minutes, and one
-  on a compacted topic was committed and kept the cluster down.
+  on a compacted topic was committed and kept the cluster down. A new Kafka source is also refused
+  while the broker does not answer the topic configuration lookup; missing `DescribeConfigs`
+  permission is still only a warning.
+- Cluster: stopping the leader no longer hangs for the whole `drain_timeout` and ends with "stable
+  node identity lease lost". A draining leader hands its vnodes over as any other node does, and
+  gives up leadership when a recovery starts.
+- Cluster: a cluster whose committed migration cannot start its target recovers once the cause is
+  corrected, also after nodes were replaced. It stayed down with "certifies another incarnation of
+  process". Its checkpointed state and source positions are kept.
 
 ## [0.45.1]
 

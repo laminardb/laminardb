@@ -709,12 +709,20 @@ async fn pending_fault_retries_and_remains_latched_until_release() {
         db.pending_recovery_fault.load(Ordering::Acquire),
         raw_request
     );
+    let mut restarted_monitor = RecoveryMonitor::default();
+    assert!(!restarted_monitor.clear_authorized_pending_request(&db));
+    assert!(
+        restarted_monitor
+            .publish_pending_local_fault(&db, &controller)
+            .await,
+        "a request settled by the Release must not stop its consumption"
+    );
     let release_guard = controller
         .begin_recovery_release(&terminal)
         .await
         .unwrap()
         .expect("the exact committed Release must authorize latch settlement");
-    assert!(monitor.clear_authorized_pending_request(&db));
+    assert!(restarted_monitor.clear_authorized_pending_request(&db));
     assert_eq!(db.pending_recovery_fault.load(Ordering::Acquire), 0);
     drop(release_guard);
 }
@@ -760,13 +768,8 @@ async fn new_event_supersedes_a_settled_latch_while_monitor_flush_does_not() {
         .faults()
         .is_empty());
 
-    flush_pending_local_fault(
-        &controller,
-        &db.pending_recovery_fault,
-        RecoveryFaultDisposition::Recoverable,
-    )
-    .await
-    .unwrap();
+    let mut monitor = RecoveryMonitor::default();
+    assert!(monitor.publish_pending_local_fault(&db, &controller).await);
     assert_eq!(db.pending_recovery_fault.load(Ordering::Acquire), original);
     assert!(controller
         .read_recovery_fault_inventory()
@@ -775,11 +778,9 @@ async fn new_event_supersedes_a_settled_latch_while_monitor_flush_does_not() {
         .faults()
         .is_empty());
 
-    let successor = request_local_fault(&controller, &db.pending_recovery_fault)
-        .await
-        .unwrap();
+    assert!(monitor.ensure_fault_request(&db, &controller).await);
+    let successor = db.pending_recovery_fault.load(Ordering::Acquire);
     assert!(successor > original);
-    assert_eq!(db.pending_recovery_fault.load(Ordering::Acquire), successor);
     let inventory = controller.read_recovery_fault_inventory().await.unwrap();
     assert_eq!(inventory.faults().len(), 1);
     assert_eq!(inventory.faults()[0].reporter, self_id);

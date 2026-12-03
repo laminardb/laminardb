@@ -121,13 +121,16 @@ impl ClusterController {
     }
 
     /// Mark this node as draining. Returns whether this exact certified leader must retain its
-    /// lease long enough to coordinate the predecessor cut. Idempotent.
+    /// lease long enough to coordinate the predecessor cut. A recovery ends that duty: peers follow
+    /// no recovery driven by a draining node. Idempotent.
     pub fn begin_drain(&self) -> bool {
+        self.draining.store(true, Ordering::SeqCst);
         #[cfg(feature = "cluster")]
         let has_durable_leadership = self.has_leader_lease_fencing();
         #[cfg(not(feature = "cluster"))]
         let has_durable_leadership = false;
         let retain_leadership = has_durable_leadership
+            && !self.is_recovering()
             && self.is_leader()
             && self
                 .checkpoint_assignment_fence
@@ -138,9 +141,8 @@ impl ClusterController {
                         && fence.participant_incarnation(self.instance_id.0)
                             == Some(self.recovery_incarnation)
                 });
-        self.draining.store(true, Ordering::SeqCst);
-        if !retain_leadership && self.leader_eligible.swap(false, Ordering::SeqCst) {
-            self.notify_leader_eligibility_change();
+        if !retain_leadership {
+            self.yield_leadership();
         }
         retain_leadership
     }
@@ -156,6 +158,15 @@ impl ClusterController {
         let _transition = self.process_authority_transition.lock();
         let recovering = recovering || !self.process_lease_is_live();
         self.recovering.store(recovering, Ordering::SeqCst);
+        if recovering && self.is_draining() {
+            self.yield_leadership();
+        }
+    }
+
+    fn yield_leadership(&self) {
+        if self.leader_eligible.swap(false, Ordering::SeqCst) {
+            self.notify_leader_eligibility_change();
+        }
     }
 
     /// Whether a coordinated restart is in flight on this node.

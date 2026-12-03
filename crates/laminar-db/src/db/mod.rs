@@ -25,6 +25,7 @@ mod topology;
 #[cfg(feature = "cluster")]
 pub(crate) use assignment_authority::{
     audited_stopped_recovery_successor_round, audited_stopped_terminal_round,
+    recovery_round_stopping_this_process,
 };
 #[cfg(feature = "cluster")]
 pub use topology::{

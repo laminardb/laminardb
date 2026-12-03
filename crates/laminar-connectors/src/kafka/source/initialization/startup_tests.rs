@@ -105,7 +105,7 @@ async fn startup_retry_oracle(brokers: &str, topic: &str, group: &str) {
         }
     }
     let config = request(brokers, topic, group);
-    let sealed = source().resolve_initial_position(&config).await.unwrap();
+    let sealed = seal_position(&config).await;
     let expected = KafkaPartitionBaselines::from([
         ((topic.to_string(), 0), 2),
         ((topic.to_string(), 1), 3),
@@ -190,6 +190,14 @@ async fn resume_cursor_oracle(config: ConnectorConfig, checkpoint: SourceCheckpo
     source.close().await.unwrap();
 }
 
+/// The mock cluster does not answer the topic configuration lookup that planning also requires.
+async fn seal_position(config: &ConnectorConfig) -> SourceCheckpoint {
+    source()
+        .inspect_initial_position_inner(config, None)
+        .await
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn topology_start_kafka_native_retries_preserve_latest_vector_and_no_ack() {
     let cluster = MockCluster::new(1).unwrap();
@@ -211,7 +219,7 @@ async fn topology_start_kafka_current_vnode_owners_filter_one_global_sealed_vect
         "sealed-events",
         "sealed-vnodes",
     );
-    let sealed = source().resolve_initial_position(&config).await.unwrap();
+    let sealed = seal_position(&config).await;
     let registry = Arc::new(laminar_core::state::VnodeRegistry::new(8));
     let nodes = [
         laminar_core::state::NodeId(1),
@@ -294,7 +302,7 @@ async fn topology_start_kafka_rejects_changed_inventory_and_future_offsets_witho
         "sealed-events",
         "sealed-corrupt",
     );
-    let sealed = source().resolve_initial_position(&config).await.unwrap();
+    let sealed = seal_position(&config).await;
     // A syntactically valid complete vector beyond the log must reject, never reset to latest.
     let mut future = sealed.clone();
     future.set_offset(
