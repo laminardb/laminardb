@@ -2719,6 +2719,61 @@ async fn local_process_authority_evidence_requires_the_live_exact_assignment_fen
 
 #[cfg(feature = "cluster")]
 #[tokio::test]
+async fn local_process_authority_evidence_accepts_a_process_that_owns_no_vnodes() {
+    let node = NodeId(1);
+    let kv = Arc::new(InMemoryKv::new(node));
+    let control: Arc<dyn ClusterKv> = kv.clone();
+    let recovery: Arc<dyn ClusterKv> = kv;
+    let controller = ClusterController::new_with_recovery_incarnation(
+        node,
+        control,
+        recovery,
+        None,
+        watch::channel(vec![info(2)]).1,
+        Uuid::from_u128(161),
+    );
+    install_recovery_authority(&controller, 1_000).await;
+    let owner = CheckpointParticipant {
+        node_id: 2,
+        boot_incarnation: Uuid::from_u128(162),
+    };
+    let fence = CheckpointAssignmentFence::from_owner_map(7, &[2, 2, 2], vec![owner]).unwrap();
+    let mut adoption = assignment_adoption(&controller, 7);
+    adoption.assignment_digest = fence.assignment_digest;
+    adoption.vnode_state_ready = false;
+    controller
+        .announce_adopted_assignment(&adoption)
+        .await
+        .unwrap();
+    controller.publish_checkpoint_assignment_fence(Some(fence));
+
+    assert_eq!(
+        controller
+            .read_local_process_authority_evidence()
+            .await
+            .unwrap()
+            .adopted_assignment,
+        adoption
+    );
+
+    let other_map = CheckpointAssignmentFence::from_owner_map(7, &[2, 2], vec![owner]).unwrap();
+    controller.publish_checkpoint_assignment_fence(Some(other_map));
+    let error = controller
+        .read_local_process_authority_evidence()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            LocalProcessAuthorityEvidenceError::Invalid(reason)
+                if reason.contains("contradicts the same-version")
+        ),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
 async fn local_process_authority_evidence_ignores_canonical_prior_boot_adoption() {
     let node = NodeId(1);
     let boot = Uuid::from_u128(201);

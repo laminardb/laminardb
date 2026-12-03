@@ -2,13 +2,18 @@
 
 use std::time::Duration;
 
-use laminar_core::checkpoint::AssignmentDrainTransition;
+use laminar_core::checkpoint::{
+    AssignmentDrainTransition, CheckpointAssignmentAdoption, CheckpointAssignmentFence,
+    CheckpointParticipant,
+};
 use laminar_core::cluster::control::{ClusterController, PeriodicCheckpointHold};
+use laminar_core::cluster::discovery::NodeId;
 use laminar_core::state::VnodeRegistry;
+use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 use tracing::debug;
 
-use super::read_assignment_vnode_state_readiness;
+use super::{assignment_vnode_state_is_ready, read_vnode_state_reports};
 use crate::checkpoint_coordinator::CutSinkEpoch;
 use crate::db::LaminarDB;
 
@@ -81,11 +86,20 @@ pub(super) async fn predecessor_admits_drain(
     // This mutable report scan is a best-current preflight, not a cross-node lease. It
     // prevents assignment chaining before every participant's initial install; a later
     // withdrawal is contained by source drain and forced-checkpoint abort/recovery.
-    if !read_assignment_vnode_state_readiness(controller, &transition.predecessor, deadline).await?
-    {
+    let reports = read_vnode_state_reports(controller, version, deadline).await?;
+    if !assignment_vnode_state_is_ready(&transition.predecessor, &reports) {
         debug!(
             version,
             "graceful rotation deferred until every participant installs vnode state"
+        );
+        return Ok(false);
+    }
+    if !recovery_release_is_consumed(controller, &transition.predecessor, &reports, deadline)
+        .await?
+    {
+        debug!(
+            version,
+            "graceful rotation deferred until every process restarts from the recovery Release"
         );
         return Ok(false);
     }
@@ -98,6 +112,39 @@ pub(super) async fn predecessor_admits_drain(
     }
     view_logs_admit_drain(db, transition, deadline).await?;
     Ok(true)
+}
+
+/// Whether every live process that owned no vnodes in the latest recovery runs again. It restarts
+/// only while the assignment that recovery released is current, so a drain that replaces the
+/// assignment first costs another recovery.
+pub(crate) async fn recovery_release_is_consumed(
+    controller: &ClusterController,
+    assignment: &CheckpointAssignmentFence,
+    reports: &FxHashMap<u64, CheckpointAssignmentAdoption>,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let live = controller.live_instances();
+    let stopped: Vec<CheckpointParticipant> = reports
+        .values()
+        .filter(|report| !report.vnode_state_ready)
+        .map(|report| report.participant)
+        .filter(|participant| live.contains(&NodeId(participant.node_id)))
+        .collect();
+    if stopped.is_empty() {
+        return Ok(true);
+    }
+    let release = tokio::time::timeout_at(deadline, controller.latest_committed_recover_release())
+        .await
+        .map_err(|_| "recovery Release read timed out before a drain".to_string())?
+        .map_err(|error| error.to_string())?;
+    Ok(release.is_none_or(|release| {
+        release.round.assignment_fence != *assignment
+            || !release
+                .round
+                .evidence_participants
+                .iter()
+                .any(|participant| stopped.contains(participant))
+    }))
 }
 
 /// Refuse a rotation whose survivors could not adopt the leavers' append-view logs within their

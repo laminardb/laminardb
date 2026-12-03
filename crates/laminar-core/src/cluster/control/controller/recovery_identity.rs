@@ -235,8 +235,9 @@ impl ClusterController {
     /// revalidated immediately afterward. The retained report is then validated against the current
     /// boot, and identity is revalidated again around the sampled assignment fence. A canonical
     /// report from an older boot makes the view unavailable rather than being attributed to this
-    /// process. A returned adoption also matches the exact locally audited assignment fence sampled
-    /// before and after the final identity revalidation.
+    /// process. A returned adoption also names the owner map of the locally audited assignment fence
+    /// sampled before and after the final identity revalidation; a process that owns no vnodes is
+    /// absent from that fence's participants.
     ///
     /// # Errors
     /// Fails closed when the process term is unpublished, the lease is not live, the bounded
@@ -280,7 +281,7 @@ impl ClusterController {
                 )
             })?;
         let expected_fence = match self.checkpoint_assignment_fence(adoption.assignment_version) {
-            Some(fence) if adoption.matches_fence(&fence) => fence,
+            Some(fence) if adoption.matches_assignment_map(&fence) => fence,
             Some(_) => {
                 return Err(LocalProcessAuthorityEvidenceError::Invalid(
                     "durable local adoption contradicts the same-version audited assignment fence"
@@ -303,7 +304,7 @@ impl ClusterController {
             ));
         }
         match self.checkpoint_assignment_fence(adoption.assignment_version) {
-            Some(fence) if fence == expected_fence && adoption.matches_fence(&fence) => {}
+            Some(fence) if fence == expected_fence => {}
             Some(_) => {
                 return Err(LocalProcessAuthorityEvidenceError::Invalid(
                     "locally audited assignment fence changed or contradicted its durable adoption at the same version"

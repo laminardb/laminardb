@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cluster: a node that starts while its assignment certificate is withdrawn waits for the
+  certificate instead of exiting with "not certified for source intake" (#757). A node that owns no
+  vnodes finishes startup without one after `checkpoint_timeout` and installs it later.
+- Cluster: a rebalance waits until a node that owned no vnodes in a recovery has restarted from it.
+  Starting first left that node stopped and cost another recovery round. While a cluster runs mixed
+  versions, such a node on an earlier release holds rebalances back until it restarts.
+- Cluster: `GET /api/v1/cluster/local-evidence` answers on a node that owns no vnodes instead of
+  returning 500.
+
 ## [0.45.1]
 
 0.45.0 was tagged but its release did not complete, so this is the first release since 0.40.2

@@ -1,6 +1,17 @@
 #[cfg(feature = "cluster")]
+use std::ops::ControlFlow;
+
+#[cfg(feature = "cluster")]
+use laminar_core::checkpoint::CheckpointAssignmentFence;
+#[cfg(feature = "cluster")]
+use laminar_core::cluster::control::ClusterController;
+
+#[cfg(feature = "cluster")]
 use super::{Arc, ClusterStartupDisposition, StartupCheckpointArtifactAudit};
 use super::{DbError, LaminarDB, StartupAttempt};
+
+#[cfg(feature = "cluster")]
+const STARTUP_CERTIFICATE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl LaminarDB {
     pub(super) async fn join_runtime_watcher_until(
@@ -63,67 +74,91 @@ impl LaminarDB {
         Ok(true)
     }
 
-    /// A coordinated recovery that holds this process withdraws its assignment fence. For an owner
-    /// of vnodes the round, not startup, then reinstalls the assignment and opens intake. A worker
-    /// that owns none never opens intake, so it would only wait out the startup recovery timeout.
+    /// Wait for the snapshot watcher to certify this process's assignment, and return the authority
+    /// revision read before the certificate. The watcher withdraws a certificate whose durable head
+    /// it cannot audit and republishes it after a later audit. `Break` finishes startup without a
+    /// certificate: a coordinated recovery reinstalls the assignment of an owner of vnodes, and a
+    /// process that owns none has no data plane to open until the watcher installs one.
     #[cfg(feature = "cluster")]
-    fn uncertified_assignment_disposition(
+    async fn certified_startup_assignment(
         &self,
-        controller: &laminar_core::cluster::control::ClusterController,
-        assignment: &laminar_core::state::VnodeAssignmentSnapshot,
-    ) -> Result<ClusterStartupDisposition, DbError> {
-        let local_id = controller.instance_id();
-        if self.coordinated_recovery_in_progress() && assignment.owners().contains(&local_id) {
-            return Ok(ClusterStartupDisposition::RecoveryFenced);
+        controller: &ClusterController,
+        deadline: tokio::time::Instant,
+    ) -> Result<ControlFlow<ClusterStartupDisposition, (u64, CheckpointAssignmentFence)>, DbError>
+    {
+        loop {
+            let authority_revision = self
+                .assignment_authority_revision
+                .load(std::sync::atomic::Ordering::Acquire);
+            let recovering = self.coordinated_recovery_in_progress();
+            if recovering
+                && self
+                    .topology_cut_hold
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(ControlFlow::Break(
+                    ClusterStartupDisposition::RecoveryFenced,
+                ));
+            }
+            let registry = self.vnode_registry.lock().clone().ok_or_else(|| {
+                DbError::Checkpoint("cluster startup has no vnode assignment".into())
+            })?;
+            let assignment = registry.versioned_snapshot();
+            let owners: Vec<u64> = assignment.owners().iter().map(|owner| owner.0).collect();
+            if let Some(fence) = controller
+                .checkpoint_assignment_fence(assignment.version())
+                .filter(|fence| fence.matches_owner_map(&owners))
+            {
+                return Ok(ControlFlow::Continue((authority_revision, fence)));
+            }
+            let owns_vnodes = owners.contains(&controller.instance_id().0);
+            if owns_vnodes && recovering {
+                return Ok(ControlFlow::Break(
+                    ClusterStartupDisposition::RecoveryFenced,
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if owns_vnodes {
+                    return Err(DbError::Checkpoint(format!(
+                        "cluster assignment {} is not certified for source intake",
+                        assignment.version()
+                    )));
+                }
+                controller.set_recovering(false);
+                return Ok(ControlFlow::Break(ClusterStartupDisposition::Idle));
+            }
+            tokio::time::sleep(STARTUP_CERTIFICATE_POLL).await;
         }
-        Err(DbError::Checkpoint(format!(
-            "cluster assignment {} is not certified for source intake",
-            assignment.version()
-        )))
     }
 
-    /// Finish clustered startup after the exact assignment fence is available.
+    /// Finish clustered startup once the exact assignment fence is available.
     ///
     /// Fresh nodes open intake only when no durable recovery round exists. A process that restored
     /// local state, or one that observes an active/stale round, remains fenced and requests a full
-    /// coordinated rewind.
+    /// coordinated rewind. When the assignment is withdrawn again before it is installed, the
+    /// snapshot watcher installs it and opens intake.
     ///
     /// # Errors
     ///
-    /// Returns a checkpoint error when the local assignment has not been certified, unless a
-    /// coordinated recovery holds this process and it owns vnodes. Intake remains closed when
-    /// recovery authority is unavailable so the monitor can retry without admitting records.
+    /// Returns a checkpoint error when this process owns vnodes, no coordinated recovery holds it,
+    /// and its assignment is not certified before `deadline`. Intake remains closed when recovery
+    /// authority is unavailable so the monitor can retry without admitting records.
     #[cfg(feature = "cluster")]
     pub async fn finish_cluster_startup(
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<ClusterStartupDisposition, DbError> {
-        let authority_revision = self
-            .assignment_authority_revision
-            .load(std::sync::atomic::Ordering::Acquire);
         let controller = self.cluster_controller.lock().clone().ok_or_else(|| {
             DbError::Checkpoint("cluster startup has no recovery controller".into())
         })?;
-        if self.coordinated_recovery_in_progress()
-            && self
-                .topology_cut_hold
-                .load(std::sync::atomic::Ordering::Acquire)
+        let (authority_revision, assignment_fence) = match self
+            .certified_startup_assignment(&controller, deadline)
+            .await?
         {
-            return Ok(ClusterStartupDisposition::RecoveryFenced);
-        }
-        let registry =
-            self.vnode_registry.lock().clone().ok_or_else(|| {
-                DbError::Checkpoint("cluster startup has no vnode assignment".into())
-            })?;
-        let assignment = registry.versioned_snapshot();
-        let assignment_version = assignment.version();
-        let owners: Vec<u64> = assignment.owners().iter().map(|owner| owner.0).collect();
-        let Some(assignment_fence) = controller
-            .checkpoint_assignment_fence(assignment_version)
-            .filter(|fence| fence.matches_owner_map(&owners))
-        else {
-            return self.uncertified_assignment_disposition(&controller, &assignment);
+            ControlFlow::Continue(certified) => certified,
+            ControlFlow::Break(disposition) => return Ok(disposition),
         };
+        let assignment_version = assignment_fence.assignment_version;
         let local_id = controller.instance_id().0;
         let local_incarnation = assignment_fence.participant_incarnation(local_id);
         let idle = match local_incarnation {
@@ -131,11 +166,6 @@ impl LaminarDB {
             Some(_) => {
                 return Err(DbError::Checkpoint(format!(
                     "cluster assignment {assignment_version} certifies another incarnation of process {local_id}"
-                )));
-            }
-            None if owners.contains(&local_id) => {
-                return Err(DbError::Checkpoint(format!(
-                    "cluster assignment {assignment_version} gives process {local_id} ownership without checkpoint authority"
                 )));
             }
             None => true,
@@ -150,18 +180,13 @@ impl LaminarDB {
             let drain_transition = controller
                 .checkpoint_drain_transition()
                 .filter(|transition| transition.predecessor == assignment_fence);
-            let activation = self
-                .activate_assignment_authority(
-                    &assignment_fence,
-                    drain_transition,
-                    authority_revision,
-                    deadline,
-                )
-                .await?;
-            if !activation.installed {
-                self.set_source_gate(true);
-                return Ok(ClusterStartupDisposition::RecoveryFenced);
-            }
+            self.activate_assignment_authority(
+                &assignment_fence,
+                drain_transition,
+                authority_revision,
+                deadline,
+            )
+            .await?;
             return Ok(ClusterStartupDisposition::Idle);
         }
         // A clean pre-start audit linearizes before this process can publish graph readiness. Once
@@ -332,7 +357,6 @@ impl LaminarDB {
             )
             .await?;
         if !activation.installed {
-            controller.set_recovering(true);
             self.set_source_gate(true);
             return Ok(ClusterStartupDisposition::RecoveryFenced);
         }

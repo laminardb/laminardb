@@ -564,8 +564,8 @@ pub struct LocalProcessAuthorityEvidence {
     pub participant: CheckpointParticipant,
     /// Stable-node process term bound to `participant` by durable lease publication.
     pub process_term: u64,
-    /// Exact report durably published by this boot and matched to the sampled locally audited
-    /// assignment fence.
+    /// Exact report durably published by this boot and matched to the owner map of the sampled
+    /// locally audited assignment fence.
     pub adopted_assignment: CheckpointAssignmentAdoption,
 }
 

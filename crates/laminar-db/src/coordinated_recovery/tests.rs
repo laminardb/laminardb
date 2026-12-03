@@ -1,4 +1,5 @@
 use super::*;
+use crate::rebalance::drain_admission::recovery_release_is_consumed;
 use laminar_core::checkpoint::{CheckpointAssignmentFence, LeaderProof, LeaderProofOwner};
 use laminar_core::cluster::control::{
     AssignmentDrainDecision, AssignmentSnapshot, AssignmentSnapshotStore, CheckpointParticipant,
@@ -1180,7 +1181,7 @@ async fn evidence_only_worker_consumes_tombstoned_release_after_stopped_quorum()
         Arc::new(object_store::memory::InMemory::new());
     install_test_process_authority(&controller, Arc::clone(&backing)).await;
     let driver_kv = Arc::new(InMemoryKv::new(driver_id));
-    let (_driver_members_tx, driver_members_rx) = watch::channel(vec![info(self_id.0)]);
+    let (driver_members_tx, driver_members_rx) = watch::channel(vec![info(self_id.0)]);
     let driver = Arc::new(ClusterController::new_with_recovery_incarnation(
         driver_id,
         driver_kv.clone(),
@@ -1222,7 +1223,7 @@ async fn evidence_only_worker_consumes_tombstoned_release_after_stopped_quorum()
             interval_ms: None,
             ..Default::default()
         })
-        .vnode_registry(registry)
+        .vnode_registry(Arc::clone(&registry))
         .build()
         .await
         .unwrap();
@@ -1280,6 +1281,9 @@ async fn evidence_only_worker_consumes_tombstoned_release_after_stopped_quorum()
         "control:recover",
         serde_json::to_string(&prepare).unwrap(),
     );
+    db.publish_local_vnode_state_report(&controller, &registry.versioned_snapshot(), true)
+        .await
+        .unwrap();
     let mut monitor = RecoveryMonitor::default();
     assert!(monitor.publish_pending_local_fault(&db, &controller).await);
     let pending = monitor.pending_faults(&controller).await.unwrap();
@@ -1294,6 +1298,13 @@ async fn evidence_only_worker_consumes_tombstoned_release_after_stopped_quorum()
         Some(&round)
     );
     assert!(monitor.restored_for.is_none());
+    let reports = controller.read_adopted_assignments().await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .any(|(node, report)| *node == self_id && !report.vnode_state_ready),
+        "a worker that stops for recovery must withdraw its readiness"
+    );
     assert_eq!(
         controller
             .read_recovery_fault_inventory()
@@ -1342,6 +1353,57 @@ async fn evidence_only_worker_consumes_tombstoned_release_after_stopped_quorum()
         raw_request,
         "atomic tombstoning must not clear terminal discovery"
     );
+    let report_to_driver = |participant: CheckpointParticipant| {
+        let mut report = db
+            .local_vnode_state_report(
+                &controller,
+                &registry.versioned_snapshot(),
+                db.runs_outside_recovery(),
+            )
+            .unwrap();
+        report.participant = participant;
+        driver_kv.seed(
+            self_id,
+            "control:adopted-assignment",
+            serde_json::to_string(&report).unwrap(),
+        );
+    };
+    let drain_admitted = || async {
+        let reports = driver
+            .read_adopted_assignments()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(node, report)| (node.0, report))
+            .collect();
+        recovery_release_is_consumed(
+            &driver,
+            &round.assignment_fence,
+            &reports,
+            tokio::time::Instant::now() + DECISION_IO_TIMEOUT,
+        )
+        .await
+        .unwrap()
+    };
+    report_to_driver(evidence_participant);
+    assert!(
+        !drain_admitted().await,
+        "a drain must wait for the worker to restart from the Release"
+    );
+    driver_members_tx.send(Vec::new()).unwrap();
+    assert!(
+        drain_admitted().await,
+        "a dead worker must not block a drain"
+    );
+    driver_members_tx.send(vec![info(self_id.0)]).unwrap();
+    report_to_driver(CheckpointParticipant {
+        boot_incarnation: uuid::Uuid::from_u128(99),
+        ..evidence_participant
+    });
+    assert!(
+        drain_admitted().await,
+        "a replaced worker must not block a drain"
+    );
     kv.seed(
         NodeId(1),
         "control:recovery-incarnation",
@@ -1364,6 +1426,8 @@ async fn evidence_only_worker_consumes_tombstoned_release_after_stopped_quorum()
     );
     assert_eq!(db.pending_recovery_fault.load(Ordering::Acquire), 0);
     assert_eq!(monitor.applied_gen, round.id.generation);
+    report_to_driver(evidence_participant);
+    assert!(drain_admitted().await);
     assert_eq!(
         controller.checkpoint_assignment_fence(1),
         Some(round.assignment_fence.clone())

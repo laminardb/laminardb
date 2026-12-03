@@ -11881,7 +11881,7 @@ fn classify_local_assignment_cut(
                 adoption.assignment_version, fence.assignment_version
             ));
         }
-        if !adoption.matches_fence(&fence) {
+        if !adoption.matches_assignment_map(&fence) {
             return Err(format!(
                 "node{node} local adoption conflicts with durable assignment {}",
                 fence.assignment_version
@@ -17816,6 +17816,18 @@ fn local_assignment_cut_classifier_separates_pending_from_contradiction() {
     assert!(classify_local_assignment_cut(&snapshot, missing, &snapshot)
         .unwrap()
         .is_none());
+
+    let mut ownerless = evidence.clone();
+    let mut idle = evidence.get(&0).unwrap().clone();
+    idle.participant.node_id = 99;
+    idle.adopted_assignment.participant = idle.participant;
+    ownerless.insert(2, idle);
+    assert!(
+        classify_local_assignment_cut(&snapshot, ownerless, &snapshot)
+            .unwrap()
+            .is_none(),
+        "a live node waiting for its first vnodes has not converged"
+    );
 
     let mut ahead = evidence.clone();
     ahead
