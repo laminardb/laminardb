@@ -33,6 +33,7 @@ pub(super) async fn acknowledge_stopped(
 
 /// The round can finish once this process acknowledges it, and a drain must not then pass on the
 /// readiness it reported while running. An owner of vnodes withdraws its own when it restarts.
+/// A failure does not hold up recovery: a process that never adopted an assignment cannot report.
 async fn withdraw_readiness(db: &LaminarDB, controller: &ClusterController) {
     let Some(registry) = db.vnode_registry.lock().clone() else {
         return;
