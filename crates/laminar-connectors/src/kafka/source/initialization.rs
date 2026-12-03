@@ -3,7 +3,7 @@
 use rdkafka::consumer::BaseConsumer;
 
 use super::checkpoint::attach_partition_baselines;
-use super::startup::validate_retention_contract;
+use super::startup::{validate_retention_contract, UnansweredLookup};
 use super::{
     consumer_creation_error, fetch_error, invalid_response, kafka_input_channels, topic_error,
     ConnectorConfig, ConnectorError, ConnectorState, Consumer, KafkaPartitionBaselines,
@@ -26,7 +26,12 @@ impl KafkaSource {
         let position = self.inspect_initial_position_inner(config, None).await?;
         let kafka_config = self.effective_config(config)?;
         self.ensure_sealed_start_allowed(config, &kafka_config)?;
-        validate_retention_contract(&kafka_config, &kafka_config.to_rdkafka_config()).await?;
+        validate_retention_contract(
+            &kafka_config,
+            &kafka_config.to_rdkafka_config(),
+            UnansweredLookup::Refuse,
+        )
+        .await?;
         Ok(position)
     }
 

@@ -22,14 +22,25 @@ mod vnode;
 
 use validation::VnodeStartInventory;
 
+/// What to do with a topic when the broker does not answer its configuration lookup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnansweredLookup {
+    /// A running source must not stop for a slow broker.
+    Accept,
+    /// A source being added can be retried. Accepting it could fail its start after the migration
+    /// commits.
+    Refuse,
+}
+
 /// A guaranteed append source replays its exact history from a checkpoint, which compaction may
 /// remove inside the replay range. A Debezium source applies keyed upserts, whose current state
-/// converges on a compacted topic. A topic whose configuration cannot be read (no
-/// `DescribeConfigs` permission, or no answer in time) is accepted with a warning, so the check
-/// never blocks a deployment that worked before it.
+/// converges on a compacted topic. A topic whose configuration cannot be read for lack of
+/// `DescribeConfigs` permission is accepted with a warning, so the check never blocks a deployment
+/// that worked before it.
 pub(super) async fn validate_retention_contract(
     config: &KafkaSourceConfig,
     client: &ClientConfig,
+    unanswered: UnansweredLookup,
 ) -> Result<(), ConnectorError> {
     if config.format == Format::Debezium {
         return Ok(());
@@ -47,6 +58,11 @@ pub(super) async fn validate_retention_contract(
         .await
         {
             Ok(settings) => settings,
+            Err(error @ ConnectorError::ConnectionFailed(_))
+                if unanswered == UnansweredLookup::Refuse =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 tracing::warn!(
                     topic = %topic,
@@ -180,7 +196,8 @@ impl KafkaSource {
         let consumer = Arc::new(consumer);
         self.consumer = Some(Arc::clone(&consumer));
         if delivery != DeliveryGuarantee::BestEffort {
-            validate_retention_contract(&kafka_config, &rdkafka_config).await?;
+            validate_retention_contract(&kafka_config, &rdkafka_config, UnansweredLookup::Accept)
+                .await?;
         }
 
         let vnode_assigned = self

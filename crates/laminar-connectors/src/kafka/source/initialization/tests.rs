@@ -185,6 +185,23 @@ fn topology_initialization_refuses_what_a_guaranteed_start_refuses() {
 }
 
 #[tokio::test]
+async fn topology_initialization_refuses_a_topic_whose_retention_is_unconfirmed() {
+    let unreachable = config(StartupMode::Earliest);
+    let client = unreachable.to_rdkafka_config();
+
+    let (added, started) = tokio::join!(
+        validate_retention_contract(&unreachable, &client, UnansweredLookup::Refuse),
+        validate_retention_contract(&unreachable, &client, UnansweredLookup::Accept),
+    );
+
+    assert!(
+        matches!(added, Err(ConnectorError::ConnectionFailed(_))),
+        "{added:?}"
+    );
+    started.expect("a running source must not stop for a slow broker");
+}
+
+#[tokio::test]
 #[ignore = "requires Kafka/Redpanda at LAMINAR_KAFKA_TEST_BROKERS (default 127.0.0.1:19092)"]
 async fn topology_initialization_real_broker_reads_complete_cursors_without_consumption_or_ack() {
     use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
