@@ -424,6 +424,13 @@ impl LaminarDB {
                     .is_none_or(|controller| !controller.process_lease_is_live()))
     }
 
+    /// Whether the local graph runs and no coordinated recovery holds it.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn runs_outside_recovery(&self) -> bool {
+        crate::db::DbState::load(&self.state) == crate::db::DbState::Running
+            && !self.coordinated_recovery_in_progress()
+    }
+
     /// Whether a clustered runtime is held by coordinated recovery lifecycle authority.
     #[cfg(feature = "cluster")]
     #[must_use]

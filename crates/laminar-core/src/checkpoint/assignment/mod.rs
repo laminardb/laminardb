@@ -39,6 +39,7 @@ pub struct CheckpointAssignmentAdoption {
     pub assignment_digest: [u8; 32],
     /// Whether every vnode transition for this assignment has completed semantic graph install.
     /// Transport activation intentionally does not require this bit; assignment rotation does.
+    /// A process that owns no vnodes reports whether it runs outside coordinated recovery.
     pub vnode_state_ready: bool,
 }
 

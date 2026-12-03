@@ -3,7 +3,7 @@
 #![cfg(feature = "cluster")]
 #![allow(clippy::disallowed_types)] // cold path
 
-mod drain_admission;
+pub(crate) mod drain_admission;
 mod head_validation;
 mod placement_metrics;
 use head_validation::{assignment_publication_error, validate_local_assignment_head};
@@ -442,9 +442,9 @@ impl SnapshotWatcher {
                     }
                 } else {
                     // A stopped owner removed from the target, or an evidence-only reporter, has
-                    // no target vnode state to restore. Its false report is still the durable
-                    // topology-observed acknowledgement that permits a gap-free Prepare handoff.
-                    false
+                    // no target vnode state to restore. Its report acknowledges the topology for a
+                    // gap-free Prepare handoff whether or not it is ready.
+                    self.db.runs_outside_recovery()
                 };
                 // Do not suppress same-value writes here. Startup, assignment adoption, and
                 // recovery staging also publish this durable slot directly; a watcher-local cache
@@ -1282,23 +1282,19 @@ fn assignment_vnode_state_is_ready(
     })
 }
 
-async fn read_assignment_vnode_state_readiness(
+async fn read_vnode_state_reports(
     controller: &ClusterController,
-    fence: &CheckpointAssignmentFence,
+    version: u64,
     deadline: tokio::time::Instant,
-) -> Result<bool, String> {
-    let reported = tokio::time::timeout_at(deadline, controller.read_adopted_assignments())
-        .await
-        .map_err(|_| {
-            format!(
-                "vnode-state readiness read for assignment {} timed out",
-                fence.assignment_version
-            )
-        })??
-        .into_iter()
-        .map(|(node, adoption)| (node.0, adoption))
-        .collect();
-    Ok(assignment_vnode_state_is_ready(fence, &reported))
+) -> Result<rustc_hash::FxHashMap<u64, CheckpointAssignmentAdoption>, String> {
+    Ok(
+        tokio::time::timeout_at(deadline, controller.read_adopted_assignments())
+            .await
+            .map_err(|_| format!("vnode-state readiness read for assignment {version} timed out"))??
+            .into_iter()
+            .map(|(node, adoption)| (node.0, adoption))
+            .collect(),
+    )
 }
 
 fn local_drain_participant(

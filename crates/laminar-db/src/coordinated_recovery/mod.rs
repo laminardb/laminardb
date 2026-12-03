@@ -29,6 +29,7 @@ use laminar_core::cluster::control::{
 use laminar_core::cluster::discovery::NodeId;
 
 use crate::{db::DbState, LaminarDB};
+use stop_acknowledgement::acknowledge_stopped;
 
 /// Healthy-state monitor cadence. Only the leader polls the shared fault inventory; followers use
 /// the replicated recovery intent unless they have a local settlement latch.
@@ -81,6 +82,7 @@ fn checked_recovery_deadline(timeout: Duration) -> Option<tokio::time::Instant> 
 }
 
 mod local_faults;
+mod stop_acknowledgement;
 mod topology;
 #[cfg(test)]
 pub(crate) use topology::TopologyDriver;
@@ -927,7 +929,7 @@ impl RecoveryMonitor {
             );
             return;
         }
-        if let Err(error) = announce_stopped_bounded(controller, &round).await {
+        if let Err(error) = acknowledge_stopped(db, controller, &round).await {
             tracing::error!(gen, %error, "could not acknowledge recovery Prepare");
             return;
         }
@@ -1572,7 +1574,7 @@ impl RecoveryMonitor {
         if !quiesce_recovery_driver(db, controller, &round).await {
             return;
         }
-        if let Err(error) = announce_stopped_bounded(controller, &round).await {
+        if let Err(error) = acknowledge_stopped(db, controller, &round).await {
             tracing::error!(gen = gen_id, %error, "could not acknowledge recovery Prepare");
             retain_stopped_prepare_and_request_retry(db, controller, &round).await;
             return;
@@ -3466,20 +3468,6 @@ async fn replicate_recovery_gen(controller: &ClusterController, gen_id: u64) -> 
     .map_err(|_| {
         format!("recovery generation {gen_id} replication timed out after {DECISION_IO_TIMEOUT:?}")
     })?
-}
-
-async fn announce_stopped_bounded(
-    controller: &ClusterController,
-    round: &RecoveryRound,
-) -> Result<(), String> {
-    tokio::time::timeout(DECISION_IO_TIMEOUT, controller.announce_stopped(round))
-        .await
-        .map_err(|_| {
-            format!(
-                "recovery stopped acknowledgement for generation {} timed out after {DECISION_IO_TIMEOUT:?}",
-                round.id.generation
-            )
-        })?
 }
 
 async fn announce_recover_prepare_bounded(
