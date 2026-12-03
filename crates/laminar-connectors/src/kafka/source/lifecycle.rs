@@ -28,8 +28,9 @@ impl SourceConnector for KafkaSource {
         checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
         self.inspect_initial_position_inner(config, Some(checkpoint))
-            .await
-            .map(|_| ())
+            .await?;
+        let kafka_config = self.effective_config(config)?;
+        self.ensure_sealed_start_allowed(config, &kafka_config)
     }
 
     fn terminal_task_tracker(&self) -> Option<ConnectorTaskTracker> {

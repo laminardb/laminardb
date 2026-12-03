@@ -12,6 +12,14 @@
   versions, such a node on an earlier release holds rebalances back until it restarts.
 - Cluster: `GET /api/v1/cluster/local-evidence` answers on a node that owns no vnodes instead of
   returning 500.
+- Cluster: a source added to a running cluster gets its schema from its connector, as it does at the
+  first start. Without columns it failed with "lacks an explicit durable schema". An Avro source
+  with columns was accepted, then no node could start it and the cluster stayed down. A cluster
+  already in that state stays down after an upgrade. While a cluster runs mixed versions, a node on
+  an earlier release can refuse such a change.
+- Cluster: a source that cannot start is refused before the cluster pauses. A Kafka source without
+  `startup.mode = 'earliest'` or `'latest'` held intake in `cut_prepared` for three minutes, and one
+  on a compacted topic was committed and kept the cluster down.
 
 ## [0.45.1]
 

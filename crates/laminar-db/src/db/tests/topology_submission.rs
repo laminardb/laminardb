@@ -353,7 +353,8 @@ async fn topology_public_atomic_then_sql_migration_preserves_actual_aggregate_an
         .unwrap();
     assert_eq!(plan.protocol_version, TOPOLOGY_SUBMISSION_PROTOCOL_VERSION);
     assert!(probe.output.lock().is_empty());
-    assert_eq!(fixture.resolutions.load(Ordering::Acquire), 1);
+    // Admission checks the new source's start position; the migration root seals it.
+    assert_eq!(fixture.resolutions.load(Ordering::Acquire), 2);
     probe.input.lock().insert(
         "trades".into(),
         std::collections::VecDeque::from([runtime_probe::positioned(
@@ -385,7 +386,7 @@ async fn topology_public_atomic_then_sql_migration_preserves_actual_aggregate_an
     assert_eq!(index.source_offsets["trades"].offsets["old.cursor"], "6");
     assert_eq!(
         index.source_offsets["added_source"].offsets["partition-0-next"],
-        "94"
+        "95"
     );
     let compiler = fixture.db.topology_validation_lock.lock().await;
     let retry = Box::pin(fixture.db.submit_cluster_topology_change(&request))
@@ -442,7 +443,7 @@ async fn topology_public_atomic_then_sql_migration_preserves_actual_aggregate_an
     assert!(successor.epoch > target.epoch);
     let index = latest_index(&fixture).await;
     assert_eq!(index.source_offsets["trades"].offsets["old.cursor"], "9");
-    assert_eq!(fixture.resolutions.load(Ordering::Acquire), 1);
+    assert_eq!(fixture.resolutions.load(Ordering::Acquire), 2);
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }
 
@@ -514,7 +515,7 @@ async fn topology_sql_builds_a_pipeline_from_an_empty_sealed_cluster_catalog() {
     assert!(checkpoint.success, "{checkpoint:?}");
     assert_eq!(
         latest_index(&fixture).await.source_offsets["added_source"].offsets["partition-0-next"],
-        "94"
+        "95"
     );
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }
@@ -593,6 +594,35 @@ async fn topology_public_admission_is_atomic_and_retries_terminal_payload_before
     assert_eq!(fixture.db.catalog_manifest_inventory().unwrap(), inventory);
     assert_eq!(fixture.effects.load(Ordering::Acquire), 0);
     assert!(fixture.db.owned_source_tasks.lock().is_empty());
+    fixture.db.recovery_monitor.lock().take().unwrap().abort();
+}
+
+#[tokio::test]
+async fn topology_submission_refuses_a_source_without_a_start_position_before_the_cut() {
+    let (fixture, _) = Box::pin(preparation_fixture()).await;
+    let _receiver = metadata_coordinator(&fixture).await;
+    let mut statements = independent_pipeline();
+    statements[0] = statements[0].replace("'start' = 'latest'", "'start' = 'group-offsets'");
+    let request = request(1303, statements);
+
+    let error = Box::pin(fixture.db.submit_cluster_topology_change(&request))
+        .await
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("source 'added_source' initialization"),
+        "{error}"
+    );
+    assert!(fixture
+        .db
+        .cluster_topology_operation_status(request.operation_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!fixture.db.topology_cut_hold.load(Ordering::Acquire));
+    assert!(!fixture.db.source_gate.load(Ordering::Acquire));
     fixture.db.recovery_monitor.lock().take().unwrap().abort();
 }
 
@@ -850,7 +880,7 @@ async fn topology_source_and_managed_stream_removal_preserves_survivors_through_
     assert_eq!(target.source_names, ["added_source"]);
     assert_eq!(
         target.source_offsets["added_source"].offsets["partition-0-next"],
-        "97"
+        "98"
     );
     assert!(target
         .channel_progress
@@ -899,10 +929,11 @@ async fn topology_source_and_managed_stream_removal_preserves_survivors_through_
             .stream_generation,
         certificate.stream_generation
     );
+    let recreation = [source_ddl("trades", "'topic' = 'new', 'start' = 'latest'")];
     let recreated_source = when_planning_idle(|| {
         fixture
             .db
-            .validate_cluster_topology_change(TopologyVersion::new(3).unwrap(), &baseline[..1])
+            .validate_cluster_topology_change(TopologyVersion::new(3).unwrap(), &recreation)
     })
     .await
     .unwrap();
@@ -960,7 +991,7 @@ async fn topology_source_and_managed_stream_removal_preserves_survivors_through_
     assert!(Box::pin(fixture.db.checkpoint()).await.unwrap().success);
     assert!(latest_index(&fixture).await.source_names.is_empty());
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.resolutions.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.resolutions.load(Ordering::SeqCst), 3);
     probe.input.lock().remove("trades");
     probe.output.lock().clear();
     let recreation = ClusterTopologyRequest {
@@ -994,12 +1025,12 @@ async fn topology_source_and_managed_stream_removal_preserves_survivors_through_
     let recreated_checkpoint = latest_index(&fixture).await;
     assert_eq!(
         recreated_checkpoint.source_offsets["trades"].offsets["partition-0-next"],
-        "95"
+        "98"
     );
     assert!(!recreated_checkpoint.source_offsets["trades"]
         .offsets
         .contains_key("old.cursor"));
-    assert_eq!(fixture.resolutions.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.resolutions.load(Ordering::SeqCst), 5);
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }
@@ -1154,7 +1185,7 @@ async fn topology_pipeline_reset_separates_incarnations_and_recovers_future_inpu
     );
     assert_eq!(
         input.root().source_initializations[0].checkpoint.offsets["partition-0-next"],
-        "92"
+        "94"
     );
     let reset_certificate = fixture.db.connector_manager.lock().streams()["totals"]
         .subscription_certificate
@@ -1178,7 +1209,7 @@ async fn topology_pipeline_reset_separates_incarnations_and_recovers_future_inpu
             2
         );
     }
-    assert!(probe.starts.lock().iter().rev().find(|(name, _)| name == "trades").is_some_and(|(_, position)| matches!(position, laminar_connectors::connector::SourcePosition::Initialized { checkpoint } if checkpoint.get_offset("old.cursor").is_none() && checkpoint.get_offset("partition-0-next") == Some("92"))));
+    assert!(probe.starts.lock().iter().rev().find(|(name, _)| name == "trades").is_some_and(|(_, position)| matches!(position, laminar_connectors::connector::SourcePosition::Initialized { checkpoint } if checkpoint.get_offset("old.cursor").is_none() && checkpoint.get_offset("partition-0-next") == Some("94"))));
     probe.input.lock().insert(
         "trades".into(),
         std::collections::VecDeque::from([runtime_probe::positioned(
@@ -1214,7 +1245,7 @@ async fn topology_pipeline_reset_separates_incarnations_and_recovers_future_inpu
     let selected = latest_index(&fixture).await;
     assert_eq!(
         selected.source_offsets["trades"].offsets["partition-0-next"],
-        "95"
+        "97"
     );
     assert!(!selected.source_offsets["trades"]
         .offsets
@@ -1254,7 +1285,7 @@ async fn topology_pipeline_reset_separates_incarnations_and_recovers_future_inpu
             .stream_generation,
         survivor.stream_generation
     );
-    assert_eq!(fixture.resolutions.load(Ordering::Acquire), 2);
+    assert_eq!(fixture.resolutions.load(Ordering::Acquire), 4);
     assert_eq!(fixture.effects.load(Ordering::Acquire), 0);
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }

@@ -6,6 +6,7 @@ use super::{
     KafkaPartitionBaselines, KafkaPartitionRoutes, KafkaSource, KafkaSourceConfig, KafkaStartPlan,
     OffsetTracker, Ordering, SourcePosition, SourceStart, StartupMode, TopicSubscription,
 };
+use crate::config::ConnectorConfig;
 use crate::kafka::config::IsolationLevel;
 
 struct PreparedStartPosition {
@@ -68,11 +69,7 @@ impl KafkaSource {
         // Resolve and validate the complete cursor policy before creating a
         // consumer. `StreamConsumer` construction starts librdkafka background
         // activity, so no malformed durable position may reach that boundary.
-        let kafka_config = if config.properties().is_empty() {
-            self.config.clone()
-        } else {
-            KafkaSourceConfig::from_config(&config)?
-        };
+        let kafka_config = self.effective_config(&config)?;
         let prepared_position = prepare_start_position(position)?;
         let PreparedStartPosition {
             offsets: installed_offsets,
@@ -108,8 +105,54 @@ impl KafkaSource {
             resume_attempt,
         );
 
-        self.select_start_deserializer(&kafka_config)?;
+        self.bind_payload_reader(&config, &kafka_config)?;
 
+        info!(
+            brokers = %kafka_config.bootstrap_servers,
+            subscription = ?kafka_config.subscription,
+            group_id = %kafka_config.group_id,
+            format = %kafka_config.format,
+            schema_fields = self.schema.fields().len(),
+            "starting Kafka source connector"
+        );
+
+        Ok(KafkaStartPlan {
+            config: kafka_config,
+            delivery,
+            has_saved_position,
+            resume_input_channels,
+            resume_baselines,
+        })
+    }
+
+    pub(in crate::kafka::source) fn effective_config(
+        &self,
+        config: &ConnectorConfig,
+    ) -> Result<KafkaSourceConfig, ConnectorError> {
+        if config.properties().is_empty() {
+            Ok(self.config.clone())
+        } else {
+            KafkaSourceConfig::from_config(config)
+        }
+    }
+
+    /// Refuse, before a topology migration commits, what `start` would refuse after it. A source
+    /// added to a cluster always starts under guaranteed delivery from its sealed position.
+    pub(in crate::kafka::source) fn ensure_sealed_start_allowed(
+        &mut self,
+        config: &ConnectorConfig,
+        kafka_config: &KafkaSourceConfig,
+    ) -> Result<(), ConnectorError> {
+        self.validate_start_policy(kafka_config, DeliveryGuarantee::AtLeastOnce, true)?;
+        self.bind_payload_reader(config, kafka_config)
+    }
+
+    fn bind_payload_reader(
+        &mut self,
+        config: &ConnectorConfig,
+        kafka_config: &KafkaSourceConfig,
+    ) -> Result<(), ConnectorError> {
+        self.select_start_deserializer(kafka_config)?;
         if let Some(binding) = config.schema_binding() {
             self.schema = super::super::super::schema_resolution::payload_schema(
                 binding,
@@ -133,24 +176,7 @@ impl KafkaSource {
             );
             self.schema = schema;
         }
-        kafka_config.metadata.validate_payload(&self.schema)?;
-
-        info!(
-            brokers = %kafka_config.bootstrap_servers,
-            subscription = ?kafka_config.subscription,
-            group_id = %kafka_config.group_id,
-            format = %kafka_config.format,
-            schema_fields = self.schema.fields().len(),
-            "starting Kafka source connector"
-        );
-
-        Ok(KafkaStartPlan {
-            config: kafka_config,
-            delivery,
-            has_saved_position,
-            resume_input_channels,
-            resume_baselines,
-        })
+        kafka_config.metadata.validate_payload(&self.schema)
     }
 
     fn validate_start_policy(

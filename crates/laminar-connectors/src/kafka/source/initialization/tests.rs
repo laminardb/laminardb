@@ -138,6 +138,52 @@ async fn topology_initialization_rejects_uncertified_configurations_before_nativ
     assert!(source.consumer.is_none());
 }
 
+#[test]
+fn topology_initialization_refuses_what_a_guaranteed_start_refuses() {
+    use crate::schema::resolution::{logical_binding, SchemaDirection, SchemaOrigin};
+
+    for (key, value, refusal) in [
+        ("isolation.level", "read_uncommitted", "read_committed"),
+        ("kafka.group.instance.id", "member", "group.instance.id"),
+        ("format", "avro", "no native schema"),
+    ] {
+        let mut request = ConnectorConfig::new("kafka");
+        for (key, value) in [
+            ("bootstrap.servers", "127.0.0.1:1"),
+            ("group.id", "initialization-test"),
+            ("topic", "events"),
+            ("startup.mode", "earliest"),
+            ("schema.registry.url", "http://127.0.0.1:1"),
+            (key, value),
+        ] {
+            request.set(key, value);
+        }
+        let columns =
+            std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "id",
+                arrow_schema::DataType::Int64,
+                false,
+            )]));
+        let declared = logical_binding(
+            &request,
+            SchemaDirection::Source,
+            SchemaOrigin::Explicit,
+            &columns,
+        )
+        .unwrap();
+        request.set_schema_binding(declared).unwrap();
+        let mut source = KafkaSource::new(columns, config(StartupMode::Earliest), None);
+
+        let kafka_config = source.effective_config(&request).unwrap();
+
+        let error = source
+            .ensure_sealed_start_allowed(&request, &kafka_config)
+            .unwrap_err();
+
+        assert!(error.to_string().contains(refusal), "{error}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Kafka/Redpanda at LAMINAR_KAFKA_TEST_BROKERS (default 127.0.0.1:19092)"]
 async fn topology_initialization_real_broker_reads_complete_cursors_without_consumption_or_ack() {
@@ -268,9 +314,22 @@ async fn topology_initialization_real_broker_reads_complete_cursors_without_cons
         .elements()
         .iter()
         .all(|e| e.offset() == Offset::Invalid));
+    let compacted = format!("{topic}-compacted");
+    let results = admin
+        .create_topics(
+            [&NewTopic::new(&compacted, 1, TopicReplication::Fixed(1))
+                .set("cleanup.policy", "compact")],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert!(results.into_iter().all(|r| r.is_ok()));
+    request.set("topic", &compacted);
+    let refused = source.resolve_initial_position(&request).await.unwrap_err();
+    assert!(refused.to_string().contains("is compacted"), "{refused}");
     println!("topology source cursor: latest_lookup_ms={:.3}, channels=3, next=[2,3,0], validated_after_append=true, reader_started=false, acknowledged=false", elapsed.as_secs_f64() * 1000.0);
     let results = admin
-        .delete_topics(&[topic.as_str()], &AdminOptions::new())
+        .delete_topics(&[topic.as_str(), compacted.as_str()], &AdminOptions::new())
         .await
         .unwrap();
     assert!(results.into_iter().all(|r| r.is_ok()));

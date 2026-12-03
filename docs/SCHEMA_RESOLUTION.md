@@ -205,6 +205,10 @@ reuse a binding; real defining-configuration drift fails. Local contracts are in
 lease. Cluster catalog entries carry the binding through the existing generation
 and conditional manifest authority. Recovery identities include the contract.
 
+On a running cluster, the leader resolves a new or replaced source once, when it
+admits the migration. Every node prepares the migration from that binding and does
+not contact the external schema again.
+
 Existing explicit legacy catalog records reconstruct their declared logical
 schema deterministically. They do not acquire a new native identity by fetching
 latest. Registry-backed Avro, metadata-bound tables and CDC collections whose legacy record lacks native

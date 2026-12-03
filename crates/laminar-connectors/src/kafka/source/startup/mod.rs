@@ -27,7 +27,7 @@ use validation::VnodeStartInventory;
 /// converges on a compacted topic. A topic whose configuration cannot be read (no
 /// `DescribeConfigs` permission, or no answer in time) is accepted with a warning, so the check
 /// never blocks a deployment that worked before it.
-async fn validate_retention_contract(
+pub(super) async fn validate_retention_contract(
     config: &KafkaSourceConfig,
     client: &ClientConfig,
 ) -> Result<(), ConnectorError> {

@@ -3,6 +3,7 @@
 use rdkafka::consumer::BaseConsumer;
 
 use super::checkpoint::attach_partition_baselines;
+use super::startup::validate_retention_contract;
 use super::{
     consumer_creation_error, fetch_error, invalid_response, kafka_input_channels, topic_error,
     ConnectorConfig, ConnectorError, ConnectorState, Consumer, KafkaPartitionBaselines,
@@ -22,7 +23,11 @@ impl KafkaSource {
         &mut self,
         config: &ConnectorConfig,
     ) -> Result<SourceCheckpoint, ConnectorError> {
-        self.inspect_initial_position_inner(config, None).await
+        let position = self.inspect_initial_position_inner(config, None).await?;
+        let kafka_config = self.effective_config(config)?;
+        self.ensure_sealed_start_allowed(config, &kafka_config)?;
+        validate_retention_contract(&kafka_config, &kafka_config.to_rdkafka_config()).await?;
+        Ok(position)
     }
 
     pub(super) async fn inspect_initial_position_inner(
@@ -36,11 +41,7 @@ impl KafkaSource {
                 actual: self.state.to_string(),
             });
         }
-        let kafka_config = if config.properties().is_empty() {
-            self.config.clone()
-        } else {
-            KafkaSourceConfig::from_config(config)?
-        };
+        let kafka_config = self.effective_config(config)?;
         let topics = validate_initialization_config(&kafka_config)?;
         let source_name = config
             .get("laminar.source.name")
@@ -225,7 +226,7 @@ fn validate_initialization_config(
         StartupMode::Earliest | StartupMode::Latest
     ) {
         return Err(ConnectorError::ConfigurationError(
-            "sealed Kafka topology initialization supports explicit topics with earliest or latest; group offsets, timestamp and specific-offset modes require separate contracts".into(),
+            "a Kafka source added to a running cluster needs startup.mode=earliest or startup.mode=latest".into(),
         ));
     }
     let TopicSubscription::Topics(topics) = &config.subscription else {

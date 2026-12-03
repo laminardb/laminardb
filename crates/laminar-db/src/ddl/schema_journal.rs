@@ -30,7 +30,7 @@ struct Entry {
     binding: Option<SchemaBinding>,
 }
 
-pub(super) struct SchemaJournal {
+pub(crate) struct SchemaJournal {
     store: Arc<dyn ObjectStore>,
     state: Journal,
     revision: Option<UpdateVersion>,

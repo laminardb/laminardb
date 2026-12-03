@@ -20,15 +20,25 @@ use crate::pipeline_identity::{
 };
 use crate::pipeline_lifecycle::PlannedTopologyGraph;
 
+use super::migration_root::is_new_source;
+
 const VALIDATION_FORMAT_VERSION: u16 = 3;
 pub(super) const MAX_VALIDATION_OBJECTS: usize = 256;
 const MAX_VALIDATION_STATEMENTS: usize = 64;
+const PLANNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_VALIDATION_SQL_BYTES: usize = 256 * 1024;
 
 pub use laminar_core::cluster::control::topology::{
     ClusterTopologyObjectPlan, ClusterTopologyObjectTransition, ClusterTopologyValidation,
     TopologyActivationRequirement, TopologyInitialization, TopologyValidationScope,
 };
+
+/// A compiled change and the isolated catalog that defines its target.
+pub(in crate::db) struct CompiledTopology {
+    pub(in crate::db) validation: ClusterTopologyValidation,
+    pub(in crate::db) target: CatalogManifest,
+    catalog: LaminarDB,
+}
 
 impl LaminarDB {
     /// Compile a topology candidate separately from the active graph.
@@ -38,8 +48,9 @@ impl LaminarDB {
     /// the affected objects to future-only input under new incarnations; reset dependents first.
     /// Supports replayable sources, supported managed/stateless streams and durable sinks while
     /// proving unchanged definitions remain compatible. New managed state starts empty at the cut;
-    /// input that can retract an unavailable prefix is rejected. No source is opened
-    /// or polled, no sink is opened or published, and no authority/checkpoint ID is written.
+    /// input that can retract an unavailable prefix is rejected. A new source's connector may read
+    /// its external schema and start position, but no source is opened or polled, no sink is opened
+    /// or published, and no authority/checkpoint ID is written.
     /// A successful response does not authorize SQL submission, restore or target activation.
     ///
     /// One compiler per process, 64 statements/256 KiB input, 256 parent/target object mappings, a 1 MiB
@@ -58,11 +69,39 @@ impl LaminarDB {
             .map(|(report, _)| report)
     }
 
+    /// Compile a change and confirm that its new sources can start. The migration seals their start
+    /// positions after its cut, where a refusal would hold the whole cluster.
     pub(in crate::db) async fn plan_cluster_topology_change(
         &self,
         expected_parent: TopologyVersion,
         statements: &[String],
     ) -> Result<(ClusterTopologyValidation, CatalogManifest), DbError> {
+        let plan = async {
+            let compiled = self
+                .compile_cluster_topology_change(expected_parent, statements, None)
+                .await?;
+            for source in compiled
+                .validation
+                .objects
+                .iter()
+                .filter(|o| is_new_source(o))
+            {
+                compiled.catalog.initialize_source(source).await?;
+            }
+            Ok((compiled.validation, compiled.target))
+        };
+        tokio::time::timeout(PLANNING_TIMEOUT, Box::pin(plan))
+            .await
+            .map_err(|_| TopologyError::PlanningTimedOut)?
+    }
+
+    /// `admitted` is the target of an already admitted change, whose committed schemas are reused.
+    pub(in crate::db) async fn compile_cluster_topology_change(
+        &self,
+        expected_parent: TopologyVersion,
+        statements: &[String],
+        admitted: Option<&CatalogManifest>,
+    ) -> Result<CompiledTopology, DbError> {
         validate_request_bounds(statements)?;
         if !self.is_cluster_runtime() {
             return Err(TopologyError::Unsupported(
@@ -82,8 +121,8 @@ impl LaminarDB {
             .try_lock()
             .map_err(|_| TopologyError::PlanningBusy)?;
         tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            Box::pin(self.validate_topology_candidate(expected_parent, statements)),
+            PLANNING_TIMEOUT,
+            Box::pin(self.validate_topology_candidate(expected_parent, statements, admitted)),
         )
         .await
         .map_err(|_| TopologyError::PlanningTimedOut)?
@@ -93,7 +132,8 @@ impl LaminarDB {
         &self,
         expected_parent: TopologyVersion,
         statements: &[String],
-    ) -> Result<(ClusterTopologyValidation, CatalogManifest), DbError> {
+        admitted: Option<&CatalogManifest>,
+    ) -> Result<CompiledTopology, DbError> {
         let active_inventory = {
             let _catalog_read = self.topology_ddl_lock.read().await;
             self.ensure_validation_catalog_available()?;
@@ -163,7 +203,7 @@ impl LaminarDB {
         drop(parent_graph);
         let retired = store.retired_topology_generations().await?;
         let target = super::catalog_changes::apply_catalog_changes(
-            &candidate, &parent, statements, &retired,
+            &candidate, &parent, statements, &retired, admitted,
         )
         .await?;
         let target_identities = candidate.topology_definition_identities().await?;
@@ -195,7 +235,7 @@ impl LaminarDB {
             .await?;
         let target_version = expected_parent.successor()?;
         let target_manifest = target.reference().map_err(TopologyError::from)?;
-        let mut report = ClusterTopologyValidation {
+        let mut validation = ClusterTopologyValidation {
             validation_format_version: VALIDATION_FORMAT_VERSION,
             scope: TopologyValidationScope::LocalCandidatePlan,
             deployment_id: baseline.deployment_id.clone(),
@@ -222,9 +262,13 @@ impl LaminarDB {
                 TopologyActivationRequirement::InstalledTargetRelease,
             ],
         };
-        report.compatibility_sha256 = report.descriptor_digest()?;
-        report.validate_catalogs(&parent, &target)?;
-        Ok((report, target))
+        validation.compatibility_sha256 = validation.descriptor_digest()?;
+        validation.validate_catalogs(&parent, &target)?;
+        Ok(CompiledTopology {
+            validation,
+            target,
+            catalog: candidate,
+        })
     }
 
     fn ensure_validation_catalog_available(&self) -> Result<(), DbError> {
