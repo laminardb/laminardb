@@ -130,6 +130,13 @@ impl KafkaSourceConfig {
             Ok(KafkaMetadataColumns::default()),
             KafkaMetadataColumns::parse,
         )?;
+        // A schema committed without the metadata columns cannot gain them, and nothing reads them.
+        if config
+            .schema_binding()
+            .is_some_and(|committed| self.metadata.validate_payload(&committed.logical).is_ok())
+        {
+            self.metadata = KafkaMetadataColumns::default();
+        }
         Ok(())
     }
 

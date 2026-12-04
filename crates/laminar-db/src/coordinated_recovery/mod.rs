@@ -509,17 +509,16 @@ impl RecoveryMonitor {
             return true;
         }
         match flush_pending_local_fault(controller, &db.pending_recovery_fault, disposition).await {
-            Ok(RecoveryFaultReportOutcome::Active) => {
+            // A cleared request was settled by a committed Release that this process has yet to open
+            // with.
+            Ok(RecoveryFaultReportOutcome::Active | RecoveryFaultReportOutcome::AlreadyCleared) => {
                 self.cache_published_local_request(db, raw_request, disposition)
             }
             Ok(RecoveryFaultReportOutcome::TerminalFenceActive) => {
                 self.latch_durable_terminal_fault(db, controller, Some(controller.instance_id()));
                 true
             }
-            Ok(
-                RecoveryFaultReportOutcome::AlreadyCleared
-                | RecoveryFaultReportOutcome::CoveredByNewerRequest,
-            ) => false,
+            Ok(RecoveryFaultReportOutcome::CoveredByNewerRequest) => false,
             Err(error) => {
                 tracing::warn!(%error, "queued local fault remains pending durable publication");
                 false
@@ -548,11 +547,7 @@ impl RecoveryMonitor {
         db: &LaminarDB,
         controller: &ClusterController,
     ) -> bool {
-        let pending = db.pending_recovery_fault.load(Ordering::Acquire);
         let disposition = local_fault_disposition(db);
-        if pending != 0 && self.published_local_request == Some((pending, disposition)) {
-            return true;
-        }
         let publication = match disposition {
             RecoveryFaultDisposition::Recoverable => {
                 request_local_fault(controller, &db.pending_recovery_fault)

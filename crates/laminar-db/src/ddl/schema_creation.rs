@@ -289,18 +289,15 @@ impl LaminarDB {
             _ => Ok(None),
         }
     }
-    async fn prepare_source_definition(
+
+    /// `CREATE OR REPLACE` reaches here only from a topology migration, which replaces atomically.
+    pub(crate) async fn prepare_source_definition(
         &self,
         create: &laminar_sql::parser::CreateSourceStatement,
         sql: &str,
         journal: Option<&SchemaJournal>,
     ) -> Result<Option<(String, SchemaBinding)>, DbError> {
         let name = canonical_object_name(&create.name)?;
-        if create.or_replace {
-            return Err(DbError::InvalidOperation(
-                "CREATE OR REPLACE SOURCE is not atomic; use DROP/CREATE".into(),
-            ));
-        }
         if create.if_not_exists && self.catalog.get_source(&name).is_some() {
             return Ok(None);
         }

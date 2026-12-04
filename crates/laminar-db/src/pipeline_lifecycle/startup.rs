@@ -98,7 +98,7 @@ impl LaminarDB {
                 return Err(laminar_core::cluster::control::TopologyError::Fenced.into());
             }
             if DbState::load(&self.state) == DbState::Running {
-                return Box::pin(self.certify_recovered_cluster_topology(&start)).await;
+                return self.installed_recovery_runtime(&start).map(drop);
             }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
             let mut image = Box::pin(self.prepare_coordinated_topology_restore(&start)).await?;

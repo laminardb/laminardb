@@ -1674,6 +1674,13 @@ async fn certified_leader_retains_local_candidacy_to_coordinate_its_drain() {
         !candidacy.has_changed().unwrap(),
         "coordinating the predecessor cut must not revoke the current leader's lease"
     );
+
+    c.set_recovering(true);
+    assert!(
+        !candidacy.borrow_and_update().is_eligible(),
+        "peers follow no recovery driven by a draining node, so an active one must lead it"
+    );
+    assert_eq!(c.current_leader(), Some(idle));
 }
 
 #[cfg(feature = "cluster")]

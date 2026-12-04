@@ -26,7 +26,6 @@ use laminar_core::cluster::control::{
     LeaderProof, RecordAssignmentDrainDecisionResult, RecordAssignmentRecoveryDecisionResult,
     RotateOutcome, SnapshotError,
 };
-use laminar_core::cluster::discovery::NodeState;
 use laminar_core::state::{rendezvous_assignment, NodeId, VnodeRegistry};
 #[cfg(test)]
 use tokio::sync::Notify;
@@ -3745,8 +3744,7 @@ fn try_rebalance_owned(
         }
 
         let recovery_reason =
-            predecessor_cut_unavailability(&controller, &current, &current_owners, &successors)
-                .await;
+            predecessor_cut_unavailability(&controller, &current, &current_owners).await;
         if let Some(reason) = recovery_reason {
             retain_recovery_predecessors(
                 &mut new_assignment,
@@ -3883,7 +3881,6 @@ async fn predecessor_cut_unavailability(
     controller: &ClusterController,
     current: &AssignmentSnapshot,
     current_owners: &[NodeId],
-    live: &[NodeId],
 ) -> Option<String> {
     let participant_ids: Vec<u64> = current
         .participants
@@ -3905,27 +3902,12 @@ async fn predecessor_cut_unavailability(
         }
     }
 
-    let members = controller.members_watch().borrow().clone();
+    let certifying = controller.checkpoint_instances();
     let owners: std::collections::BTreeSet<NodeId> = current_owners.iter().copied().collect();
-    for owner in owners {
-        if controller.is_unresponsive(owner) {
-            return Some(format!(
-                "predecessor owner {owner} cannot certify the source cut"
-            ));
-        }
-        if live.contains(&owner) {
-            continue;
-        }
-        let can_drain = members.iter().any(|member| {
-            member.id == owner && matches!(member.state, NodeState::Active | NodeState::Draining)
-        });
-        if !can_drain {
-            return Some(format!(
-                "predecessor owner {owner} cannot certify the source cut"
-            ));
-        }
-    }
-    None
+    owners
+        .into_iter()
+        .find(|owner| controller.is_unresponsive(*owner) || !certifying.contains(owner))
+        .map(|owner| format!("predecessor owner {owner} cannot certify the source cut"))
 }
 
 fn successor_participant_ids(owners: &[NodeId]) -> Vec<u64> {

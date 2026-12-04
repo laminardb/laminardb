@@ -2,7 +2,9 @@
 
 use super::{DbError, LaminarDB, TopologyAdmissionStatus, TopologyOperationId};
 use laminar_core::checkpoint::ObjectStoreCheckpointStore;
-use laminar_core::cluster::control::topology::ClusterTopologyObjectTransition;
+use laminar_core::cluster::control::topology::{
+    ClusterTopologyObjectPlan, ClusterTopologyObjectTransition,
+};
 use laminar_core::cluster::control::{
     CatalogManifest, CatalogObjectKind, ClusterTopologyValidation, TopologyError,
     TopologySourceInitialization,
@@ -15,7 +17,7 @@ impl LaminarDB {
     /// reader supplies metadata only; no state is copied or restored and no target actor starts.
     /// New sources use their configured connector's read-only initialization contract. The first
     /// sealed global cursor survives a disconnect before publication and is never resolved again.
-    /// Built-in Kafka supports explicit topics with earliest/latest; other connectors fail closed.
+    /// A connector without that contract fails closed.
     ///
     /// # Errors
     /// Rejects a missing held cut, shutdown/recovery/leader/process fences, damaged metadata,
@@ -55,7 +57,12 @@ impl LaminarDB {
             let status = controller
                 .stage_topology_migration_root_with_initialization(
                     &store, operation_id, &operation.plan,
-                    |target, descriptor| self.resolve_topology_source_initializations(target, descriptor),
+                    |target, descriptor| async move {
+                        self.initialize_new_sources(&target, &descriptor).await.map_err(|error| match error {
+                            DbError::Topology(error) => error,
+                            error => TopologyError::Invalid(error.to_string()),
+                        })
+                    },
                 )
                 .await?;
             self.ensure_topology_root_available()?;
@@ -65,94 +72,83 @@ impl LaminarDB {
         .map_err(|_| TopologyError::Contended)?
     }
 
-    async fn resolve_topology_source_initializations(
+    async fn initialize_new_sources(
         &self,
-        target: CatalogManifest,
-        descriptor: ClusterTopologyValidation,
-    ) -> Result<Vec<TopologySourceInitialization>, TopologyError> {
-        let map_error = |error| match error {
-            DbError::Topology(error) => error,
-            error => TopologyError::Invalid(error.to_string()),
-        };
-        self.ensure_topology_root_available().map_err(map_error)?;
-        let candidate = self.isolated_topology_catalog().map_err(map_error)?;
+        target: &CatalogManifest,
+        descriptor: &ClusterTopologyValidation,
+    ) -> Result<Vec<TopologySourceInitialization>, DbError> {
+        self.ensure_topology_root_available()?;
+        let candidate = self.isolated_topology_catalog()?;
         for entry in &target.entries {
-            super::planning::replay_entry(&candidate, entry)
-                .await
-                .map_err(map_error)?;
+            super::planning::replay_entry(&candidate, entry).await?;
         }
-        if candidate
-            .reconcile_catalog_manifest_inventory(&target)
-            .map_err(map_error)?
-            != target.entries
-        {
+        if candidate.reconcile_catalog_manifest_inventory(target)? != target.entries {
             return Err(TopologyError::Invalid(
                 "isolated target replay changed its exact inventory or incarnations".into(),
-            ));
+            )
+            .into());
         }
         // Resolve the immutable target with the exact configured factories/environment. No graph,
         // source actor or sink is installed, and no historical state/data payload is copied.
-        let identities = candidate
-            .topology_definition_identities()
-            .await
-            .map_err(map_error)?;
+        let identities = candidate.topology_definition_identities().await?;
         if identities.pipeline != descriptor.target_pipeline
             || identities.environment_sha256 != descriptor.environment_sha256
         {
             return Err(TopologyError::Conflict(
                 "resolved source configuration differs from the certified target; prepare a new operation".into(),
-            ));
+            )
+            .into());
         }
-        let sources = candidate.connector_manager.lock().sources().clone();
         let mut initialized = Vec::new();
-        for object in descriptor.objects.iter().filter(|object| {
-            object.kind == CatalogObjectKind::Source
-                && object.transition == ClusterTopologyObjectTransition::AddFutureOnly
-        }) {
-            self.ensure_topology_root_available().map_err(map_error)?;
-            let registration = sources.get(&object.name).ok_or_else(|| {
-                TopologyError::Invalid(format!(
-                    "new source '{}' has no configured connector",
-                    object.name
-                ))
-            })?;
-            let config = candidate
-                .build_registered_source_config(&object.name, registration)
-                .map_err(map_error)?;
-            let connector = candidate
-                .connector_registry
-                .create_source(&config, None)
-                .map_err(|e| {
-                    TopologyError::Unsupported(format!("source '{}': {e}", object.name))
-                })?;
-            // A placed singleton's sealed cursor names its one channel.
-            let mut connector =
-                crate::pipeline_lifecycle::place_singleton(&object.name, connector, &config)
-                    .map_err(|e| {
-                        TopologyError::Unsupported(format!("source '{}': {e}", object.name))
-                    })?;
-            let checkpoint = connector
-                .resolve_initial_position(&config)
-                .await
-                .map_err(|e| {
-                    TopologyError::Unsupported(format!(
-                        "source '{}' initialization: {e}",
-                        object.name
-                    ))
-                })?;
-            initialized.push(TopologySourceInitialization {
-                name: object.name.clone(),
-                catalog_generation: object.catalog_generation,
-                compatibility_sha256: object.compatibility_sha256.clone(),
-                checkpoint: crate::checkpoint_coordinator::source_to_connector_checkpoint(
-                    &checkpoint,
-                ),
-            });
-            // Connector drop retains its existing terminal-task ownership. Metadata clients are
-            // created/destroyed inside tracked blocking work; no lifecycle cleanup future is added.
+        for object in descriptor
+            .objects
+            .iter()
+            .filter(|object| is_new_source(object))
+        {
+            self.ensure_topology_root_available()?;
+            initialized.push(candidate.initialize_source(object).await?);
         }
-        self.ensure_topology_root_available().map_err(map_error)?;
+        self.ensure_topology_root_available()?;
         Ok(initialized)
+    }
+
+    /// Where a new source of this unstarted catalog starts reading.
+    pub(super) async fn initialize_source(
+        &self,
+        object: &ClusterTopologyObjectPlan,
+    ) -> Result<TopologySourceInitialization, DbError> {
+        let name = &object.name;
+        let registration = self
+            .connector_manager
+            .lock()
+            .sources()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| {
+                TopologyError::Invalid(format!("new source '{name}' has no configured connector"))
+            })?;
+        let config = self.build_registered_source_config(name, &registration)?;
+        let connector = self
+            .connector_registry
+            .create_source(&config, None)
+            .map_err(|e| TopologyError::Unsupported(format!("source '{name}': {e}")))?;
+        // A placed singleton's sealed cursor names its one channel.
+        let mut connector = crate::pipeline_lifecycle::place_singleton(name, connector, &config)
+            .map_err(|e| TopologyError::Unsupported(format!("source '{name}': {e}")))?;
+        let checkpoint = connector
+            .resolve_initial_position(&config)
+            .await
+            .map_err(|e| {
+                TopologyError::Unsupported(format!("source '{name}' initialization: {e}"))
+            })?;
+        // Connector drop retains its existing terminal-task ownership. Metadata clients are
+        // created/destroyed inside tracked blocking work; no lifecycle cleanup future is added.
+        Ok(TopologySourceInitialization {
+            name: name.clone(),
+            catalog_generation: object.catalog_generation,
+            compatibility_sha256: object.compatibility_sha256.clone(),
+            checkpoint: crate::checkpoint_coordinator::source_to_connector_checkpoint(&checkpoint),
+        })
     }
 
     pub(super) fn ensure_topology_root_available(&self) -> Result<(), DbError> {
@@ -167,4 +163,9 @@ impl LaminarDB {
         }
         Ok(())
     }
+}
+
+pub(super) fn is_new_source(object: &ClusterTopologyObjectPlan) -> bool {
+    object.kind == CatalogObjectKind::Source
+        && object.transition == ClusterTopologyObjectTransition::AddFutureOnly
 }

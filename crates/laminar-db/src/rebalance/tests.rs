@@ -1467,6 +1467,34 @@ async fn stopped_recovery_successor_requires_the_exact_local_stopped_report() {
 }
 
 #[tokio::test]
+async fn active_recovery_round_keeps_its_stopped_graph_unfaulted() {
+    let (db, controller, registry, _current, target, _round, _process_authority, _checkpoint_dir) =
+        stopped_recovery_successor_fixture(false).await;
+    let store = db
+        .assignment_snapshot_store
+        .lock()
+        .clone()
+        .expect("the fixture installs its assignment store");
+
+    super::recovery_adoption::require_recovery_cold_bootstrap(
+        &db,
+        &store,
+        &controller,
+        &registry,
+        &target,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        DbState::load(&db.state),
+        DbState::Created,
+        "an active recovery round owns this stopped graph"
+    );
+}
+
+#[tokio::test]
 async fn stopped_recovery_topology_rejects_retained_predecessor_ownership() {
     let (db, _controller, registry, current, target, _checkpoint_dir) =
         stopped_recovery_topology_fixture(true, true, AssignmentDrainVerdict::Commit).await;
@@ -2067,54 +2095,51 @@ async fn failure_recovery_retains_a_healthy_predecessor_with_no_rendezvous_share
     assert_eq!(registry.assignment_version(), recovery.version);
 }
 
-#[tokio::test]
-async fn recent_quorum_miss_bypasses_stale_active_membership() {
+/// Node 1 and its active peer, node 2, each own one vnode.
+async fn two_owner_fixture() -> (ClusterController, AssignmentSnapshot, [NodeId; 2]) {
     use laminar_core::cluster::control::{ClusterKv, InMemoryKv};
     use laminar_core::cluster::discovery::NodeState;
-    use uuid::Uuid;
 
-    let self_id = NodeId(1);
-    let peer_id = NodeId(2);
-    let self_boot = Uuid::from_u128(11);
-    let peer_boot = Uuid::from_u128(22);
-    let owners = [self_id, peer_id];
-    let current = AssignmentSnapshot::empty()
-        .next_for_participants(
-            AssignmentSnapshot::vnodes_from_vec(&owners),
-            vec![
-                CheckpointParticipant {
-                    node_id: self_id.0,
-                    boot_incarnation: self_boot,
-                },
-                CheckpointParticipant {
-                    node_id: peer_id.0,
-                    boot_incarnation: peer_boot,
-                },
-            ],
-        )
-        .unwrap();
-    let kv = Arc::new(InMemoryKv::new(self_id));
-    kv.seed(
-        peer_id,
-        "control:recovery-incarnation",
-        peer_boot.to_string(),
-    );
+    let owners = [NodeId(1), NodeId(2)];
+    let [local, peer] = owners;
+    let current = snapshot(AssignmentSnapshot::vnodes_from_vec(&owners));
+    let [local_boot, peer_boot] = owners.map(|node| uuid::Uuid::from_u128(u128::from(node.0)));
+    let kv = Arc::new(InMemoryKv::new(local));
+    kv.seed(peer, "control:recovery-incarnation", peer_boot.to_string());
     let control: Arc<dyn ClusterKv> = kv.clone();
     let recovery: Arc<dyn ClusterKv> = kv;
     let (_members_tx, members_rx) =
-        tokio::sync::watch::channel(vec![member(peer_id, NodeState::Active)]);
+        tokio::sync::watch::channel(vec![member(peer, NodeState::Active)]);
     let controller = ClusterController::new_with_recovery_incarnation(
-        self_id, control, recovery, None, members_rx, self_boot,
+        local, control, recovery, None, members_rx, local_boot,
     );
     controller.publish_recovery_incarnation().await.unwrap();
     controller.set_active(true);
-    controller.note_unresponsive(&[peer_id]);
+    (controller, current, owners)
+}
 
-    let reason = predecessor_cut_unavailability(&controller, &current, &owners, &owners).await;
+#[tokio::test]
+async fn recent_quorum_miss_bypasses_stale_active_membership() {
+    let (controller, current, owners) = two_owner_fixture().await;
+    controller.note_unresponsive(&[owners[1]]);
+
+    let reason = predecessor_cut_unavailability(&controller, &current, &owners).await;
 
     assert_eq!(
         reason.as_deref(),
         Some("predecessor owner node-2 cannot certify the source cut")
+    );
+}
+
+#[tokio::test]
+async fn draining_leader_certifies_its_own_source_cut() {
+    let (controller, current, owners) = two_owner_fixture().await;
+    controller.begin_drain();
+
+    assert_eq!(
+        predecessor_cut_unavailability(&controller, &current, &owners).await,
+        None,
+        "a draining leader hands its vnodes over gracefully"
     );
 }
 
@@ -4079,6 +4104,77 @@ async fn cold_recovery_adoption_requires_the_coordinated_lifecycle_fence() {
     assert_eq!(registry.assignment_version(), current.version);
     assert!(db.pending_vnode_transition.lock().is_none());
     assert!(db.installed_vnode_state.lock().is_none());
+}
+
+/// A migration that cannot install its target leaves the parent graph retired with this node's
+/// vnodes still assigned to it.
+async fn survivor_of_an_uninstalled_migration_adopts_a_replacement_roster(stopped: DbState) {
+    let survivor = NodeId(1);
+    let failed = NodeId(2);
+    let replacement = CheckpointParticipant {
+        node_id: 3,
+        boot_incarnation: uuid::Uuid::from_u128(33),
+    };
+    let (
+        db,
+        controller,
+        durable,
+        registry,
+        current,
+        _process_authority,
+        _authority_store,
+        _checkpoint_dir,
+    ) = predecessor_failure_fixture(
+        CheckpointParticipant {
+            node_id: survivor.0,
+            boot_incarnation: uuid::Uuid::from_u128(11),
+        },
+        CheckpointParticipant {
+            node_id: failed.0,
+            boot_incarnation: uuid::Uuid::from_u128(22),
+        },
+        vec![survivor, failed],
+        vec![replacement],
+    )
+    .await;
+    controller.note_unresponsive(&[failed]);
+    db.set_source_gate(true);
+    db.topology_cut_hold.store(true, Ordering::Release);
+    db.installed_vnode_state.lock().take();
+    *db.startup_attempt.lock() =
+        Some(crate::pipeline_lifecycle::StartupAttempt::completed_success_for_test());
+    db.runtime_shutdown.write().cancel();
+    stopped.store(&db.state);
+
+    let version = try_rebalance(
+        &db,
+        &controller,
+        &durable,
+        &registry,
+        &[survivor, NodeId(replacement.node_id)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .expect("a stopped survivor must adopt the recovery successor");
+
+    assert_eq!(version, Some(current.version + 1));
+    assert_eq!(registry.assignment_version(), current.version + 1);
+    assert_eq!(registry.snapshot()[0], survivor);
+    assert_eq!(registry.snapshot()[1], NodeId(replacement.node_id));
+    assert_eq!(DbState::load(&db.state), DbState::Faulted);
+    assert!(db.cluster_intake_fenced());
+    assert!(db.coordinated_recovery_in_progress());
+    assert!(db.topology_cut_hold.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn survivor_of_a_failed_topology_installation_adopts_a_replacement_roster() {
+    survivor_of_an_uninstalled_migration_adopts_a_replacement_roster(DbState::Created).await;
+}
+
+#[tokio::test]
+async fn survivor_with_a_retired_topology_parent_adopts_a_replacement_roster() {
+    survivor_of_an_uninstalled_migration_adopts_a_replacement_roster(DbState::ShuttingDown).await;
 }
 
 #[tokio::test]

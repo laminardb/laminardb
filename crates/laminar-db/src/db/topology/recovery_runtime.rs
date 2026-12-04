@@ -7,7 +7,7 @@ use laminar_core::cluster::control::{
 };
 
 use super::restore::{TopologyRestorePurpose, TopologyRuntimeMetadata};
-use super::{DbError, DbState, LaminarDB, PreparedTopologyRestore};
+use super::{DbError, DbState, InstalledTopologyRuntime, LaminarDB, PreparedTopologyRestore};
 
 pub(super) fn start_epoch(start: &RecoveryAnnouncement) -> Result<u64, DbError> {
     match start.phase {
@@ -267,20 +267,31 @@ impl LaminarDB {
         self.ensure_topology_recovery_runtime_held(start)
     }
 
+    /// The held runtime this process already installed for `start`. A retry must keep it: the
+    /// round's authority binds each process to the one runtime it certified.
+    pub(crate) fn installed_recovery_runtime(
+        &self,
+        start: &RecoveryAnnouncement,
+    ) -> Result<InstalledTopologyRuntime, DbError> {
+        self.ensure_topology_recovery_runtime_held(start)?;
+        self.installed_topology_runtime
+            .lock()
+            .clone()
+            .filter(|binding| {
+                binding
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.start == *start && !recovery.released)
+            })
+            .ok_or_else(|| TopologyError::Fenced.into())
+    }
+
     pub(crate) async fn certify_recovered_cluster_topology(
         &self,
         start: &RecoveryAnnouncement,
     ) -> Result<(), DbError> {
-        let binding = self
-            .installed_topology_runtime
-            .lock()
-            .clone()
-            .ok_or(TopologyError::Fenced)?;
-        let recovery = binding
-            .recovery
-            .as_ref()
-            .filter(|recovery| recovery.start == *start && !recovery.released)
-            .ok_or(TopologyError::Fenced)?;
+        let binding = self.installed_recovery_runtime(start)?;
+        let recovery = binding.recovery.as_ref().ok_or(TopologyError::Fenced)?;
         self.validate_topology_recovery_installation(&binding.input, &recovery.selection, start)
             .await?;
         self.ensure_topology_runtime_live(&binding.input, Some(&recovery.selection))

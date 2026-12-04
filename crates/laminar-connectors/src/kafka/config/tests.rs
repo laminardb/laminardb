@@ -913,3 +913,28 @@ fn parse_discovery_timeout_override() {
         Duration::from_secs(25)
     );
 }
+
+#[test]
+fn a_source_committed_without_its_metadata_columns_runs_without_them() {
+    use crate::schema::resolution::{logical_binding, SchemaDirection, SchemaOrigin};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    let mut config = make_config(&[("metadata.columns", "partition,offset")]);
+    let selected = KafkaSourceConfig::from_config(&config).unwrap().metadata;
+    let payload = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    for (committed, expected) in [
+        (selected.output_schema(&payload), "partition,offset"),
+        (payload, ""),
+    ] {
+        let binding = logical_binding(
+            &config,
+            SchemaDirection::Source,
+            SchemaOrigin::Explicit,
+            &committed,
+        );
+        config.set_schema_binding(binding.unwrap()).unwrap();
+        let parsed = KafkaSourceConfig::from_config(&config).unwrap();
+        assert_eq!(parsed.metadata.option_value(), expected);
+    }
+}

@@ -12,6 +12,7 @@ use laminar_connectors::connector::{
     SourceRowPositionCapability, SourceStart, SourceTopology, WriteResult,
 };
 use laminar_connectors::error::ConnectorError;
+use laminar_connectors::schema::resolution::{SchemaCapabilities, SchemaPreparation};
 use laminar_core::cluster::control::{CheckpointDecisionStore, TopologyError, TopologyVersion};
 use laminar_core::state::{NodeId, VnodeRegistry};
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -82,6 +83,7 @@ struct RestoreValidationControl {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     runtime: parking_lot::Mutex<Option<Arc<runtime_probe::InstallationProbe>>>,
+    schema_discoveries: AtomicUsize,
 }
 
 #[path = "topology_installation_probe.rs"]
@@ -248,8 +250,15 @@ impl SourceConnector for PlanningSource {
         }
         Err(forbidden_effect(&self.0))
     }
-    async fn discover_schema(&mut self, _: &HashMap<String, String>) -> Result<(), ConnectorError> {
-        Err(forbidden_effect(&self.0))
+    async fn discover_schema(
+        &mut self,
+        properties: &HashMap<String, String>,
+    ) -> Result<(), ConnectorError> {
+        if properties.get("schema").map(String::as_str) != Some("metadata") {
+            return Err(forbidden_effect(&self.0));
+        }
+        self.2.schema_discoveries.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -427,15 +436,30 @@ impl Fixture {
             })
             .register_connector(move |registry| {
                 let sink_validation = Arc::clone(&factory_validation);
-                for (name, changelog) in [("planning-source", false), ("planning-changelog", true)]
-                {
+                for (name, changelog, schema_capabilities) in [
+                    (
+                        "planning-source",
+                        false,
+                        SchemaCapabilities::declared(false),
+                    ),
+                    (
+                        "planning-changelog",
+                        true,
+                        SchemaCapabilities::declared(false),
+                    ),
+                    (
+                        "planning-metadata",
+                        false,
+                        SchemaCapabilities::metadata(&[], false, SchemaPreparation::None),
+                    ),
+                ] {
                     let source_effects = Arc::clone(&factory_effects);
                     let source_resolutions = Arc::clone(&factory_resolutions);
                     let source_validation = Arc::clone(&factory_validation);
                     registry.register_source(
                         name,
                         ConnectorInfo {
-                            schema_capabilities: laminar_connectors::schema::resolution::SchemaCapabilities::declared(false),
+                            schema_capabilities,
                             name: name.into(),
                             display_name: name.into(),
                             version: "1".into(),
@@ -459,7 +483,10 @@ impl Fixture {
                 registry.register_sink(
                     "planning-sink",
                     ConnectorInfo {
-                        schema_capabilities: laminar_connectors::schema::resolution::SchemaCapabilities::declared(true),
+                        schema_capabilities:
+                            laminar_connectors::schema::resolution::SchemaCapabilities::declared(
+                                true,
+                            ),
                         name: "planning-sink".into(),
                         display_name: "planning sink".into(),
                         version: "1".into(),
@@ -683,11 +710,12 @@ async fn admit_preparation_statements(
     use laminar_core::cluster::control::{
         TopologyAdmissionPlan, TOPOLOGY_PREPARATION_PROTOCOL_VERSION,
     };
-    let (descriptor, target) = fixture
+    let compiled = fixture
         .db
-        .plan_cluster_topology_change(TopologyVersion::BASELINE, &statements)
+        .compile_cluster_topology_change(TopologyVersion::BASELINE, &statements, None)
         .await
         .unwrap();
+    let (descriptor, target) = (compiled.validation, compiled.target);
     let compatibility = fixture
         .authority
         .lease_store
@@ -785,6 +813,56 @@ async fn topology_preparation_recompiles_durable_candidate_without_connector_eff
             .await,
         Err(DbError::Shutdown)
     ));
+}
+
+#[tokio::test]
+async fn topology_preparation_reuses_the_source_schema_resolved_at_admission() {
+    let (fixture, assignments) = preparation_fixture().await;
+    let admitted = admit_preparation_statements(
+        &fixture,
+        &assignments,
+        vec![
+            "CREATE SOURCE discovered FROM \"planning-metadata\" \
+             ('topic' = 'new', 'start' = 'latest', 'schema' = 'metadata')"
+                .into(),
+            "CREATE STREAM selected AS SELECT id, value FROM discovered WHERE value > 0".into(),
+            "CREATE SINK selected_sink FROM selected INTO \"planning-sink\" \
+             ('topic' = 'new-output')"
+                .into(),
+        ],
+    )
+    .await;
+    let discoveries = || {
+        fixture
+            .restore_validation
+            .schema_discoveries
+            .load(Ordering::SeqCst)
+    };
+    assert_eq!(discoveries(), 1);
+
+    let (_, _, target, _) = fixture
+        .authority
+        .lease_store
+        .topology_preparation_input(admitted.operation_id)
+        .await
+        .unwrap();
+    let source = target
+        .entries
+        .iter()
+        .find(|entry| entry.canonical_name == "discovered")
+        .unwrap();
+    assert_eq!(
+        &source.schema_binding.as_ref().unwrap().logical,
+        crate::temporal_test_source::schema().as_ref()
+    );
+
+    fixture
+        .db
+        .prepare_cluster_topology_operation(admitted.operation_id)
+        .await
+        .unwrap();
+    assert_eq!(discoveries(), 1);
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1419,7 +1497,7 @@ async fn topology_validation_admits_a_keyed_sink_only_on_input_placed_by_its_key
         ],
         // One node at a time reads a placed source, and a projection keeps its rows there.
         vec![
-            source_ddl("queue", "'placement' = 'placed', 'topic' = 'queue'"),
+            source_ddl("queue", "'placement' = 'placed', 'topic' = 'new', 'start' = 'latest'"),
             "CREATE STREAM queue_rows AS SELECT id, value FROM queue WHERE value > 0".to_owned(),
             "CREATE SINK by_id FROM queue_rows INTO \"planning-sink\" ('placement' = 'key', 'key' = 'id')".to_owned(),
         ],

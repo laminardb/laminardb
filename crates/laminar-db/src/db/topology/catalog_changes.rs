@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use laminar_core::cluster::control::{
     CatalogManifest, CatalogManifestStore, CatalogObjectKind, TopologyCatalogState, TopologyError,
 };
+use laminar_core::schema_binding::SchemaBinding;
 use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 
 use super::{DbError, DbState, LaminarDB};
@@ -111,11 +112,43 @@ pub(super) async fn apply_statement(
     Ok(())
 }
 
+/// Apply a definition under the schema its admitted migration committed, and return that schema.
+/// While the migration is still being planned, a source's connector resolves it.
+async fn apply_migrated_definition(
+    candidate: &LaminarDB,
+    sql: &str,
+    statement: &StreamingStatement,
+    name: &str,
+    admitted: Option<&CatalogManifest>,
+) -> Result<Option<SchemaBinding>, DbError> {
+    let binding = match (admitted, statement) {
+        (Some(target), _) => target
+            .entries
+            .iter()
+            .find(|entry| entry.canonical_name == name)
+            .and_then(|entry| entry.schema_binding.clone()),
+        (None, StreamingStatement::CreateSource(create)) => {
+            let prepared = candidate.prepare_source_definition(create, sql, None);
+            Box::pin(prepared).await?.map(|(_, binding)| binding)
+        }
+        (None, _) => None,
+    };
+    crate::ddl::schema_resolution::RESOLVED_SCHEMA
+        .scope(binding, apply_statement(candidate, sql, statement, name))
+        .await?;
+    Ok(candidate
+        .connector_manager
+        .lock()
+        .schema_binding(name)
+        .cloned())
+}
+
 pub(super) async fn apply_catalog_changes(
     candidate: &LaminarDB,
     parent: &CatalogManifest,
     statements: &[String],
     retired_generations: &BTreeMap<String, u64>,
+    admitted: Option<&CatalogManifest>,
 ) -> Result<CatalogManifest, DbError> {
     let mut entries = parent.entries.clone();
     let mut changed = BTreeSet::new();
@@ -170,13 +203,9 @@ pub(super) async fn apply_catalog_changes(
             // This private catalog has no actors. The final compiler must prove preservation,
             // including every dependent's unchanged contract, before any admission can occur.
             candidate.rollback_catalog_create(&name, kind, "isolated topology replacement")?;
-            apply_statement(candidate, sql, &statement, &name).await?;
+            entries[index].schema_binding =
+                apply_migrated_definition(candidate, sql, &statement, &name, admitted).await?;
             entries[index].ddl = create_definition(sql, &statement)?;
-            entries[index].schema_binding = candidate
-                .connector_manager
-                .lock()
-                .schema_binding(&name)
-                .cloned();
         } else {
             changed.insert(name.clone());
             let previous_generation = parent
@@ -217,13 +246,10 @@ pub(super) async fn apply_catalog_changes(
                 )
                 .into());
             }
-            apply_statement(candidate, sql, &statement, &name).await?;
+            let schema_binding =
+                apply_migrated_definition(candidate, sql, &statement, &name, admitted).await?;
             entries.push(laminar_core::cluster::control::CatalogManifestEntry {
-                schema_binding: candidate
-                    .connector_manager
-                    .lock()
-                    .schema_binding(&name)
-                    .cloned(),
+                schema_binding,
                 canonical_name: name,
                 kind,
                 catalog_generation: generation,

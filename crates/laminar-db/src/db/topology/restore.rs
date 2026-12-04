@@ -549,7 +549,7 @@ pub(super) async fn prepare_source_positions_at_cut(
         let registration = registrations
             .get(&name)
             .ok_or_else(|| TopologyError::Invalid("restore source has no connector".into()))?;
-        let config = candidate.build_registered_source_config(&name, registration)?;
+        let mut config = candidate.build_registered_source_config(&name, registration)?;
         let mut connector = candidate.connector_registry.create_source(&config, None)?;
         let target_cut = cut.pipeline_identity == input.descriptor().target_pipeline;
         let preserved = input.root().preserved_objects.iter().any(|object| {
@@ -596,6 +596,9 @@ pub(super) async fn prepare_source_positions_at_cut(
             let checkpoint = crate::checkpoint_coordinator::connector_to_source_checkpoint(
                 &initialization.checkpoint,
             );
+            candidate
+                .pin_native_schema(registration.catalog_generation, &mut config)
+                .await?;
             connector
                 .validate_initial_position(&config, &checkpoint)
                 .await

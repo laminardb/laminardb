@@ -205,10 +205,21 @@ reuse a binding; real defining-configuration drift fails. Local contracts are in
 lease. Cluster catalog entries carry the binding through the existing generation
 and conditional manifest authority. Recovery identities include the contract.
 
+On a running cluster, the leader resolves a new or replaced source once, when it
+admits the migration. Every node prepares the migration from that binding and does
+not contact the external schema again.
+
+Releases up to 0.45.1 committed a source added to a running cluster with its declared
+columns only, so a source that also needs native metadata, such as registry-backed Avro,
+could never start. Its first start on a later release reads that metadata as admission
+should have, and stores it in the checkpoint namespace for every node and restart. The
+committed definition does not change.
+
 Existing explicit legacy catalog records reconstruct their declared logical
-schema deterministically. They do not acquire a new native identity by fetching
-latest. Registry-backed Avro, metadata-bound tables and CDC collections whose legacy record lacks native
-identity fail before activation and require migration. An unresolved legacy record
+schema deterministically. Apart from that first start, they do not acquire a new native
+identity by fetching latest: registry-backed Avro, metadata-bound tables and CDC
+collections whose legacy record lacks native identity fail before activation and require
+migration. An unresolved legacy record
 that lacks fields fails with a controlled
 migration remedy. To migrate, preserve the existing catalog/checkpoint cut, obtain
 the native identity and complete schema for that cut, and validate a deliberate

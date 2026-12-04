@@ -478,10 +478,10 @@ gossip on a trusted or isolated network. Read the
 
 A migration adds, drops or replaces sources, streams and sinks, and keeps their progress. It can
 also add or drop materialised views. Reset an incompatible object with an ordered
-`DROP`/`CREATE` in the same request, dependents first; reset state processes only new input. The
-cluster pauses at a checkpoint and returns an asynchronous receipt, and every required node must
-be ready to resume. The vnode owner map then stays frozen until the new topology is active and
-has committed its own checkpoint, so don't scale in or out until then. See the [REST API](crates/laminar-server/README.md#rest-api) for the
+`DROP`/`CREATE` in the same request, dependents first; reset state processes only new input. A new
+Kafka source needs `'startup.mode' = 'earliest'` or `'latest'`. The cluster pauses at a checkpoint
+and returns an asynchronous receipt, and every required node must be ready to resume. The vnode
+owner map then stays frozen until the new topology is active and has committed its own checkpoint, so don't scale in or out until then. See the [REST API](crates/laminar-server/README.md#rest-api) for the
 endpoints.
 
 ## Running in production

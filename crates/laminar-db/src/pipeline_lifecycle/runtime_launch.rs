@@ -606,9 +606,8 @@ impl LaminarDB {
             prom_registry.as_ref(),
         )?;
         #[cfg(feature = "cluster")]
-        if let Some(metadata) = topology_metadata.as_ref() {
-            self.prepare_topology_runtime_sources(&mut sources, metadata)?;
-        }
+        self.prepare_cluster_sources(&mut sources, &source_regs, topology_metadata.as_ref())
+            .await?;
 
         let sink_setup = self
             .prepare_pipeline_sinks(

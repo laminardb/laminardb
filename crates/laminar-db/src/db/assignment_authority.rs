@@ -101,7 +101,9 @@ pub(crate) async fn audited_stopped_recovery_successor_round(
     audited_stopped_round(controller, predecessor, Some(leader_proof), deadline).await
 }
 
-async fn audited_stopped_round(
+/// The active recovery Prepare that requires this process to stop, whether or not it has reported
+/// doing so.
+pub(crate) async fn recovery_round_stopping_this_process(
     controller: &ClusterController,
     predecessor: &CheckpointAssignmentFence,
     durable_proof: Option<&LeaderProof>,
@@ -127,14 +129,26 @@ async fn audited_stopped_round(
     else {
         return Ok(None);
     };
-    let local = controller.instance_id();
-    if round.assignment_fence != *predecessor
-        || (durable_proof.is_none() && !controller.recovery_driver_is_current(&round))
-        || !controller.recovery_round_requires_current_process_stop(&round)
-        || !controller.process_lease_is_live()
-    {
+    let stops_this_process = round.assignment_fence == *predecessor
+        && (durable_proof.is_some() || controller.recovery_driver_is_current(&round))
+        && controller.recovery_round_requires_current_process_stop(&round)
+        && controller.process_lease_is_live();
+    Ok(stops_this_process.then_some(round))
+}
+
+async fn audited_stopped_round(
+    controller: &ClusterController,
+    predecessor: &CheckpointAssignmentFence,
+    durable_proof: Option<&LeaderProof>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<RecoveryRound>, DbError> {
+    let Some(round) =
+        recovery_round_stopping_this_process(controller, predecessor, durable_proof, deadline)
+            .await?
+    else {
         return Ok(None);
-    }
+    };
+    let local = controller.instance_id();
     let reports = tokio::time::timeout_at(deadline, controller.read_stopped(&round, &[local]))
         .await
         .map_err(|_| {
