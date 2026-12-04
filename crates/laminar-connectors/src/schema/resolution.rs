@@ -73,6 +73,16 @@ impl SchemaCapabilities {
         Ok(())
     }
 
+    pub(crate) fn has_native_schema(&self, config: &ConnectorConfig) -> bool {
+        self.discovery == SchemaDiscovery::Metadata
+            && (self.metadata_formats.is_empty()
+                || config.get("format").is_some_and(|format| {
+                    self.metadata_formats
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(format))
+                }))
+    }
+
     /// Conservative declaration for custom connectors with user-supplied source fields
     /// or query-derived sink fields and no discovery or external preparation.
     #[must_use]

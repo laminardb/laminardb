@@ -1,5 +1,7 @@
 //! Install the previously decoded root through the ordinary source/sink/runtime handoff.
 
+use std::collections::HashMap;
+
 use laminar_core::cluster::control::{
     CatalogObjectKind, TopologyError, TopologyRecoveryInput, TopologyRestoreInput,
 };
@@ -17,11 +19,21 @@ pub(super) struct TopologyStartup {
 }
 
 impl LaminarDB {
-    pub(super) fn prepare_topology_runtime_sources(
+    pub(super) async fn prepare_cluster_sources(
         &self,
         sources: &mut [TrackedSourceRegistration],
-        metadata: &TopologyRuntimeMetadata,
+        registrations: &HashMap<String, crate::connector_manager::SourceRegistration>,
+        topology: Option<&TopologyRuntimeMetadata>,
     ) -> Result<(), DbError> {
+        for source in sources.iter_mut() {
+            if let Some(registration) = registrations.get(&source.name) {
+                self.bind_native_schema(registration.catalog_generation, &mut source.config)
+                    .await?;
+            }
+        }
+        let Some(metadata) = topology else {
+            return Ok(());
+        };
         if sources.len() != metadata.sources.len() {
             return Err(TopologyError::Fenced.into());
         }

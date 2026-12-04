@@ -337,6 +337,8 @@ use supervision::{
 mod authority;
 mod cluster_startup;
 mod direct_mutation_routes;
+#[cfg(feature = "cluster")]
+mod native_schema;
 mod operator_graph;
 mod reference_tables;
 mod runtime_configuration;

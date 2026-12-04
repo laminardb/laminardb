@@ -153,6 +153,13 @@ impl KafkaSource {
         kafka_config: &KafkaSourceConfig,
     ) -> Result<(), ConnectorError> {
         self.select_start_deserializer(kafka_config)?;
+        if kafka_config.metadata.is_empty() && config.get("metadata.columns").is_some() {
+            tracing::warn!(
+                source = config.get("laminar.source.name"),
+                "this source was committed without its metadata.columns and runs without them; \
+                 recreate it to add them"
+            );
+        }
         if let Some(binding) = config.schema_binding() {
             self.schema = super::super::super::schema_resolution::payload_schema(
                 binding,

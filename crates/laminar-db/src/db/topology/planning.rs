@@ -307,6 +307,7 @@ impl LaminarDB {
             &self.config,
         ));
         candidate.connector_registry = Arc::clone(&self.connector_registry);
+        candidate.cluster_checkpoint_object_store = self.cluster_checkpoint_object_store();
         for registration in self.connector_manager.lock().process_functions().values() {
             candidate
                 .connector_manager

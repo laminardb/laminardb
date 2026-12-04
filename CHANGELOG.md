@@ -14,10 +14,13 @@
   returning 500.
 - Cluster: a source added to a running cluster gets its schema from its connector, as it does at the
   first start. Without columns it failed with "lacks an explicit durable schema". An Avro source
-  with columns was accepted, then no node could start it and the cluster stayed down. A cluster
-  already in that state stays down after an upgrade. While a cluster runs mixed versions, a node on
-  an earlier release can refuse such a change.
-- Cluster: a source that cannot start is refused before the cluster pauses. A Kafka source without
+  with columns, or a Kafka source with `metadata.columns`, was accepted, then no node could start it
+  and the cluster stayed down. While a cluster runs mixed versions, a node on an earlier release can
+  refuse such a change.
+- Cluster: a cluster that is already down because of such a source starts after the upgrade and keeps
+  its state. The Avro source takes its schema from the registry once. The source with
+  `metadata.columns` runs without those columns until you recreate it.
+- Cluster: a Kafka source that cannot start is refused before the cluster pauses. One without
   `startup.mode = 'earliest'` or `'latest'` held intake in `cut_prepared` for three minutes, and one
   on a compacted topic was committed and kept the cluster down. A new Kafka source is also refused
   while the broker does not answer the topic configuration lookup; missing `DescribeConfigs`
@@ -25,6 +28,9 @@
 - Cluster: stopping the leader no longer hangs for the whole `drain_timeout` and ends with "stable
   node identity lease lost". A draining leader hands its vnodes over as any other node does, and
   gives up leadership when a recovery starts.
+- Cluster: recovery after a migration no longer stalls for a whole round (about 97 s) when a node's
+  first attempt to certify its pipeline is refused. The node rebuilt the pipeline, and the round then
+  refused the new one until it timed out.
 - Cluster: a cluster whose committed migration cannot start its target recovers once the cause is
   corrected, also after nodes were replaced. It stayed down with "certifies another incarnation of
   process". Its checkpointed state and source positions are kept.

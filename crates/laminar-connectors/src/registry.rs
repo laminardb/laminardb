@@ -736,6 +736,13 @@ impl ConnectorRegistry {
         )
     }
 
+    /// Whether the configured source decodes its input with a schema from external metadata.
+    #[must_use]
+    pub fn source_has_native_schema(&self, config: &ConnectorConfig) -> bool {
+        self.source_info(config.connector_type())
+            .is_some_and(|info| info.schema_capabilities.has_native_schema(config))
+    }
+
     /// Returns information about a registered source connector.
     #[must_use]
     pub fn source_info(&self, name: &str) -> Option<ConnectorInfo> {
