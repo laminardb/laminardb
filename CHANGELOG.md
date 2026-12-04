@@ -2,10 +2,17 @@
 
 ## [Unreleased]
 
-## [0.45.2]
+## [0.45.3]
+
+0.45.2 was published only as a Docker image, so this release also carries its changes.
 
 ### Fixed
 
+- Cluster: a node that froze during a checkpoint and then restarted gets vnodes again. If a recovery
+  had already replaced it when the checkpoint timed out, the node stayed idle until another node
+  became leader.
+- Cluster: a former leader no longer holds up a recovery because it remembers an earlier failure of a
+  node that has restarted since.
 - Cluster: a node that starts while its assignment certificate is withdrawn waits for the
   certificate instead of exiting with "not certified for source intake" (#757). A node that owns no
   vnodes finishes startup without one after `checkpoint_timeout` and installs it later.
