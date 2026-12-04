@@ -895,7 +895,7 @@ pub struct ClusterController {
     /// Exact process incarnations that missed a capture quorum, keyed by stable node id. Entries
     /// remain quarantined until that process acknowledges or a different lease-bound boot appears;
     /// elapsed time is not evidence that a stalled owner became safe.
-    unresponsive: Arc<parking_lot::Mutex<rustc_hash::FxHashMap<u64, Option<Uuid>>>>,
+    unresponsive: Arc<parking_lot::Mutex<rustc_hash::FxHashMap<u64, Uuid>>>,
     /// This node's own failure-domain locality; peers carry theirs in `members_rx`.
     self_locality: parking_lot::RwLock<Locality>,
     /// When wired, leadership is lease-fenced: [`Self::is_leader`] also requires the durable

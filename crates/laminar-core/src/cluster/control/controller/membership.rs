@@ -45,16 +45,13 @@ impl ClusterController {
         ids
     }
 
-    /// Record peers that failed to ack a capture quorum in time.
-    pub fn note_unresponsive(&self, peers: &[NodeId]) {
-        let fence = self.checkpoint_assignment_fence.borrow().clone();
+    /// Quarantine the exact processes that failed to ack a capture quorum in time.
+    pub fn note_unresponsive(&self, participants: &[CheckpointParticipant]) {
         let mut map = self.unresponsive.lock();
         let mut changed = false;
-        for p in peers {
-            let incarnation = fence
-                .as_ref()
-                .and_then(|certificate| certificate.participant_incarnation(p.0));
-            changed |= map.insert(p.0, incarnation) != Some(incarnation);
+        for participant in participants {
+            changed |= map.insert(participant.node_id, participant.boot_incarnation)
+                != Some(participant.boot_incarnation);
         }
         drop(map);
         if changed {
@@ -76,17 +73,13 @@ impl ClusterController {
     }
 
     /// Clear capture-quorum quarantine only for exact process boots that acknowledged a validated
-    /// recovery stop round. Entries without a recorded boot, or for a different boot, remain
-    /// quarantined. The caller must supply publishers from one complete, exact stopped quorum.
+    /// recovery stop round. Entries for a different boot remain quarantined. The caller must supply
+    /// publishers from one complete, exact stopped quorum.
     pub fn note_recovery_responsive(&self, participants: &[CheckpointParticipant]) {
         let mut map = self.unresponsive.lock();
         let mut changed = false;
         for participant in participants {
-            let exact = matches!(
-                map.get(&participant.node_id),
-                Some(Some(failed_boot)) if *failed_boot == participant.boot_incarnation
-            );
-            if exact {
+            if map.get(&participant.node_id) == Some(&participant.boot_incarnation) {
                 changed |= map.remove(&participant.node_id).is_some();
             }
         }
@@ -96,28 +89,26 @@ impl ClusterController {
         }
     }
 
-    /// Whether `peer` has an unresolved capture-quorum failure.
+    /// Whether this exact process has an unresolved capture-quorum failure.
     #[must_use]
-    pub fn is_unresponsive(&self, peer: NodeId) -> bool {
-        self.unresponsive.lock().contains_key(&peer.0)
+    pub fn is_unresponsive(&self, participant: CheckpointParticipant) -> bool {
+        self.unresponsive.lock().get(&participant.node_id) == Some(&participant.boot_incarnation)
     }
 
     /// Admit a placement candidate only when it was never quarantined or it is a different boot
     /// incarnation. Callers must obtain `participant` from the lease-validated durable control KV.
     pub fn admit_successor_process(&self, participant: CheckpointParticipant) -> bool {
         let mut unresponsive = self.unresponsive.lock();
-        let admitted = match unresponsive.get(&participant.node_id).copied() {
+        match unresponsive.get(&participant.node_id) {
             None => true,
-            Some(Some(failed_boot)) if failed_boot != participant.boot_incarnation => {
+            Some(failed_boot) if *failed_boot == participant.boot_incarnation => false,
+            Some(_) => {
                 unresponsive.remove(&participant.node_id);
                 drop(unresponsive);
                 self.notify_leader_eligibility_change();
-                return true;
+                true
             }
-            Some(Some(_) | None) => false,
-        };
-        drop(unresponsive);
-        admitted
+        }
     }
 
     /// Mark this node as draining. Returns whether this exact certified leader must retain its

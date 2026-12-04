@@ -1918,8 +1918,8 @@ impl RecoveryMonitor {
         // A durable Start can only be published after the driver has validated the complete,
         // exact stopped quorum. Quarantine is controller-local, so a follower that retained an
         // entry from an earlier leadership term must consume that same proof before the ordinary
-        // assignment-authority audit below. The conditional clear cannot rehabilitate an
-        // unbound entry or a different boot incarnation.
+        // assignment-authority audit below. The conditional clear cannot rehabilitate a different
+        // boot incarnation.
         clear_started_assignment_quarantine(controller, &start.round);
         // Sources come up paused: the restart re-reads and re-shuffles the replay window, and a
         // node that restarts first would shuffle into peers whose receivers haven't rebound.
@@ -2798,17 +2798,16 @@ fn current_assignment_fence(
     let available: FxHashSet<u64> = controller
         .checkpoint_instances()
         .into_iter()
-        .filter(|node| !controller.is_unresponsive(*node))
         .map(|node| node.0)
         .collect();
     controller
         .checkpoint_assignment_fence(assignment.version())
         .filter(|fence| {
             fence.matches_owner_map(&owners)
-                && fence
-                    .participants
-                    .iter()
-                    .all(|participant| available.contains(&participant.node_id))
+                && fence.participants.iter().all(|participant| {
+                    available.contains(&participant.node_id)
+                        && !controller.is_unresponsive(*participant)
+                })
         })
 }
 

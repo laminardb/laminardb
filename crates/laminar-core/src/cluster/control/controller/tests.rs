@@ -1834,7 +1834,7 @@ async fn durably_fenced_idle_worker_leads_when_every_assignment_owner_is_unavail
 
     assert_eq!(c.current_leader(), Some(owner));
     assert!(!candidacy.borrow_and_update().is_eligible());
-    c.note_unresponsive(&[owner]);
+    c.note_unresponsive(&[owner_process]);
     tokio::time::timeout(Duration::from_secs(1), candidacy.changed())
         .await
         .expect("placement fallback candidacy did not update")
@@ -1874,7 +1874,7 @@ fn checkpoint_assignment_fence_rejects_missing_or_suspected_participant() {
 
     assert_eq!(c.checkpoint_assignment_fence(7), Some(expected.clone()));
     assert_eq!(c.checkpoint_assignment_fence(6), None);
-    c.note_unresponsive(&[NodeId(2)]);
+    c.note_unresponsive(&expected.participants[1..]);
     assert_eq!(
         c.checkpoint_assignment_fence(7),
         Some(expected.clone()),
@@ -1907,28 +1907,15 @@ fn quorum_miss_quarantine_requires_an_ack_or_a_different_boot() {
         node_id: 2,
         boot_incarnation: Uuid::from_u128(22),
     };
-    let fence = CheckpointAssignmentFence::from_owner_map(
-        7,
-        &[1, 2],
-        vec![
-            CheckpointParticipant {
-                node_id: 1,
-                boot_incarnation: c.recovery_incarnation(),
-            },
-            failed,
-        ],
-    )
-    .unwrap();
-    c.publish_checkpoint_assignment_fence(Some(fence));
-    c.note_unresponsive(&[NodeId(2)]);
+    c.note_unresponsive(&[failed]);
 
-    assert!(c.is_unresponsive(NodeId(2)));
+    assert!(c.is_unresponsive(failed));
     assert!(!c.admit_successor_process(failed));
     assert!(c.admit_successor_process(CheckpointParticipant {
         node_id: 2,
         boot_incarnation: Uuid::from_u128(23),
     }));
-    assert!(!c.is_unresponsive(NodeId(2)));
+    assert!(!c.is_unresponsive(failed));
 }
 
 #[test]
@@ -1942,36 +1929,15 @@ fn recovery_ack_clears_only_the_exact_quarantined_boot() {
         node_id: 2,
         boot_incarnation: Uuid::from_u128(23),
     };
-    let fence = CheckpointAssignmentFence::from_owner_map(
-        7,
-        &[1, 2],
-        vec![
-            CheckpointParticipant {
-                node_id: 1,
-                boot_incarnation: c.recovery_incarnation(),
-            },
-            failed,
-        ],
-    )
-    .unwrap();
-    c.publish_checkpoint_assignment_fence(Some(fence));
-    c.note_unresponsive(&[NodeId(2)]);
+    c.note_unresponsive(&[failed]);
 
     c.note_recovery_responsive(&[successor]);
     assert!(
-        c.is_unresponsive(NodeId(2)),
+        c.is_unresponsive(failed),
         "an acknowledgement from another boot must not clear the failed boot"
     );
     c.note_recovery_responsive(&[failed]);
-    assert!(!c.is_unresponsive(NodeId(2)));
-
-    c.publish_checkpoint_assignment_fence(None);
-    c.note_unresponsive(&[NodeId(2)]);
-    c.note_recovery_responsive(&[failed]);
-    assert!(
-        c.is_unresponsive(NodeId(2)),
-        "an unbound quarantine requires an ordinary checkpoint acknowledgement"
-    );
+    assert!(!c.is_unresponsive(failed));
 }
 
 #[test]
