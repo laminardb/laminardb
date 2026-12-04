@@ -3743,8 +3743,7 @@ fn try_rebalance_owned(
             return Ok(None);
         }
 
-        let recovery_reason =
-            predecessor_cut_unavailability(&controller, &current, &current_owners).await;
+        let recovery_reason = predecessor_cut_unavailability(&controller, &current).await;
         if let Some(reason) = recovery_reason {
             retain_recovery_predecessors(
                 &mut new_assignment,
@@ -3880,7 +3879,6 @@ fn authorize_recovery_successor_owned(
 async fn predecessor_cut_unavailability(
     controller: &ClusterController,
     current: &AssignmentSnapshot,
-    current_owners: &[NodeId],
 ) -> Option<String> {
     let participant_ids: Vec<u64> = current
         .participants
@@ -3903,11 +3901,17 @@ async fn predecessor_cut_unavailability(
     }
 
     let certifying = controller.checkpoint_instances();
-    let owners: std::collections::BTreeSet<NodeId> = current_owners.iter().copied().collect();
-    owners
-        .into_iter()
-        .find(|owner| controller.is_unresponsive(*owner) || !certifying.contains(owner))
-        .map(|owner| format!("predecessor owner {owner} cannot certify the source cut"))
+    current
+        .participants
+        .iter()
+        .find(|participant| {
+            controller.is_unresponsive(**participant)
+                || !certifying.contains(&NodeId(participant.node_id))
+        })
+        .map(|participant| {
+            let owner = NodeId(participant.node_id);
+            format!("predecessor owner {owner} cannot certify the source cut")
+        })
 }
 
 fn successor_participant_ids(owners: &[NodeId]) -> Vec<u64> {

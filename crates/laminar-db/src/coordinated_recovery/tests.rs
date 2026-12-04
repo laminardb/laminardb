@@ -1605,8 +1605,9 @@ async fn recovery_reconstructs_a_suspended_fence_from_exact_durable_adoption() {
         .await
         .unwrap();
     publish_round_roster(&controller, &kv, &round).await;
-    controller.note_unresponsive(&[NodeId(1)]);
-    assert!(controller.is_unresponsive(NodeId(1)));
+    let owner = round.assignment_fence.participants[0];
+    controller.note_unresponsive(&[owner]);
+    assert!(controller.is_unresponsive(owner));
 
     let mut monitor = RecoveryMonitor::default();
     monitor.hold_for_pending_fault(&db, &controller, &[fault]);
@@ -1918,6 +1919,42 @@ async fn recovery_reconstructs_a_suspended_drain_predecessor_fence() {
         PrepareOwnership::Invalid
     );
     assert!(controller.checkpoint_assignment_watch().borrow().is_none());
+}
+
+#[tokio::test]
+async fn quarantine_of_an_earlier_boot_does_not_block_a_recovery() {
+    use laminar_core::state::{NodeId as StateNodeId, VnodeRegistry};
+
+    let (controller, _members_tx, kv) = controller(vec![info(2)]).await;
+    let controller = Arc::new(controller);
+    report_test_fault(&controller).await;
+    let round = round_for_current_faults_at_assignment(&controller, 7, 1, &[1, 2]).await;
+    let (assignments, _committed) =
+        initial_assignment_store(&round.assignment_fence, &[NodeId(1), NodeId(2)]).await;
+    let registry = Arc::new(VnodeRegistry::new_unassigned(2));
+    registry.set_assignment_and_version(
+        Arc::from([StateNodeId(1), StateNodeId(2)]),
+        round.assignment_fence.assignment_version,
+    );
+    let db = LaminarDB::builder()
+        .cluster_controller(Arc::clone(&controller))
+        .cluster_checkpoint_object_store(Arc::new(object_store::memory::InMemory::new()))
+        .vnode_registry(registry)
+        .assignment_snapshot_store(assignments)
+        .build()
+        .await
+        .unwrap();
+    publish_round_roster(&controller, &kv, &round).await;
+
+    let restarted = round.assignment_fence.participants[1];
+    controller.note_unresponsive(&[CheckpointParticipant {
+        boot_incarnation: uuid::Uuid::from_u128(99),
+        ..restarted
+    }]);
+    assert!(round_assignment_is_current(&db, &controller, &round));
+
+    controller.note_unresponsive(&[restarted]);
+    assert!(!round_assignment_is_current(&db, &controller, &round));
 }
 
 #[tokio::test]
@@ -3324,28 +3361,28 @@ async fn stopped_quorum_includes_non_owner_evidence_reporters() {
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
-    controller.note_unresponsive(&[NodeId(1), NodeId(2)]);
-    assert!(controller.is_unresponsive(NodeId(1)));
-    assert!(controller.is_unresponsive(NodeId(2)));
+    controller.note_unresponsive(&[owner, evidence]);
+    assert!(controller.is_unresponsive(owner));
+    assert!(controller.is_unresponsive(evidence));
     clear_stopped_assignment_quarantine(&controller, &round, &reports);
     assert!(
-        !controller.is_unresponsive(NodeId(1)),
+        !controller.is_unresponsive(owner),
         "the exact assignment participant stopped acknowledgement clears its quarantine"
     );
     assert!(
-        controller.is_unresponsive(NodeId(2)),
+        controller.is_unresponsive(evidence),
         "an evidence-only reporter must not mutate assignment quarantine"
     );
 
-    controller.note_unresponsive(&[NodeId(1)]);
-    assert!(controller.is_unresponsive(NodeId(1)));
+    controller.note_unresponsive(&[owner]);
+    assert!(controller.is_unresponsive(owner));
     clear_started_assignment_quarantine(&controller, &round);
     assert!(
-        !controller.is_unresponsive(NodeId(1)),
+        !controller.is_unresponsive(owner),
         "an exact durable Start clears the local quarantine for its assignment participant"
     );
     assert!(
-        controller.is_unresponsive(NodeId(2)),
+        controller.is_unresponsive(evidence),
         "an exact durable Start must not clear an evidence-only quarantine"
     );
 }

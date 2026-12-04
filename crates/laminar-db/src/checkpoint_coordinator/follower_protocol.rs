@@ -99,7 +99,13 @@ impl CheckpointCoordinator {
                 ))
             }
             QuorumOutcome::TimedOut { missing, .. } => {
-                controller.note_unresponsive(&missing);
+                let unresponsive: Vec<_> = assignment_fence
+                    .participants
+                    .iter()
+                    .filter(|participant| missing.iter().any(|node| node.0 == participant.node_id))
+                    .copied()
+                    .collect();
+                controller.note_unresponsive(&unresponsive);
                 Err(format!(
                     "checkpoint Prepare timed out waiting for {} participants",
                     missing.len()
