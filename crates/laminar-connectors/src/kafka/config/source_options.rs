@@ -130,8 +130,7 @@ impl KafkaSourceConfig {
             Ok(KafkaMetadataColumns::default()),
             KafkaMetadataColumns::parse,
         )?;
-        // Releases up to 0.45.1 committed a source added to a running cluster without its metadata
-        // columns. Nothing reads them, and the committed schema cannot gain columns.
+        // A schema committed without the metadata columns cannot gain them, and nothing reads them.
         if config
             .schema_binding()
             .is_some_and(|committed| self.metadata.validate_payload(&committed.logical).is_ok())

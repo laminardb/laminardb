@@ -11,9 +11,8 @@ use crate::error::DbError;
 
 impl LaminarDB {
     /// Resolve and pin the native schema of a source that has never started and whose committed
-    /// definition lacks one. Releases up to 0.45.1 committed sources added to a running cluster that
-    /// way. The committed definition keeps its contents, and with them the pipeline identity of its
-    /// checkpoints.
+    /// definition lacks one. The committed definition keeps its contents, and with them the
+    /// pipeline identity of its checkpoints.
     pub(crate) async fn pin_native_schema(
         &self,
         catalog_generation: u64,
@@ -35,8 +34,9 @@ impl LaminarDB {
         self.bind_native_schema(catalog_generation, config).await
     }
 
-    /// Complete a source's schema with the one pinned at its first start. A source that has consumed
-    /// input without a pinned schema is left as it is: decoding it with another schema is unsafe.
+    /// Complete a source's schema with the one pinned at its first start. A source that has
+    /// consumed input without a pinned schema is left as it is: decoding it with another schema is
+    /// unsafe.
     pub(crate) async fn bind_native_schema(
         &self,
         catalog_generation: u64,
