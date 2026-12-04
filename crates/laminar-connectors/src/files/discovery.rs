@@ -737,10 +737,11 @@ mod tests {
         let (owner, tracker) = ConnectorTaskOwner::new();
         let guard = owner.track().unwrap();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_task, task_released) = std::sync::mpsc::channel::<()>();
         let handle = tokio::spawn(async move {
             let _guard = guard;
             let _ = started_tx.send(());
-            std::thread::sleep(Duration::from_millis(100));
+            let _ = task_released.recv();
             Ok(())
         });
         let mut engine = FileDiscoveryEngine {
@@ -764,6 +765,7 @@ mod tests {
         assert!(!tracker.is_terminated(), "active task guard was lost");
 
         drop(engine);
+        drop(release_task);
         tokio::time::timeout(Duration::from_secs(1), tracker.wait_terminated())
             .await
             .expect("blocked discovery task did not release its generation guard");
@@ -775,10 +777,11 @@ mod tests {
         let (owner, tracker) = ConnectorTaskOwner::new();
         let scan_guard = owner.track().unwrap();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_scan, scan_released) = std::sync::mpsc::channel::<()>();
         let initial_scan_handle = tokio::task::spawn_blocking(move || {
             let _scan_guard = scan_guard;
             let _ = started_tx.send(());
-            std::thread::sleep(Duration::from_millis(100));
+            let _ = scan_released.recv();
         });
         let handle = tokio::spawn(async {
             std::future::pending::<()>().await;
@@ -805,6 +808,7 @@ mod tests {
         assert!(!tracker.is_terminated(), "initial scan guard was lost");
 
         drop(engine);
+        drop(release_scan);
         tokio::time::timeout(Duration::from_secs(1), tracker.wait_terminated())
             .await
             .expect("blocked initial scan did not release its generation guard");
