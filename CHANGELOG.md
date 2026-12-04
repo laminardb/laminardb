@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.45.2]
+
 ### Fixed
 
 - Cluster: a node that starts while its assignment certificate is withdrawn waits for the
