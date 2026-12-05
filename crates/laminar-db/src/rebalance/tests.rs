@@ -239,7 +239,7 @@ impl ObjectStore for CommitThenIoStore {
     }
 }
 
-fn store() -> AssignmentSnapshotStore {
+pub(super) fn store() -> AssignmentSnapshotStore {
     let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     AssignmentSnapshotStore::new(mem)
 }
@@ -452,7 +452,7 @@ fn draining_snapshot(
         .unwrap()
 }
 
-fn member(
+pub(super) fn member(
     id: NodeId,
     state: laminar_core::cluster::discovery::NodeState,
 ) -> laminar_core::cluster::discovery::NodeInfo {

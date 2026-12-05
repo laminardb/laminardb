@@ -243,7 +243,7 @@ impl LaminarDB {
             #[cfg(feature = "cluster")]
             cluster_controller: callback_controller,
             #[cfg(feature = "cluster")]
-            coordinated_lifecycle_active: Arc::clone(&self.coordinated_lifecycle_active),
+            recovery_lifecycle: self.recovery_lifecycle(),
             #[cfg(feature = "cluster")]
             assignment_adoption_lock: Arc::clone(&self.assignment_adoption_lock),
             #[cfg(feature = "cluster")]
@@ -296,5 +296,15 @@ impl LaminarDB {
                 runtime_mode,
             },
         })
+    }
+
+    /// The token is the one startup stored for this generation; recovery replaces it only once
+    /// the generation has stopped.
+    #[cfg(feature = "cluster")]
+    fn recovery_lifecycle(&self) -> crate::pipeline_callback::RecoveryLifecycle {
+        crate::pipeline_callback::RecoveryLifecycle::new(
+            Arc::clone(&self.coordinated_lifecycle_active),
+            self.runtime_shutdown.read().clone(),
+        )
     }
 }

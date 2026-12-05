@@ -5,6 +5,7 @@
 
 pub(crate) mod drain_admission;
 mod head_validation;
+mod joining_predecessors;
 mod placement_metrics;
 use head_validation::{assignment_publication_error, validate_local_assignment_head};
 
@@ -2737,6 +2738,8 @@ pub fn spawn_rebalance_controller(
         let mut members = controller.members_watch();
         let mut audit = tokio::time::interval(config.watcher_poll);
         audit.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let joining_predecessor_deadline =
+            tokio::time::Instant::now() + joining_predecessors::JOINING_PREDECESSOR_WAIT;
         loop {
             let membership_changed = tokio::select! {
                 biased;
@@ -2773,6 +2776,15 @@ pub fn spawn_rebalance_controller(
             loop {
                 if !controller.is_leader() {
                     debug!("membership changed; not the leader — skipping rotation check");
+                    break;
+                }
+                if joining_predecessors::holds_successor(
+                    joining_predecessor_deadline,
+                    &controller,
+                    &store,
+                )
+                .await
+                {
                     break;
                 }
                 // Assignable = Active, non-draining — Draining/Suspected nodes never receive vnodes.

@@ -356,6 +356,10 @@ mod topology_recovery_startup;
 #[cfg(feature = "cluster")]
 use topology_installation::TopologyStartup;
 #[cfg(feature = "cluster")]
+mod connector_certification;
+#[cfg(feature = "cluster")]
+pub(crate) use connector_certification::ConnectorDigestScheme;
+#[cfg(feature = "cluster")]
 mod topology_planning;
 #[cfg(feature = "cluster")]
 pub(crate) use topology_planning::PlannedTopologyGraph;

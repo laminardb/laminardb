@@ -1161,14 +1161,12 @@ fn a_mongodb_change_stream_runs_in_cluster_on_one_node_at_least_once() {
         assert!(error.contains("not production-certified"), "{error}");
     }
 
-    // The initial copy stays rejected in cluster, in either output mode.
+    // The initial copy stays rejected in cluster, in either output mode, naming the setting.
     for base in [&config, &document] {
         let mut copied = base.clone();
         copied.set("snapshot.mode", "initial");
-        assert_eq!(
-            admit(&copied, DeliveryGuarantee::AtLeastOnce),
-            Err("cluster singleton sources require a connector that one node at a time may run")
-        );
+        let error = admit(&copied, DeliveryGuarantee::AtLeastOnce).unwrap_err();
+        assert!(error.contains("snapshot.mode=never"), "{error}");
     }
 }
 

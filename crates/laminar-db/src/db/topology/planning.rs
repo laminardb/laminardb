@@ -523,7 +523,7 @@ pub(super) fn describe_catalog(
             &definition_sha256,
             &schema_sha256,
             operator,
-            graph.connector_sha256.get(name),
+            graph.connector_sha256(name)?,
             dependency_evidence,
         ))?;
         objects.insert(

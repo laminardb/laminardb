@@ -1039,10 +1039,18 @@ async fn a_change_stream_without_a_copy_runs_in_a_cluster_or_starts_sealed() {
 
     let mut copied = document.clone();
     copied.set("snapshot.mode", "initial");
-    assert!(!source
-        .contract(&copied)
-        .unwrap()
-        .supports_cluster_singleton_placement());
+    let contract = source.contract(&copied).unwrap();
+    assert!(!contract.supports_cluster_singleton_placement());
+    assert!(contract
+        .cluster_singleton_refusal()
+        .is_some_and(|refusal| refusal.contains("snapshot.mode=never")));
+    assert!(
+        serde_json::to_value(contract)
+            .unwrap()
+            .get("cluster_singleton_refusal")
+            .is_none(),
+        "topology digests hash the contract; the refusal wording must stay out of them"
+    );
     let error = source.resolve_initial_position(&copied).await.unwrap_err();
     assert!(error.to_string().contains("starts sealed only"), "{error}");
     let sealed = recovery_checkpoint(

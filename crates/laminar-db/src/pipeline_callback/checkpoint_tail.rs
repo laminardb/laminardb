@@ -27,9 +27,7 @@ impl ConnectorPipelineCallback {
     pub(super) fn cancel_fenced_checkpoint_tail_tasks(&mut self) -> bool {
         #[cfg(feature = "cluster")]
         {
-            use std::sync::atomic::Ordering;
-
-            if !self.coordinated_lifecycle_active.load(Ordering::Acquire) {
+            if !self.recovery_lifecycle.is_active() {
                 return false;
             }
             self.reap_checkpoint_tail_tasks();
@@ -51,11 +49,7 @@ impl ConnectorPipelineCallback {
             match result {
                 Ok(()) => {}
                 #[cfg(feature = "cluster")]
-                Err(error)
-                    if error.is_cancelled()
-                        && self
-                            .coordinated_lifecycle_active
-                            .load(std::sync::atomic::Ordering::Acquire) => {}
+                Err(error) if error.is_cancelled() && self.recovery_lifecycle.is_active() => {}
                 Err(error) => failures.push(error.to_string()),
             }
         }

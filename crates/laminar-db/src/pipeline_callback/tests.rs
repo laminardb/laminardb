@@ -752,7 +752,7 @@ fn empty_callback_fixture() -> ConnectorPipelineCallback {
         #[cfg(feature = "cluster")]
         cluster_controller: None,
         #[cfg(feature = "cluster")]
-        coordinated_lifecycle_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        recovery_lifecycle: RecoveryLifecycle::new(Arc::default(), Default::default()),
         #[cfg(feature = "cluster")]
         assignment_adoption_lock: Arc::new(tokio::sync::Mutex::new(())),
         #[cfg(feature = "cluster")]
@@ -1748,7 +1748,8 @@ async fn coordinated_recovery_cancels_a_fenced_checkpoint_tail() {
     started_rx.await.unwrap();
 
     callback
-        .coordinated_lifecycle_active
+        .recovery_lifecycle
+        .active
         .store(true, std::sync::atomic::Ordering::Release);
     assert!(crate::pipeline::PipelineCallback::cancel_checkpoint_tails_for_recovery(&mut callback));
     tokio::time::timeout(
@@ -4231,7 +4232,7 @@ fn cluster_callback_fixture(
             checkpoint_admission_recovering: false,
             shutdown_signal: Arc::new(tokio::sync::Notify::new()),
             cluster_controller: Some(controller),
-            coordinated_lifecycle_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            recovery_lifecycle: RecoveryLifecycle::new(Arc::default(), Default::default()),
             assignment_adoption_lock: Arc::new(tokio::sync::Mutex::new(())),
             shuffle_delivery_loss_incidents: None,
             shuffle_recovered_delivery_loss_incidents: None,
@@ -6365,9 +6366,13 @@ async fn aligned_resume_gate_survives_the_legacy_retry_window() {
     let (fence, identity) = resume_identity(43, 43);
     let attempt_window = Duration::from_secs(20);
     let attempt_deadline = tokio::time::Instant::now() + attempt_window;
+    let recovery = RecoveryLifecycle::new(Arc::default(), Default::default());
     let aligned = ConnectorPipelineCallback::wait_for_aligned_resume_until(
         true,
-        &controller,
+        aligned_resume::ResumeGate {
+            controller: &controller,
+            recovery: &recovery,
+        },
         identity.clone(),
         &fence,
         attempt_deadline,
@@ -6398,6 +6403,87 @@ async fn aligned_resume_gate_survives_the_legacy_retry_window() {
         .expect("Aligned observation must complete before the exact attempt deadline")
         .expect("the resume gate must outlive the old ten-second derived timeout");
     assert!(tokio::time::Instant::now() < attempt_deadline);
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(start_paused = true)]
+async fn a_recovery_stop_ends_a_pending_resume_gate_fenced() {
+    let (_kv, controller, _leader_id, _members_tx, _decision_store) = gate_controller().await;
+    let (fence, identity) = resume_identity(44, 44);
+    let runtime_shutdown = tokio_util::sync::CancellationToken::new();
+    let recovery = RecoveryLifecycle::new(Arc::new(true.into()), runtime_shutdown.clone());
+    let aligned = ConnectorPipelineCallback::wait_for_aligned_resume_until(
+        true,
+        aligned_resume::ResumeGate {
+            controller: &controller,
+            recovery: &recovery,
+        },
+        identity,
+        &fence,
+        tokio::time::Instant::now() + Duration::from_secs(120),
+    );
+    tokio::pin!(aligned);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::select! {
+        result = &mut aligned => panic!("resume gate completed without an announcement: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+
+    runtime_shutdown.cancel();
+    let error = tokio::time::timeout(Duration::from_millis(1), &mut aligned)
+        .await
+        .expect("a recovery stop must end the gate at once")
+        .expect_err("an interrupted gate must leave the pipeline fenced");
+    assert!(
+        error.contains("coordinated recovery stopped the pipeline"),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(start_paused = true)]
+async fn a_stop_outside_recovery_leaves_the_resume_gate_to_its_release() {
+    use laminar_core::cluster::control::{BarrierAnnouncement, Phase, ANNOUNCEMENT_KEY};
+
+    let (kv, controller, leader_id, _members_tx, _decision_store) = gate_controller().await;
+    let (fence, identity) = resume_identity(45, 45);
+    let runtime_shutdown = tokio_util::sync::CancellationToken::new();
+    runtime_shutdown.cancel();
+    let recovery = RecoveryLifecycle::new(Arc::default(), runtime_shutdown);
+    let aligned = ConnectorPipelineCallback::wait_for_aligned_resume_until(
+        true,
+        aligned_resume::ResumeGate {
+            controller: &controller,
+            recovery: &recovery,
+        },
+        identity.clone(),
+        &fence,
+        tokio::time::Instant::now() + Duration::from_secs(120),
+    );
+    tokio::pin!(aligned);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::select! {
+        result = &mut aligned => panic!("a graceful stop ended the resume gate: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+
+    kv.seed(
+        leader_id,
+        ANNOUNCEMENT_KEY,
+        serde_json::to_string(&BarrierAnnouncement {
+            epoch: identity.attempt.epoch,
+            checkpoint_id: identity.attempt.checkpoint_id,
+            assignment_fence: Some(fence.clone()),
+            leader_proof: Some(identity.leader_proof),
+            phase: Phase::Aligned,
+            flags: identity.flags,
+        })
+        .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(1), &mut aligned)
+        .await
+        .expect("Aligned must release the gate")
+        .expect("a graceful stop must not fault a released checkpoint");
 }
 
 #[cfg(feature = "cluster")]

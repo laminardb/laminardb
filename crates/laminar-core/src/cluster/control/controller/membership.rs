@@ -19,6 +19,22 @@ impl ClusterController {
         ids
     }
 
+    /// Discovered peers still `Joining`: they become assignable once their startup announces
+    /// `Active`.
+    #[must_use]
+    pub fn joining_instances(&self) -> Vec<NodeId> {
+        self.members_rx
+            .borrow()
+            .iter()
+            .filter(|m| {
+                m.id != self.instance_id
+                    && !m.id.is_unassigned()
+                    && matches!(m.state, NodeState::Joining)
+            })
+            .map(|m| m.id)
+            .collect()
+    }
+
     /// Nodes that must participate in a checkpoint for the current assignment.
     ///
     /// Draining owners remain responsible for their old vnodes through the handoff checkpoint,

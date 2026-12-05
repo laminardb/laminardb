@@ -123,4 +123,24 @@ async fn topology_uncertain_sql_errors_preserve_the_queryable_operation_identity
         body["code"],
         laminar_core::error_codes::TOPOLOGY_AUTHORITY_CONTENDED
     );
+    assert!(body.get("exceeded_deadline").is_none());
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn topology_deadline_errors_name_the_exceeded_deadline() {
+    use laminar_core::cluster::control::TopologyError;
+    let response = super::super::topology_submission::topology_write_error(
+        TopologyError::PlanningTimedOut.into(),
+    );
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let deadline = body["exceeded_deadline"].as_str().unwrap();
+    assert!(matches!(
+        TopologyError::from_exceeded_deadline(deadline),
+        Some(TopologyError::PlanningTimedOut)
+    ));
 }

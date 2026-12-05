@@ -81,6 +81,8 @@ pub(super) fn topology_write_error(error: laminar_db::DbError) -> Response {
     struct ErrorBody {
         error: String,
         code: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exceeded_deadline: Option<&'static str>,
     }
     use laminar_core::cluster::control::TopologyError;
     if let laminar_db::DbError::TopologySubmission {
@@ -114,6 +116,10 @@ pub(super) fn topology_write_error(error: laminar_db::DbError) -> Response {
             status,
             Json(ErrorBody {
                 code: error.code(),
+                exceeded_deadline: match &error {
+                    laminar_db::DbError::Topology(error) => error.exceeded_deadline(),
+                    _ => None,
+                },
                 error: error.to_string(),
             }),
         )

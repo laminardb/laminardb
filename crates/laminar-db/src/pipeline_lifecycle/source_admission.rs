@@ -90,9 +90,9 @@ pub(super) fn admit_source_recovery_contract(
             }
             SourceTopology::Singleton if contract.supports_cluster_singleton_placement() => {}
             SourceTopology::Singleton => {
-                return Err(
+                return Err(contract.cluster_singleton_refusal().unwrap_or(
                     "cluster singleton sources require a connector that one node at a time may run",
-                );
+                ));
             }
         }
     }

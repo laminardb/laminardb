@@ -379,11 +379,12 @@ impl SourceConnector for MongoDbCdcSource {
             .with_row_positions(SourceRowPositionCapability::OrderedDeterministic),
         };
         // Any one node may follow the change stream: it resumes after the committed token, the
-        // whole cursor in either mode (document updates carry their post-images). The initial
-        // copy is not qualified for cluster sources.
+        // whole cursor in either mode (document updates carry their post-images).
         Ok(match parsed.snapshot_mode {
             SnapshotMode::Never => contract.with_cluster_singleton_placement(),
-            SnapshotMode::Initial => contract,
+            SnapshotMode::Initial => contract.with_cluster_singleton_refusal(
+                "cluster MongoDB CDC sources require snapshot.mode=never; the initial copy runs only in embedded and single-node mode",
+            ),
         })
     }
 }

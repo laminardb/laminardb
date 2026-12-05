@@ -268,7 +268,40 @@ impl TopologyError {
             }
         }
     }
+
+    /// The bounded step a deadline error ran out of time in. These errors share the contended
+    /// code, but unlike [`Self::Contended`] their outcome is certain, so a peer that relays one
+    /// names it for [`Self::from_exceeded_deadline`].
+    #[must_use]
+    pub const fn exceeded_deadline(&self) -> Option<&'static str> {
+        match self {
+            Self::PlanningTimedOut => Some(VALIDATION_DEADLINE),
+            Self::ReadTimedOut => Some(STATUS_READ_DEADLINE),
+            Self::Authority(_)
+            | Self::Catalog(_)
+            | Self::Invalid(_)
+            | Self::Conflict(_)
+            | Self::Fenced
+            | Self::Protocol(_)
+            | Self::Contended
+            | Self::Unsupported(_)
+            | Self::PlanningBusy => None,
+        }
+    }
+
+    /// The deadline error a peer named with [`Self::exceeded_deadline`].
+    #[must_use]
+    pub fn from_exceeded_deadline(deadline: &str) -> Option<Self> {
+        match deadline {
+            VALIDATION_DEADLINE => Some(Self::PlanningTimedOut),
+            STATUS_READ_DEADLINE => Some(Self::ReadTimedOut),
+            _ => None,
+        }
+    }
 }
+
+const VALIDATION_DEADLINE: &str = "validation";
+const STATUS_READ_DEADLINE: &str = "status_read";
 
 #[cfg(test)]
 mod tests;
