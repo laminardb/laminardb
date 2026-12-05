@@ -27,7 +27,10 @@ pub(super) async fn client(uri: &str) -> Result<mongodb::Client, ConnectorError>
         )
     })?;
     super::sink::harden_mongodb_tls(&mut options)?;
-    options.server_selection_timeout = Some(Duration::from_secs(10));
+    options.server_selection_timeout = Some(super::sink::conversion::clamp_client_timeout(
+        options.server_selection_timeout,
+        Duration::from_secs(10),
+    ));
     mongodb::Client::with_options(options)
         .map_err(|_| ConnectorError::ConnectionFailed("MongoDB metadata client unavailable".into()))
 }

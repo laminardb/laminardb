@@ -1537,13 +1537,12 @@ async fn cancelling_admission_signals_its_candidate() {
 
 #[tokio::test]
 async fn an_unreachable_server_error_names_the_tls_default() {
-    let db = super::admission::source_database(
+    let mut config = valid_connector_config();
+    config.set(
+        "connection.uri",
         "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50",
-        "db",
-    )
-    .await
-    .unwrap();
-    let error = super::admission::observe_mongodb_deployment(&db)
+    );
+    let error = super::schema_resolution::resolve(&config, None)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("tls=false"), "{error}");

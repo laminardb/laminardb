@@ -306,7 +306,7 @@ fn connection_failure(action: &str, error: &mongodb::error::Error) -> ConnectorE
         error.kind.as_ref(),
         mongodb::error::ErrorKind::ServerSelection { .. }
     ) {
-        " (connections use TLS unless connection.uri sets tls=false)"
+        " (connections use TLS unless connection.uri sets tls=false or ssl=false)"
     } else {
         ""
     };

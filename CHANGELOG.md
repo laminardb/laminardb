@@ -4,9 +4,11 @@
 
 ### Fixed
 
-- Adding a MongoDB source whose server cannot be reached fails after 10 s with the reason. In a
-  cluster it failed after 30 s with "topology authority is contended". The error also says that
-  connections use TLS unless `connection.uri` sets `tls=false`.
+- Adding a MongoDB source whose server cannot be reached now fails with the reason. In a cluster it
+  failed after 30 s with "topology authority is contended". Source schema resolution limits URI
+  parsing (including the `mongodb+srv` lookup) and server selection to 10 s each, as sink and lookup
+  resolution already did, and keeps a shorter `serverSelectionTimeoutMS`. The error also says that
+  connections use TLS unless `connection.uri` sets `tls=false` or `ssl=false`.
 
 ## [0.45.3]
 
