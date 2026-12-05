@@ -183,7 +183,10 @@ pub(super) fn retained_batch_bytes(batch: &RecordBatch) -> usize {
     })
 }
 
-pub(super) fn clamp_client_timeout(configured: Option<Duration>, limit: Duration) -> Duration {
+pub(in crate::mongodb) fn clamp_client_timeout(
+    configured: Option<Duration>,
+    limit: Duration,
+) -> Duration {
     configured
         .filter(|timeout| !timeout.is_zero())
         .map_or(limit, |timeout| timeout.min(limit))

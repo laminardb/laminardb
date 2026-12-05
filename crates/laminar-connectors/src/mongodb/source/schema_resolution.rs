@@ -38,8 +38,9 @@ pub(super) async fn resolve(
     };
     #[cfg(feature = "mongodb-cdc")]
     {
-        let database =
-            super::admission::source_database(&parsed.connection_uri, &parsed.database).await?;
+        let database = crate::mongodb::schema_metadata::client(&parsed.connection_uri)
+            .await?
+            .database(&parsed.database);
         let observation = super::admission::observe_mongodb_admission(
             &database,
             &parsed.database,

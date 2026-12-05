@@ -300,6 +300,19 @@ pub(super) fn mongodb_identity_probe_is_permanent(error: &mongodb::error::Error)
     }
 }
 
+/// The driver reports a plaintext server only as a failed TLS handshake.
+fn connection_failure(action: &str, error: &mongodb::error::Error) -> ConnectorError {
+    let hint = if matches!(
+        error.kind.as_ref(),
+        mongodb::error::ErrorKind::ServerSelection { .. }
+    ) {
+        " (connections use TLS unless connection.uri sets tls=false or ssl=false)"
+    } else {
+        ""
+    };
+    ConnectorError::ConnectionFailed(format!("{action}{hint}: {error}"))
+}
+
 pub(super) async fn observe_mongodb_deployment(
     db: &mongodb::Database,
 ) -> Result<MongoDeploymentIdentity, ConnectorError> {
@@ -313,9 +326,7 @@ pub(super) async fn observe_mongodb_deployment(
                      deployment command support: {error}"
                 ));
             }
-            ConnectorError::ConnectionFailed(format!(
-                "inspect MongoDB deployment topology with hello: {error}"
-            ))
+            connection_failure("inspect MongoDB deployment topology with hello", &error)
         })?;
 
     if hello.get_str("msg").ok() == Some("isdbgrid") {
@@ -423,9 +434,10 @@ pub(super) async fn observe_mongodb_collection(
                      {database}.{collection} to its collection UUID: {error}"
                 ))
             } else {
-                ConnectorError::ConnectionFailed(format!(
-                    "inspect MongoDB collection {database}.{collection}: {error}"
-                ))
+                connection_failure(
+                    &format!("inspect MongoDB collection {database}.{collection}"),
+                    &error,
+                )
             }
         })?;
     let spec = cursor

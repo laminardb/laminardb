@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Adding a MongoDB source whose server cannot be reached now fails with the reason. In a cluster it
+  failed after 30 s with "topology authority is contended". Source schema resolution limits URI
+  parsing (including the `mongodb+srv` lookup) and server selection to 10 s each, as sink and lookup
+  resolution already did, and keeps a shorter `serverSelectionTimeoutMS`. The error also says that
+  connections use TLS unless `connection.uri` sets `tls=false` or `ssl=false`.
+
 ## [0.45.3]
 
 0.45.2 was published only as a Docker image, so this release also carries its changes.
