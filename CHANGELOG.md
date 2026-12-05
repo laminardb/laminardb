@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Adding a MongoDB source whose server cannot be reached fails after 10 s with the reason. In a
+  cluster it failed after 30 s with "topology authority is contended". The error also says that
+  connections use TLS unless `connection.uri` sets `tls=false`.
+
 ## [0.45.3]
 
 0.45.2 was published only as a Docker image, so this release also carries its changes.

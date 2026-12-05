@@ -1536,6 +1536,20 @@ async fn cancelling_admission_signals_its_candidate() {
 }
 
 #[tokio::test]
+async fn an_unreachable_server_error_names_the_tls_default() {
+    let db = super::admission::source_database(
+        "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=50",
+        "db",
+    )
+    .await
+    .unwrap();
+    let error = super::admission::observe_mongodb_deployment(&db)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("tls=false"), "{error}");
+}
+
+#[tokio::test]
 async fn failed_reader_admission_preserves_state_and_allows_same_instance_retry() {
     let mut original = MongoDbSourceConfig::new("mongodb://localhost:27017", "original", "events");
     original.max_buffered_bytes = 32 * 1024 * 1024;
