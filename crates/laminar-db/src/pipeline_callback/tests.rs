@@ -6487,6 +6487,43 @@ async fn a_stop_outside_recovery_leaves_the_resume_gate_to_its_release() {
 }
 
 #[cfg(feature = "cluster")]
+#[tokio::test(start_paused = true)]
+async fn a_recovery_claimed_after_a_graceful_stop_still_ends_the_resume_gate() {
+    let (_kv, controller, _leader_id, _members_tx, _decision_store) = gate_controller().await;
+    let (fence, identity) = resume_identity(46, 46);
+    let runtime_shutdown = tokio_util::sync::CancellationToken::new();
+    runtime_shutdown.cancel();
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recovery = RecoveryLifecycle::new(Arc::clone(&active), runtime_shutdown);
+    let aligned = ConnectorPipelineCallback::wait_for_aligned_resume_until(
+        true,
+        aligned_resume::ResumeGate {
+            controller: &controller,
+            recovery: &recovery,
+        },
+        identity,
+        &fence,
+        tokio::time::Instant::now() + Duration::from_secs(120),
+    );
+    tokio::pin!(aligned);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::select! {
+        result = &mut aligned => panic!("a graceful stop ended the resume gate: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+
+    active.store(true, std::sync::atomic::Ordering::Release);
+    let error = tokio::time::timeout(Duration::from_secs(1), &mut aligned)
+        .await
+        .expect("a recovery claimed after the stop must end the gate well before its deadline")
+        .expect_err("an interrupted gate must leave the pipeline fenced");
+    assert!(
+        error.contains("coordinated recovery stopped the pipeline"),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "cluster")]
 async fn install_callback_shuffle(
     callback: &mut ConnectorPipelineCallback,
     fence: &laminar_core::checkpoint::CheckpointAssignmentFence,

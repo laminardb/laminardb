@@ -10,10 +10,13 @@
   resolution already did, and keeps a shorter `serverSelectionTimeoutMS`. The error also says that
   connections use TLS unless `connection.uri` sets `tls=false` or `ssl=false`.
 - Cluster: after every node restarts, nodes no longer report ready and then return 503 for a second
-  recovery round. The leader's first assignment waits up to 10 s for nodes of the previous
-  assignment that are still joining.
+  recovery round when the other nodes rejoin within 10 s. The leader's first assignment waits up to
+  10 s for nodes of the previous assignment that are still joining; a node that joins later can still
+  cost another round.
 - Cluster: when a node freezes during a checkpoint, recovery no longer waits for that checkpoint to
-  time out (about 2 minutes with the default `checkpoint.timeout`) before it stops the pipeline.
+  time out (about 2 minutes with the default `checkpoint.timeout`) before it stops the nodes that
+  hold shuffle for it. A node that freezes after acknowledging its capture can still hold the
+  recovery until that timeout.
 - Cluster: a topology change submitted to a follower reports the leader's planning or status-read
   timeout as such, instead of "topology authority is contended".
 - Cluster: adding a MongoDB CDC source reports an unreachable server within the planning deadline

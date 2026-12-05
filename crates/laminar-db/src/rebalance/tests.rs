@@ -343,7 +343,7 @@ async fn grant_test_leadership_on(
     install_test_leadership(controller, authority, owner, lease)
 }
 
-async fn install_test_process_authority(
+pub(super) async fn install_test_process_authority(
     controller: &Arc<ClusterController>,
     participants: &[CheckpointParticipant],
 ) -> Arc<laminar_core::cluster::control::ProcessLeaseAuthority> {

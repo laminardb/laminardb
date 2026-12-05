@@ -2740,10 +2740,16 @@ pub fn spawn_rebalance_controller(
         audit.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let joining_predecessor_deadline =
             tokio::time::Instant::now() + joining_predecessors::JOINING_PREDECESSOR_WAIT;
+        let mut successor_held = false;
         loop {
             let membership_changed = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return,
+                // Without this wake a held successor would wait up to one audit tick past the window.
+                () = tokio::time::sleep_until(joining_predecessor_deadline), if successor_held => {
+                    successor_held = false;
+                    false
+                }
                 res = members.changed() => {
                     if res.is_err() {
                         warn!("membership watch sender dropped; rebalance controller exiting");
@@ -2778,13 +2784,13 @@ pub fn spawn_rebalance_controller(
                     debug!("membership changed; not the leader — skipping rotation check");
                     break;
                 }
-                if joining_predecessors::holds_successor(
+                successor_held = joining_predecessors::holds_successor(
                     joining_predecessor_deadline,
                     &controller,
                     &store,
                 )
-                .await
-                {
+                .await;
+                if successor_held {
                     break;
                 }
                 // Assignable = Active, non-draining — Draining/Suspected nodes never receive vnodes.
