@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.45.4]
+
 ### Fixed
 
 - Adding a MongoDB source whose server cannot be reached now fails with the reason. In a cluster it
