@@ -5,6 +5,12 @@
 //! soon as it seals the catalog. Its peers turn `Active` only after they replay that catalog, and
 //! gossip carries the change a moment later. A successor authorized in that gap names the leader
 //! alone, and the rotation that then gives the peers vnodes costs a second recovery round.
+//!
+//! A newly formed cluster has the same gap, but its joining peers run the very processes the
+//! initial assignment names. A successor without them must first take over their process leases,
+//! which they keep renewing: the attempt fails after a full lease TTL, having closed the leader's
+//! shuffle. A shuffle that already held the initial assignment reopens only at a higher version,
+//! which a cluster whose processes are all live never publishes, so the cluster never forms.
 
 use std::time::Duration;
 
@@ -19,10 +25,10 @@ use tracing::debug;
 /// joining holds the first successor back no longer than this.
 pub(super) const JOINING_PREDECESSOR_WAIT: Duration = Duration::from_secs(10);
 
-/// Whether this round should leave the successor for a later one: before `deadline`, no
-/// predecessor process survives and a predecessor node is still joining. A process survives as
-/// placement judges it, by its current process lease. An unreadable head, incarnation roster or
-/// lease leaves placement as it would be without the wait.
+/// Whether this round should leave the successor for a later one: before `deadline`, a predecessor
+/// node is still joining, and either no predecessor process survives or that node's own does. A
+/// process survives as placement judges it, by its current process lease. An unreadable head,
+/// incarnation roster or lease leaves placement as it would be without the wait.
 pub(super) async fn holds_successor(
     deadline: Instant,
     controller: &ClusterController,
@@ -69,16 +75,16 @@ pub(super) async fn holds_successor(
 
 fn awaits_joining_predecessor(
     predecessor: &[CheckpointParticipant],
-    registered: &[CheckpointParticipant],
+    surviving: &[CheckpointParticipant],
     joining: &[NodeId],
 ) -> bool {
-    let survives = predecessor
+    let any_survives = predecessor
         .iter()
-        .any(|participant| registered.contains(participant));
-    !survives
-        && predecessor
-            .iter()
-            .any(|participant| joining.contains(&NodeId(participant.node_id)))
+        .any(|participant| surviving.contains(participant));
+    predecessor
+        .iter()
+        .filter(|participant| joining.contains(&NodeId(participant.node_id)))
+        .any(|participant| !any_survives || surviving.contains(participant))
 }
 
 #[cfg(test)]
@@ -141,23 +147,24 @@ mod tests {
         assert!(!holds_successor(deadline, &restarted_leader, &store).await);
     }
 
-    /// A leader restarted after a full cluster stop, with predecessor node 1 joining and its
-    /// `registered` incarnation still in the roster while `lease_owner` holds node 1's lease.
-    async fn leader_beside_registered_node(
+    /// A leader beside predecessor node 1, which is joining, and predecessor node 2, which gossip
+    /// has not discovered. Node 2's `registered` incarnation is in the roster while `lease_owner`
+    /// holds node 2's process lease.
+    async fn leader_beside_undiscovered_node(
         registered: CheckpointParticipant,
         lease_owner: CheckpointParticipant,
     ) -> (Arc<ClusterController>, AssignmentSnapshotStore, Instant) {
         let store = store();
         let predecessor = AssignmentSnapshot::empty()
             .next_for_participants(
-                BTreeMap::from([(0, NodeId(1)), (1, NodeId(3))]),
-                vec![registered, process(3)],
+                BTreeMap::from([(0, NodeId(1)), (1, NodeId(2)), (2, NodeId(3))]),
+                vec![process(1), registered, process(3)],
             )
             .unwrap();
         store.save_if_absent(&predecessor).await.unwrap();
         let kv = Arc::new(InMemoryKv::new(NodeId(3)));
         kv.seed(
-            NodeId(1),
+            NodeId(2),
             "control:recovery-incarnation",
             registered.boot_incarnation.to_string(),
         );
@@ -177,15 +184,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_predecessor_registration_does_not_end_the_hold() {
-        let registered = process(1);
-        let restarted = process(1);
-        let (leader, store, deadline) = leader_beside_registered_node(registered, restarted).await;
+        let undiscovered = process(2);
+        let restarted = process(2);
+        let (leader, store, deadline) =
+            leader_beside_undiscovered_node(undiscovered, restarted).await;
         assert!(holds_successor(deadline, &leader, &store).await);
 
-        let (leader, store, deadline) = leader_beside_registered_node(registered, registered).await;
+        let (leader, store, deadline) =
+            leader_beside_undiscovered_node(undiscovered, undiscovered).await;
         assert!(
             !holds_successor(deadline, &leader, &store).await,
             "a predecessor process that still holds its lease survives"
+        );
+    }
+
+    #[test]
+    fn a_new_cluster_holds_the_successor_for_a_joining_peer_whose_process_survives() {
+        let predecessor = [process(1), process(2), process(3)];
+        assert!(
+            awaits_joining_predecessor(
+                &predecessor,
+                &[predecessor[0], predecessor[1], predecessor[2]],
+                &[NodeId(1)],
+            ),
+            "a successor without the joining peer would have to take over a lease it renews"
         );
     }
 
