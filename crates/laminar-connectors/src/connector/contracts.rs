@@ -172,6 +172,9 @@ pub enum SourceReplayOrder {
 }
 
 /// Complete source admission contract for a concrete connector configuration.
+///
+/// Cluster topology certificates hash this serialization, so a new field serializes only when it
+/// differs from its default; otherwise nodes refuse every change certified before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
 pub struct SourceContract {
     /// Recovery and external-progress semantics.
@@ -192,6 +195,10 @@ pub struct SourceContract {
     exact_delivery_certified: bool,
     cluster_exact_delivery_certified: bool,
     cluster_singleton_placement: bool,
+    /// Wording only: topology digests hash this contract, and certified migrations must still
+    /// match after the message changes.
+    #[serde(skip)]
+    cluster_singleton_refusal: Option<&'static str>,
 }
 
 impl SourceContract {
@@ -214,6 +221,7 @@ impl SourceContract {
             exact_delivery_certified: false,
             cluster_exact_delivery_certified: false,
             cluster_singleton_placement: false,
+            cluster_singleton_refusal: None,
         }
     }
 
@@ -313,6 +321,22 @@ impl SourceContract {
         self.cluster_singleton_placement
     }
 
+    /// Name the setting that keeps this singleton configuration out of a cluster, for admission
+    /// to report in place of its generic refusal.
+    #[cfg(feature = "mongodb-cdc")]
+    #[must_use]
+    pub(crate) const fn with_cluster_singleton_refusal(mut self, refusal: &'static str) -> Self {
+        self.cluster_singleton_refusal = Some(refusal);
+        self
+    }
+
+    /// Why the engine may not place this singleton source in a cluster, when the connector says.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn cluster_singleton_refusal(self) -> Option<&'static str> {
+        self.cluster_singleton_refusal
+    }
+
     /// Whether a persisted source position can be replayed after recovery.
     #[must_use]
     pub const fn supports_replay(self) -> bool {
@@ -386,6 +410,9 @@ impl SinkInputMode {
 }
 
 /// Complete sink admission contract for a concrete connector configuration.
+///
+/// Cluster topology certificates hash this serialization, so a new field serializes only when it
+/// differs from its default; otherwise nodes refuse every change certified before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
 pub struct SinkContract {
     /// Durability and checkpoint-commit semantics.

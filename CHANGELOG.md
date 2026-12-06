@@ -9,6 +9,30 @@
   parsing (including the `mongodb+srv` lookup) and server selection to 10 s each, as sink and lookup
   resolution already did, and keeps a shorter `serverSelectionTimeoutMS`. The error also says that
   connections use TLS unless `connection.uri` sets `tls=false` or `ssl=false`.
+- Cluster: after every node restarts, nodes no longer report ready and then return 503 for a second
+  recovery round when the other nodes rejoin within 10 s. The leader's first assignment waits up to
+  10 s for nodes of the previous assignment that are still joining; a node that joins later can still
+  cost another round.
+- Cluster: a full restart no longer occasionally stops the leader with "pipeline start is fenced by
+  coordinated recovery" (since 0.45.2). A snapshot watcher that read the assignment version
+  just before the leader adopted its recovery assignment treated the leader's not-yet-started
+  pipeline as lost state and fenced it; the cluster stayed down until that node was restarted.
+- Cluster: when a node freezes during a checkpoint, recovery no longer waits for that checkpoint to
+  time out (about 2 minutes with the default `checkpoint.timeout`) before it stops the nodes that
+  hold shuffle for it. A node that freezes after acknowledging its capture can still hold the
+  recovery until that timeout.
+- Cluster: a topology change submitted to a follower reports the leader's planning or status-read
+  timeout as such, instead of "topology authority is contended".
+- Cluster: adding a MongoDB CDC source reports an unreachable server within the planning deadline
+  when the start position is resolved, as schema resolution already did. A cluster refuses
+  `snapshot.mode=initial` with a message that names `snapshot.mode=never`.
+- Cluster: a topology change committed before an upgrade can still be installed after it. Its
+  certificate bound each connector's build version, so after an upgrade every recovery round failed
+  with LDB-6061 "restore graph differs from its certified descriptor" until the nodes exited, and a
+  cluster held by a change that could not start was not revived by deploying a fixed release. The
+  certificate now binds each connector's type, contract and cancellation policy, but not the build,
+  which an ordinary checkpoint restore never checks either. Changes certified by 0.45.0 through
+  0.45.3 are still accepted; nodes on those releases refuse a change certified by this one.
 
 ## [0.45.3]
 

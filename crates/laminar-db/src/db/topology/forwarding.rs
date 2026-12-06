@@ -15,6 +15,8 @@ struct ErrorBody {
     error: String,
     #[serde(default)]
     code: Option<String>,
+    #[serde(default)]
+    exceeded_deadline: Option<String>,
 }
 
 impl LaminarDB {
@@ -101,6 +103,7 @@ impl LaminarDB {
         let error = serde_json::from_slice::<ErrorBody>(&body).unwrap_or_else(|_| ErrorBody {
             error: format!("leader rejected topology request with HTTP {status}"),
             code: None,
+            exceeded_deadline: None,
         });
         if let Some(code) = error.code.as_deref() {
             use laminar_core::error_codes;
@@ -120,7 +123,12 @@ impl LaminarDB {
             409 => TopologyError::Conflict(message),
             422 => TopologyError::Unsupported(message),
             429 => TopologyError::PlanningBusy,
-            504 => TopologyError::Contended,
+            // A leader that does not name its exceeded deadline leaves the outcome uncertain.
+            504 => error
+                .exceeded_deadline
+                .as_deref()
+                .and_then(TopologyError::from_exceeded_deadline)
+                .unwrap_or(TopologyError::Contended),
             _ => TopologyError::Authority(LeaseError::Io(message)),
         }
         .into())

@@ -11,6 +11,7 @@ use laminar_core::cluster::control::{
 };
 
 use super::{DbError, LaminarDB};
+use crate::pipeline_lifecycle::{ConnectorDigestScheme, PlannedTopologyGraph};
 
 pub(super) enum TopologyRestorePurpose {
     CutPreparation,
@@ -394,15 +395,8 @@ impl LaminarDB {
                 {
                     return Err(TopologyError::Fenced.into());
                 }
-                let (description, graph) = candidate.compile_topology_restore_graph(&input, scope).await?;
-                let objects = super::planning::describe_catalog(
-                    &candidate, input.target(), &identities, &description, input.parent(),
-                )?;
-                if objects.into_values().ne(input.descriptor().objects.iter().filter(|object| object.transition != super::ClusterTopologyObjectTransition::Remove).cloned()) {
-                    return Err(TopologyError::Conflict(
-                        "restore graph differs from its certified descriptor".into(),
-                    ).into());
-                }
+                let (mut description, graph) = candidate.compile_topology_restore_graph(&input, scope).await?;
+                ensure_certified_objects(&candidate, &input, &identities, &mut description)?;
                 drop(description);
                 let budget = self.config.pipeline_max_managed_state_bytes.ok_or_else(|| {
                     TopologyError::Invalid("restore has no managed-state budget".into())
@@ -698,6 +692,39 @@ impl LaminarDB {
             .lock()
             .install_stream_subscription_certificates(streams)
     }
+}
+
+/// Restore proceeds only on exactly the objects the migration certified. A migration certified
+/// by an earlier release matches only under the connector digests that release used.
+fn ensure_certified_objects(
+    candidate: &LaminarDB,
+    input: &TopologyRestoreInput,
+    identities: &crate::pipeline_identity::PipelineCompatibilityIdentities,
+    description: &mut PlannedTopologyGraph,
+) -> Result<(), DbError> {
+    let certified: Vec<_> = input
+        .descriptor()
+        .objects
+        .iter()
+        .filter(|object| object.transition != super::ClusterTopologyObjectTransition::Remove)
+        .collect();
+    for scheme in ConnectorDigestScheme::restorable() {
+        description.connector_digest_scheme = scheme;
+        let objects = super::planning::describe_catalog(
+            candidate,
+            input.target(),
+            identities,
+            description,
+            input.parent(),
+        )?;
+        if objects.values().eq(certified.iter().copied()) {
+            return Ok(());
+        }
+    }
+    Err(
+        TopologyError::Conflict("restore graph differs from its certified descriptor".into())
+            .into(),
+    )
 }
 
 fn validate_subscription_frontiers(

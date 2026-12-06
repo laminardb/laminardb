@@ -118,6 +118,37 @@ async fn topology_forwarding_keeps_typed_fences_and_rejects_response_bounds_and_
 }
 
 #[tokio::test]
+async fn topology_forwarding_reports_the_leaders_exceeded_deadline() {
+    let db = LaminarDB::open().unwrap();
+    let timed_out = TopologyError::PlanningTimedOut;
+    let named = serde_json::json!({
+        "error": timed_out.to_string(),
+        "code": timed_out.code(),
+        "exceeded_deadline": timed_out.exceeded_deadline(),
+    });
+    let unnamed = serde_json::json!({"error": timed_out.to_string(), "code": timed_out.code()});
+    for (body, expected) in [
+        (named, TopologyError::PlanningTimedOut),
+        (unnamed, TopologyError::Contended),
+    ] {
+        let (address, task) = peer("504 Gateway Timeout", &body.to_string(), None).await;
+        let result = db
+            .forward_topology_request::<_, serde_json::Value>(
+                &address,
+                "/api/v1/cluster/topology/operations",
+                &serde_json::json!({}),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            DbError::Topology(expected).to_string()
+        );
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn unstarted_follower_forwards_submission_before_local_intake_checks() {
     use laminar_core::cluster::control::{
         ClusterController, ClusterKv, InMemoryKv, LeaderLeaseOwner, LeaderLeaseStore,

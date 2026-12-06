@@ -14,6 +14,9 @@ pub(super) struct CollectionMetadata {
     pub(super) validator: Document,
 }
 
+/// How long the metadata client waits to select a server before it reports why none answered.
+pub(super) const SERVER_SELECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(super) async fn client(uri: &str) -> Result<mongodb::Client, ConnectorError> {
     let mut options = tokio::time::timeout(
         Duration::from_secs(10),
@@ -29,7 +32,7 @@ pub(super) async fn client(uri: &str) -> Result<mongodb::Client, ConnectorError>
     super::sink::harden_mongodb_tls(&mut options)?;
     options.server_selection_timeout = Some(super::sink::conversion::clamp_client_timeout(
         options.server_selection_timeout,
-        Duration::from_secs(10),
+        SERVER_SELECTION_TIMEOUT,
     ));
     mongodb::Client::with_options(options)
         .map_err(|_| ConnectorError::ConnectionFailed("MongoDB metadata client unavailable".into()))

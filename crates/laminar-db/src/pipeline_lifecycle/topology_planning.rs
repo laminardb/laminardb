@@ -16,13 +16,25 @@ use super::{
 use crate::db::{DbState, LaminarDB, RuntimeMode};
 use crate::error::DbError;
 use crate::operator::capability::OperatorCapability;
-use crate::pipeline_identity::compatibility_digest;
+
+use super::connector_certification::{ConnectorCertification, ConnectorDigestScheme};
 
 pub(crate) struct PlannedTopologyGraph {
     pub(crate) operators: BTreeMap<String, OperatorCapability>,
     pub(crate) schemas: BTreeMap<String, arrow_schema::SchemaRef>,
-    pub(crate) connector_sha256: BTreeMap<String, String>,
+    pub(crate) connectors: BTreeMap<String, ConnectorCertification>,
+    /// Restore switches it to match a migration an earlier release certified.
+    pub(crate) connector_digest_scheme: ConnectorDigestScheme,
     pub(crate) source_input_modes: BTreeMap<String, SourceInputMode>,
+}
+
+impl PlannedTopologyGraph {
+    pub(crate) fn connector_sha256(&self, name: &str) -> Result<Option<String>, DbError> {
+        self.connectors
+            .get(name)
+            .map(|connector| connector.sha256(self.connector_digest_scheme))
+            .transpose()
+    }
 }
 
 impl LaminarDB {
@@ -115,7 +127,7 @@ impl LaminarDB {
                 Arc::clone(&registration.descriptor.output_schema),
             );
         }
-        let mut connector_sha256 = BTreeMap::new();
+        let mut connectors = BTreeMap::new();
         let mut source_input_modes = BTreeMap::new();
         let mut schemas: BTreeMap<_, _> = resolved
             .schemas
@@ -163,26 +175,26 @@ impl LaminarDB {
             result.map_err(|reason| {
                 TopologyError::Unsupported(format!("source '{name}': {reason}"))
             })?;
-            connector_sha256.insert(
+            let implementation = self
+                .connector_registry
+                .source_info(config.connector_type())
+                .ok_or_else(|| {
+                    TopologyError::Invalid(format!(
+                        "source '{name}' has no registered implementation metadata"
+                    ))
+                })?;
+            connectors.insert(
                 name.clone(),
-                compatibility_digest(&(
-                    "laminardb-topology-source-contract-v1",
-                    self.connector_registry
-                        .source_info(config.connector_type())
-                        .map(|info| (info.name, info.version))
-                        .ok_or_else(|| {
-                            TopologyError::Invalid(format!(
-                                "source '{name}' has no registered implementation metadata"
-                            ))
-                        })?,
+                ConnectorCertification::new(
+                    implementation,
                     contract,
                     connector.cancellation_policy(),
-                ))?,
+                ),
             );
             source_input_modes.insert(name.clone(), contract.input_mode);
             schemas.insert(name, Arc::clone(&source.schema));
         }
-        connector_sha256.extend(
+        connectors.extend(
             self.plan_topology_sinks(&sinks, &schemas, &resolved, &sources)
                 .await?,
         );
@@ -207,7 +219,7 @@ impl LaminarDB {
                 None,
             )?
         };
-        self.initialize_topology_graph(graph, schemas, connector_sha256, source_input_modes)
+        self.initialize_topology_graph(graph, schemas, connectors, source_input_modes)
             .await
     }
 
@@ -217,8 +229,8 @@ impl LaminarDB {
         schemas: &BTreeMap<String, arrow_schema::SchemaRef>,
         resolved: &super::output_schema::ResolvedStreamOutputs,
         sources: &std::collections::HashMap<String, crate::connector_manager::SourceRegistration>,
-    ) -> Result<BTreeMap<String, String>, DbError> {
-        let mut connector_sha256 = BTreeMap::new();
+    ) -> Result<BTreeMap<String, ConnectorCertification>, DbError> {
+        let mut connectors = BTreeMap::new();
         let mut sink_names: Vec<_> = sinks.keys().collect();
         sink_names.sort_unstable();
         for name in sink_names {
@@ -287,31 +299,31 @@ impl LaminarDB {
                     crate::filter_compile::compile(&self.ctx, filter, schema).await?;
                 }
             }
-            connector_sha256.insert(
+            let implementation = self
+                .connector_registry
+                .sink_info(config.connector_type())
+                .ok_or_else(|| {
+                    TopologyError::Invalid(format!(
+                        "sink '{name}' has no registered implementation metadata"
+                    ))
+                })?;
+            connectors.insert(
                 name.clone(),
-                compatibility_digest(&(
-                    "laminardb-topology-sink-contract-v1",
-                    self.connector_registry
-                        .sink_info(config.connector_type())
-                        .map(|info| (info.name, info.version))
-                        .ok_or_else(|| {
-                            TopologyError::Invalid(format!(
-                                "sink '{name}' has no registered implementation metadata"
-                            ))
-                        })?,
+                ConnectorCertification::new(
+                    implementation,
                     contract,
                     connector.cancellation_policy(),
-                ))?,
+                ),
             );
         }
-        Ok(connector_sha256)
+        Ok(connectors)
     }
 
     async fn initialize_topology_graph(
         &self,
         mut graph: crate::operator_graph::OperatorGraph,
         schemas: BTreeMap<String, arrow_schema::SchemaRef>,
-        connector_sha256: BTreeMap<String, String>,
+        connectors: BTreeMap<String, ConnectorCertification>,
         source_input_modes: BTreeMap<String, SourceInputMode>,
     ) -> Result<(PlannedTopologyGraph, crate::operator_graph::OperatorGraph), DbError> {
         let budget = self
@@ -333,7 +345,8 @@ impl LaminarDB {
             PlannedTopologyGraph {
                 operators: graph.topology_operator_contracts()?,
                 schemas,
-                connector_sha256,
+                connectors,
+                connector_digest_scheme: ConnectorDigestScheme::ReleaseIndependent,
                 source_input_modes,
             },
             graph,

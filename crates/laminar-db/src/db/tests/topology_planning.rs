@@ -71,7 +71,7 @@ async fn isolated_catalog_resolves_installed_process_output_for_sink_admission()
     }
     let plan = candidate.plan_topology_graph().await.unwrap();
     assert_eq!(plan.schemas["activity"], descriptor().output_schema);
-    assert!(plan.connector_sha256.contains_key("activity_output"));
+    assert!(plan.connectors.contains_key("activity_output"));
     assert!(plan.operators.contains_key("activity"));
     candidate.shutdown().await.unwrap();
     base.shutdown().await.unwrap();

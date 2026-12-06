@@ -4,6 +4,7 @@
 use crate::checkpoint::SourceCheckpoint;
 
 use super::super::config::SnapshotMode;
+use super::super::schema_metadata;
 use super::admission::source_database;
 use super::checkpoint::encode_checkpoint;
 use super::lifecycle::restored_start;
@@ -13,6 +14,12 @@ use super::{
     MongoCheckpointPosition, MongoDbSourceConfig, ParsedMongoCheckpoint, ReaderStart,
     StreamPosition, READER_STARTUP_TIMEOUT,
 };
+
+/// A new start is resolved while a topology change is planned or sealed, within that step's
+/// deadline. Outlasting the metadata client's server selection lets an unreachable server's reason
+/// arrive before either limit.
+const RESOLUTION_TIMEOUT: std::time::Duration =
+    schema_metadata::SERVER_SELECTION_TIMEOUT.saturating_add(std::time::Duration::from_secs(5));
 
 /// Only the change stream starts sealed: an initial copy has no boundary to seal.
 pub(super) fn require(config: &MongoDbSourceConfig) -> Result<(), ConnectorError> {
@@ -36,11 +43,16 @@ pub(super) async fn inspect(
     let sealed = sealed
         .map(|checkpoint| parse_mongodb_checkpoint(checkpoint, config))
         .transpose()?;
-    tokio::time::timeout(READER_STARTUP_TIMEOUT, probe(config, sealed))
+    let limit = if sealed.is_none() {
+        RESOLUTION_TIMEOUT
+    } else {
+        READER_STARTUP_TIMEOUT
+    };
+    tokio::time::timeout(limit, probe(config, sealed))
         .await
         .map_err(|_| {
             ConnectorError::ConnectionFailed(format!(
-                "MongoDB CDC sealed start inspection exceeded {READER_STARTUP_TIMEOUT:?}"
+                "MongoDB CDC sealed start inspection exceeded {limit:?}"
             ))
         })?
 }
@@ -49,7 +61,13 @@ async fn probe(
     config: &MongoDbSourceConfig,
     sealed: Option<ParsedMongoCheckpoint>,
 ) -> Result<SourceCheckpoint, ConnectorError> {
-    let db = source_database(&config.connection_uri, &config.database).await?;
+    // Validation after the cut keeps the reader's own client and limits.
+    let db = match sealed {
+        None => schema_metadata::client(&config.connection_uri)
+            .await?
+            .database(&config.database),
+        Some(_) => source_database(&config.connection_uri, &config.database).await?,
+    };
     let observation = observe_mongodb_admission(&db, &config.database, &config.collection).await?;
     let (collection_uuid, deployment) = match &sealed {
         Some(sealed) => (sealed.collection_uuid, sealed.deployment_identity.clone()),
