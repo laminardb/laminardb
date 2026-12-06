@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cluster: a recovery that cannot take over a process still renewing its lease no longer leaves the
+  leader's shuffle closed. Such a process can be a new cluster's peer still replaying the catalog
+  after the leader's 10 s wait, or one that gossip reports gone while it keeps running. The shuffle
+  could reopen only at a newer assignment, which a cluster whose processes are all alive never
+  publishes; at startup every node then exited with "assignment shuffle mesh did not become ready
+  before the activation deadline". The leader now reopens the shuffle at the current assignment once
+  the takeover fails, after the 10 s lease TTL. While data is flowing, the failed takeover still
+  costs a recovery round.
+
 ## [0.45.4]
 
 ### Fixed

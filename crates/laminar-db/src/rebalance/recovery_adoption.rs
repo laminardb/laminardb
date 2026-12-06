@@ -15,6 +15,11 @@ use crate::db::{recovery_round_stopping_this_process, DbState, LaminarDB};
 
 /// Close this node's assignment authority for a recovery to `recovery_target`, fencing every
 /// process it removes: first its process lease, then its key-partitioned sink writers.
+///
+/// The shuffle stays suspended until a removed process is fenced, or is invalidated at once when
+/// none is removed. A takeover that fails before then, for example against a process that keeps
+/// renewing its lease, leaves a shuffle that the current assignment can reopen; once one is
+/// fenced, only a successor assignment can.
 pub(super) async fn close_local_assignment_authority(
     db: &Arc<LaminarDB>,
     controller: &ClusterController,
@@ -26,7 +31,7 @@ pub(super) async fn close_local_assignment_authority(
     controller.publish_checkpoint_assignment_fence(None);
     controller.publish_checkpoint_drain_transition(None);
     // Cancel first: a compute-cycle read guard may itself be blocked in shuffle admission.
-    db.invalidate_shuffle_assignment_fence();
+    db.suspend_shuffle_assignment_fence();
     let _adoption = tokio::time::timeout_at(deadline, db.assignment_adoption_lock.lock())
         .await
         .map_err(|_| "timed out serializing assignment authority closure".to_string())?;
@@ -36,7 +41,7 @@ pub(super) async fn close_local_assignment_authority(
     db.set_source_gate(true);
     controller.publish_checkpoint_assignment_fence(None);
     controller.publish_checkpoint_drain_transition(None);
-    db.invalidate_shuffle_assignment_fence();
+    db.suspend_shuffle_assignment_fence();
     let fence_results = futures::future::join_all(
         removed_processes
             .iter()
@@ -44,6 +49,9 @@ pub(super) async fn close_local_assignment_authority(
             .map(|participant| controller.fence_process_incarnation(participant, deadline)),
     )
     .await;
+    if removed_processes.is_empty() || fence_results.iter().any(Result::is_ok) {
+        db.invalidate_shuffle_assignment_fence();
+    }
     let mut process_fences = Vec::with_capacity(fence_results.len());
     for result in fence_results {
         process_fences.push(result?);

@@ -4715,6 +4715,170 @@ async fn assignment_closure_cancels_shuffle_before_waiting_for_execution_drain()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_recovery_closure_keeps_shuffle_resumable_until_a_removed_process_is_fenced() {
+    use laminar_core::checkpoint::CheckpointAssignmentFence;
+    use laminar_core::cluster::control::ProcessLeaseAuthority;
+    use laminar_core::shuffle::{ShuffleReceiver, ShuffleSender};
+    use uuid::Uuid;
+
+    let local_boot = Uuid::from_u128(11);
+    let participants = vec![
+        CheckpointParticipant {
+            node_id: 1,
+            boot_incarnation: local_boot,
+        },
+        CheckpointParticipant {
+            node_id: 2,
+            boot_incarnation: Uuid::from_u128(22),
+        },
+        CheckpointParticipant {
+            node_id: 3,
+            boot_incarnation: Uuid::from_u128(33),
+        },
+    ];
+    let assignment =
+        CheckpointAssignmentFence::from_owner_map(1, &[1, 2, 3], participants.clone()).unwrap();
+    let recovery_target = CheckpointAssignmentFence::from_owner_map(
+        2,
+        &[4, 4, 4],
+        vec![CheckpointParticipant {
+            node_id: 4,
+            boot_incarnation: Uuid::from_u128(44),
+        }],
+    )
+    .unwrap();
+
+    // Disarmed until the closure: the fence's head read passes, and its takeover re-read waits.
+    let takeover_read = Arc::new(GetBarrier {
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        path_prefix: Some("control/process-lease/node=2/"),
+        reads_before_wait: std::sync::atomic::AtomicUsize::new(0),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let process_authority = Arc::new(
+        ProcessLeaseAuthority::new(
+            Arc::new(ReadBarrierStore {
+                inner: Arc::new(InMemory::new()),
+                get: Some(Arc::clone(&takeover_read)),
+                stall_list: false,
+            }),
+            Duration::from_millis(5),
+        )
+        .unwrap(),
+    );
+    // Node 3 never leased, so taking over its process fails at once.
+    for participant in &participants[..2] {
+        process_authority
+            .store_for(NodeId(participant.node_id))
+            .try_acquire(participant.boot_incarnation, 0)
+            .await
+            .unwrap();
+    }
+    let controller = test_cluster_controller(NodeId(1), local_boot, None);
+    controller
+        .set_process_lease_authority(Arc::clone(&process_authority))
+        .unwrap();
+    let process_deadline = controller
+        .process_lease_deadline()
+        .expect("test controller process lease deadline");
+    let receiver = Arc::new(
+        ShuffleReceiver::bind(1, "127.0.0.1:0".parse().unwrap(), local_boot)
+            .await
+            .unwrap(),
+    );
+    let sender = Arc::new(ShuffleSender::new(1, local_boot));
+    receiver
+        .install_process_lease_deadline(Arc::clone(&process_deadline))
+        .unwrap();
+    sender
+        .install_process_lease_deadline(process_deadline)
+        .unwrap();
+    receiver
+        .install_assignment_fence(&assignment, &[1, 2, 3])
+        .unwrap();
+    sender
+        .install_assignment_fence(&assignment, &[1, 2, 3])
+        .unwrap();
+    let db = LaminarDB::builder()
+        .cluster_controller(Arc::clone(&controller))
+        .cluster_checkpoint_object_store(test_cluster_checkpoint_store())
+        .vnode_registry(Arc::new(VnodeRegistry::single_owner(1, NodeId(1))))
+        .shuffle_sender(Arc::clone(&sender))
+        .shuffle_receiver(Arc::clone(&receiver))
+        .build()
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+    takeover_read.reads_before_wait.store(1, Ordering::Release);
+    takeover_read.armed.store(true, Ordering::Release);
+    let closing = {
+        let db = Arc::clone(&db);
+        let controller = Arc::clone(&controller);
+        let recovery_target = recovery_target.clone();
+        let removed = participants[1];
+        tokio::spawn(async move {
+            close_local_assignment_authority(
+                &db,
+                &controller,
+                &recovery_target,
+                &[removed],
+                deadline,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout_at(deadline, takeover_read.entered.notified())
+        .await
+        .expect("process fencing did not re-read the lease before its takeover");
+    assert_eq!(sender.assignment_version(), 0);
+    assert_eq!(receiver.assignment_version(), 0);
+    process_authority
+        .store_for(NodeId(2))
+        .try_acquire(participants[1].boot_incarnation, 1)
+        .await
+        .unwrap();
+    takeover_read.release.notify_one();
+    let error = tokio::time::timeout_at(deadline, closing)
+        .await
+        .expect("authority closure exceeded its deadline")
+        .unwrap()
+        .expect_err("a renewing process cannot be fenced");
+    assert!(
+        error.contains("renewed during the full-TTL observation"),
+        "{error}"
+    );
+    assert!(receiver
+        .install_assignment_fence(&assignment, &[1, 2, 3])
+        .unwrap());
+    assert!(sender
+        .install_assignment_fence(&assignment, &[1, 2, 3])
+        .unwrap());
+
+    // One fenced process is enough to retire the assignment, even if another takeover fails.
+    let error = close_local_assignment_authority(
+        &db,
+        &controller,
+        &recovery_target,
+        &participants[1..],
+        deadline,
+    )
+    .await
+    .expect_err("a process without lease history cannot be fenced");
+    assert!(error.contains("history is missing"), "{error}");
+    for reinstall in [
+        receiver.install_assignment_fence(&assignment, &[1, 2, 3]),
+        sender.install_assignment_fence(&assignment, &[1, 2, 3]),
+    ] {
+        let error = reinstall
+            .expect_err("a retired assignment cannot reopen")
+            .to_string();
+        assert!(error.contains("requires a higher version"), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assignment_suspension_reasserts_closure_after_serialization_race() {
     use laminar_core::checkpoint::CheckpointAssignmentFence;
     use laminar_core::shuffle::{ShuffleReceiver, ShuffleSender};
