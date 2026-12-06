@@ -13,8 +13,8 @@
   recovery round when the other nodes rejoin within 10 s. The leader's first assignment waits up to
   10 s for nodes of the previous assignment that are still joining; a node that joins later can still
   cost another round.
-- Cluster: a full restart no longer stops the leader, about one time in ten, with "pipeline start is
-  fenced by coordinated recovery" (since 0.45.2). A snapshot watcher that read the assignment version
+- Cluster: a full restart no longer occasionally stops the leader with "pipeline start is fenced by
+  coordinated recovery" (since 0.45.2). A snapshot watcher that read the assignment version
   just before the leader adopted its recovery assignment treated the leader's not-yet-started
   pipeline as lost state and fenced it; the cluster stayed down until that node was restarted.
 - Cluster: when a node freezes during a checkpoint, recovery no longer waits for that checkpoint to
