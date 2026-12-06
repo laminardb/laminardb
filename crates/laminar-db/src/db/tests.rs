@@ -1352,7 +1352,7 @@ async fn assignment_acquisition_stages_committed_vnode_for_graph_publication() {
 struct FaultAuditStore {
     inner: Arc<dyn object_store::ObjectStore>,
     authority_read_mode: std::sync::atomic::AtomicU8,
-    authority_read_count: std::sync::atomic::AtomicU64,
+    absent_authority_reads: std::sync::atomic::AtomicU64,
     authority_read_started: tokio::sync::Notify,
 }
 
@@ -1366,13 +1366,13 @@ impl FaultAuditStore {
         Self {
             inner,
             authority_read_mode: std::sync::atomic::AtomicU8::new(Self::NORMAL),
-            authority_read_count: std::sync::atomic::AtomicU64::new(0),
+            absent_authority_reads: std::sync::atomic::AtomicU64::new(0),
             authority_read_started: tokio::sync::Notify::new(),
         }
     }
 
-    fn authority_read_count(&self) -> u64 {
-        self.authority_read_count
+    fn absent_authority_reads(&self) -> u64 {
+        self.absent_authority_reads
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -1424,9 +1424,8 @@ impl object_store::ObjectStore for FaultAuditStore {
         location: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if location.as_ref().starts_with("control/leader-lease/") {
-            self.authority_read_count
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let is_authority_read = location.as_ref().starts_with("control/leader-lease/");
+        if is_authority_read {
             match self
                 .authority_read_mode
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -1445,7 +1444,14 @@ impl object_store::ObjectStore for FaultAuditStore {
                 _ => {}
             }
         }
-        self.inner.get_opts(location, options).await
+        let read = self.inner.get_opts(location, options).await;
+        // A head read probes for the next authority record beside the current one. A reader whose
+        // probe finds nothing keeps the head it read even if a record is written afterwards.
+        if is_authority_read && matches!(read, Err(object_store::Error::NotFound { .. })) {
+            self.absent_authority_reads
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        read
     }
 
     fn delete_stream(
@@ -2965,7 +2971,7 @@ async fn assignment_activation_revalidates_recovery_admission_after_mesh_wait() 
     let revision = db
         .assignment_authority_revision
         .load(std::sync::atomic::Ordering::Acquire);
-    let authority_reads = authority.authority_read_count();
+    let absent_authority_reads = authority.absent_authority_reads();
     let activation = {
         let db = Arc::clone(&db);
         let fence = fence.clone();
@@ -2980,10 +2986,12 @@ async fn assignment_activation_revalidates_recovery_admission_after_mesh_wait() 
         })
     };
 
+    // Before its mesh wait, the activation's only authority read is its admission snapshot, whose
+    // empty successor probe fixes the fault set it admits.
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         while local_sender.assignment_version() == 0
             || controller.checkpoint_assignment_fence(1).as_ref() != Some(&fence)
-            || authority.authority_read_count() <= authority_reads
+            || authority.absent_authority_reads() <= absent_authority_reads
         {
             tokio::task::yield_now().await;
         }
