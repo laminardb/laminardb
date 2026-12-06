@@ -43,7 +43,7 @@ pub(super) async fn holds_successor(
         .iter()
         .map(|participant| participant.node_id)
         .collect();
-    let Ok(Ok(registered)) = tokio::time::timeout_at(
+    let Ok(Ok(mut registered)) = tokio::time::timeout_at(
         deadline,
         controller.available_recovery_participant_incarnations(&predecessor_ids),
     )
@@ -51,7 +51,9 @@ pub(super) async fn holds_successor(
     else {
         return false;
     };
-    let Some(surviving) = leased_processes(controller, registered, deadline).await else {
+    // Only a predecessor's own incarnation can survive; a node that registered again carries a new one.
+    registered.retain(|participant| current.participants.contains(participant));
+    let Ok(surviving) = super::leased_processes(controller, registered, deadline).await else {
         return false;
     };
     if !awaits_joining_predecessor(&current.participants, &surviving, &joining) {
@@ -63,27 +65,6 @@ pub(super) async fn holds_successor(
         "successor waits for predecessor nodes still joining"
     );
     true
-}
-
-/// The registered processes that still hold their process lease, or `None` when a lease cannot be
-/// verified before `deadline`. A stale registration from before a restart does not survive.
-async fn leased_processes(
-    controller: &ClusterController,
-    registered: Vec<CheckpointParticipant>,
-    deadline: Instant,
-) -> Option<Vec<CheckpointParticipant>> {
-    let checks =
-        futures::future::join_all(registered.iter().map(|participant| {
-            controller.verify_current_process_incarnation(*participant, deadline)
-        }))
-        .await;
-    let mut leased = Vec::with_capacity(registered.len());
-    for (participant, check) in registered.into_iter().zip(checks) {
-        if check.ok()? {
-            leased.push(participant);
-        }
-    }
-    Some(leased)
 }
 
 fn awaits_joining_predecessor(
@@ -161,16 +142,16 @@ mod tests {
     }
 
     /// A leader restarted after a full cluster stop, with predecessor node 1 joining and its
-    /// pre-restart incarnation still registered. Node 1's process lease is held by that
-    /// incarnation, or by a newer one.
+    /// `registered` incarnation still in the roster while `lease_owner` holds node 1's lease.
     async fn leader_beside_registered_node(
-        registered_holds_lease: bool,
+        registered: CheckpointParticipant,
+        lease_owner: CheckpointParticipant,
     ) -> (Arc<ClusterController>, AssignmentSnapshotStore, Instant) {
         let store = store();
         let predecessor = AssignmentSnapshot::empty()
             .next_for_participants(
                 BTreeMap::from([(0, NodeId(1)), (1, NodeId(3))]),
-                vec![process(1), process(3)],
+                vec![registered, process(3)],
             )
             .unwrap();
         store.save_if_absent(&predecessor).await.unwrap();
@@ -178,7 +159,7 @@ mod tests {
         kv.seed(
             NodeId(1),
             "control:recovery-incarnation",
-            predecessor.participants[0].boot_incarnation.to_string(),
+            registered.boot_incarnation.to_string(),
         );
         let (_members, members_rx) =
             tokio::sync::watch::channel(vec![member(NodeId(1), NodeState::Joining)]);
@@ -190,21 +171,18 @@ mod tests {
             members_rx,
             Uuid::new_v4(),
         ));
-        let lease_owner = if registered_holds_lease {
-            predecessor.participants[0]
-        } else {
-            process(1)
-        };
         install_test_process_authority(&leader, &[lease_owner]).await;
         (leader, store, Instant::now() + JOINING_PREDECESSOR_WAIT)
     }
 
     #[tokio::test]
     async fn a_stale_predecessor_registration_does_not_end_the_hold() {
-        let (leader, store, deadline) = leader_beside_registered_node(false).await;
+        let registered = process(1);
+        let restarted = process(1);
+        let (leader, store, deadline) = leader_beside_registered_node(registered, restarted).await;
         assert!(holds_successor(deadline, &leader, &store).await);
 
-        let (leader, store, deadline) = leader_beside_registered_node(true).await;
+        let (leader, store, deadline) = leader_beside_registered_node(registered, registered).await;
         assert!(
             !holds_successor(deadline, &leader, &store).await,
             "a predecessor process that still holds its lease survives"

@@ -87,10 +87,16 @@ pub(super) async fn require_recovery_cold_bootstrap(
     snapshot: &AssignmentSnapshot,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
+    let installed = registry.versioned_snapshot();
+    // Another observer adopted this target after preparing it, and adoption ignores a version the
+    // registry holds. Its owners describe no predecessor state, even in a graph not started yet.
+    if installed.version() >= snapshot.version {
+        return Ok(());
+    }
     let target_owners = snapshot
         .to_vnode_vec(registry.vnode_count())
         .map_err(|error| error.to_string())?;
-    let current_owners = registry.snapshot();
+    let current_owners = installed.owners();
     let local = controller.instance_id();
     let acquires_vnodes = target_owners
         .iter()

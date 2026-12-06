@@ -13,7 +13,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CertifiedCheckpointAttempt, ConnectorPipelineCallback};
 
-/// How soon a gate parked by a graceful stop notices a recovery that claims the lifecycle later.
 const RECOVERY_CLAIM_RECHECK: Duration = Duration::from_millis(100);
 
 /// Coordinated recovery's hold on one runtime generation.

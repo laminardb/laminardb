@@ -909,8 +909,6 @@ async fn stopped_recovery_successor_fixture(
     Arc<laminar_core::cluster::control::ProcessLeaseAuthority>,
     tempfile::TempDir,
 ) {
-    let self_id = NodeId(1);
-    let failed = NodeId(2);
     let (
         db,
         controller,
@@ -921,33 +919,9 @@ async fn stopped_recovery_successor_fixture(
         _authority_store,
         checkpoint_dir,
     ) = dead_predecessor_fixture().await;
-    controller.note_unresponsive(&[DEAD_PREDECESSOR]);
-
     // Keep this fixture at the materialized-but-not-retired boundary so the tests below can
     // install an exact stopped Prepare themselves.
-    db.coordinated_lifecycle_active
-        .store(true, Ordering::Release);
-    let error = try_rebalance(
-        &db,
-        &controller,
-        &durable,
-        &registry,
-        &[self_id, failed],
-        RebalanceConfig::test_defaults(),
-    )
-    .await
-    .expect_err("vnode acquisition must wait for the running graph to retire");
-    db.coordinated_lifecycle_active
-        .store(false, Ordering::Release);
-    assert!(
-        error.contains("must wait for a faulted cold bootstrap"),
-        "{error}"
-    );
-    let target = durable
-        .load()
-        .await
-        .unwrap()
-        .expect("failure recovery must materialize its exact successor");
+    let target = materialize_recovery_target(&db, &controller, &durable, &registry).await;
     assert_eq!(target.version, current.version + 1);
     assert_eq!(registry.assignment_version(), current.version);
     let target_fence = target.assignment_fence().unwrap();
@@ -998,6 +972,40 @@ async fn stopped_recovery_successor_fixture(
         process_authority,
         checkpoint_dir,
     )
+}
+
+/// Materialize the successor that recovers `dead_predecessor_fixture`'s dead node, leaving the
+/// running graph unretired.
+async fn materialize_recovery_target(
+    db: &Arc<LaminarDB>,
+    controller: &Arc<ClusterController>,
+    durable: &Arc<AssignmentSnapshotStore>,
+    registry: &Arc<VnodeRegistry>,
+) -> AssignmentSnapshot {
+    controller.note_unresponsive(&[DEAD_PREDECESSOR]);
+    db.coordinated_lifecycle_active
+        .store(true, Ordering::Release);
+    let error = try_rebalance(
+        db,
+        controller,
+        durable,
+        registry,
+        &[NodeId(1), NodeId(2)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .expect_err("vnode acquisition must wait for the running graph to retire");
+    db.coordinated_lifecycle_active
+        .store(false, Ordering::Release);
+    assert!(
+        error.contains("must wait for a faulted cold bootstrap"),
+        "{error}"
+    );
+    durable
+        .load()
+        .await
+        .unwrap()
+        .expect("failure recovery must materialize its successor")
 }
 
 async fn install_stopped_recovery_prepare(
@@ -1493,6 +1501,39 @@ async fn active_recovery_round_keeps_its_stopped_graph_unfaulted() {
         DbState::load(&db.state),
         DbState::Created,
         "an active recovery round owns this stopped graph"
+    );
+}
+
+#[tokio::test]
+async fn preparing_an_adopted_recovery_assignment_leaves_an_unstarted_graph_unfenced() {
+    let (db, controller, store, registry, _current, _process_authority, _authority_store, _dir) =
+        dead_predecessor_fixture().await;
+    let target = materialize_recovery_target(&db, &controller, &store, &registry).await;
+
+    // The rebalancer adopted the target into a graph that startup has not started yet.
+    let target_owners = target.to_vnode_vec(registry.vnode_count()).unwrap();
+    assert!(target_owners.contains(&NodeId(1)));
+    registry.set_assignment_and_version(target_owners.into(), target.version);
+    db.installed_vnode_state.lock().take();
+    db.runtime_shutdown.write().cancel();
+    DbState::Created.store(&db.state);
+    db.coordinated_recovery_fenced
+        .store(false, Ordering::Release);
+
+    super::recovery_adoption::require_recovery_cold_bootstrap(
+        &db,
+        &store,
+        &controller,
+        &registry,
+        &target,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !db.coordinated_recovery_fenced.load(Ordering::Acquire),
+        "a watcher that read the predecessor version must not fence the pending start"
     );
 }
 

@@ -2740,16 +2740,13 @@ pub fn spawn_rebalance_controller(
         audit.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let joining_predecessor_deadline =
             tokio::time::Instant::now() + joining_predecessors::JOINING_PREDECESSOR_WAIT;
-        let mut successor_held = false;
         loop {
             let membership_changed = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return,
                 // Without this wake a held successor would wait up to one audit tick past the window.
-                () = tokio::time::sleep_until(joining_predecessor_deadline), if successor_held => {
-                    successor_held = false;
-                    false
-                }
+                () = tokio::time::sleep_until(joining_predecessor_deadline),
+                    if tokio::time::Instant::now() < joining_predecessor_deadline => false,
                 res = members.changed() => {
                     if res.is_err() {
                         warn!("membership watch sender dropped; rebalance controller exiting");
@@ -2784,13 +2781,13 @@ pub fn spawn_rebalance_controller(
                     debug!("membership changed; not the leader — skipping rotation check");
                     break;
                 }
-                successor_held = joining_predecessors::holds_successor(
+                if joining_predecessors::holds_successor(
                     joining_predecessor_deadline,
                     &controller,
                     &store,
                 )
-                .await;
-                if successor_held {
+                .await
+                {
                     break;
                 }
                 // Assignable = Active, non-draining — Draining/Suspected nodes never receive vnodes.
@@ -3673,17 +3670,8 @@ fn try_rebalance_owned(
             .available_recovery_participant_incarnations(&live_ids)
             .await?;
         let process_read_deadline = tokio::time::Instant::now() + config.checkpoint_timeout;
-        let process_checks =
-            futures::future::join_all(observed_processes.iter().copied().map(|participant| {
-                controller.verify_current_process_incarnation(participant, process_read_deadline)
-            }))
-            .await;
-        let mut available_processes = Vec::with_capacity(observed_processes.len());
-        for (participant, check) in observed_processes.into_iter().zip(process_checks) {
-            if check? {
-                available_processes.push(participant);
-            }
-        }
+        let available_processes =
+            leased_processes(&controller, observed_processes, process_read_deadline).await?;
         let successor_processes = available_processes
             .iter()
             .copied()
@@ -3930,6 +3918,27 @@ async fn predecessor_cut_unavailability(
             let owner = NodeId(participant.node_id);
             format!("predecessor owner {owner} cannot certify the source cut")
         })
+}
+
+/// The participants whose current process lease verifies before `deadline`. A registration left
+/// by an earlier boot of the same node does not.
+async fn leased_processes(
+    controller: &ClusterController,
+    participants: Vec<CheckpointParticipant>,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<CheckpointParticipant>, String> {
+    let checks =
+        futures::future::join_all(participants.iter().map(|participant| {
+            controller.verify_current_process_incarnation(*participant, deadline)
+        }))
+        .await;
+    let mut leased = Vec::with_capacity(participants.len());
+    for (participant, check) in participants.into_iter().zip(checks) {
+        if check? {
+            leased.push(participant);
+        }
+    }
+    Ok(leased)
 }
 
 fn successor_participant_ids(owners: &[NodeId]) -> Vec<u64> {
