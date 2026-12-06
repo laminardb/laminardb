@@ -15,6 +15,11 @@
   recovery round when the other nodes rejoin within 10 s. The leader's first assignment waits up to
   10 s for nodes of the previous assignment that are still joining; a node that joins later can still
   cost another round.
+- Cluster: a new cluster's first leader waits up to 10 s for peers that are still replaying the
+  catalog instead of trying to replace them. Their processes were alive, so the attempt failed after
+  the 10 s process lease TTL and delayed startup by that long. Rarely it also left a node's shuffle
+  closed, and every node then exited with "assignment shuffle mesh did not become ready before the
+  activation deadline".
 - Cluster: a full restart no longer occasionally stops the leader with "pipeline start is fenced by
   coordinated recovery" (since 0.45.2). A snapshot watcher that read the assignment version
   just before the leader adopted its recovery assignment treated the leader's not-yet-started
