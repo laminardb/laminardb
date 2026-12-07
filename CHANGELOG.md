@@ -14,6 +14,9 @@
   before the activation deadline". The leader now reopens the shuffle at the current assignment once
   the takeover fails, after the 10 s lease TTL. While data is flowing, the failed takeover still
   costs a recovery round.
+- serde_json moves to 1.0.157 for RUSTSEC-2026-0649 (a `RawValue` deserialized from a `Map` that
+  held untrusted data could contain more than one JSON value) and RUSTSEC-2026-0650 (untrusted
+  input could bypass the nesting limit and overflow the stack).
 
 ## [0.45.4]
 
