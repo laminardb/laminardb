@@ -27,21 +27,25 @@ pub(super) async fn close_local_assignment_authority(
     removed_processes: &[CheckpointParticipant],
     deadline: tokio::time::Instant,
 ) -> Result<Vec<ProcessLeaseFence>, String> {
-    db.set_source_gate(true);
-    controller.publish_checkpoint_assignment_fence(None);
-    controller.publish_checkpoint_drain_transition(None);
+    let close_authority = || {
+        db.set_source_gate(true);
+        controller.publish_checkpoint_assignment_fence(None);
+        controller.publish_checkpoint_drain_transition(None);
+        if removed_processes.is_empty() {
+            db.invalidate_shuffle_assignment_fence();
+        } else {
+            db.suspend_shuffle_assignment_fence();
+        }
+    };
     // Cancel first: a compute-cycle read guard may itself be blocked in shuffle admission.
-    db.suspend_shuffle_assignment_fence();
+    close_authority();
     let _adoption = tokio::time::timeout_at(deadline, db.assignment_adoption_lock.lock())
         .await
         .map_err(|_| "timed out serializing assignment authority closure".to_string())?;
     // A watcher that already owned the adoption lock could have republished and reopened after
     // the first cancellation. Reassert the full closure and retain serialization through process
     // fencing, fault publication, and the execution drain.
-    db.set_source_gate(true);
-    controller.publish_checkpoint_assignment_fence(None);
-    controller.publish_checkpoint_drain_transition(None);
-    db.suspend_shuffle_assignment_fence();
+    close_authority();
     let fence_results = futures::future::join_all(
         removed_processes
             .iter()
@@ -49,7 +53,7 @@ pub(super) async fn close_local_assignment_authority(
             .map(|participant| controller.fence_process_incarnation(participant, deadline)),
     )
     .await;
-    if removed_processes.is_empty() || fence_results.iter().any(Result::is_ok) {
+    if fence_results.iter().any(Result::is_ok) {
         db.invalidate_shuffle_assignment_fence();
     }
     let mut process_fences = Vec::with_capacity(fence_results.len());

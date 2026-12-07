@@ -4794,12 +4794,23 @@ async fn failed_recovery_closure_keeps_shuffle_resumable_until_a_removed_process
     sender
         .install_process_lease_deadline(process_deadline)
         .unwrap();
-    receiver
-        .install_assignment_fence(&assignment, &[1, 2, 3])
-        .unwrap();
-    sender
-        .install_assignment_fence(&assignment, &[1, 2, 3])
-        .unwrap();
+    let install_on_both = |fence: &CheckpointAssignmentFence| {
+        [
+            receiver.install_assignment_fence(fence, &[1, 2, 3]),
+            sender.install_assignment_fence(fence, &[1, 2, 3]),
+        ]
+    };
+    let assert_retired = |fence: &CheckpointAssignmentFence| {
+        for reinstall in install_on_both(fence) {
+            let error = reinstall
+                .expect_err("a retired assignment cannot reopen")
+                .to_string();
+            assert!(error.contains("requires a higher version"), "{error}");
+        }
+    };
+    for installed in install_on_both(&assignment) {
+        installed.unwrap();
+    }
     let db = LaminarDB::builder()
         .cluster_controller(Arc::clone(&controller))
         .cluster_checkpoint_object_store(test_cluster_checkpoint_store())
@@ -4849,12 +4860,9 @@ async fn failed_recovery_closure_keeps_shuffle_resumable_until_a_removed_process
         error.contains("renewed during the full-TTL observation"),
         "{error}"
     );
-    assert!(receiver
-        .install_assignment_fence(&assignment, &[1, 2, 3])
-        .unwrap());
-    assert!(sender
-        .install_assignment_fence(&assignment, &[1, 2, 3])
-        .unwrap());
+    for resumed in install_on_both(&assignment) {
+        assert!(resumed.unwrap());
+    }
 
     // One fenced process is enough to retire the assignment, even if another takeover fails.
     let error = close_local_assignment_authority(
@@ -4867,15 +4875,27 @@ async fn failed_recovery_closure_keeps_shuffle_resumable_until_a_removed_process
     .await
     .expect_err("a process without lease history cannot be fenced");
     assert!(error.contains("history is missing"), "{error}");
-    for reinstall in [
-        receiver.install_assignment_fence(&assignment, &[1, 2, 3]),
-        sender.install_assignment_fence(&assignment, &[1, 2, 3]),
-    ] {
-        let error = reinstall
-            .expect_err("a retired assignment cannot reopen")
-            .to_string();
-        assert!(error.contains("requires a higher version"), "{error}");
+    assert_retired(&assignment);
+
+    // A recovery that removes no process retires the assignment before it waits for serialization.
+    let successor =
+        CheckpointAssignmentFence::from_owner_map(3, &[1, 2, 3], participants.clone()).unwrap();
+    for installed in install_on_both(&successor) {
+        installed.unwrap();
     }
+    let adoption = db.assignment_adoption_lock.lock().await;
+    let error = close_local_assignment_authority(
+        &db,
+        &controller,
+        &recovery_target,
+        &[],
+        tokio::time::Instant::now() + Duration::from_millis(20),
+    )
+    .await
+    .expect_err("closure cannot serialize while adoption is held");
+    assert!(error.contains("timed out serializing"), "{error}");
+    drop(adoption);
+    assert_retired(&successor);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
