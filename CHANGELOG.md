@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.45.5]
+
 ### Fixed
 
 - Cluster: a recovery that cannot take over a process still renewing its lease no longer leaves the
