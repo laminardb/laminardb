@@ -8,9 +8,8 @@
 //!
 //! A newly formed cluster has the same gap, but its joining peers run the very processes the
 //! initial assignment names. A successor without them must first take over their process leases,
-//! which they keep renewing: the attempt fails after a full lease TTL, having closed the leader's
-//! shuffle. A shuffle that already held the initial assignment reopens only at a higher version,
-//! which a cluster whose processes are all live never publishes, so the cluster never forms.
+//! which they keep renewing: the attempt fails after a full lease TTL, and the leader's shuffle
+//! stays closed until then.
 
 use std::time::Duration;
 
