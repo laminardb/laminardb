@@ -119,15 +119,17 @@ pub(crate) fn apply_passthrough(config: &mut ClientConfig, passthrough: &HashMap
 /// the admin client.
 #[must_use]
 pub(crate) fn connection_subset(config: &ClientConfig) -> ClientConfig {
-    let mut connection = ClientConfig::new();
-    for (key, value) in config.config_map() {
+    // `config_map` masks secret values such as `sasl.password`, so remove the other keys from a
+    // copy instead of copying the kept values out of it.
+    let mut connection = config.clone();
+    for key in config.config_map().into_keys() {
         let canonical = canonical_property(key);
-        if canonical == "metadata.broker.list"
+        let is_connection_key = canonical == "metadata.broker.list"
             || key == "security.protocol"
             || key.starts_with("sasl.")
-            || key.starts_with("ssl.")
-        {
-            connection.set(key, value);
+            || key.starts_with("ssl.");
+        if !is_connection_key {
+            connection.remove(key);
         }
     }
     connection
@@ -282,6 +284,21 @@ mod tests {
             .iter()
             .all(|(_, value)| !value.starts_with("hunter")));
         assert!(rendered.contains(&("linger.ms".into(), "5".into())));
+    }
+
+    #[test]
+    fn connection_subset_carries_secrets_unmasked() {
+        let mut config = owned();
+        config
+            .set("sasl.username", "laminar")
+            .set("sasl.password", "hunter2")
+            .set("ssl.key.password", "hunter3");
+        let connection = connection_subset(&config);
+        assert_eq!(connection.get("bootstrap.servers"), Some("broker:9092"));
+        assert_eq!(connection.get("sasl.username"), Some("laminar"));
+        assert_eq!(connection.get("sasl.password"), Some("hunter2"));
+        assert_eq!(connection.get("ssl.key.password"), Some("hunter3"));
+        assert_eq!(connection.get("linger.ms"), None);
     }
 
     #[test]
