@@ -328,6 +328,7 @@ async fn bind_http_and_announce_active(
         controller: Arc::clone(cluster_controller),
         snapshot_store: Arc::clone(snapshot_store),
         membership_rx: discovery.membership_watch(),
+        local_node: discovery.local_node_watch(),
     };
     let http_start = tokio::select! {
         biased;

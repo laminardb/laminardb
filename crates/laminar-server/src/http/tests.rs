@@ -676,6 +676,7 @@ async fn local_evidence_fixture_with_auth(
         controller: Arc::clone(&controller),
         snapshot_store,
         membership_rx: members_rx,
+        local_node: local_node_watch(node),
     });
 
     LocalEvidenceFixture {
@@ -1138,6 +1139,7 @@ async fn expired_process_deadline_rejects_serving_before_async_gate_fence() {
         controller,
         snapshot_store,
         membership_rx: members_rx,
+        local_node: local_node_watch(node),
     });
     let app = build_router(state);
 
@@ -1184,6 +1186,7 @@ async fn recovering_cluster_serves_only_committed_reads_subscriptions_and_checkp
         controller,
         snapshot_store,
         membership_rx: members_rx,
+        local_node: local_node_watch(node),
     });
     let app = build_router(state);
 
@@ -3791,6 +3794,7 @@ async fn test_cluster_vnode_load_names_the_node_before_a_sample_or_a_commit() {
         controller,
         snapshot_store,
         membership_rx: members_rx,
+        local_node: local_node_watch(node),
     });
     let app = build_router(state);
 
@@ -3843,6 +3847,7 @@ async fn test_cluster_vnodes_fails_when_durable_snapshot_is_missing() {
         controller,
         snapshot_store,
         membership_rx: members_rx,
+        local_node: local_node_watch(node),
     });
     let app = build_router(state);
 
@@ -3861,6 +3866,99 @@ async fn test_cluster_vnodes_fails_when_durable_snapshot_is_missing() {
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("durable assignment snapshot is missing"));
+}
+
+#[cfg(feature = "cluster")]
+fn local_node_watch(
+    node: laminar_core::cluster::discovery::NodeId,
+) -> tokio::sync::watch::Receiver<laminar_core::cluster::discovery::NodeInfo> {
+    tokio::sync::watch::channel(cluster_member(node.0)).1
+}
+
+#[cfg(feature = "cluster")]
+fn cluster_member(node: u64) -> laminar_core::cluster::discovery::NodeInfo {
+    laminar_core::cluster::discovery::NodeInfo {
+        id: laminar_core::cluster::discovery::NodeId(node),
+        name: format!("node-{node}"),
+        rpc_address: format!("127.0.0.1:{}", 9000 + node),
+        state: laminar_core::cluster::discovery::NodeState::Active,
+        metadata: laminar_core::cluster::discovery::NodeMetadata::default(),
+        last_heartbeat_ms: 0,
+    }
+}
+
+/// Answers `path` from `node` with `peers` as its discovery membership.
+#[cfg(feature = "cluster")]
+async fn cluster_member_json(node: u64, peers: &[u64], path: &str) -> serde_json::Value {
+    use laminar_core::cluster::control::{ClusterController, ClusterKv, InMemoryKv};
+
+    let node = laminar_core::cluster::discovery::NodeId(node);
+    let control: Arc<dyn ClusterKv> = Arc::new(InMemoryKv::new(node));
+    let snapshot_store = Arc::new(
+        laminar_core::cluster::control::AssignmentSnapshotStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )),
+    );
+    let (_members_tx, members_rx) =
+        tokio::sync::watch::channel(peers.iter().copied().map(cluster_member).collect());
+    let controller = Arc::new(ClusterController::new(
+        node,
+        control,
+        Some(Arc::clone(&snapshot_store)),
+        members_rx.clone(),
+    ));
+    let mut state = test_state();
+    Arc::get_mut(&mut state).unwrap().cluster = Some(ClusterComponents {
+        controller,
+        snapshot_store,
+        membership_rx: members_rx,
+        local_node: local_node_watch(node),
+    });
+    let response = build_router(state)
+        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn cluster_leader_names_the_answering_node_when_it_leads() {
+    let body = cluster_member_json(1, &[5, 7], "/api/v1/cluster/leader").await;
+
+    assert_eq!(body["is_leader"], true);
+    assert_eq!(body["leader"]["id"], 1);
+    assert_eq!(body["leader"]["name"], "node-1");
+    assert_eq!(body["leader"]["rpc_address"], "127.0.0.1:9001");
+    assert!(body["leader"]["last_heartbeat_ms"].as_i64().unwrap() > 0);
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn cluster_leader_names_a_peer_leader() {
+    let body = cluster_member_json(5, &[1, 7], "/api/v1/cluster/leader").await;
+
+    assert_eq!(body["is_leader"], false);
+    assert_eq!(body["leader"]["id"], 1);
+    assert_eq!(body["leader"]["name"], "node-1");
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn cluster_nodes_lists_the_answering_node_once_with_its_peers() {
+    let body = cluster_member_json(5, &[7, 1], "/api/v1/cluster/nodes").await;
+
+    let ids: Vec<u64> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [1, 5, 7]);
 }
 
 #[tokio::test]
@@ -4005,6 +4103,7 @@ async fn topology_status_reads_uninitialized_and_sealed_baseline_without_activat
         controller,
         snapshot_store: Arc::clone(&snapshot_store),
         membership_rx: members_rx,
+        local_node: local_node_watch(node),
     });
     let app = build_router(Arc::clone(&state));
 

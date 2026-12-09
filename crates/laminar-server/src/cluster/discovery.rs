@@ -61,6 +61,13 @@ impl DiscoveryImpl {
         }
     }
 
+    pub(super) fn local_node_watch(&self) -> watch::Receiver<NodeInfo> {
+        match self {
+            Self::Static(d) => d.local_node_watch(),
+            Self::Gossip(d) => d.local_node_watch(),
+        }
+    }
+
     pub(super) async fn stop(&mut self) -> Result<(), DiscoveryError> {
         match self {
             Self::Static(d) => d.stop().await,

@@ -1181,6 +1181,7 @@ async fn occupied_http_port_fails_before_local_cluster_activation() {
         controller: Arc::clone(&controller),
         snapshot_store,
         membership_rx: cluster_members_rx,
+        local_node: watch::channel(StaticDiscoveryConfig::default().local_node).1,
     };
 
     let result = start_cluster_http_api_before_activation(
