@@ -1,6 +1,6 @@
 [package]
 name = "laminardb-libxml2-ffi"
-version = "0.45.5"
+version = "0.45.6"
 edition = "2021"
 rust-version = "1.95"
 links = "xml2"

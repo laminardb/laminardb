@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.45.6]
+
+### Fixed
+
+- Kafka: a source with a SASL password or an SSL key password could not be added to a cluster:
+  `CREATE SOURCE` failed after 5 s with "describe Kafka topic '<topic>' configuration: Admin
+  operation error: OperationTimedOut". The admin client that reads the topic's `cleanup.policy` was
+  given rdkafka's masked placeholder instead of the secret. In every mode the same check at source
+  start waited 5 s, logged a warning and skipped the refusal of compacted topics.
+
 ## [0.45.5]
 
 ### Fixed
