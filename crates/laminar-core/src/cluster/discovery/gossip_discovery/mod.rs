@@ -702,8 +702,14 @@ impl Discovery for GossipDiscovery {
             let kvs = Self::local_kvs(&info)?;
             handle
                 .with_chitchat(|chitchat| {
+                    let local_state = chitchat.self_node_state();
                     for (key, value) in &kvs {
-                        chitchat.self_node_state().set(key.clone(), value.clone());
+                        local_state.set(key.clone(), value.clone());
+                    }
+                    if info.metadata.failure_domain.is_none()
+                        && local_state.contains_key(keys::FAILURE_DOMAIN)
+                    {
+                        local_state.delete(keys::FAILURE_DOMAIN);
                     }
                 })
                 .await;
