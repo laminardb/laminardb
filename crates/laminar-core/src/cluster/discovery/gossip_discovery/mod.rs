@@ -711,9 +711,11 @@ impl Discovery for GossipDiscovery {
                     {
                         local_state.delete(keys::FAILURE_DOMAIN);
                     }
+                    // Publish under the gossip lock so concurrent announcements reach the watch
+                    // in the order peers receive them.
+                    self.local_node_tx.send_replace(info.clone());
                 })
                 .await;
-            self.local_node_tx.send_replace(info);
         }
         Ok(())
     }
