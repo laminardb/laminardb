@@ -22,7 +22,7 @@ use super::checkpoint::{decode_resume_token, encode_checkpoint};
 use super::{
     parse_mongodb_checkpoint, reap_mongo_reader, DocumentProjection, EmittedPosition,
     MongoCheckpointPosition, MongoDbCdcSource, MongoDbSourceConfig, MongoDeploymentIdentity,
-    MongoResumePosition, ParsedMongoCheckpoint, ReaderStart, StreamPosition,
+    MongoResumePosition, ParsedMongoCheckpoint, ProjectionOptions, ReaderStart, StreamPosition,
     READER_SHUTDOWN_TIMEOUT,
 };
 
@@ -51,26 +51,30 @@ pub(super) fn declared_primary_key(config: &ConnectorConfig) -> Vec<String> {
         .collect()
 }
 
-/// Document-mode projection from the engine-supplied declared schema and primary key.
+/// Document or changelog projection from the engine-supplied declared schema and primary key.
 pub(super) fn document_projection(
     parsed: &MongoDbSourceConfig,
     config: &ConnectorConfig,
     schema: Option<SchemaRef>,
 ) -> Result<Option<DocumentProjection>, ConnectorError> {
-    if parsed.output_mode != SourceOutputMode::Document {
+    if !parsed.output_mode.projects_documents() {
         return Ok(None);
     }
     let schema = schema.ok_or_else(|| {
-        ConnectorError::ConfigurationError(
-            "MongoDB CDC output.mode=document requires declared columns and a PRIMARY KEY".into(),
-        )
+        ConnectorError::ConfigurationError(format!(
+            "MongoDB CDC output.mode={} requires declared columns and a PRIMARY KEY",
+            parsed.output_mode
+        ))
     })?;
     DocumentProjection::try_new(
         &schema,
         &declared_primary_key(config),
-        &parsed.objectid_columns,
-        parsed.document_json_column.as_deref(),
-        parsed.change_time_column.as_deref(),
+        &ProjectionOptions {
+            output_mode: parsed.output_mode,
+            objectid_columns: &parsed.objectid_columns,
+            document_json_column: parsed.document_json_column.as_deref(),
+            change_time_column: parsed.change_time_column.as_deref(),
+        },
     )
     .map(Some)
 }
@@ -135,6 +139,7 @@ impl SourceConnector for MongoDbCdcSource {
         let wire_protocol = match parsed.output_mode {
             SourceOutputMode::History => "change-stream-history-v1",
             SourceOutputMode::Document => "change-stream-document-v1",
+            SourceOutputMode::Changelog => "change-stream-changelog-v1",
         };
         let mut identity = BTreeMap::from([
             ("collection".into(), parsed.collection),
@@ -365,21 +370,19 @@ impl SourceConnector for MongoDbCdcSource {
             SnapshotMode::Never => SourceConsistency::Replayable,
             SnapshotMode::Initial => SourceConsistency::CommitCoupled,
         };
-        let contract = match parsed.output_mode {
-            SourceOutputMode::History => SourceContract::new(
-                consistency,
-                SourceTopology::Singleton,
-                SourceInputMode::AppendOnly,
-            ),
-            SourceOutputMode::Document => SourceContract::new(
-                consistency,
-                SourceTopology::Singleton,
-                SourceInputMode::KeyedUpsert,
-            )
-            .with_row_positions(SourceRowPositionCapability::OrderedDeterministic),
+        let input_mode = match parsed.output_mode {
+            SourceOutputMode::History => SourceInputMode::AppendOnly,
+            SourceOutputMode::Document => SourceInputMode::KeyedUpsert,
+            SourceOutputMode::Changelog => SourceInputMode::FullChangelog,
+        };
+        let contract = SourceContract::new(consistency, SourceTopology::Singleton, input_mode);
+        let contract = if parsed.output_mode.projects_documents() {
+            contract.with_row_positions(SourceRowPositionCapability::OrderedDeterministic)
+        } else {
+            contract
         };
         // Any one node may follow the change stream: it resumes after the committed token, the
-        // whole cursor in either mode (document updates carry their post-images).
+        // whole cursor in every mode (projected updates carry their images).
         Ok(match parsed.snapshot_mode {
             SnapshotMode::Never => contract.with_cluster_singleton_placement(),
             SnapshotMode::Initial => contract.with_cluster_singleton_refusal(

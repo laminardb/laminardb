@@ -1,10 +1,11 @@
 //! `MongoDB` CDC source connector implementation.
 //!
 //! Implements [`crate::connector::SourceConnector`] for streaming change events from `MongoDB`
-//! change streams into `LaminarDB` as Arrow `RecordBatch`es, in one of two shapes:
+//! change streams into `LaminarDB` as Arrow `RecordBatch`es, in one of three shapes:
 //!
 //! - history: every event (and every snapshot copy) becomes an immutable, versioned record;
-//! - document: full post-images become keyed puts and deletes become key-only tombstones.
+//! - document: full post-images become keyed puts and deletes become key-only tombstones;
+//! - changelog: pre-images are retracted and post-images added, with a trailing `__weight`.
 //!
 //! # Cancellation Safety
 //!
@@ -61,7 +62,7 @@ use checkpoint::{
     ParsedMongoCheckpoint, SnapshotCut, StreamPosition,
 };
 use decoding::decode_change;
-use document::{DocumentProjection, DocumentRow};
+use document::{DocumentProjection, DocumentRow, ProjectionOptions};
 use history::{history_batch, id_key, HistoryIdentity};
 use reader::{run_change_stream_reader, MongoResumePosition, ReaderStart, READER_SHUTDOWN_TIMEOUT};
 
@@ -267,9 +268,10 @@ impl MongoDbCdcSource {
         };
         match &item.payload {
             BufferedMongoPayload::Change(record) => {
-                if self.produces_row(record.operation)? {
-                    position.next_sequence = next_sequence(position.next_sequence)?;
-                }
+                position.next_sequence = next_sequence(
+                    position.next_sequence,
+                    self.change_row_count(record.operation)?,
+                )?;
                 position.position = MongoCheckpointPosition::Stream(
                     if record.operation == ChangeOperation::Invalidate {
                         StreamPosition::StartAfter(record.token.clone())
@@ -282,7 +284,7 @@ impl MongoDbCdcSource {
                 let at = snapshot_at.ok_or_else(|| {
                     ConnectorError::Internal("snapshot row outside a snapshot scan".into())
                 })?;
-                position.next_sequence = next_sequence(position.next_sequence)?;
+                position.next_sequence = next_sequence(position.next_sequence, 1)?;
                 position.position = MongoCheckpointPosition::Snapshot(SnapshotCut {
                     at,
                     after_key: Some(record.key.clone()),
@@ -308,28 +310,32 @@ impl MongoDbCdcSource {
         Ok(snapshot_at)
     }
 
-    /// Whether a change event becomes an output row in this output mode.
-    fn produces_row(&self, operation: ChangeOperation) -> Result<bool, ConnectorError> {
-        match (self.config.output_mode, operation) {
+    /// How many output rows a change event becomes in this output mode.
+    fn change_row_count(&self, operation: ChangeOperation) -> Result<u64, ConnectorError> {
+        let mode = self.config.output_mode;
+        match (mode, operation) {
+            (SourceOutputMode::Changelog, ChangeOperation::Update | ChangeOperation::Replace) => {
+                Ok(2)
+            }
             (SourceOutputMode::History, _)
             | (
-                SourceOutputMode::Document,
+                SourceOutputMode::Document | SourceOutputMode::Changelog,
                 ChangeOperation::Insert
                 | ChangeOperation::Update
                 | ChangeOperation::Replace
                 | ChangeOperation::Delete,
-            ) => Ok(true),
-            (SourceOutputMode::Document, ChangeOperation::Metadata) => Ok(false),
+            ) => Ok(1),
+            (_, ChangeOperation::Metadata) => Ok(0),
             (
-                SourceOutputMode::Document,
+                _,
                 ChangeOperation::Invalidate
                 | ChangeOperation::Drop
                 | ChangeOperation::Rename
                 | ChangeOperation::DropDatabase
                 | ChangeOperation::Unknown,
             ) => Err(ConnectorError::ConfigurationError(format!(
-                "MongoDB CDC document replication of {}.{} stopped at a {operation:?} event; \
-                 the mirror is not changed. Recreating, renaming, or dropping the source \
+                "MongoDB CDC output.mode={mode} of {}.{} stopped at a {operation:?} event; \
+                 no rows were emitted for it. Recreating, renaming, or dropping the source \
                  collection requires rebuilding the targets from a new snapshot",
                 self.config.database, self.config.collection
             ))),
@@ -393,7 +399,7 @@ impl MongoDbCdcSource {
                 for item in &pending.items {
                     if let BufferedMongoPayload::Change(record) = &item.payload {
                         self.metrics.record_event(record.operation);
-                        if self.config.output_mode == SourceOutputMode::Document
+                        if self.config.output_mode.projects_documents()
                             && record.operation == ChangeOperation::Metadata
                         {
                             self.metrics.metadata_events_skipped.inc();
@@ -482,22 +488,30 @@ impl MongoDbCdcSource {
             })
             .collect::<Result<Vec<RawDocumentBuf>, _>>()?;
         let mut snapshot_keys = snapshot_keys.iter();
+        let changelog = self.config.output_mode == SourceOutputMode::Changelog;
         let mut rows = Vec::with_capacity(pending.items.len());
         for item in &pending.items {
             match &item.payload {
-                BufferedMongoPayload::Change(record) => {
-                    if let Some(row) = self.change_row(record)? {
-                        rows.push(row);
-                    }
-                }
-                BufferedMongoPayload::Snapshot(record) => rows.push(DocumentRow::Put {
-                    key: snapshot_keys.next().ok_or_else(|| {
+                BufferedMongoPayload::Change(record) => self.push_change_rows(record, &mut rows)?,
+                BufferedMongoPayload::Snapshot(record) => {
+                    let key = snapshot_keys.next().ok_or_else(|| {
                         ConnectorError::Internal("snapshot key bookkeeping".into())
-                    })?,
-                    document: &record.raw,
-                    // A copied document holds the version current at the snapshot's time.
-                    changed_at_ms: pending.snapshot_at.map(|at| i64::from(at.time) * 1_000),
-                }),
+                    })?;
+                    rows.push(if changelog {
+                        DocumentRow::Weighted {
+                            key,
+                            image: &record.raw,
+                            weight: 1,
+                        }
+                    } else {
+                        DocumentRow::Put {
+                            key,
+                            document: &record.raw,
+                            // A copied document holds the version current at the snapshot's time.
+                            changed_at_ms: pending.snapshot_at.map(|at| i64::from(at.time) * 1_000),
+                        }
+                    });
+                }
                 BufferedMongoPayload::HighWatermark { .. }
                 | BufferedMongoPayload::SnapshotComplete => {}
             }
@@ -512,12 +526,13 @@ impl MongoDbCdcSource {
         }
     }
 
-    fn change_row<'a>(
+    fn push_change_rows<'a>(
         &self,
         record: &'a buffering::ChangeRecord,
-    ) -> Result<Option<DocumentRow<'a>>, ConnectorError> {
-        if !self.produces_row(record.operation)? {
-            return Ok(None);
+        rows: &mut Vec<DocumentRow<'a>>,
+    ) -> Result<(), ConnectorError> {
+        if self.change_row_count(record.operation)? == 0 {
+            return Ok(());
         }
         let change = decode_change(&record.raw)?;
         let key = change.document_key.ok_or_else(|| {
@@ -526,28 +541,63 @@ impl MongoDbCdcSource {
                 change.operation
             ))
         })?;
+        if self.config.output_mode == SourceOutputMode::Changelog {
+            if record.operation != ChangeOperation::Insert {
+                let image =
+                    self.required_image(&change, change.full_document_before_change, "pre")?;
+                rows.push(DocumentRow::Weighted {
+                    key,
+                    image,
+                    weight: -1,
+                });
+            }
+            if record.operation != ChangeOperation::Delete {
+                let image = self.required_image(&change, change.full_document, "post")?;
+                rows.push(DocumentRow::Weighted {
+                    key,
+                    image,
+                    weight: 1,
+                });
+            }
+            return Ok(());
+        }
         let changed_at_ms = change.wall_time_us.map(|micros| micros / 1_000);
         if record.operation == ChangeOperation::Delete {
-            return Ok(Some(DocumentRow::Tombstone { key, changed_at_ms }));
+            rows.push(DocumentRow::Tombstone { key, changed_at_ms });
+            return Ok(());
         }
-        let document = change.full_document.ok_or_else(|| {
-            ConnectorError::SchemaMismatch(format!(
-                "MongoDB {} event for {}.{} has no full document; document replication never \
-                 treats a missing image as a delete",
-                change.operation, self.config.database, self.config.collection
-            ))
-        })?;
-        Ok(Some(DocumentRow::Put {
+        let document = self.required_image(&change, change.full_document, "post")?;
+        rows.push(DocumentRow::Put {
             key,
             document,
             changed_at_ms,
-        }))
+        });
+        Ok(())
+    }
+
+    /// A pre- or post-image the output mode needs; a missing one is never read as a delete.
+    fn required_image<'a>(
+        &self,
+        change: &decoding::DecodedChange<'a>,
+        image: Option<&'a mongodb::bson::RawDocument>,
+        kind: &str,
+    ) -> Result<&'a mongodb::bson::RawDocument, ConnectorError> {
+        image.ok_or_else(|| {
+            ConnectorError::SchemaMismatch(format!(
+                "MongoDB {} event for {}.{} has no {kind}-image; output.mode={} never treats a \
+                 missing image as a delete",
+                change.operation,
+                self.config.database,
+                self.config.collection,
+                self.config.output_mode
+            ))
+        })
     }
 }
 
-fn next_sequence(sequence: u64) -> Result<u64, ConnectorError> {
+fn next_sequence(sequence: u64, rows: u64) -> Result<u64, ConnectorError> {
     sequence
-        .checked_add(1)
+        .checked_add(rows)
         .ok_or_else(|| ConnectorError::Internal("MongoDB CDC row sequence exhausted u64".into()))
 }
 
@@ -562,7 +612,7 @@ fn row_positions(
     let mut sequence = first_sequence;
     for _ in 0..rows {
         order_keys.push(sequence.to_be_bytes());
-        sequence = next_sequence(sequence)?;
+        sequence = next_sequence(sequence, 1)?;
     }
     SourceRowPositions::try_new(
         BinaryArray::from_iter_values(std::iter::repeat_n(partition, rows)),

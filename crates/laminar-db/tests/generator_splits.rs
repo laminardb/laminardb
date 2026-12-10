@@ -25,6 +25,18 @@ fn statements() -> Vec<String> {
     ]
 }
 
+fn commented_statements() -> Vec<String> {
+    statements()
+        .into_iter()
+        .map(|statement| {
+            let statement = statement
+                .replacen("'max.rows'", "/* exact */ 'max.rows'", 1)
+                .replacen("('splits'", "(/*four*/'splits'", 1);
+            format!("-- definition\n{statement} -- end")
+        })
+        .collect()
+}
+
 /// `(rows counted, sum of seq)` in the view, `(0, 0)` before the first row.
 async fn totals(db: &LaminarDB) -> (i64, i64) {
     let ExecuteResult::Query(mut query) = db
@@ -59,15 +71,20 @@ async fn totals(db: &LaminarDB) -> (i64, i64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_split_generator_resumes_every_split_from_the_committed_cursor() {
-    resumes_every_split(DeliveryGuarantee::AtLeastOnce).await;
+    resumes_every_split(DeliveryGuarantee::AtLeastOnce, &statements()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_exactly_once_split_generator_resumes_every_split_from_the_committed_cursor() {
-    resumes_every_split(DeliveryGuarantee::ExactlyOnce).await;
+    resumes_every_split(DeliveryGuarantee::ExactlyOnce, &statements()).await;
 }
 
-async fn resumes_every_split(delivery: DeliveryGuarantee) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn definitions_that_only_gained_comments_resume_the_committed_checkpoint() {
+    resumes_every_split(DeliveryGuarantee::AtLeastOnce, &commented_statements()).await;
+}
+
+async fn resumes_every_split(delivery: DeliveryGuarantee, restart_ddl: &[String]) {
     let storage = tempfile::tempdir().unwrap();
     let db = open(storage.path(), delivery, &statements()).await;
     db.start().await.expect("start");
@@ -82,7 +99,7 @@ async fn resumes_every_split(delivery: DeliveryGuarantee) {
     db.shutdown().await.expect("shutdown");
     drop(db);
 
-    let db = open(storage.path(), delivery, &statements()).await;
+    let db = open(storage.path(), delivery, restart_ddl).await;
     db.start().await.expect("restart from the committed cursor");
     let expected = (ROWS, ROWS * (ROWS - 1) / 2);
     let deadline = tokio::time::Instant::now() + CONVERGE;

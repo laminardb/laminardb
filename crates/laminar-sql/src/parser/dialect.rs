@@ -1,16 +1,15 @@
 //! Custom SQL dialect for LaminarDB streaming extensions.
-//!
-//! Extends `GenericDialect` to support streaming-specific features
-//! like FILTER clauses during aggregation.
 
 use sqlparser::dialect::{Dialect, GenericDialect};
 
 /// SQL dialect for LaminarDB streaming SQL.
 ///
-/// Delegates to [`GenericDialect`] for most behavior but enables
-/// streaming-specific features:
+/// Takes its identifier rules from [`GenericDialect`] and otherwise sqlparser's defaults, so
+/// unlike `GenericDialect` its block comments do not nest and it has no `E''`, `U&''` or `q''`
+/// strings. It adds:
 /// - `FILTER` clauses during aggregation
-/// - Backtick-delimited identifiers
+/// - backtick-delimited identifiers
+/// - table versioning
 #[derive(Debug, Default)]
 pub struct LaminarDialect {
     generic: GenericDialect,

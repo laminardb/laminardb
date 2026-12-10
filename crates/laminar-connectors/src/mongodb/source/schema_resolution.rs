@@ -1,4 +1,4 @@
-//! History or document schema bound with pre-consumption collection and deployment identity.
+//! History or projected document schema bound with pre-consumption collection and deployment identity.
 
 use arrow_schema::SchemaRef;
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ pub(super) async fn resolve(
         SourceOutputMode::History => {
             fixed_binding(config, explicit, &super::mongodb_history_schema())?
         }
-        SourceOutputMode::Document => {
+        SourceOutputMode::Document | SourceOutputMode::Changelog => {
             let projection = super::lifecycle::document_projection(&parsed, config, explicit)?
                 .ok_or_else(|| {
                     ConnectorError::Internal("document projection is required".into())
