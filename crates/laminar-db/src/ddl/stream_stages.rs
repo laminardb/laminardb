@@ -402,6 +402,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reads_of_other_cycles_rows_below_the_top_level_select_are_refused() {
+        let db = db(&[]).await;
+        for (sql, refusal) in [
+            (
+                "SELECT k FROM (SELECT o.k FROM orders o JOIN payments p ON o.k = p.k) AS j",
+                "'orders' and 'payments' are joined inside a subquery",
+            ),
+            (
+                "WITH j AS (SELECT o.k FROM orders o JOIN payments p ON o.k = p.k) \
+                 SELECT k, COUNT(*) AS n FROM j GROUP BY k",
+                "'orders' and 'payments' are joined inside a subquery",
+            ),
+            (
+                "SELECT k, COUNT(*) AS n FROM (SELECT k FROM orders UNION ALL \
+                 SELECT o.k FROM orders o JOIN payments p ON o.k = p.k) AS u GROUP BY k",
+                "'orders' and 'payments' are joined inside a subquery",
+            ),
+            (
+                "SELECT k FROM orders WHERE k IN (SELECT k FROM payments)",
+                "a subquery expression cannot read stream 'payments'",
+            ),
+            (
+                "SELECT k FROM orders INTERSECT SELECT k FROM payments",
+                "INTERSECT of 'orders' and 'payments' compares the rows of two streams",
+            ),
+            (
+                "WITH keys AS (SELECT DISTINCT k FROM orders) \
+                 SELECT k, COUNT(*) AS n FROM keys GROUP BY k",
+                "an aggregate or window cannot read a DISTINCT",
+            ),
+        ] {
+            for kind in ["STREAM", "MATERIALIZED VIEW"] {
+                let error = error(&db, &format!("CREATE {kind} out AS {sql}")).await;
+                assert!(error.contains(refusal), "{kind} {sql}: {error}");
+                assert_eq!(catalog_names(&db), ["orders", "payments"]);
+            }
+        }
+        db.execute("CREATE TABLE dim (k BIGINT PRIMARY KEY, label VARCHAR)")
+            .await
+            .unwrap();
+        db.execute(
+            "CREATE STREAM out AS SELECT k FROM \
+             (SELECT o.k FROM orders o JOIN public.dim d ON o.k = d.k) AS j \
+             WHERE k IN (SELECT k FROM dim)",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_rejected_owner_drops_the_stages_it_created() {
         let db = db(&[]).await;
         // The inner stage admits; STDDEV has no managed state for its weighted changelog.
@@ -556,6 +606,8 @@ mod tests {
             "SELECT part AS n, COUNT(*) AS keys FROM (SELECT k + 10 AS part FROM events \
              UNION ALL SELECT k + 10 AS part FROM events WHERE k > 100) AS parts GROUP BY part",
             "SELECT k + 10 AS n, COUNT(*) AS keys FROM events WHERE k IN (SELECT 1) GROUP BY k + 10",
+            "WITH parts AS (SELECT k + 10 AS part FROM events) \
+             SELECT part AS n, COUNT(*) AS keys FROM parts GROUP BY part",
         ] {
             let storage = tempfile::tempdir().unwrap();
             let db = checkpointed_db(
@@ -573,6 +625,26 @@ mod tests {
             .await;
             db.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn aggregate_over_a_cte_reads_rows_through_the_cte() {
+        let storage = tempfile::tempdir().unwrap();
+        let db = checkpointed_db(
+            storage.path(),
+            "CREATE STREAM out AS WITH kept AS (SELECT k + 10 AS part FROM events WHERE k <> 7) \
+             SELECT part AS n, COUNT(*) AS keys FROM kept GROUP BY part EMIT CHANGES",
+        )
+        .await;
+        db.start().await.unwrap();
+        let mut portal = db
+            .open_subscription("out", None, crate::subscription::SubscribeStart::Tail)
+            .await
+            .unwrap();
+        push(&db, &[1, 7, 1]);
+        let expected = Changes::from([((11, 2), 1)]);
+        assert_eq!(consolidated_changes(&mut portal, &expected).await, expected);
+        db.shutdown().await.unwrap();
     }
 
     #[tokio::test]

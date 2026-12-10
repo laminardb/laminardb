@@ -252,6 +252,16 @@ under at-least-once and exactly-once delivery. The bounded path supports `INNER`
 `FULL`, `LEFT SEMI`, `RIGHT SEMI`, `LEFT ANTI`, and `RIGHT ANTI` for append-only inputs and for the
 certified mutable-source route described below.
 
+A join between streams runs at a statement's top level, or in a stage the planner splits out (see
+[Nested aggregates and aggregates over a join](#nested-aggregates-and-aggregates-over-a-join)).
+In every mode `CREATE` refuses the following, because each would see only the rows of one cycle:
+- a join between streams anywhere else: inside a subquery, a CTE or a `UNION ALL` branch;
+- a subquery expression (`IN`, `EXISTS` or a scalar subquery) that reads a stream;
+- `INTERSECT`, `EXCEPT` or `UNION` without `ALL` between two streams.
+
+Write the join as a named stream and read that stream. A subquery may still join a reference table,
+and `IN (SELECT ... FROM <reference table>)` still filters.
+
 ### Bounded event-time join
 
 Join two sources within a time window. Both sources must have compatible timestamps.
@@ -448,6 +458,9 @@ GROUP BY trade_count;
 - No subquery with a column alias list (`AS t(x)`) or a set operation such as `UNION ALL` is
   staged, so cluster mode rejects an aggregate over one. Name the columns inside the subquery, or
   write it as a named stream.
+- An aggregate or window cannot read a `DISTINCT`, a row limit or a window function in the same
+  statement, through a CTE or a subquery that is not split into a stage, in any mode: each cycle
+  would apply it to its own rows alone. `GROUP BY` the same columns in place of `DISTINCT`.
 - An aggregate or window cannot `UNNEST` in its own `SELECT` in any mode. `UNNEST` in a named
   stream that the aggregate reads, or that reads the aggregate; in cluster mode a subquery that
   unnests below the aggregate also works, because it becomes a stage.

@@ -13,7 +13,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
-use super::ast::{is_inline_unnest_factor, parse_standard_query};
+use super::ast::{alias_names, is_inline_unnest_factor, parse_standard_query};
 use super::hazards::QueryHazardVisitor;
 
 /// Returns the deduplicated set of table names from FROM/JOIN clauses.
@@ -46,13 +46,11 @@ impl<'a> TableReferenceVisitor<'a> {
     }
 
     fn is_cte(&self, reference: &str) -> bool {
-        self.cte_scopes.iter().rev().flatten().any(|alias| {
-            if alias.quote_style.is_some() {
-                alias.value == reference
-            } else {
-                alias.value.eq_ignore_ascii_case(reference)
-            }
-        })
+        self.cte_scopes
+            .iter()
+            .rev()
+            .flatten()
+            .any(|alias| alias_names(alias, reference))
     }
 }
 

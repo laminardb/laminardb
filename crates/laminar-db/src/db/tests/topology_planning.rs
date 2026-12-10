@@ -1210,6 +1210,23 @@ async fn topology_validation_rejects_an_unclassified_aggregate() {
 }
 
 #[tokio::test]
+async fn topology_validation_rejects_an_aggregate_over_a_cte() {
+    let fixture = Fixture::new().await;
+    let mut statements = independent_pipeline();
+    statements.push(
+        "CREATE STREAM ids AS WITH t AS (SELECT id FROM trades) \
+         SELECT id, COUNT(*) AS n FROM t GROUP BY id"
+            .into(),
+    );
+    let error = fixture.validate(&statements).await.unwrap_err().to_string();
+    assert!(
+        error.contains("[LDB-4007]") && error.contains("'ids'"),
+        "{error}"
+    );
+    fixture.assert_no_effects();
+}
+
+#[tokio::test]
 async fn topology_validation_certifies_event_time_consumers_of_unnest_streams() {
     let fixture = Fixture::new().await;
     let mut statements = independent_pipeline();

@@ -10,10 +10,12 @@ use arrow::array::RecordBatch;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::{LogicalPlan, Volatility};
 
-/// Refuses an aggregate that unnests in its own `SELECT`. Unnesting its input names the planner's
-/// unnest placeholders, which no pre-aggregation query over the routed rows can name; unnesting a
-/// group key plans the `UNNEST` above the aggregate, where managed state keeps no projection.
-pub(crate) fn reject_unnest_in_aggregate_select(
+/// Refuses an aggregate whose input needs a stream of its own. Unnesting in the aggregate's own
+/// `SELECT` names the planner's unnest placeholders, which no pre-aggregation query over the routed
+/// rows can name; unnesting a group key plans the `UNNEST` above the aggregate, where managed state
+/// keeps no projection. A `DISTINCT`, row limit or window function below the aggregate would run
+/// over each cycle's rows alone.
+pub(crate) fn reject_aggregate_input_needing_a_stream(
     plan: &LogicalPlan,
 ) -> Result<(), crate::error::DbError> {
     // A subquery, aliased or not, plans its own projection between the aggregate and its UNNEST.
@@ -30,6 +32,23 @@ pub(crate) fn reject_unnest_in_aggregate_select(
         return Err(crate::error::DbError::Unsupported(format!(
             "[{}] an aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream that the \
              aggregate reads, or that reads the aggregate",
+            laminar_core::error_codes::SQL_UNSUPPORTED
+        )));
+    }
+    let per_cycle_state = plan.exists(|node| match node {
+        LogicalPlan::Aggregate(aggregate) => aggregate.input.exists(|below| {
+            Ok(matches!(
+                below,
+                LogicalPlan::Distinct(_) | LogicalPlan::Limit(_) | LogicalPlan::Window(_)
+            ))
+        }),
+        _ => Ok(false),
+    });
+    if per_cycle_state.unwrap_or(false) {
+        return Err(crate::error::DbError::Unsupported(format!(
+            "[{}] an aggregate or window cannot read a DISTINCT, a row limit or a window function \
+             in the same statement: each cycle would apply it to its own rows alone; GROUP BY the \
+             same columns in place of DISTINCT",
             laminar_core::error_codes::SQL_UNSUPPORTED
         )));
     }
