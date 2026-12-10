@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### Added
+
+- Streams that unnest or project through subqueries and CTEs forward their input's event-time
+  column when they repeat it unchanged, in every mode. A window, an interval join, a `UNION ALL` or
+  an append-only view's interval retention can read such a stream, for example legs exploded from
+  an RFQ's list of structs. Event time is not part of pipeline identity, so existing pipelines keep
+  their checkpoints.
+- Cluster: an aggregate over a subquery that projects, filters or unnests reads the subquery as an
+  internal stage (`<name>$stage<n>`), as it already did for an aggregating or joining subquery.
+  Embedded and single-node mode keep running such a query as one operator, so their existing
+  streams keep their identity.
+
+### Fixed
+
+- Cluster: a stream that unnests a list column, or projects and filters through a subquery or CTE,
+  failed at `CREATE` or topology admission with "[LDB-6066] unsupported topology change: operator
+  '<name>' has no admitted cluster execution contract: Rejected { reason: "SQL execution shape has
+  not been classified" }". The planner now certifies a query whose plan only projects, filters and
+  unnests one named input, at any nesting, and the cluster runs it like a projection. A query that
+  joins, aggregates, sorts, limits, uses a window function or reads an expression subquery stays
+  rejected, and the message now names the shapes a cluster admits. Upgrade every node before
+  creating such a stream: an older node refuses it.
+- An aggregate with `UNNEST` in its own `SELECT` now fails with "an aggregate cannot UNNEST in its
+  own SELECT; UNNEST in a subquery it reads or in a named stream" instead of an internal
+  `__unnest_placeholder` planning error, in every mode.
+- Append-only views: a committed read with an event-time filter no longer skips a segment that
+  holds no event-time bounds. Such a segment holds only `NULL` event times, or was sealed before
+  the view's query forwarded an event-time column.
+
 ## [0.45.6]
 
 ### Fixed

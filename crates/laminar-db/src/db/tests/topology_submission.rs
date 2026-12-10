@@ -1048,7 +1048,7 @@ fn topic_total(probe: &runtime_probe::InstallationProbe, topic: &str) -> i64 {
 }
 
 #[tokio::test]
-async fn topology_adds_unnest_streams_to_a_running_cluster() {
+async fn topology_adds_unnest_streams_and_a_staged_aggregate_to_a_running_cluster() {
     let (fixture, probe) = running_parent().await;
     let addition = request(
         1701,
@@ -1057,6 +1057,8 @@ async fn topology_adds_unnest_streams_to_a_running_cluster() {
             "CREATE SINK exploded_sink FROM exploded INTO \"planning-sink\" ('topic' = 'exploded-output')".into(),
             "CREATE STREAM nested AS SELECT id, part AS total FROM (SELECT id, unnest(make_array(value, value * 10)) AS part FROM trades) AS legs WHERE part > 5".into(),
             "CREATE SINK nested_sink FROM nested INTO \"planning-sink\" ('topic' = 'nested-output')".into(),
+            "CREATE STREAM part_totals AS SELECT id, SUM(part) AS total FROM (SELECT id, unnest(make_array(value, value * 10)) AS part FROM trades) AS legs GROUP BY id EMIT CHANGES WITH ('retain_history' = '4mb')".into(),
+            "CREATE SINK part_totals_sink FROM part_totals INTO \"planning-sink\" ('topic' = 'part-totals-output')".into(),
         ],
     );
     Box::pin(fixture.db.submit_cluster_topology_change(&addition))
@@ -1073,7 +1075,27 @@ async fn topology_adds_unnest_streams_to_a_running_cluster() {
     );
     wait_until(|| topic_total(&probe, "exploded-output") == 3 * (5 + 50)).await;
     wait_until(|| topic_total(&probe, "nested-output") == 3 * 50).await;
+    wait_until(|| topic_total(&probe, "part-totals-output") == 3 * (5 + 50)).await;
+    assert!(fixture
+        .db
+        .connector_manager
+        .lock()
+        .streams()
+        .contains_key("part_totals$stage1"));
     assert!(Box::pin(fixture.db.checkpoint()).await.unwrap().success);
+
+    probe.output.lock().clear();
+    let prior_starts = probe.starts.lock().len();
+    super::recovery::restart_settled_target(&fixture, &probe, prior_starts).await;
+    probe.input.lock().insert(
+        "trades".into(),
+        std::collections::VecDeque::from([runtime_probe::positioned(
+            input(5)["trades"][0].clone(),
+            6,
+        )]),
+    );
+    super::recovery::released(&fixture).await;
+    wait_until(|| topic_total(&probe, "part-totals-output") == 6 * (5 + 50)).await;
 
     let aggregate_in_select = request(
         1702,

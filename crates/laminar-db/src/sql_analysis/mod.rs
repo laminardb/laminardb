@@ -50,7 +50,9 @@ pub(crate) use plan::{
     ProjectionFilterInfo,
 };
 pub(crate) use row_transform::{forwarded_output_column, is_stateless_row_transform};
-pub(crate) use statement_split::{owned_stages, split_stream_query, stage_owner, SplitQuery};
+pub(crate) use statement_split::{
+    owned_stages, split_stream_query, stage_owner, SplitQuery, StagedSubqueries,
+};
 pub(crate) use table_refs::{extract_table_references, single_source_table};
 pub(crate) use temporal::{
     has_temporal_query, temporal_projection_sql, temporal_projection_sql_for_input,

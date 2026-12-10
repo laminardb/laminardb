@@ -697,14 +697,20 @@ fn validate_cluster_catalog_create(
     statement: &StreamingStatement,
 ) -> Result<(String, CatalogObjectKind, &'static str), DbError> {
     if let StreamingStatement::CreateStream {
+        name,
         query_sql,
         emit_clause,
         retention_bytes: Some(_),
         ..
     } = statement
     {
+        // A split owner keeps the history of its own query over its stages, as CREATE admits it.
+        let split = db.split_stream_query(&canonical_object_name(name)?, query_sql)?;
+        let owner_sql = split
+            .as_ref()
+            .map_or(query_sql.as_str(), |split| split.query_sql.as_str());
         let output = crate::subscription::distribution::plan(
-            query_sql,
+            owner_sql,
             emit_clause.as_ref(),
             &db.ctx,
             db.checkpoint_key_groups(),
