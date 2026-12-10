@@ -88,13 +88,58 @@ fn document_config() -> MongoDbSourceConfig {
     config
 }
 
-fn document_source() -> MongoDbCdcSource {
-    let mut source = admitted_source(document_config());
-    let projection =
-        DocumentProjection::try_new(&document_schema(), &["_id".into()], &[], None, None).unwrap();
+fn projected_source(config: MongoDbSourceConfig, schema: &SchemaRef) -> MongoDbCdcSource {
+    let options = ProjectionOptions {
+        output_mode: config.output_mode,
+        objectid_columns: &[],
+        document_json_column: None,
+        change_time_column: None,
+    };
+    let projection = DocumentProjection::try_new(schema, &["_id".into()], &options).unwrap();
+    let mut source = admitted_source(config);
     source.schema = Arc::clone(projection.schema());
     source.projection = Some(projection);
     source
+}
+
+fn document_source() -> MongoDbCdcSource {
+    projected_source(document_config(), &document_schema())
+}
+
+fn changelog_schema() -> SchemaRef {
+    let mut fields = document_schema().fields().to_vec();
+    fields.push(Arc::new(Field::new("__weight", DataType::Int64, false)));
+    Arc::new(Schema::new(fields))
+}
+
+fn changelog_config() -> MongoDbSourceConfig {
+    let mut config = document_config();
+    config.output_mode = SourceOutputMode::Changelog;
+    config.snapshot_mode = SnapshotMode::Initial;
+    config
+}
+
+fn changelog_source() -> MongoDbCdcSource {
+    projected_source(changelog_config(), &changelog_schema())
+}
+
+/// A change carrying both images, as a changelog source requests them.
+fn imaged(
+    token: &str,
+    operation: &str,
+    id: &str,
+    before: &str,
+    after: &str,
+) -> BufferedMongoPayload {
+    change(
+        token,
+        operation,
+        doc! {
+            "documentKey": { "_id": id },
+            "fullDocumentBeforeChange": { "_id": id, "name": before, "age": 41_i64 },
+            "fullDocument": { "_id": id, "name": after, "age": 42_i64 },
+        },
+    )
 }
 
 fn valid_connector_config() -> ConnectorConfig {
@@ -529,7 +574,7 @@ fn document_mode_stops_before_destructive_lifecycle_events() {
         enqueue(&mut source, change("t1", operation, Document::new()));
         let error = source.drain_to_batch(1).unwrap_err();
         assert!(
-            error.to_string().contains("not changed"),
+            error.to_string().contains("stopped at"),
             "{operation}: {error}"
         );
         assert_eq!(
@@ -1183,6 +1228,199 @@ fn cursor_options_execute_supported_source_configuration() {
     };
     let snapshot = change_stream_options(&config, Some(&MongoResumePosition::StartAt(at)));
     assert_eq!(snapshot.start_at_operation_time, Some(at));
+}
+
+#[test]
+fn a_changelog_cursor_requests_pre_images_and_starts_after_its_snapshot_time() {
+    let at = mongodb::bson::Timestamp {
+        time: 5,
+        increment: 1,
+    };
+    let changelog =
+        change_stream_options(&changelog_config(), Some(&MongoResumePosition::StartAt(at)));
+    assert!(matches!(
+        changelog.full_document_before_change,
+        Some(mongodb::options::FullDocumentBeforeChangeType::Required)
+    ));
+    assert_eq!(
+        changelog.start_at_operation_time,
+        Some(mongodb::bson::Timestamp {
+            time: 5,
+            increment: 2
+        }),
+        "the copy at the snapshot time already holds that time's writes"
+    );
+    let last = mongodb::bson::Timestamp {
+        time: 5,
+        increment: u32::MAX,
+    };
+    assert_eq!(
+        change_stream_options(
+            &changelog_config(),
+            Some(&MongoResumePosition::StartAt(last))
+        )
+        .start_at_operation_time,
+        Some(mongodb::bson::Timestamp {
+            time: 6,
+            increment: 0
+        })
+    );
+
+    let document =
+        change_stream_options(&document_config(), Some(&MongoResumePosition::StartAt(at)));
+    assert!(document.full_document_before_change.is_none());
+    assert_eq!(document.start_at_operation_time, Some(at));
+}
+
+#[test]
+fn a_changelog_retracts_pre_images_and_adds_post_images_in_order() {
+    let mut source = changelog_source();
+    enqueue(
+        &mut source,
+        snapshot_row(&doc! { "_id": "s", "name": "copied" }),
+    );
+    enqueue(&mut source, BufferedMongoPayload::SnapshotComplete);
+    source.emitted = Some(EmittedPosition {
+        position: MongoCheckpointPosition::Snapshot(SnapshotCut {
+            at: mongodb::bson::Timestamp {
+                time: 1,
+                increment: 1,
+            },
+            after_key: None,
+        }),
+        next_sequence: 0,
+    });
+    enqueue(&mut source, put("t1", "insert", "a", "first"));
+    enqueue(&mut source, imaged("t2", "update", "a", "first", "second"));
+    enqueue(
+        &mut source,
+        change(
+            "t3",
+            "createIndexes",
+            doc! { "operationDescription": { "indexes": [] } },
+        ),
+    );
+    enqueue(&mut source, imaged("t4", "replace", "a", "second", "third"));
+    enqueue(
+        &mut source,
+        change(
+            "t5",
+            "delete",
+            doc! {
+                "documentKey": { "_id": "a" },
+                "fullDocumentBeforeChange": { "_id": "a", "name": "third", "age": 42_i64 },
+            },
+        ),
+    );
+
+    let batch = source.drain_to_batch(100).unwrap().unwrap();
+    assert!(batch.mutations().is_none(), "weights replace mutations");
+    let records = batch.records.clone();
+    let names = strings(&records, "name");
+    let names: Vec<&str> = (0..records.num_rows())
+        .map(|row| names.value(row))
+        .collect();
+    assert_eq!(
+        names,
+        ["copied", "first", "first", "second", "second", "third", "third"]
+    );
+    let weights = records
+        .column(records.schema().index_of("__weight").unwrap())
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(weights.values(), &[1, 1, -1, 1, -1, 1, -1]);
+    let positions = batch.row_positions().unwrap();
+    let orders: Vec<u64> = (0..records.num_rows())
+        .map(|row| u64::from_be_bytes(positions.order_key().value(row).try_into().unwrap()))
+        .collect();
+    assert_eq!(orders, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(source.checkpoint().get_offset(SEQUENCE_OFFSET), Some("7"));
+}
+
+#[test]
+fn changelog_sequences_do_not_depend_on_poll_size() {
+    let collect = |poll: usize| {
+        let mut source = changelog_source();
+        for event in [
+            put("t1", "insert", "a", "1"),
+            imaged("t2", "update", "a", "1", "2"),
+            imaged("t3", "update", "a", "2", "3"),
+        ] {
+            enqueue(&mut source, event);
+        }
+        let mut weights = Vec::new();
+        while !source.event_buffer.is_empty() {
+            if let Some(batch) = source.drain_to_batch(poll).unwrap() {
+                let column = batch.records.column(3);
+                let column = column.as_any().downcast_ref::<Int64Array>().unwrap();
+                weights.extend_from_slice(column.values());
+            }
+        }
+        (weights, source.checkpoint())
+    };
+    let (one, one_checkpoint) = collect(1);
+    let (all, all_checkpoint) = collect(100);
+    assert_eq!(one, [1, -1, 1, -1, 1]);
+    assert_eq!(one, all);
+    assert_eq!(one_checkpoint, all_checkpoint);
+}
+
+#[test]
+fn a_changelog_never_treats_a_missing_pre_image_as_nothing_to_retract() {
+    let mut source = changelog_source();
+    enqueue(&mut source, put("t1", "update", "a", "after"));
+    let error = source.drain_to_batch(1).unwrap_err();
+    assert!(error.to_string().contains("no pre-image"), "{error}");
+    assert!(!error.is_transient());
+    assert_eq!(source.checkpoint().get_offset(SEQUENCE_OFFSET), Some("0"));
+}
+
+#[test]
+fn a_changelog_is_a_full_changelog_that_needs_its_copy_and_both_images() {
+    let source = MongoDbCdcSource::new(MongoDbSourceConfig::default(), None);
+    let mut changelog = valid_connector_config();
+    changelog.set("output.mode", "changelog");
+    changelog.set("full.document.mode", "required");
+    let error = source.contract(&changelog).unwrap_err();
+    assert!(
+        error.to_string().contains("snapshot.mode=initial"),
+        "{error}"
+    );
+
+    changelog.set("snapshot.mode", "initial");
+    let contract = source.contract(&changelog).unwrap();
+    assert_eq!(contract.input_mode, SourceInputMode::FullChangelog);
+    assert_eq!(contract.consistency, SourceConsistency::CommitCoupled);
+    assert_eq!(
+        contract.row_positions,
+        crate::connector::SourceRowPositionCapability::OrderedDeterministic
+    );
+    assert!(!contract.supports_cluster_singleton_placement());
+
+    let mut delta = changelog.clone();
+    delta.set("full.document.mode", "delta");
+    assert!(source
+        .contract(&delta)
+        .unwrap_err()
+        .to_string()
+        .contains("full.document.mode=required"));
+    let mut timed = changelog.clone();
+    timed.set("change.time.column", "changed_at");
+    assert!(source
+        .contract(&timed)
+        .unwrap_err()
+        .to_string()
+        .contains("output.mode=document"));
+
+    let identity = source
+        .recovery_identity_options(&changelog)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        identity.get("wire.protocol").map(String::as_str),
+        Some("change-stream-changelog-v1")
+    );
 }
 
 // ── Lifecycle, cancellation, and ownership ──

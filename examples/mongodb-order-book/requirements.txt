@@ -1,0 +1,3 @@
+pymongo>=4.6
+websockets>=12
+truststore>=0.9

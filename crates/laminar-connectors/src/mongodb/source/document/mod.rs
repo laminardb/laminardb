@@ -1,4 +1,5 @@
-//! Keyed document replication: strict BSON-to-Arrow projection into puts and key-only tombstones.
+//! Document projection: strict BSON-to-Arrow rows, either keyed puts and key-only tombstones or a
+//! changelog of full images with a trailing `__weight`.
 //!
 //! Every typed column accepts exactly one BSON type family, so two distinct `MongoDB` values can
 //! never become the same Arrow value. Unsupported or mismatched values fail the batch instead of
@@ -17,7 +18,10 @@ use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use mongodb::bson::spec::BinarySubtype;
 use mongodb::bson::{RawBsonRef, RawDocument};
 
+use laminar_core::changelog::fields_before_weight;
+
 use super::super::change_event::canonical_document_extjson;
+use super::super::config::SourceOutputMode;
 use super::ConnectorError;
 use crate::connector::SourceMutation;
 
@@ -53,7 +57,7 @@ struct ColumnPlan {
     kind: ColumnKind,
 }
 
-/// One keyed mutation in emitted order.
+/// One output row in emitted order.
 pub(super) enum DocumentRow<'a> {
     Put {
         key: &'a RawDocument,
@@ -65,22 +69,40 @@ pub(super) enum DocumentRow<'a> {
         key: &'a RawDocument,
         changed_at_ms: Option<i64>,
     },
+    /// A full image in a changelog: `+1` adds it, `-1` retracts it.
+    Weighted {
+        key: &'a RawDocument,
+        image: &'a RawDocument,
+        weight: i64,
+    },
+}
+
+/// How declared columns are filled, from the source's configuration.
+pub(super) struct ProjectionOptions<'a> {
+    /// `document` or `changelog`; a changelog's rows carry a trailing `__weight` instead of an
+    /// upsert mutation.
+    pub(super) output_mode: SourceOutputMode,
+    pub(super) objectid_columns: &'a [String],
+    pub(super) document_json_column: Option<&'a str>,
+    pub(super) change_time_column: Option<&'a str>,
 }
 
 /// Validated projection of declared columns onto top-level document fields.
 #[derive(Debug, Clone)]
 pub(super) struct DocumentProjection {
     schema: SchemaRef,
+    /// Declared columns other than a changelog's trailing `__weight`.
     columns: Vec<ColumnPlan>,
     key_columns: Vec<usize>,
     key_names: BTreeSet<String>,
     /// The column filled with each change's wall time rather than a document field.
     change_time_column: Option<usize>,
+    weighted: bool,
 }
 
-fn projection_error(message: impl Into<String>) -> ConnectorError {
+fn projection_error(mode: SourceOutputMode, message: impl Into<String>) -> ConnectorError {
     ConnectorError::ConfigurationError(format!(
-        "MongoDB CDC output.mode=document: {}",
+        "MongoDB CDC output.mode={mode}: {}",
         message.into()
     ))
 }
@@ -118,82 +140,103 @@ impl DocumentProjection {
     ///
     /// # Errors
     /// Rejects reserved or path-like names, unsupported types, a primary key without `_id`,
-    /// nullable keys, non-key columns that cannot hold a key-only tombstone, and a change-time
-    /// column that is not a non-key `TIMESTAMP NOT NULL`.
+    /// nullable keys, non-key columns that cannot hold an absent field, a change-time column
+    /// that is not a non-key `TIMESTAMP NOT NULL`, and a changelog without its trailing
+    /// `__weight BIGINT NOT NULL`.
     pub(super) fn try_new(
         schema: &SchemaRef,
         primary_key: &[String],
-        objectid_columns: &[String],
-        document_json_column: Option<&str>,
-        change_time_column: Option<&str>,
+        options: &ProjectionOptions<'_>,
     ) -> Result<Self, ConnectorError> {
+        let mode = options.output_mode;
+        let weighted = mode == SourceOutputMode::Changelog;
         if primary_key.is_empty() {
             return Err(projection_error(
+                mode,
                 "declare PRIMARY KEY with the collection's document key fields (normally _id)",
             ));
         }
         if !primary_key.iter().any(|column| column == "_id") {
-            return Err(projection_error("PRIMARY KEY must include _id"));
+            return Err(projection_error(mode, "PRIMARY KEY must include _id"));
         }
-        for column in objectid_columns
+        for column in options
+            .objectid_columns
             .iter()
             .map(String::as_str)
-            .chain(document_json_column)
-            .chain(change_time_column)
+            .chain(options.document_json_column)
+            .chain(options.change_time_column)
         {
             if schema.field_with_name(column).is_err() {
-                return Err(projection_error(format!(
-                    "projection option names undeclared column '{column}'"
-                )));
+                return Err(projection_error(
+                    mode,
+                    format!("projection option names undeclared column '{column}'"),
+                ));
             }
         }
-        let mut columns = Vec::with_capacity(schema.fields().len());
+        let fields = if weighted {
+            fields_before_weight(schema.fields()).ok_or_else(|| {
+                projection_error(mode, "declare a trailing '__weight BIGINT NOT NULL' column")
+            })?
+        } else {
+            &schema.fields()[..]
+        };
+        let mut columns = Vec::with_capacity(fields.len());
         let mut key_columns = Vec::with_capacity(primary_key.len());
         let mut change_time_column_index = None;
-        for (index, field) in schema.fields().iter().enumerate() {
+        for (index, field) in fields.iter().enumerate() {
             let name = field.name();
             if RESERVED_COLUMNS
                 .iter()
                 .any(|reserved| name.eq_ignore_ascii_case(reserved))
             {
-                return Err(projection_error(format!(
-                    "column '{name}' uses an engine-reserved changelog name"
-                )));
+                return Err(projection_error(
+                    mode,
+                    format!("column '{name}' uses an engine-reserved changelog name"),
+                ));
             }
             if name.is_empty() || name.starts_with('$') || name.contains('.') {
-                return Err(projection_error(format!(
-                    "column '{name}' must name one top-level document field"
-                )));
+                return Err(projection_error(
+                    mode,
+                    format!("column '{name}' must name one top-level document field"),
+                ));
             }
             let is_key = primary_key.iter().any(|column| column == name);
-            let document = document_json_column == Some(name.as_str());
-            let objectid = objectid_columns.iter().any(|column| column == name);
+            let document = options.document_json_column == Some(name.as_str());
+            let objectid = options.objectid_columns.iter().any(|column| column == name);
             let kind = column_kind(field.data_type(), objectid, document)
-                .map_err(|reason| projection_error(format!("column '{name}': {reason}")))?;
-            if change_time_column == Some(name.as_str()) {
+                .map_err(|reason| projection_error(mode, format!("column '{name}': {reason}")))?;
+            if options.change_time_column == Some(name.as_str()) {
                 if is_key || !matches!(kind, ColumnKind::Timestamp(_)) || field.is_nullable() {
-                    return Err(projection_error(format!(
+                    return Err(projection_error(
+                        mode,
+                        format!(
                         "change.time.column '{name}' must be a non-key TIMESTAMP NOT NULL column"
-                    )));
+                    ),
+                    ));
                 }
                 change_time_column_index = Some(index);
             } else if is_key {
                 if field.is_nullable() {
-                    return Err(projection_error(format!(
-                        "PRIMARY KEY column '{name}' must be NOT NULL"
-                    )));
+                    return Err(projection_error(
+                        mode,
+                        format!("PRIMARY KEY column '{name}' must be NOT NULL"),
+                    ));
                 }
                 if document || kind == ColumnKind::Float64 {
-                    return Err(projection_error(format!(
-                        "PRIMARY KEY column '{name}' must hold an exact scalar key value"
-                    )));
+                    return Err(projection_error(
+                        mode,
+                        format!("PRIMARY KEY column '{name}' must hold an exact scalar key value"),
+                    ));
                 }
                 key_columns.push(index);
             } else if !field.is_nullable() {
-                return Err(projection_error(format!(
-                    "non-key column '{name}' must be nullable: a delete carries only the \
-                     document key and its other values are absent"
-                )));
+                return Err(projection_error(
+                    mode,
+                    format!(
+                        "non-key column '{name}' must be nullable: a document may omit the field, \
+                     and a document-mode delete carries only the key"
+                    ),
+                ));
             }
             columns.push(ColumnPlan {
                 name: name.clone(),
@@ -202,6 +245,7 @@ impl DocumentProjection {
         }
         if key_columns.len() != primary_key.len() {
             return Err(projection_error(
+                mode,
                 "every PRIMARY KEY column must be a declared column",
             ));
         }
@@ -211,6 +255,7 @@ impl DocumentProjection {
             key_columns,
             key_names: primary_key.iter().cloned().collect(),
             change_time_column: change_time_column_index,
+            weighted,
         })
     }
 
@@ -218,7 +263,8 @@ impl DocumentProjection {
         &self.schema
     }
 
-    /// Build one batch and its row-aligned mutations in emitted order.
+    /// Build one batch in emitted order, with the row-aligned mutations of a document projection
+    /// (a changelog's rows carry their weights instead, and its mutations are empty).
     pub(super) fn build(
         &self,
         rows: &[DocumentRow<'_>],
@@ -228,15 +274,32 @@ impl DocumentProjection {
             .iter()
             .map(|column| ColumnValues::new(column.kind, rows.len()))
             .collect();
-        let mut mutations = Vec::with_capacity(rows.len());
+        let mut mutations = Vec::new();
+        let mut weights = Vec::new();
         for row in rows {
+            if self.weighted != matches!(row, DocumentRow::Weighted { .. }) {
+                return Err(ConnectorError::Internal(format!(
+                    "MongoDB rows mix keyed mutations and changelog weights (weighted={})",
+                    self.weighted
+                )));
+            }
             let (key, document, changed_at_ms) = match row {
                 DocumentRow::Put {
                     key,
                     document,
                     changed_at_ms,
-                } => (*key, Some(*document), *changed_at_ms),
-                DocumentRow::Tombstone { key, changed_at_ms } => (*key, None, *changed_at_ms),
+                } => {
+                    mutations.push(SourceMutation::Put);
+                    (*key, Some(*document), *changed_at_ms)
+                }
+                DocumentRow::Tombstone { key, changed_at_ms } => {
+                    mutations.push(SourceMutation::Tombstone);
+                    (*key, None, *changed_at_ms)
+                }
+                DocumentRow::Weighted { key, image, weight } => {
+                    weights.push(*weight);
+                    (*key, Some(*image), None)
+                }
             };
             self.check_key_shape(key)?;
             for (index, (column, builder)) in self.columns.iter().zip(&mut builders).enumerate() {
@@ -262,18 +325,16 @@ impl DocumentProjection {
                 };
                 builder.push(column, value, key)?;
             }
-            mutations.push(if document.is_some() {
-                SourceMutation::Put
-            } else {
-                SourceMutation::Tombstone
-            });
         }
-        let arrays = self
+        let mut arrays = self
             .columns
             .iter()
             .zip(builders)
             .map(|(column, builder)| builder.finish(column.kind))
             .collect::<Result<Vec<_>, _>>()?;
+        if self.weighted {
+            arrays.push(Arc::new(Int64Array::from(weights)));
+        }
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), arrays).map_err(|error| {
             ConnectorError::Internal(format!("MongoDB document batch: {error}"))
         })?;
@@ -314,12 +375,11 @@ fn check_key_unchanged(
     name: &str,
     expected: RawBsonRef<'_>,
 ) -> Result<(), ConnectorError> {
-    let actual = document.get(name).ok().flatten();
-    if actual.map(RawBsonRef::to_raw_bson) == Some(expected.to_raw_bson()) {
+    if document.get(name).ok().flatten() == Some(expected) {
         return Ok(());
     }
     Err(ConnectorError::SchemaMismatch(format!(
-        "MongoDB post-image key field '{name}' differs from document key {}; an in-place key \
+        "MongoDB document image key field '{name}' differs from document key {}; an in-place key \
          change cannot be represented as a keyed replacement",
         describe_key(key)
     )))

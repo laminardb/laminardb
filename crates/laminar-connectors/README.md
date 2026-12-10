@@ -15,7 +15,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 |-----------|-------------|----------|--------|
 | Kafka | `kafka` | Replayable ALO with typed record metadata; exact-certified input for coordinated EO pipelines | Implemented |
 | PostgreSQL CDC | `postgres-cdc` | Logical replication of one table as typed keyed upserts or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and in a cluster on one node at a time | Implemented |
-| MongoDB CDC | `mongodb-cdc` | Change streams as history records or keyed document mutations; optional initial snapshot; replayable at-least-once, embedded/single-node, and without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
+| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
 | NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence and the source is exactly-once certified, embedded/single-node, and in a cluster on one node at a time, or with `splits` one channel per subject partition on its vnode owner ([replay](#nats-jetstream-replay)) | Implemented |
 | RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time ([guide](../../docs/RABBITMQ.md)) | Implemented |
 | IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set ([guide](../../docs/IBMMQ.md)) | Implemented |
@@ -33,8 +33,9 @@ composition before any connector I/O.
 
 `mongodb-cdc` reads one collection's change stream with the official Rust driver and delivers it
 straight to sinks: MongoDB → LaminarDB → destinations, with no broker in between. It runs in
-embedded and single-node server mode. A cluster runs either output mode with
-`snapshot.mode=never` on one node at a time ([Cluster](#cluster)) and rejects the initial copy.
+embedded and single-node server mode. A cluster runs `history` or `document` with
+`snapshot.mode=never` on one node at a time ([Cluster](#cluster)) and rejects the initial copy,
+which `changelog` needs.
 
 New to it? [Try it locally](#try-mongodb-cdc-locally) first.
 
@@ -42,6 +43,7 @@ New to it? [Try it locally](#try-mongodb-cdc-locally) first.
 |---|---|---|---|
 | `history` (default) | One immutable, versioned record per change event (and per snapshot copy) | Append-only | Append-only sinks; tested with files, Delta and Iceberg append, PostgreSQL append, and MongoDB `cdc_replay` |
 | `document` | Full post-image → keyed put; delete → key-only tombstone | Keyed upsert | PostgreSQL upsert + `changelog.mode`, Delta `write.mode=upsert` |
+| `changelog` | Z-set with a trailing `__weight BIGINT NOT NULL`: insert `+1`, delete `−1` pre-image, update or replace `−1` pre-image then `+1` post-image | Full changelog | Projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates and materialized views, and full-changelog sinks; windows and joins with other streams are rejected. Needs `snapshot.mode=initial` ([Changelog](#changelog)) |
 
 `snapshot.mode=never` (default) captures changes made after the source first opens; documents
 that already exist, and changes older than the oplog, are not read. `snapshot.mode=initial` first
@@ -247,6 +249,38 @@ rows behind.
 
   The change time is the server's clock, so a probe's time must come from comparable clocks.
 
+#### Changelog
+
+`changelog` mode keeps SQL over a collection equal to its current contents. Each row is a whole
+document version with a trailing `__weight BIGINT NOT NULL`: an insert adds the new document
+(`+1`), a delete retracts the deleted one (`−1`), and an update or replace retracts the old
+version, then adds the new one. Totals, counts and filters follow updates and deletes exactly:
+
+```sql
+CREATE SOURCE book (_id BIGINT NOT NULL, side VARCHAR, qty BIGINT,
+    __weight BIGINT NOT NULL, PRIMARY KEY (_id))
+FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection' = 'levels',
+    'output.mode' = 'changelog', 'full.document.mode' = 'required',
+    'snapshot.mode' = 'initial');
+
+CREATE MATERIALIZED VIEW depth AS
+SELECT side, SUM(qty) AS total, COUNT(*) AS levels FROM book GROUP BY side;
+```
+
+- The old version is MongoDB's pre-image, so the collection needs `changeStreamPreAndPostImages`,
+  as for `document`, and must still hold the pre-image when the source reads the change (see
+  `expireAfterSeconds` in the server's `changeStreamOptions`). A missing image stops the source.
+- It needs `snapshot.mode=initial`: a retraction of a document the source never emitted would
+  corrupt the results. The stream starts just after the copy's snapshot time
+  ([Initial snapshot](#initial-snapshot)).
+- Columns, keys and types follow [document replication](#document-replication): the `PRIMARY KEY`
+  is the document key, non-key columns are nullable because a document may omit them, and
+  `objectid.columns` and `document.json.column` apply. `change.time.column` is document-only.
+- Consumers are projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates (with
+  `EMIT CHANGES`, or in a materialized view), and full-changelog sinks such as PostgreSQL upsert
+  with `changelog.mode = 'true'` and Delta `write.mode = 'upsert'`. Windows, joins with other
+  streams, and append sinks are rejected.
+
 #### Initial snapshot
 
 The server chooses a majority snapshot time *T*. The source checks the change stream can start
@@ -254,7 +288,8 @@ at *T*, commits *T* in a checkpoint before copying anything, copies the collecti
 order with `readConcern: snapshot` at *T*, then streams every change at or after *T*. The copy
 holds every write at or before *T* and the stream every change at or after it, so nothing is
 missed. Changes at exactly *T* (whole transactions included) arrive twice; puts, deletes and
-history consumers tolerate that. Resume tokens are never decoded.
+history consumers tolerate that. A `changelog` starts its stream just after *T* instead, so no
+write is counted twice. Resume tokens are never decoded.
 
 - A restart during the copy resumes after the last checkpointed `_id` at the same *T*. A
   restart before *T* commits copies nothing, so no partial copy can mix two snapshot times.

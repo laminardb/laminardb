@@ -105,12 +105,28 @@ pub enum SourceOutputMode {
     History,
     /// Full documents become keyed puts and deletes become key-only tombstones.
     Document,
+    /// Full documents as a Z-set with a trailing `__weight`: an insert adds the post-image, a
+    /// delete retracts the pre-image, and an update or replace retracts the pre-image then adds
+    /// the post-image.
+    Changelog,
 }
 
 str_enum!(SourceOutputMode, lowercase, ConnectorError, "unknown output mode",
     History => "history";
-    Document => "document"
+    Document => "document";
+    Changelog => "changelog"
 );
+
+impl SourceOutputMode {
+    /// Whether rows are typed columns projected from documents rather than history records.
+    #[must_use]
+    pub fn projects_documents(self) -> bool {
+        match self {
+            Self::History => false,
+            Self::Document | Self::Changelog => true,
+        }
+    }
+}
 
 /// Whether a fresh source copies the existing collection before streaming changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -141,7 +157,7 @@ pub struct MongoDbSourceConfig {
     /// Fixed collection name.
     pub collection: String,
 
-    /// History records or keyed document mutations.
+    /// History records, keyed document mutations, or a weighted document changelog.
     #[serde(default)]
     pub output_mode: SourceOutputMode,
 
@@ -152,11 +168,11 @@ pub struct MongoDbSourceConfig {
     /// Full document retrieval mode for update events.
     pub full_document_mode: FullDocumentMode,
 
-    /// Document-mode `Utf8` columns whose BSON values must be `ObjectId`s.
+    /// Projected `Utf8` columns whose BSON values must be `ObjectId`s.
     #[serde(default)]
     pub objectid_columns: Vec<String>,
 
-    /// Document-mode `Utf8` column that receives the complete canonical Extended JSON document.
+    /// Projected `Utf8` column that receives the complete canonical Extended JSON document.
     #[serde(default)]
     pub document_json_column: Option<String>,
 
@@ -256,31 +272,42 @@ impl MongoDbSourceConfig {
                     .into(),
             ));
         }
+        if self.change_time_column.is_some() && self.output_mode != SourceOutputMode::Document {
+            return Err(ConnectorError::ConfigurationError(
+                "MongoDB CDC change.time.column requires output.mode=document".into(),
+            ));
+        }
         match self.output_mode {
             SourceOutputMode::History => {
-                if !self.objectid_columns.is_empty()
-                    || self.document_json_column.is_some()
-                    || self.change_time_column.is_some()
-                {
+                if !self.objectid_columns.is_empty() || self.document_json_column.is_some() {
                     return Err(ConnectorError::ConfigurationError(
-                        "MongoDB CDC objectid.columns, document.json.column and \
-                         change.time.column require output.mode=document"
+                        "MongoDB CDC objectid.columns and document.json.column require \
+                         output.mode=document or changelog"
                             .into(),
                     ));
                 }
             }
-            SourceOutputMode::Document => {
+            SourceOutputMode::Document | SourceOutputMode::Changelog => {
+                let mode = self.output_mode;
                 if self.full_document_mode != FullDocumentMode::RequirePostImage {
-                    return Err(ConnectorError::ConfigurationError(
-                        "MongoDB CDC output.mode=document requires full.document.mode=required: \
-                         a keyed put needs the exact post-image of every update"
-                            .into(),
-                    ));
+                    return Err(ConnectorError::ConfigurationError(format!(
+                        "MongoDB CDC output.mode={mode} requires full.document.mode=required: \
+                         each update needs the exact post-image"
+                    )));
                 }
                 if !self.pipeline.is_empty() {
+                    return Err(ConnectorError::ConfigurationError(format!(
+                        "MongoDB CDC output.mode={mode} cannot use a change-stream pipeline; \
+                         filtering changes would leave stale documents downstream"
+                    )));
+                }
+                if mode == SourceOutputMode::Changelog
+                    && self.snapshot_mode != SnapshotMode::Initial
+                {
                     return Err(ConnectorError::ConfigurationError(
-                        "MongoDB CDC output.mode=document cannot use a change-stream pipeline; \
-                         filtering changes would leave stale documents in the target"
+                        "MongoDB CDC output.mode=changelog requires snapshot.mode=initial: a \
+                         retraction of a document that was never emitted would corrupt \
+                         downstream state"
                             .into(),
                     ));
                 }

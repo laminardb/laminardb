@@ -427,6 +427,8 @@ mod kafka;
 #[cfg(feature = "kafka")]
 #[path = "common/temporal_trades.rs"]
 mod temporal_trades;
+#[path = "common/view_totals.rs"]
+mod view_totals;
 
 /// A change-time column carries the watermark of an upsert source keyed by `id`: it feeds a
 /// temporal join's right side, and each trade joins the rate its key had at the trade's time,
@@ -632,9 +634,7 @@ async fn unsupported_upsert_compositions_fail_before_data_moves() {
 const CHANGELOG_COLUMNS: &str = "id BIGINT NOT NULL, label VARCHAR NOT NULL, qty INT, \
      __weight BIGINT NOT NULL, PRIMARY KEY (id)";
 
-type Totals = BTreeMap<String, (i64, i64)>;
-
-async fn totals(client: &tokio_postgres::Client, query: &str) -> Totals {
+async fn totals(client: &tokio_postgres::Client, query: &str) -> view_totals::Totals {
     client
         .query(query, &[])
         .await
@@ -1643,48 +1643,7 @@ async fn restart_inside_the_snapshot_fails_closed_under_a_keyed_sink() {
 const NARROW_ROWS: i64 = 200_000;
 
 /// `label -> (SUM(qty), COUNT(*))` of the `totals` view.
-async fn view_totals(db: &LaminarDB) -> Totals {
-    use arrow::array::AsArray;
-    use arrow::datatypes::{DataType, Int64Type};
-
-    let laminar_db::ExecuteResult::Query(mut query) = db
-        .execute("SELECT label, total, n FROM totals")
-        .await
-        .expect("query the view")
-    else {
-        panic!("expected a query result");
-    };
-    let batches = tokio::time::timeout(
-        CONVERGE,
-        query.subscribe_raw().expect("subscribe").read_all(),
-    )
-    .await
-    .expect("the view read in time")
-    .expect("read the view");
-    let mut totals = Totals::new();
-    for batch in &batches {
-        let column = |index: usize, kind: &DataType| {
-            arrow::compute::cast(batch.column(index), kind).expect("view column type")
-        };
-        let (labels, sums, counts) = (
-            column(0, &DataType::Utf8),
-            column(1, &DataType::Int64),
-            column(2, &DataType::Int64),
-        );
-        let (labels, sums, counts) = (
-            labels.as_string::<i32>(),
-            sums.as_primitive::<Int64Type>(),
-            counts.as_primitive::<Int64Type>(),
-        );
-        for row in 0..batch.num_rows() {
-            totals.insert(
-                labels.value(row).to_string(),
-                (sums.value(row), counts.value(row)),
-            );
-        }
-    }
-    totals
-}
+const LABEL_TOTALS: &str = "SELECT label, total, n FROM totals";
 
 /// A database checkpointing every 100 ms whose sources return at most 64 rows per poll, so a
 /// chunk of the copy is emitted in many pieces and barriers arrive between them.
@@ -1736,10 +1695,10 @@ async fn a_changelog_copy_read_only_by_a_view_resumes_inside_the_snapshot_exactl
     let db = open_with_small_polls(storage.path()).await;
     execute_all(&db, &statements).await;
     db.start().await.expect("start");
-    let copied = |totals: &Totals| totals.values().map(|(_, n)| n).sum::<i64>();
+    let copied = |totals: &view_totals::Totals| totals.values().map(|(_, n)| n).sum::<i64>();
     let partial = eventually(
         CONVERGE,
-        || view_totals(&db),
+        || view_totals::read(&db, LABEL_TOTALS, CONVERGE),
         |totals| copied(totals) > NARROW_ROWS / 10,
     )
     .await;
@@ -1773,7 +1732,12 @@ async fn a_changelog_copy_read_only_by_a_view_resumes_inside_the_snapshot_exactl
         &format!("SELECT label, SUM(qty)::bigint, COUNT(*) FROM {t} GROUP BY label"),
     )
     .await;
-    let observed = eventually(CONVERGE, || view_totals(&db), |got| got == &expected).await;
+    let observed = eventually(
+        CONVERGE,
+        || view_totals::read(&db, LABEL_TOTALS, CONVERGE),
+        |got| got == &expected,
+    )
+    .await;
     assert_eq!(observed, expected, "the view after the resumed copy");
     // A restart after the copy ended streams without copying a row.
     let copied_after_restart: f64 = registry

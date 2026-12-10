@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- MongoDB CDC: `output.mode = 'changelog'` emits each document version with a trailing
+  `__weight`: an insert adds the new document, a delete retracts the old one, and an update or
+  replace retracts the old version, then adds the new one, both read from MongoDB's pre- and
+  post-images. Filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates and materialized views over a
+  collection therefore stay equal to its current contents. It needs `snapshot.mode=initial`; the
+  change stream starts just after the copy's snapshot time, so no write is counted twice. Embedded
+  and single-node server.
+
 ## [0.45.6]
 
 ### Fixed

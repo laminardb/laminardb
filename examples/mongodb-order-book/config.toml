@@ -1,0 +1,39 @@
+# The SQL below runs at every start; a restart resumes from the last checkpoint.
+
+sql = """
+CREATE SOURCE book (
+    _id VARCHAR NOT NULL,
+    symbol VARCHAR,
+    side VARCHAR,
+    price DECIMAL(18, 8),
+    qty DECIMAL(18, 8),
+    __weight BIGINT NOT NULL,
+    PRIMARY KEY (_id)
+) FROM "mongodb-cdc" (
+    'connection.uri' = 'mongodb://127.0.0.1:27117/?directConnection=true&tls=false',
+    'database' = 'market',
+    'collection' = 'levels',
+    'output.mode' = 'changelog',
+    'full.document.mode' = 'required',
+    'snapshot.mode' = 'initial'
+);
+
+CREATE MATERIALIZED VIEW top_of_book AS
+SELECT symbol,
+       MAX(CASE WHEN side = 'bid' THEN price END) AS best_bid,
+       MIN(CASE WHEN side = 'ask' THEN price END) AS best_ask,
+       SUM(CASE WHEN side = 'bid' THEN qty ELSE 0 END) AS bid_qty,
+       SUM(CASE WHEN side = 'ask' THEN qty ELSE 0 END) AS ask_qty,
+       COUNT(*) AS levels
+FROM book
+GROUP BY symbol;
+"""
+
+[server]
+mode = "single"
+bind = "127.0.0.1:8080"
+pgwire_bind = "127.0.0.1:5433"
+
+[checkpoint]
+url = "file:///tmp/laminardb-order-book/checkpoints"
+interval = "10s"
