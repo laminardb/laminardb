@@ -280,7 +280,10 @@ fn projection_validation_rejects_unsafe_declarations() {
         &document_options(&["missing".to_string()], None, None),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("undeclared"), "{error}");
+    assert!(
+        error.to_string().contains("not a document column"),
+        "{error}"
+    );
 }
 
 fn string_id() -> Field {
@@ -440,6 +443,28 @@ fn a_changelog_declares_exactly_one_trailing_weight() {
         assert!(error.to_string().contains("__weight"), "{error}");
         assert!(
             error.to_string().contains("output.mode=changelog"),
+            "{error}"
+        );
+    }
+    let weight_name = ["__weight".to_string()];
+    for options in [
+        ProjectionOptions {
+            objectid_columns: &weight_name,
+            ..CHANGELOG
+        },
+        ProjectionOptions {
+            document_json_column: Some("__weight"),
+            ..CHANGELOG
+        },
+    ] {
+        let error = DocumentProjection::try_new(
+            &schema(vec![string_id(), weight()]),
+            &["_id".to_string()],
+            &options,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a document column"),
             "{error}"
         );
     }

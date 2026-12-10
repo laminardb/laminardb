@@ -15,6 +15,15 @@ from pymongo import MongoClient
 COLUMNS = ("best_bid", "best_ask", "bid_qty", "ask_qty", "levels")
 
 
+def number(value):
+    """A normalized Decimal, or None for NULL (psql prints NULL as an empty field)."""
+    return None if value in (None, "") else Decimal(str(value)).normalize()
+
+
+def shown(value):
+    return "NULL" if value is None else f"{value:f}"
+
+
 def side_is(side, value, otherwise):
     return {"$cond": [{"$eq": ["$side", side]}, value, otherwise]}
 
@@ -29,7 +38,7 @@ def collection_books(levels):
         "levels": {"$sum": 1},
     }}]
     return {
-        row["_id"]: tuple(Decimal(str(row[column])).normalize() for column in COLUMNS)
+        row["_id"]: tuple(number(row[column]) for column in COLUMNS)
         for row in levels.aggregate(pipeline)
     }
 
@@ -43,7 +52,7 @@ def view_books(pgwire):
     books = {}
     for line in output.splitlines():
         symbol, *values = line.split("|")
-        books[symbol] = tuple(Decimal(value).normalize() for value in values)
+        books[symbol] = tuple(number(value) for value in values)
     return books
 
 
@@ -61,7 +70,7 @@ def main():
         expected, actual = collection_books(levels), view_books(args.pgwire)
         if expected == actual:
             for symbol, values in sorted(actual.items()):
-                print(symbol, "  ".join(f"{c}={v:f}" for c, v in zip(COLUMNS, values)))
+                print(symbol, "  ".join(f"{c}={shown(v)}" for c, v in zip(COLUMNS, values)))
             print(f"view equals the collection ({sum(v[-1] for v in actual.values())} levels)")
             return
         if time.monotonic() >= deadline:

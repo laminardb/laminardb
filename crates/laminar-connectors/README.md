@@ -43,7 +43,7 @@ New to it? [Try it locally](#try-mongodb-cdc-locally) first.
 |---|---|---|---|
 | `history` (default) | One immutable, versioned record per change event (and per snapshot copy) | Append-only | Append-only sinks; tested with files, Delta and Iceberg append, PostgreSQL append, and MongoDB `cdc_replay` |
 | `document` | Full post-image → keyed put; delete → key-only tombstone | Keyed upsert | PostgreSQL upsert + `changelog.mode`, Delta `write.mode=upsert` |
-| `changelog` | Z-set with a trailing `__weight BIGINT NOT NULL`: insert `+1`, delete `−1` pre-image, update or replace `−1` pre-image then `+1` post-image | Full changelog | Projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates and materialized views, and full-changelog sinks; windows and joins with other streams are rejected. Needs `snapshot.mode=initial` ([Changelog](#changelog)) |
+| `changelog` | Z-set with a trailing `__weight BIGINT NOT NULL`: insert `+1`, delete `−1` pre-image, update or replace `−1` pre-image then `+1` post-image | Full changelog | Projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates and materialized views, and full-changelog sinks; windows, temporal joins and append-only sinks are rejected. Needs `snapshot.mode=initial` ([Changelog](#changelog)) |
 
 `snapshot.mode=never` (default) captures changes made after the source first opens; documents
 that already exist, and changes older than the oplog, are not read. `snapshot.mode=initial` first
@@ -278,8 +278,8 @@ SELECT side, SUM(qty) AS total, COUNT(*) AS levels FROM book GROUP BY side;
   `objectid.columns` and `document.json.column` apply. `change.time.column` is document-only.
 - Consumers are projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates (with
   `EMIT CHANGES`, or in a materialized view), and full-changelog sinks such as PostgreSQL upsert
-  with `changelog.mode = 'true'` and Delta `write.mode = 'upsert'`. Windows, joins with other
-  streams, and append sinks are rejected.
+  with `changelog.mode = 'true'` and Delta `write.mode = 'upsert'`. Windows, temporal joins and
+  append-only sinks are rejected.
 
 #### Initial snapshot
 
@@ -365,7 +365,7 @@ New to it? [Try it locally](#try-postgresql-cdc-locally) first.
 | `output.mode` | Rows | Contract | Consumers |
 |---|---|---|---|
 | `upsert` (default) | Current row per primary key; delete → key-only tombstone; a primary-key change → tombstone for the old key, then the new row | Keyed upsert | A keyed sink reading the source directly, tested with the PostgreSQL upsert sink (`changelog.mode = 'true'`); the right side of a temporal join, with a watermark on [`change.time.column`](#change-time-and-temporal-joins). Streams over it are rejected |
-| `changelog` | Z-set with a trailing `__weight BIGINT NOT NULL`: insert `+1`, delete `−1`, update `−1` old row then `+1` new row | Full changelog | A PostgreSQL upsert sink with `changelog.mode`, directly or through projections, filters, and non-windowed `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates with `EMIT CHANGES`; windows, joins with other streams, and append sinks are rejected. Needs `snapshot.mode=initial` |
+| `changelog` | Z-set with a trailing `__weight BIGINT NOT NULL`: insert `+1`, delete `−1`, update `−1` old row then `+1` new row | Full changelog | A PostgreSQL upsert sink with `changelog.mode`, directly or through projections, filters, and non-windowed `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates with `EMIT CHANGES`; windows, temporal joins and append-only sinks are rejected. Needs `snapshot.mode=initial` |
 
 `snapshot.mode=initial` (default) copies the table, then streams every later change.
 `snapshot.mode=never` streams only changes committed after the source creates its slot.

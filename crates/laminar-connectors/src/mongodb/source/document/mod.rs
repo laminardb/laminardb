@@ -159,20 +159,6 @@ impl DocumentProjection {
         if !primary_key.iter().any(|column| column == "_id") {
             return Err(projection_error(mode, "PRIMARY KEY must include _id"));
         }
-        for column in options
-            .objectid_columns
-            .iter()
-            .map(String::as_str)
-            .chain(options.document_json_column)
-            .chain(options.change_time_column)
-        {
-            if schema.field_with_name(column).is_err() {
-                return Err(projection_error(
-                    mode,
-                    format!("projection option names undeclared column '{column}'"),
-                ));
-            }
-        }
         let fields = if weighted {
             fields_before_weight(schema.fields()).ok_or_else(|| {
                 projection_error(mode, "declare a trailing '__weight BIGINT NOT NULL' column")
@@ -180,6 +166,20 @@ impl DocumentProjection {
         } else {
             &schema.fields()[..]
         };
+        for column in options
+            .objectid_columns
+            .iter()
+            .map(String::as_str)
+            .chain(options.document_json_column)
+            .chain(options.change_time_column)
+        {
+            if !fields.iter().any(|field| field.name() == column) {
+                return Err(projection_error(
+                    mode,
+                    format!("projection option names '{column}', which is not a document column"),
+                ));
+            }
+        }
         let mut columns = Vec::with_capacity(fields.len());
         let mut key_columns = Vec::with_capacity(primary_key.len());
         let mut change_time_column_index = None;
