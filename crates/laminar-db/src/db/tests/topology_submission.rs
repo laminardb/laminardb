@@ -1035,6 +1035,63 @@ async fn topology_source_and_managed_stream_removal_preserves_survivors_through_
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }
 
+fn topic_total(probe: &runtime_probe::InstallationProbe, topic: &str) -> i64 {
+    total(
+        &probe
+            .output
+            .lock()
+            .iter()
+            .filter(|(output, _)| output == topic)
+            .map(|(_, batch)| batch.clone())
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[tokio::test]
+async fn topology_adds_unnest_streams_to_a_running_cluster() {
+    let (fixture, probe) = running_parent().await;
+    let addition = request(
+        1701,
+        vec![
+            "CREATE STREAM exploded AS SELECT id, ts, unnest(make_array(value, value * 10)) AS total FROM trades".into(),
+            "CREATE SINK exploded_sink FROM exploded INTO \"planning-sink\" ('topic' = 'exploded-output')".into(),
+            "CREATE STREAM nested AS SELECT id, part AS total FROM (SELECT id, unnest(make_array(value, value * 10)) AS part FROM trades) AS legs WHERE part > 5".into(),
+            "CREATE SINK nested_sink FROM nested INTO \"planning-sink\" ('topic' = 'nested-output')".into(),
+        ],
+    );
+    Box::pin(fixture.db.submit_cluster_topology_change(&addition))
+        .await
+        .unwrap();
+    active(&fixture, addition.operation_id).await;
+    probe.output.lock().clear();
+    probe.input.lock().insert(
+        "trades".into(),
+        std::collections::VecDeque::from([runtime_probe::positioned(
+            input(5)["trades"][0].clone(),
+            3,
+        )]),
+    );
+    wait_until(|| topic_total(&probe, "exploded-output") == 3 * (5 + 50)).await;
+    wait_until(|| topic_total(&probe, "nested-output") == 3 * 50).await;
+    assert!(Box::pin(fixture.db.checkpoint()).await.unwrap().success);
+
+    let aggregate_in_select = request(
+        1702,
+        vec!["CREATE STREAM part_counts AS SELECT unnest(make_array(value, value * 10)) AS part, COUNT(*) AS total FROM trades GROUP BY 1 EMIT CHANGES".into()],
+    );
+    let refused = when_planning_idle(|| {
+        fixture.db.validate_cluster_topology_change(
+            TopologyVersion::new(2).unwrap(),
+            &aggregate_in_select.statements,
+        )
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains("UNNEST"), "{refused}");
+    Box::pin(fixture.db.shutdown()).await.unwrap();
+}
+
 #[tokio::test]
 async fn topology_compatible_stateless_replacement_preserves_managed_state_and_source_progress() {
     let (fixture, probe) = running_parent().await;

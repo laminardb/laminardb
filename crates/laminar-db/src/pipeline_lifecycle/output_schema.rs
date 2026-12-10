@@ -116,6 +116,7 @@ pub(crate) async fn resolve_stream_output_schemas(
                         StreamOutputShape {
                             aggregate: false,
                             projection_filter: false,
+                            stateless_row_transform: false,
                             planned_functions_immutable: true,
                         },
                     )
@@ -138,6 +139,11 @@ pub(crate) async fn resolve_stream_output_schemas(
                                 &plan,
                             )
                             .is_some(),
+                            stateless_row_transform: is_stateless_row_transform(
+                                &plan,
+                                &reg.query_sql,
+                                reference_tables,
+                            ),
                             planned_functions_immutable:
                                 crate::sql_analysis::planned_functions_are_immutable(&plan),
                         },
@@ -366,6 +372,11 @@ pub(crate) async fn resolve_stream_output_schemas(
                 .filter(|(_, shape)| shape.projection_filter)
                 .map(|(name, _)| name.clone())
                 .collect(),
+            stateless_row_transforms: shapes
+                .iter()
+                .filter(|(_, shape)| shape.stateless_row_transform)
+                .map(|(name, _)| name.clone())
+                .collect(),
         })
     }
     .await;
@@ -384,12 +395,27 @@ pub(crate) struct ResolvedStreamOutputs {
     pub(crate) exchange_plan: crate::exchange_plan::ExchangePlan,
     /// Streams that only project and filter one input.
     pub(crate) projections: rustc_hash::FxHashSet<String>,
+    /// Streams whose plan only projects, filters and unnests one input, at any nesting.
+    pub(crate) stateless_row_transforms: rustc_hash::FxHashSet<String>,
 }
 
 pub(super) struct StreamOutputShape {
     aggregate: bool,
     projection_filter: bool,
+    stateless_row_transform: bool,
     planned_functions_immutable: bool,
+}
+
+/// A stream's inputs are the tables its SQL names, less the reference tables it looks up.
+fn is_stateless_row_transform(
+    plan: &datafusion_expr::LogicalPlan,
+    query_sql: &str,
+    reference_tables: &rustc_hash::FxHashSet<String>,
+) -> bool {
+    let inputs = crate::sql_analysis::extract_table_references(query_sql);
+    crate::sql_analysis::is_stateless_row_transform(plan, |table| {
+        inputs.contains(table.table()) && !reference_tables.contains(table.table())
+    })
 }
 
 /// Certify every aggregate and window against the inputs the operator graph installs for it.
@@ -419,10 +445,21 @@ async fn certify_managed_aggregates(
         )
         .await
         .map_err(|error| {
-            DbError::Pipeline(format!(
-                "stream '{}' aggregate could not be certified: {error}",
-                reg.name
-            ))
+            let capability =
+                crate::operator::sql_query::classify_sql_capability(&reg.query_sql, ctx);
+            if capability
+                == crate::operator::capability::OperatorCapability::aggregate_over_unnest()
+            {
+                DbError::Pipeline(format!(
+                    "stream '{}': {}",
+                    reg.name, capability.cluster_status
+                ))
+            } else {
+                DbError::Pipeline(format!(
+                    "stream '{}' aggregate could not be certified: {error}",
+                    reg.name
+                ))
+            }
         })?;
         if !certified {
             return Err(DbError::Pipeline(format!(

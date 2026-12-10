@@ -43,6 +43,28 @@ fn sql_capability_classification_is_shape_aware_and_fail_closed() {
     assert_eq!(scalar.state_class, OperatorStateClass::Stateless);
     assert_eq!(scalar.cluster_status, ClusterExecutionStatus::DdlGuarded);
 
+    assert_eq!(
+        classify("SELECT key, unnest(tags) AS tag FROM events WHERE value > 1"),
+        OperatorCapability::stateless_sql_query()
+    );
+    for aggregate in [
+        "SELECT unnest(tags) AS tag, COUNT(*) AS n FROM events GROUP BY 1",
+        "SELECT unnest(tags) AS tag FROM events GROUP BY ALL",
+        "SELECT key, unnest(tags) AS tag FROM events GROUP BY key, tag",
+        "SELECT unnest(tags) AS tag FROM events HAVING COUNT(*) > 1",
+    ] {
+        assert_eq!(
+            classify(aggregate),
+            OperatorCapability::aggregate_over_unnest(),
+            "{aggregate}"
+        );
+    }
+    assert_eq!(
+        classify("SELECT tag FROM (SELECT unnest(tags) AS tag FROM events) nested"),
+        OperatorCapability::unclassified_sql_query(),
+        "the planner, not the parser, certifies nested row transforms"
+    );
+
     let global = classify("SELECT COUNT(*) AS n FROM events");
     assert_eq!(global.state_class, OperatorStateClass::GlobalSingleton);
     assert_eq!(global.cluster_status, ClusterExecutionStatus::DdlGuarded);

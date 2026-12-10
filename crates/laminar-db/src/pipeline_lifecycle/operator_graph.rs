@@ -195,6 +195,8 @@ impl LaminarDB {
         #[cfg(feature = "cluster")]
         graph.set_colocated_aggregates(resolved.exchange_plan.colocated_aggregates());
         #[cfg(feature = "cluster")]
+        graph.set_stateless_row_transforms(resolved.stateless_row_transforms.clone());
+        #[cfg(feature = "cluster")]
         graph.set_event_time_forwards(resolved.exchange_plan.event_time_forwards());
         for (name, schema) in &resolved.schemas {
             graph.register_intermediate_schema(name, schema);
