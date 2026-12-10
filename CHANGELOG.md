@@ -25,8 +25,9 @@
   rejected, and the message now names the shapes a cluster admits. Upgrade every node before
   creating such a stream: an older node refuses it.
 - An aggregate or window with `UNNEST` in its own `SELECT` now fails at `CREATE` with "an
-  aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream and aggregate that stream"
-  instead of an internal `__unnest_placeholder` planning error, in every mode.
+  aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream that the aggregate reads, or
+  that reads the aggregate" instead of an internal `__unnest_placeholder` planning error or a
+  generic post-aggregate projection error, in every mode.
 - Cluster: `retain_history` on a stream that is split into stages now checks the owner's own
   query over its stages, as `CREATE` does. Topology admission had checked the unsplit query and
   refused durable history on every split aggregate, including existing ones.

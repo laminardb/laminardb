@@ -24,9 +24,9 @@ use laminar_sql::translator::{WindowOperatorConfig, WindowType};
 
 use crate::aggregate_state::{
     apply_compiled_having, compile_having_filter, compile_plan_expr, extract_clauses,
-    find_aggregate, query_fingerprint_with_config, reject_unnest_in_aggregate_select, AggFuncSpec,
-    AggregateInput, CompiledProjection, ConcreteAggregateState, ConcreteInputMode,
-    FixedWidthKeyGrouper, IncrementalAggState, PreAggBuilder,
+    find_aggregate, query_fingerprint_with_config, AggFuncSpec, AggregateInput, CompiledProjection,
+    ConcreteAggregateState, ConcreteInputMode, FixedWidthKeyGrouper, IncrementalAggState,
+    PreAggBuilder,
 };
 use crate::error::DbError;
 
@@ -536,7 +536,7 @@ impl CoreWindowState {
         let Some(agg_info) = find_aggregate(plan) else {
             return Ok(None);
         };
-        reject_unnest_in_aggregate_select(plan)?;
+        crate::sql_analysis::reject_unnest_in_aggregate_select(plan)?;
 
         let group_exprs = agg_info.group_exprs;
         let aggr_exprs = agg_info.aggr_exprs;

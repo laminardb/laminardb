@@ -12719,6 +12719,11 @@ async fn aggregate_with_unnest_in_its_own_select_is_refused_readably() {
          FROM events GROUP BY 1 EMIT CHANGES",
         "CREATE STREAM shifted_parts AS SELECT unnest(make_array(k)) + 1 AS part, \
          COUNT(*) AS n FROM events WHERE k > 0 GROUP BY 1 EMIT CHANGES",
+        "CREATE STREAM key_parts AS SELECT unnest(make_array(k)) AS part, COUNT(*) AS n \
+         FROM events GROUP BY k EMIT CHANGES",
+        "CREATE STREAM key_windows AS SELECT TUMBLE(ts, INTERVAL '1' SECOND) AS bucket, \
+         unnest(make_array(k)) AS part, COUNT(*) AS n FROM events \
+         GROUP BY TUMBLE(ts, INTERVAL '1' SECOND), k EMIT ON WINDOW CLOSE",
         "CREATE MATERIALIZED VIEW parts_view AS \
          SELECT unnest(make_array(k, k + 1)) AS part, COUNT(*) AS n FROM events GROUP BY 1",
     ] {

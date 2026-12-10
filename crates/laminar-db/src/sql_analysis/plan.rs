@@ -10,6 +10,32 @@ use arrow::array::RecordBatch;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::{LogicalPlan, Volatility};
 
+/// Refuses an aggregate that unnests in its own `SELECT`. Unnesting its input names the planner's
+/// unnest placeholders, which no pre-aggregation query over the routed rows can name; unnesting a
+/// group key plans the `UNNEST` above the aggregate, where managed state keeps no projection.
+pub(crate) fn reject_unnest_in_aggregate_select(
+    plan: &LogicalPlan,
+) -> Result<(), crate::error::DbError> {
+    // A subquery, aliased or not, plans its own projection between the aggregate and its UNNEST.
+    let unnests = plan.exists(|node| match node {
+        LogicalPlan::Aggregate(aggregate) => {
+            Ok(matches!(aggregate.input.as_ref(), LogicalPlan::Unnest(_)))
+        }
+        LogicalPlan::Unnest(unnest) => unnest
+            .input
+            .exists(|below| Ok(matches!(below, LogicalPlan::Aggregate(_)))),
+        _ => Ok(false),
+    });
+    if unnests.unwrap_or(false) {
+        return Err(crate::error::DbError::Unsupported(format!(
+            "[{}] an aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream that the \
+             aggregate reads, or that reads the aggregate",
+            laminar_core::error_codes::SQL_UNSUPPORTED
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn unaliased(mut expr: &datafusion_expr::Expr) -> &datafusion_expr::Expr {
     while let datafusion_expr::Expr::Alias(alias) = expr {
         expr = &alias.expr;

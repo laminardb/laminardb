@@ -446,8 +446,8 @@ GROUP BY trade_count;
   filter or `UNNEST` beneath it runs before its rows move to the aggregate's nodes. In embedded and
   single-node mode one operator runs such a query.
 - An aggregate or window cannot `UNNEST` in its own `SELECT` in any mode. `UNNEST` in a named
-  stream and aggregate that stream; in cluster mode a subquery that unnests also works, because it
-  becomes a stage.
+  stream that the aggregate reads, or that reads the aggregate; in cluster mode a subquery that
+  unnests below the aggregate also works, because it becomes a stage.
 - Stages belong to their stream or view. `SHOW STREAMS` and `SUBSCRIBE` see only the stream,
   `DROP STREAM` or `DROP MATERIALIZED VIEW` removes its stages, and no other statement may read,
   drop or create a `$stage` name. A failed `CREATE` removes the stages it created.
