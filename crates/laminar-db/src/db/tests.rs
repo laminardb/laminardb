@@ -12705,10 +12705,16 @@ async fn interval_join_reads_an_unnest_stream() {
 #[tokio::test]
 async fn aggregate_with_unnest_in_its_own_select_is_refused_readably() {
     let db = LaminarDB::open().unwrap();
-    db.execute("CREATE SOURCE events (k BIGINT, ts TIMESTAMP NOT NULL)")
-        .await
-        .unwrap();
+    db.execute(
+        "CREATE SOURCE events (k BIGINT, ts TIMESTAMP NOT NULL, \
+         WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
+    )
+    .await
+    .unwrap();
     for sql in [
+        "CREATE STREAM part_windows AS SELECT TUMBLE(ts, INTERVAL '1' SECOND) AS bucket, \
+         unnest(make_array(k)) AS part, COUNT(*) AS n FROM events \
+         GROUP BY TUMBLE(ts, INTERVAL '1' SECOND), 2 EMIT ON WINDOW CLOSE",
         "CREATE STREAM parts AS SELECT unnest(make_array(k, k + 1)) AS part, COUNT(*) AS n \
          FROM events GROUP BY 1 EMIT CHANGES",
         "CREATE STREAM shifted_parts AS SELECT unnest(make_array(k)) + 1 AS part, \

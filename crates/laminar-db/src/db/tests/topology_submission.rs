@@ -1049,6 +1049,8 @@ async fn topology_adds_unnest_streams_and_a_staged_aggregate_to_a_running_cluste
             "CREATE SINK exploded_sink FROM exploded INTO \"planning-sink\" ('topic' = 'exploded-output')".into(),
             "CREATE STREAM nested AS SELECT id, part AS total FROM (SELECT id, unnest(make_array(value, value * 10)) AS part FROM trades) AS legs WHERE part > 5".into(),
             "CREATE SINK nested_sink FROM nested INTO \"planning-sink\" ('topic' = 'nested-output')".into(),
+            "CREATE STREAM legs AS SELECT id, ts, unnest(make_array(named_struct('side', id, 'qty', value), named_struct('side', id, 'qty', value * 2)))['qty'] AS total FROM trades".into(),
+            "CREATE SINK legs_sink FROM legs INTO \"planning-sink\" ('topic' = 'legs-output')".into(),
             "CREATE STREAM part_totals AS SELECT id, SUM(part) AS total FROM (SELECT id, unnest(make_array(value, value * 10)) AS part FROM trades) AS legs GROUP BY id EMIT CHANGES WITH ('retain_history' = '4mb')".into(),
             "CREATE SINK part_totals_sink FROM part_totals INTO \"planning-sink\" ('topic' = 'part-totals-output')".into(),
         ],
@@ -1067,6 +1069,7 @@ async fn topology_adds_unnest_streams_and_a_staged_aggregate_to_a_running_cluste
     );
     wait_until(|| topic_total(&probe, "exploded-output") == 3 * (5 + 50)).await;
     wait_until(|| topic_total(&probe, "nested-output") == 3 * 50).await;
+    wait_until(|| topic_total(&probe, "legs-output") == 3 * (5 + 10)).await;
     wait_until(|| topic_total(&probe, "part-totals-output") == 3 * (5 + 50)).await;
     assert!(fixture
         .db

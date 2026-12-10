@@ -383,8 +383,8 @@ pub(crate) fn reject_unnest_in_aggregate_select(plan: &LogicalPlan) -> Result<()
     });
     if unnests.unwrap_or(false) {
         return Err(DbError::Unsupported(format!(
-            "[{}] an aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream or a \
-             subquery it reads",
+            "[{}] an aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream and \
+             aggregate that stream",
             laminar_core::error_codes::SQL_UNSUPPORTED
         )));
     }

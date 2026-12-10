@@ -25,8 +25,11 @@
   rejected, and the message now names the shapes a cluster admits. Upgrade every node before
   creating such a stream: an older node refuses it.
 - An aggregate or window with `UNNEST` in its own `SELECT` now fails at `CREATE` with "an
-  aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream or a subquery it reads"
+  aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream and aggregate that stream"
   instead of an internal `__unnest_placeholder` planning error, in every mode.
+- Cluster: `retain_history` on a stream that is split into stages now checks the owner's own
+  query over its stages, as `CREATE` does. Topology admission had checked the unsplit query and
+  refused durable history on every split aggregate, including existing ones.
 - Append-only views: a committed read with an event-time filter no longer skips a segment that
   holds no event-time bounds. Such a segment holds only `NULL` event times, or was sealed before
   the view's query forwarded an event-time column.
