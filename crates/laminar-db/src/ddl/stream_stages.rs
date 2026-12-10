@@ -24,9 +24,19 @@ impl LaminarDB {
         owner: &str,
         query_sql: &str,
     ) -> Result<Option<SplitQuery>, DbError> {
-        crate::sql_analysis::split_stream_query(owner, query_sql, &|function| {
-            datafusion_expr::registry::FunctionRegistry::udaf(&self.ctx, function).is_ok()
-        })
+        let staged_subqueries = if self.is_cluster_runtime() {
+            crate::sql_analysis::StagedSubqueries::All
+        } else {
+            crate::sql_analysis::StagedSubqueries::StatefulOnly
+        };
+        crate::sql_analysis::split_stream_query(
+            owner,
+            query_sql,
+            &|function| {
+                datafusion_expr::registry::FunctionRegistry::udaf(&self.ctx, function).is_ok()
+            },
+            staged_subqueries,
+        )
     }
 
     /// Creates each stage and then the owner over them; on failure the created stages are dropped.
@@ -509,6 +519,33 @@ mod tests {
         // Key 1 moves from one to two rows only if its stage count was restored.
         push(&db, &[1]);
         let expected = std::collections::BTreeMap::from([((1, 2), 1), ((1, 3), -1), ((2, 1), 1)]);
+        assert_eq!(consolidated_changes(&mut portal, &expected).await, expected);
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_aggregate_over_an_unnest_subquery_runs_as_one_operator() {
+        let storage = tempfile::tempdir().unwrap();
+        let db = checkpointed_db(
+            storage.path(),
+            "CREATE STREAM out AS SELECT part AS n, COUNT(*) AS keys FROM \
+             (SELECT unnest(make_array(k, k + 10)) AS part FROM events) AS parts \
+             GROUP BY part EMIT CHANGES",
+        )
+        .await;
+        assert!(catalog_names(&db).iter().all(|name| !name.contains('$')));
+        db.start().await.unwrap();
+        let mut portal = db
+            .open_subscription("out", None, crate::subscription::SubscribeStart::Tail)
+            .await
+            .unwrap();
+        push(&db, &[1, 2, 1]);
+        let expected = std::collections::BTreeMap::from([
+            ((1, 2), 1),
+            ((2, 1), 1),
+            ((11, 2), 1),
+            ((12, 1), 1),
+        ]);
         assert_eq!(consolidated_changes(&mut portal, &expected).await, expected);
         db.shutdown().await.unwrap();
     }

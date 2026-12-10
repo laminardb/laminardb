@@ -66,8 +66,9 @@ impl ScanPruning {
         if range == TimeRange::default() {
             return true;
         }
-        // A segment without bounds holds only NULL event times, which no range matches.
-        bounds.is_some_and(|bounds| {
+        // A segment without bounds holds only NULL event times, or was sealed before the view's
+        // query forwarded an event-time column; only bounds prove a segment outside the range.
+        bounds.is_none_or(|bounds| {
             range.min.is_none_or(|min| bounds.max >= min)
                 && range.max.is_none_or(|max| bounds.min <= max)
         })
@@ -276,7 +277,7 @@ mod tests {
         assert!(pruning.keeps_segment(bounds(0, 100)));
         assert!(pruning.keeps_segment(bounds(200, 300)));
         assert!(!pruning.keeps_segment(bounds(201, 300)));
-        assert!(!pruning.keeps_segment(None));
+        assert!(pruning.keeps_segment(None));
 
         let between = ScanPruning::new(&append, &[col("ts").between(ts(10), ts(20))]);
         assert!(!between.keeps_segment(bounds(21, 30)));

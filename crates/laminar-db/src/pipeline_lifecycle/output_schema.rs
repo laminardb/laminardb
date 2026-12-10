@@ -357,6 +357,18 @@ pub(crate) async fn resolve_stream_output_schemas(
             source_event_time,
         )
         .await?;
+        #[cfg(feature = "cluster")]
+        let stateless_row_transforms = plans
+            .iter()
+            .filter(|(name, plan)| {
+                exchange_plan.stream(name).is_some_and(|stream| {
+                    crate::sql_analysis::is_stateless_row_transform(plan, |table| {
+                        stream.inputs.keys().any(|port| port.upstream() == table.table())
+                    })
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         Ok(ResolvedStreamOutputs {
             schemas,
             changelog_carrying,
@@ -366,6 +378,8 @@ pub(crate) async fn resolve_stream_output_schemas(
                 .filter(|(_, shape)| shape.projection_filter)
                 .map(|(name, _)| name.clone())
                 .collect(),
+            #[cfg(feature = "cluster")]
+            stateless_row_transforms,
         })
     }
     .await;
@@ -384,6 +398,9 @@ pub(crate) struct ResolvedStreamOutputs {
     pub(crate) exchange_plan: crate::exchange_plan::ExchangePlan,
     /// Streams that only project and filter one input.
     pub(crate) projections: rustc_hash::FxHashSet<String>,
+    /// Streams whose plan only projects, filters and unnests one input, at any nesting.
+    #[cfg(feature = "cluster")]
+    pub(crate) stateless_row_transforms: rustc_hash::FxHashSet<String>,
 }
 
 pub(super) struct StreamOutputShape {

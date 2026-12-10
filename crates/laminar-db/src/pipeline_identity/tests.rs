@@ -363,7 +363,7 @@ fn temporal_retention_changes_only_temporal_stream_identity() {
 }
 
 #[test]
-fn stream_identity_binds_its_exchange_plan() {
+fn stream_identity_binds_its_exchange_plan_but_not_its_event_time() {
     let registration = StreamRegistration {
         name: "per_key".into(),
         query_sql: "SELECT k, COUNT(*) AS n FROM joined GROUP BY k".into(),
@@ -379,7 +379,7 @@ fn stream_identity_binds_its_exchange_plan() {
         catalog_generation: 1,
         subscription_certificate: None,
     };
-    let identity_for = |exchange: PortExchange| {
+    let identity_for = |exchange: PortExchange, event_time| {
         let exchange_plan = ExchangePlan::from_streams([(
             registration.name.clone(),
             StreamPlan {
@@ -387,7 +387,7 @@ fn stream_identity_binds_its_exchange_plan() {
                 output: StreamProperties {
                     distribution: Distribution::Arbitrary,
                     changelog: ChangelogKind::RunningState,
-                    event_time: None,
+                    event_time,
                 },
             },
         )]);
@@ -412,8 +412,20 @@ fn stream_identity_binds_its_exchange_plan() {
     }]);
 
     assert_ne!(
-        identity_for(PortExchange::Repartition(key.clone())),
-        identity_for(PortExchange::Colocated(key))
+        identity_for(PortExchange::Repartition(key.clone()), None),
+        identity_for(PortExchange::Colocated(key.clone()), None)
+    );
+    // Forwarding event time through a stream that carried none keeps existing checkpoints.
+    assert_eq!(
+        identity_for(PortExchange::Repartition(key.clone()), None),
+        identity_for(
+            PortExchange::Repartition(key),
+            Some(crate::exchange_plan::EventTime {
+                column: "ts".into(),
+                max_out_of_orderness: Some(std::time::Duration::from_secs(1)),
+                origin: crate::exchange_plan::EventTimeOrigin::Source,
+            })
+        )
     );
 }
 

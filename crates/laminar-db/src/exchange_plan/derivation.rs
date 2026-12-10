@@ -11,14 +11,16 @@ use laminar_sql::parser::EmitClause;
 use laminar_sql::translator::{JoinOperatorConfig, StreamJoinConfig, TemporalJoinTranslatorConfig};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::event_time::{interval_join_event_time, union_event_time, window_event_time};
+use super::event_time::{
+    interval_join_event_time, row_transform_event_time, union_event_time, window_event_time,
+};
 use super::{
     ChangelogKind, Distribution, EventTime, ExchangePlan, ExchangePlanError, InputPort, JoinSide,
     KeyColumn, PartitionKey, PortExchange, StreamPlan, StreamProperties, WindowBoundary,
     GLOBAL_VNODE,
 };
 use crate::connector_manager::StreamRegistration;
-use crate::sql_analysis::ProjectionFilterInfo;
+use crate::sql_analysis::{unaliased, ProjectionFilterInfo};
 
 /// Derive the plan of every stream from the logical plans schema resolution built for it.
 /// `changelog` names every changelog-carrying source and stream; `reference_tables` are lookup
@@ -201,7 +203,8 @@ async fn plan_stream(
         ([input], Some(projection)) => stateless_output(input_properties(input), &projection),
         _ => (
             Distribution::Arbitrary,
-            union_event_time(logical, &input_properties),
+            row_transform_event_time(logical, &inputs, &input_properties)
+                .or_else(|| union_event_time(logical, &input_properties)),
         ),
     };
     Ok(forwarding(&inputs, forwarded.0, changelog, forwarded.1))
@@ -413,13 +416,6 @@ fn keyed_aggregate(
             event_time,
         },
     }
-}
-
-fn unaliased(mut expr: &Expr) -> &Expr {
-    while let Expr::Alias(alias) = expr {
-        expr = &alias.expr;
-    }
-    expr
 }
 
 fn group_key(expr: &Expr, field: &Field) -> KeyColumn {

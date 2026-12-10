@@ -536,6 +536,7 @@ impl CoreWindowState {
         let Some(agg_info) = find_aggregate(plan) else {
             return Ok(None);
         };
+        crate::sql_analysis::reject_unnest_in_aggregate_select(plan)?;
 
         let group_exprs = agg_info.group_exprs;
         let aggr_exprs = agg_info.aggr_exprs;
