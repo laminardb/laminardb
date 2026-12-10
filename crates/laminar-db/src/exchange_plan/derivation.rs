@@ -11,7 +11,9 @@ use laminar_sql::parser::EmitClause;
 use laminar_sql::translator::{JoinOperatorConfig, StreamJoinConfig, TemporalJoinTranslatorConfig};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::event_time::{interval_join_event_time, union_event_time, window_event_time};
+use super::event_time::{
+    interval_join_event_time, row_transform_event_time, union_event_time, window_event_time,
+};
 use super::{
     ChangelogKind, Distribution, EventTime, ExchangePlan, ExchangePlanError, InputPort, JoinSide,
     KeyColumn, PartitionKey, PortExchange, StreamPlan, StreamProperties, WindowBoundary,
@@ -201,7 +203,8 @@ async fn plan_stream(
         ([input], Some(projection)) => stateless_output(input_properties(input), &projection),
         _ => (
             Distribution::Arbitrary,
-            union_event_time(logical, &input_properties),
+            row_transform_event_time(logical, &inputs, &input_properties)
+                .or_else(|| union_event_time(logical, &input_properties)),
         ),
     };
     Ok(forwarding(&inputs, forwarded.0, changelog, forwarded.1))

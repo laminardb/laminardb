@@ -7,7 +7,7 @@
 
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::TableReference;
-use datafusion_expr::LogicalPlan;
+use datafusion_expr::{Expr, LogicalPlan};
 
 /// Whether `plan` is a stateless row transform over exactly one scan of a table `is_input`
 /// accepts.
@@ -36,6 +36,47 @@ pub(crate) fn is_stateless_row_transform(
         })
     });
     stateless && scans == 1
+}
+
+/// The first output column of a stateless row transform that carries scan column `column`
+/// unchanged. Traced by position through bare column references, so a computed column that
+/// reuses the name does not count; `UNNEST` repeats a column it does not expand on every row.
+pub(crate) fn forwarded_output_column(plan: &LogicalPlan, column: &str) -> Option<usize> {
+    (0..plan.schema().fields().len())
+        .find(|&output| scan_column(plan, output).is_some_and(|name| name == column))
+}
+
+/// The scan column that output `index` of `plan` carries unchanged.
+fn scan_column(plan: &LogicalPlan, index: usize) -> Option<&str> {
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            let mut expr = projection.expr.get(index)?;
+            while let Expr::Alias(alias) = expr {
+                expr = &alias.expr;
+            }
+            let Expr::Column(column) = expr else {
+                return None;
+            };
+            let input = projection.input.schema().index_of_column(column).ok()?;
+            scan_column(&projection.input, input)
+        }
+        LogicalPlan::Filter(filter) => scan_column(&filter.input, index),
+        LogicalPlan::SubqueryAlias(alias) => scan_column(&alias.input, index),
+        LogicalPlan::Unnest(unnest) => {
+            let input = *unnest.dependency_indices.get(index)?;
+            let expanded = unnest
+                .list_type_columns
+                .iter()
+                .any(|(list, _)| *list == input)
+                || unnest.struct_type_columns.contains(&input);
+            if expanded {
+                return None;
+            }
+            scan_column(&unnest.input, input)
+        }
+        LogicalPlan::TableScan(scan) => Some(scan.projected_schema.field(index).name()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -92,6 +133,40 @@ mod tests {
             "SELECT id, random() AS r, upper(id) AS loud FROM rfqs",
         ] {
             assert!(certified(sql).await, "{sql}");
+        }
+    }
+
+    async fn forwarded(sql: &str, column: &str) -> Option<String> {
+        let plan = context().state().create_logical_plan(sql).await.unwrap();
+        forwarded_output_column(&plan, column)
+            .map(|index| plan.schema().field(index).name().clone())
+    }
+
+    #[tokio::test]
+    async fn event_time_is_traced_by_position_through_unnest_and_nesting() {
+        for (sql, expected) in [
+            ("SELECT id, ts, unnest(legs) AS leg FROM rfqs", Some("ts")),
+            (
+                "SELECT unnest(legs)['side'] AS side, ts AS event_time FROM rfqs",
+                Some("event_time"),
+            ),
+            ("SELECT id, unnest(unnest(legs)), ts FROM rfqs", Some("ts")),
+            (
+                "SELECT at, leg FROM (SELECT ts AS at, unnest(legs) AS leg FROM rfqs) AS x \
+                 WHERE leg['qty'] > 0",
+                Some("at"),
+            ),
+            (
+                "WITH x AS (SELECT ts, unnest(legs) AS leg FROM rfqs) SELECT leg, ts FROM x",
+                Some("ts"),
+            ),
+            ("SELECT id, unnest(legs)['side'] AS ts FROM rfqs", None),
+            (
+                "SELECT id, ts + INTERVAL '1' SECOND AS ts FROM (SELECT id, ts FROM rfqs) AS x",
+                None,
+            ),
+        ] {
+            assert_eq!(forwarded(sql, "ts").await.as_deref(), expected, "{sql}");
         }
     }
 

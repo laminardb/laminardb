@@ -363,6 +363,61 @@ fn temporal_retention_changes_only_temporal_stream_identity() {
 }
 
 #[test]
+fn a_forwarded_event_time_leaves_stream_identity_unchanged() {
+    let registration = StreamRegistration {
+        name: "exploded".into(),
+        query_sql: "SELECT id, ts, unnest(legs) AS leg FROM rfqs".into(),
+        emit_clause: None,
+        window_config: None,
+        order_config: None,
+        join_config: None,
+        has_analytic: false,
+        has_frame: false,
+        incremental: false,
+        subscription_output: None,
+        subscription_retention_bytes: 0,
+        catalog_generation: 1,
+        subscription_certificate: None,
+    };
+    let identity_for = |event_time: Option<crate::exchange_plan::EventTime>| {
+        let exchange_plan = ExchangePlan::from_streams([(
+            registration.name.clone(),
+            StreamPlan {
+                inputs: [(InputPort::Input("rfqs".into()), PortExchange::Forward)].into(),
+                output: StreamProperties {
+                    distribution: Distribution::Arbitrary,
+                    changelog: ChangelogKind::AppendOnly,
+                    event_time,
+                },
+            },
+        )]);
+        compute(&PipelineIdentityContext::new(
+            &LaminarConfig::default(),
+            &SourceCatalog::new(8, laminar_core::streaming::BackpressureStrategy::Block),
+            &ConnectorRegistry::new(),
+            PipelineRegistrations::new(
+                std::iter::empty::<&SourceRegistration>(),
+                std::iter::empty::<&SinkRegistration>(),
+                std::iter::once(&registration),
+                std::iter::empty::<&TableRegistration>(),
+            ),
+            &exchange_plan,
+            1,
+        ))
+        .unwrap()
+    };
+
+    assert_eq!(
+        identity_for(None),
+        identity_for(Some(crate::exchange_plan::EventTime {
+            column: "ts".into(),
+            max_out_of_orderness: Some(std::time::Duration::from_secs(1)),
+            origin: crate::exchange_plan::EventTimeOrigin::Source,
+        }))
+    );
+}
+
+#[test]
 fn stream_identity_binds_its_exchange_plan() {
     let registration = StreamRegistration {
         name: "per_key".into(),

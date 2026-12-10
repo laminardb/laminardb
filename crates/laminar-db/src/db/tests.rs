@@ -12644,6 +12644,68 @@ async fn distinct_aggregates_are_rejected_at_create() {
         .contains("DISTINCT aggregates are not supported"));
 }
 
+/// An unnest stream repeats its source's event time on every row it expands, so it can feed an
+/// interval join.
+#[tokio::test]
+async fn interval_join_reads_an_unnest_stream() {
+    let db = LaminarDB::open().unwrap();
+    for ddl in [
+        "CREATE SOURCE orders (id BIGINT, qty BIGINT, ts TIMESTAMP NOT NULL, \
+         WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
+        "CREATE SOURCE fills (id BIGINT, px BIGINT, ts TIMESTAMP NOT NULL, \
+         WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
+        "CREATE STREAM order_lots AS \
+         SELECT id, ts, unnest(make_array(qty, qty * 10)) AS lot FROM orders",
+        "CREATE STREAM lot_fills AS SELECT l.id AS id, l.lot AS lot, f.px AS px \
+         FROM order_lots l JOIN fills f \
+         ON l.id = f.id AND f.ts BETWEEN l.ts AND l.ts + INTERVAL '1' SECOND",
+        "CREATE MATERIALIZED VIEW lot_fill_rows AS SELECT id, lot, px FROM lot_fills \
+         WITH (retention = '100 rows')",
+    ] {
+        db.execute(ddl).await.unwrap();
+    }
+    db.start().await.unwrap();
+
+    for (source, value) in [("orders", 2_i64), ("fills", 100)] {
+        let handle = db.source_untyped(source).unwrap();
+        let batch = RecordBatch::try_new(
+            handle.schema().clone(),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![1, 9])),
+                Arc::new(arrow::array::Int64Array::from(vec![value, value])),
+                Arc::new(arrow::array::TimestampMicrosecondArray::from(vec![
+                    1_000_000, 10_000_000,
+                ])),
+            ],
+        )
+        .unwrap();
+        handle.push_arrow(batch).unwrap();
+    }
+
+    assert_eq!(poll_mv(&db, "lot_fill_rows", 4).await, 4);
+    let lots = db
+        .ctx
+        .sql("SELECT lot FROM lot_fill_rows WHERE id = 1 ORDER BY lot")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let lots: Vec<i64> = lots
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(lots, [2, 20]);
+}
+
 /// Regression: a windowed aggregate over a SELECT-list `UNNEST` (in a
 /// subquery) must emit. The unnest is invisible to FROM-based source
 /// detection, so `single_source_table` must still treat it as multi-source —

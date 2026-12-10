@@ -1,6 +1,6 @@
 //! The column whose watermark orders a stream's rows, derived per operator: declared by a source,
-//! forwarded by stateless projections and `UNION ALL`, carried through interval joins and closed
-//! windows.
+//! forwarded by stateless projections, row transforms and `UNION ALL`, carried through interval
+//! joins and closed windows.
 
 use std::time::Duration;
 
@@ -116,6 +116,28 @@ pub(super) fn window_event_time(
         column: logical.schema().field(index).name().clone(),
         max_out_of_orderness: input.max_out_of_orderness.map(|_| hold),
         origin: EventTimeOrigin::Window(boundary),
+    })
+}
+
+/// A stateless row transform over one input carries the input's event-time column when it
+/// forwards it unchanged. Every output row repeats the time of the input row it came from, so the
+/// stream trails its input by nothing.
+pub(super) fn row_transform_event_time(
+    logical: &LogicalPlan,
+    inputs: &[String],
+    input: &impl Fn(&str) -> StreamProperties,
+) -> Option<EventTime> {
+    let [name] = inputs else {
+        return None;
+    };
+    if !crate::sql_analysis::is_stateless_row_transform(logical, |table| table.table() == name) {
+        return None;
+    }
+    let event_time = input(name).event_time?;
+    let index = crate::sql_analysis::forwarded_output_column(logical, &event_time.column)?;
+    Some(EventTime {
+        column: logical.schema().field(index).name().clone(),
+        ..event_time
     })
 }
 
