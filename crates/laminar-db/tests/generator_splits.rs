@@ -1,11 +1,13 @@
 //! A split generator resumes from the cursor the engine committed: state and every split's
 //! position come from one checkpoint, so totals stay exact across a restart.
 
-use std::path::Path;
-use std::sync::Arc;
+#[path = "common/checkpointed_db.rs"]
+mod checkpointed_db;
+
 use std::time::Duration;
 
 use arrow::array::{Array, Int64Array};
+use checkpointed_db::{checkpoint, open};
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{ExecuteResult, LaminarDB};
 
@@ -21,38 +23,6 @@ fn statements() -> Vec<String> {
         "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n, SUM(seq) AS total FROM gen"
             .into(),
     ]
-}
-
-async fn open(storage: &Path, delivery: DeliveryGuarantee) -> Arc<LaminarDB> {
-    let deadline = tokio::time::Instant::now() + CONVERGE;
-    loop {
-        let db = LaminarDB::builder()
-            .storage_dir(storage)
-            .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
-                interval_ms: None,
-                ..Default::default()
-            })
-            .delivery_guarantee(delivery)
-            .build()
-            .await
-            .expect("open database");
-        let mut failure = None;
-        for statement in statements() {
-            if let Err(error) = db.execute(&statement).await {
-                failure = Some(format!("{statement}: {error}"));
-                break;
-            }
-        }
-        match failure {
-            None => return db,
-            // The previous generation still holds the storage lock.
-            Some(error) if error.contains("LDB-0014") && tokio::time::Instant::now() < deadline => {
-                drop(db);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Some(error) => panic!("{error}"),
-        }
-    }
 }
 
 /// `(rows counted, sum of seq)` in the view, `(0, 0)` before the first row.
@@ -87,11 +57,6 @@ async fn totals(db: &LaminarDB) -> (i64, i64) {
         .map_or((0, 0), |batch| (value(batch, 0), value(batch, 1)))
 }
 
-async fn checkpoint(db: &LaminarDB) {
-    let result = db.checkpoint().await.expect("checkpoint");
-    assert!(result.success, "checkpoint failed: {result:?}");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_split_generator_resumes_every_split_from_the_committed_cursor() {
     resumes_every_split(DeliveryGuarantee::AtLeastOnce).await;
@@ -104,7 +69,7 @@ async fn an_exactly_once_split_generator_resumes_every_split_from_the_committed_
 
 async fn resumes_every_split(delivery: DeliveryGuarantee) {
     let storage = tempfile::tempdir().unwrap();
-    let db = open(storage.path(), delivery).await;
+    let db = open(storage.path(), delivery, &statements()).await;
     db.start().await.expect("start");
     let deadline = tokio::time::Instant::now() + CONVERGE;
     while totals(&db).await.0 < ROWS / 8 {
@@ -117,7 +82,7 @@ async fn resumes_every_split(delivery: DeliveryGuarantee) {
     db.shutdown().await.expect("shutdown");
     drop(db);
 
-    let db = open(storage.path(), delivery).await;
+    let db = open(storage.path(), delivery, &statements()).await;
     db.start().await.expect("restart from the committed cursor");
     let expected = (ROWS, ROWS * (ROWS - 1) / 2);
     let deadline = tokio::time::Instant::now() + CONVERGE;

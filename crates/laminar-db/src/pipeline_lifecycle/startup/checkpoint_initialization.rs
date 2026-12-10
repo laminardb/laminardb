@@ -291,7 +291,11 @@ impl LaminarDB {
                 }
             }
 
-            *self.coordinator.lock().await = Some(coord);
+            let mut current = self.coordinator.lock().await;
+            if let Some(earlier) = current.as_ref() {
+                coord.inherit_commit_history(earlier);
+            }
+            *current = Some(coord);
         }
         Ok(bound_pipeline_identity)
     }

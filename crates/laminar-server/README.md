@@ -441,6 +441,13 @@ Edit the TOML file while the server is running. The file watcher detects changes
 
 Changes to `[server]` and `[checkpoint]` require a restart. Disable the file watcher with `LAMINAR_DISABLE_FILE_WATCH=1`.
 
+With checkpointing on, a committed checkpoint binds the sources, streams, views, sinks and tables it
+was taken with, and a start refuses a checkpoint taken for other definitions (`LDB-6041`). Once a
+checkpoint has committed, the server therefore refuses to change them: reload, `POST /api/v1/sql`
+and DDL after `POST /api/v1/pipeline/stop` fail with `LDB-6043`. To change them on a single node,
+start over from an empty checkpoint directory, which discards the committed state and starts every
+source from its configured start position. Cluster mode migrates topologies in place.
+
 ## Memory limits and production tuning
 
 These defaults apply **per DB/node** unless the scope says per table, view, or graph port.
