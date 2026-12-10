@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A checkpointed embedded or single-node database refuses to change its sources, streams, views,
+  sinks, tables or process functions once a checkpoint has committed, with `LDB-6043` and the
+  recovery steps. A stopped pipeline used to accept the change, and the next start then refused
+  the checkpoint (`LDB-6041`); a running one said to stop first, which led to the same failure. A
+  start that finds a checkpoint taken for other definitions now names the same steps: use the
+  definitions the checkpoint was taken with, or start over from an empty checkpoint directory.
+
 ## [0.45.6]
 
 ### Fixed

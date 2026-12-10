@@ -1093,6 +1093,32 @@ async fn retention_reclaims_last_referenced_chunk_and_keeps_latest_cut() {
         .is_some());
 }
 
+#[tokio::test]
+async fn a_local_inventory_for_other_definitions_names_the_recovery_steps() {
+    let (coordinator, _decisions, deployment_id) =
+        coordinator_with_store(Arc::new(object_store::memory::InMemory::new())).await;
+    let inventory = CheckpointArtifactInventory {
+        deployment_id,
+        pipeline_identity: PipelineIdentity {
+            sha256: "ab".repeat(32),
+            ..PipelineIdentity::empty()
+        },
+        attempt: CheckpointAttempt::canonical(1),
+        assignment_fence: None,
+        sink_artifact_intent_protocol: false,
+    };
+
+    let error = coordinator
+        .validate_checkpoint_artifact_inventory(&inventory)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains(crate::recovery_manager::CHANGED_TOPOLOGY_STEPS),
+        "{error}"
+    );
+}
+
 async fn coordinator_with_store(
     objects: Arc<dyn object_store::ObjectStore>,
 ) -> (CheckpointCoordinator, Arc<CheckpointDecisionStore>, String) {

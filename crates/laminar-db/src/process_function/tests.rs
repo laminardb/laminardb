@@ -365,6 +365,38 @@ async fn stronger_delivery_rejects_direct_process_source_and_exactly_once() {
     }
 }
 
+#[tokio::test]
+async fn registration_after_a_committed_checkpoint_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = LaminarDB::builder()
+        .storage_dir(directory.path())
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
+            interval_ms: None,
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    db.execute("CREATE SOURCE events FROM GENERATOR ('max.rows' = '1')")
+        .await
+        .unwrap();
+    db.start().await.unwrap();
+    assert!(db.checkpoint().await.unwrap().success);
+    db.stop_pipeline().await.unwrap();
+
+    let error = db
+        .register_native_process_function(
+            "activity",
+            "events",
+            descriptor(),
+            Arc::new(AccountActivity),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("LDB-6043"), "{error}");
+    db.shutdown().await.unwrap();
+}
+
 fn output_row(account: &str, kind: &str, total: i64, crossed: bool, ts: i64) -> RecordBatch {
     RecordBatch::try_new(
         output_schema(),

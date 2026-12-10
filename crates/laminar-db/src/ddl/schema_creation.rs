@@ -85,6 +85,8 @@ impl LaminarDB {
             }
         }
         let catalog_guard = self.topology_ddl_lock.write().await;
+        self.ensure_no_committed_local_checkpoint("topology DDL")
+            .await?;
         self.recheck_schema_dependencies(&snapshot)?;
         let result = match prepared {
             Some((_, binding)) => {

@@ -525,8 +525,12 @@ impl<'a> RecoveryManager<'a> {
             ));
         }
         if committed.pipeline_identity != self.pipeline_identity {
+            let steps = match self.scope {
+                CheckpointScope::Local => format!(": {CHANGED_TOPOLOGY}; {CHANGED_TOPOLOGY_STEPS}"),
+                CheckpointScope::Cluster => String::new(),
+            };
             return Err(checkpoint_error(format!(
-                "checkpoint pipeline identity {} does not match runtime identity {}",
+                "checkpoint pipeline identity {} does not match runtime identity {}{steps}",
                 committed.pipeline_identity.sha256, self.pipeline_identity.sha256
             )));
         }
@@ -816,6 +820,15 @@ fn insert_chunk(
     }
     Ok(())
 }
+
+/// Why a local checkpoint does not match the database's current definitions.
+pub(crate) const CHANGED_TOPOLOGY: &str =
+    "the sources, streams, views, sinks or tables differ from the ones the checkpoint was taken with";
+
+/// What to do when a local checkpoint was taken for other definitions than the database has now.
+pub(crate) const CHANGED_TOPOLOGY_STEPS: &str = "use the definitions the checkpoint was taken \
+     with, or start over from an empty checkpoint directory, which discards the committed state and \
+     starts every source from its configured start position";
 
 fn checkpoint_error(message: impl Into<String>) -> DbError {
     DbError::Checkpoint(format!("[LDB-6041] {}", message.into()))

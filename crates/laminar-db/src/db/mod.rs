@@ -4532,8 +4532,8 @@ impl LaminarDB {
         // original positive row. Linearize reference-table mutation with start/stop and keep it
         // offline until table versions are checkpoint-bound into the enrich operator.
         let _lifecycle = self.lifecycle_lock.lock().await;
-        self.ensure_offline_topology_ddl_allowed(&format!("INSERT INTO TABLE '{name}'"))?;
         self.ensure_reference_table_insert_is_ephemeral(&name)?;
+        self.ensure_offline_topology_ddl_allowed(&format!("INSERT INTO TABLE '{name}'"))?;
 
         // Single lock scope avoids TOCTOU between has_table/schema/upsert.
         {
