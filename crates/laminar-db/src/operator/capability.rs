@@ -71,6 +71,16 @@ pub(crate) enum ClusterExecutionStatus {
     InternalOnly,
 }
 
+impl std::fmt::Display for ClusterExecutionStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DdlGuarded => formatter.write_str("admitted by DDL validation"),
+            Self::Rejected { reason } => formatter.write_str(reason),
+            Self::InternalOnly => formatter.write_str("an internal runtime operator"),
+        }
+    }
+}
+
 /// Planner-known output ownership usable by the committed subscription sink.
 ///
 /// This is only the physical shape. Durable stream, schema, query, and pipeline bindings are added
@@ -234,7 +244,7 @@ impl OperatorCapability {
             Implementation::SqlQuery => Self::rejected(
                 implementation,
                 State::LocalOnly,
-                "SQL execution shape has not been classified",
+                "the query is not one cluster-managed shape (projections, filters and UNNEST over one input, a keyed or global aggregate, a TUMBLE, HOP or SESSION window, or an admitted join); write its other steps as named streams",
             ),
             Implementation::ViewResult => Self::ddl_guarded(implementation, State::VnodeKeyed),
             #[cfg(test)]

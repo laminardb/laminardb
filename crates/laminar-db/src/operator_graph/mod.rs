@@ -1194,6 +1194,8 @@ pub(crate) struct OperatorGraph {
     #[cfg(feature = "cluster")]
     colocated_aggregates: FxHashSet<String>,
     #[cfg(feature = "cluster")]
+    stateless_row_transforms: FxHashSet<String>,
+    #[cfg(feature = "cluster")]
     event_time_forwards: FxHashSet<String>,
     #[cfg(feature = "cluster")]
     event_time_chains: Vec<input_admission::SourceFrontierChain>,
@@ -1271,6 +1273,8 @@ impl OperatorGraph {
             subscription_certificates: FxHashMap::default(),
             #[cfg(feature = "cluster")]
             colocated_aggregates: FxHashSet::default(),
+            #[cfg(feature = "cluster")]
+            stateless_row_transforms: FxHashSet::default(),
             #[cfg(feature = "cluster")]
             event_time_forwards: FxHashSet::default(),
             #[cfg(feature = "cluster")]
@@ -1354,7 +1358,7 @@ impl OperatorGraph {
         for node in self.nodes.iter().filter(|node| !node.removed) {
             if node.capability.cluster_status != ClusterExecutionStatus::DdlGuarded {
                 return Err(TopologyError::Unsupported(format!(
-                    "operator '{}' has no admitted cluster execution contract: {:?}",
+                    "operator '{}' has no admitted cluster execution contract: {}",
                     node.name, node.capability.cluster_status
                 ))
                 .into());
@@ -2932,6 +2936,8 @@ impl OperatorGraph {
         self.subscription_certificates.remove(name);
         #[cfg(feature = "cluster")]
         self.colocated_aggregates.remove(name);
+        #[cfg(feature = "cluster")]
+        self.stateless_row_transforms.remove(name);
         #[cfg(feature = "cluster")]
         self.event_time_forwards.remove(name);
         self.changelog_tables.remove(name);

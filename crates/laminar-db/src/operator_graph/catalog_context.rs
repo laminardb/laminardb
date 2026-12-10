@@ -96,6 +96,19 @@ impl OperatorGraph {
         self.colocated_aggregates = streams;
     }
 
+    /// Install the streams whose plan the planner certified as stateless row transforms, before
+    /// they are built.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn set_stateless_row_transforms(&mut self, streams: FxHashSet<String>) {
+        if !self.nodes.is_empty() {
+            self.build_errors.push(DbError::Config(
+                "stateless row transforms must be installed before graph operators".into(),
+            ));
+            return;
+        }
+        self.stateless_row_transforms = streams;
+    }
+
     /// Install the streams that forward their input's rows and event time unchanged, before
     /// they are built.
     #[cfg(feature = "cluster")]
@@ -128,6 +141,9 @@ impl OperatorGraph {
         name: &str,
         operator: &mut SqlQueryOperator,
     ) -> Result<(), DbError> {
+        if self.stateless_row_transforms.contains(name) {
+            operator.certify_stateless_row_transform();
+        }
         if let Some(config) = &self.cluster_shuffle {
             debug_assert_eq!(
                 config.registry.vnode_count(),

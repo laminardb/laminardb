@@ -1,7 +1,7 @@
 //! Statement splitting: a stream or view query whose shape no single managed operator executes —
 //! a chain of interval joins over more than two inputs, an aggregate over a join, or an aggregate
-//! over an aggregating or joining subquery — is rewritten into internal named stages that each
-//! admit and execute as an ordinary stream.
+//! over an aggregating or joining subquery (in a cluster, over any subquery) — is rewritten into
+//! internal named stages that each admit and execute as an ordinary stream.
 //!
 //! INVARIANT: stage names are `<owner>$stage<n>` in creation order. Stage `n` reads only catalog
 //! objects and stages below `n`; the owner's own query reads its stages and, when it runs the
@@ -41,6 +41,17 @@ pub(crate) struct SplitQuery {
     pub(crate) query_sql: String,
 }
 
+/// Which subqueries an aggregate reads through a stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StagedSubqueries {
+    /// Aggregating and joining subqueries; one operator runs any other subquery with its
+    /// aggregate.
+    StatefulOnly,
+    /// Every subquery: a cluster aggregate routes rows of a named input, so a projection, filter
+    /// or `UNNEST` beneath it runs as its own stage.
+    All,
+}
+
 /// `owner`'s stages among `names`, in creation order.
 pub(crate) fn owned_stages<'a>(
     owner: &str,
@@ -62,6 +73,7 @@ pub(crate) fn split_stream_query(
     owner: &str,
     sql: &str,
     is_aggregate: &dyn Fn(&str) -> bool,
+    staged_subqueries: StagedSubqueries,
 ) -> Result<Option<SplitQuery>, DbError> {
     let Some(query) = parse_standard_query(sql) else {
         return Ok(None);
@@ -69,6 +81,7 @@ pub(crate) fn split_stream_query(
     let mut splitter = Splitter {
         owner,
         is_aggregate,
+        staged_subqueries,
         stages: Vec::new(),
     };
     let Some(query) = splitter.split(*query)? else {
@@ -83,6 +96,7 @@ pub(crate) fn split_stream_query(
 struct Splitter<'a> {
     owner: &'a str,
     is_aggregate: &'a dyn Fn(&str) -> bool,
+    staged_subqueries: StagedSubqueries,
     stages: Vec<StageQuery>,
 }
 
@@ -113,7 +127,8 @@ impl Splitter<'_> {
         Ok(split.then_some(query))
     }
 
-    /// `SELECT .. FROM (<aggregate or join>) [AS t] ..` reads the subquery as a stage.
+    /// `SELECT .. FROM (<aggregate or join>) [AS t] ..` reads the subquery as a stage, as does any
+    /// other subquery when every subquery is staged.
     fn split_subquery(&mut self, select: &mut Select) -> Result<bool, DbError> {
         let TableFactor::Derived {
             lateral: false,
@@ -135,7 +150,7 @@ impl Splitter<'_> {
         };
         let changelog = self.aggregates(inner);
         let joins = inner.from.iter().any(|from| !from.joins.is_empty());
-        if !changelog && !joins {
+        if !changelog && !joins && self.staged_subqueries == StagedSubqueries::StatefulOnly {
             return Ok(false);
         }
         let alias = alias.clone();
@@ -631,9 +646,51 @@ mod tests {
     use super::*;
 
     fn split(sql: &str) -> Result<Option<SplitQuery>, DbError> {
-        split_stream_query("out", sql, &|name| {
-            matches!(name, "count" | "sum" | "avg" | "min" | "max")
-        })
+        split_with(sql, StagedSubqueries::StatefulOnly)
+    }
+
+    fn split_with(
+        sql: &str,
+        staged_subqueries: StagedSubqueries,
+    ) -> Result<Option<SplitQuery>, DbError> {
+        split_stream_query(
+            "out",
+            sql,
+            &|name| matches!(name, "count" | "sum" | "avg" | "min" | "max"),
+            staged_subqueries,
+        )
+    }
+
+    #[test]
+    fn every_subquery_under_an_aggregate_is_a_stage_when_all_are_staged() {
+        let sql = "SELECT side, COUNT(*) AS n FROM \
+                   (SELECT unnest(legs)['side'] AS side FROM rfqs WHERE id > 0) AS legs \
+                   GROUP BY side";
+        assert_eq!(split(sql).unwrap(), None);
+        let split = split_with(sql, StagedSubqueries::All).unwrap().unwrap();
+        assert_eq!(
+            split.stages,
+            vec![StageQuery {
+                name: "out$stage1".into(),
+                sql: "SELECT unnest(legs)['side'] AS side FROM rfqs WHERE id > 0".into(),
+                changelog: false,
+            }]
+        );
+        assert_eq!(
+            split.query_sql,
+            "SELECT side, COUNT(*) AS n FROM \"out$stage1\" AS legs GROUP BY side"
+        );
+        for unchanged in [
+            "SELECT k, v FROM (SELECT k, unnest(vs) AS v FROM events) t",
+            "SELECT unnest(vs) AS v, COUNT(*) AS n FROM events GROUP BY 1",
+            "WITH t AS (SELECT k FROM events) SELECT k, COUNT(*) AS n FROM t GROUP BY k",
+        ] {
+            assert_eq!(
+                split_with(unchanged, StagedSubqueries::All).unwrap(),
+                None,
+                "{unchanged}"
+            );
+        }
     }
 
     #[test]

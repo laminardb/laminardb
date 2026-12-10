@@ -24,9 +24,19 @@ impl LaminarDB {
         owner: &str,
         query_sql: &str,
     ) -> Result<Option<SplitQuery>, DbError> {
-        crate::sql_analysis::split_stream_query(owner, query_sql, &|function| {
-            datafusion_expr::registry::FunctionRegistry::udaf(&self.ctx, function).is_ok()
-        })
+        let staged_subqueries = if self.is_cluster_runtime() {
+            crate::sql_analysis::StagedSubqueries::All
+        } else {
+            crate::sql_analysis::StagedSubqueries::StatefulOnly
+        };
+        crate::sql_analysis::split_stream_query(
+            owner,
+            query_sql,
+            &|function| {
+                datafusion_expr::registry::FunctionRegistry::udaf(&self.ctx, function).is_ok()
+            },
+            staged_subqueries,
+        )
     }
 
     /// Creates each stage and then the owner over them; on failure the created stages are dropped.
@@ -563,6 +573,33 @@ mod tests {
             .await;
             db.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn embedded_aggregate_over_an_unnest_subquery_runs_as_one_operator() {
+        let storage = tempfile::tempdir().unwrap();
+        let db = checkpointed_db(
+            storage.path(),
+            "CREATE STREAM out AS SELECT part AS n, COUNT(*) AS keys FROM \
+             (SELECT unnest(make_array(k, k + 10)) AS part FROM events) AS parts \
+             GROUP BY part EMIT CHANGES",
+        )
+        .await;
+        assert!(catalog_names(&db).iter().all(|name| !name.contains('$')));
+        db.start().await.unwrap();
+        changes_across_a_restart(
+            &db,
+            (
+                &[1, 2, 1],
+                Changes::from([((1, 2), 1), ((2, 1), 1), ((11, 2), 1), ((12, 1), 1)]),
+            ),
+            (
+                &[1],
+                Changes::from([((1, 2), -1), ((1, 3), 1), ((11, 2), -1), ((11, 3), 1)]),
+            ),
+        )
+        .await;
+        db.shutdown().await.unwrap();
     }
 
     /// View `hist`'s `(n, keys)` rows once they equal `expected` or the deadline passes.
