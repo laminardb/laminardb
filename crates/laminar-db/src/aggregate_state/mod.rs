@@ -20,7 +20,6 @@ use laminar_core::state::{KeyGroupCount, PartitionKeyCodecV1};
 
 use crate::db::exact_table_reference;
 use crate::error::DbError;
-use crate::operator::create_cached_physical_plan;
 
 mod accounting;
 #[cfg(feature = "benchmark-internals")]
@@ -38,6 +37,7 @@ mod keys;
 mod output_column;
 #[cfg(feature = "cluster")]
 mod output_sequence;
+mod pre_aggregate_plan;
 #[cfg(feature = "cluster")]
 mod seeding;
 mod vnode_state;
@@ -526,7 +526,6 @@ fn validate_columnar_acc_shape(
 /// the other through unchanged.
 pub(crate) struct IncrementalAggState {
     query_sql: String,
-    #[cfg(test)]
     pre_agg_sql: String,
     num_group_cols: usize,
     key_group_count: KeyGroupCount,
@@ -1167,15 +1166,9 @@ impl IncrementalAggState {
 
         let having_filter = compile_having_filter(ctx, having_predicate.as_ref(), &agg_df_schema)?;
 
-        // Plan once at init; LiveSourceProvider leaves carry fresh data per execute.
+        // LiveSourceProvider leaves carry fresh data per execute; reference tables do not.
         let cached_pre_agg_physical = if compiled_projection.is_none() {
-            let logical = ctx.sql(&pre_agg_sql).await.map_err(|e| {
-                DbError::Pipeline(format!("pre-agg SQL planning failed for aggregate: {e}"))
-            })?;
-            let physical = create_cached_physical_plan(ctx, logical.logical_plan())
-                .await
-                .map_err(|e| DbError::Pipeline(format!("pre-agg physical planning failed: {e}")))?;
-            Some(physical)
+            Some(pre_aggregate_plan::plan(ctx, &pre_agg_sql).await?)
         } else {
             None
         };
@@ -1203,7 +1196,6 @@ impl IncrementalAggState {
 
         Ok(Some(Self {
             query_sql: sql.to_string(),
-            #[cfg(test)]
             pre_agg_sql,
             num_group_cols,
             key_group_count,

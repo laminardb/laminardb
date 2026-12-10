@@ -9,20 +9,22 @@ impl SqlQueryOperator {
     /// Plan the query and adopt the managed state its plan has. Only a planned incremental
     /// aggregate owns managed state. The classifier reads only the SQL text: it can declare state
     /// that the plan lacks, and it leaves unclassified some queries that plan an aggregate, such
-    /// as an aggregate over a subquery.
+    /// as an aggregate over a subquery. A query it declared no state for plans only an aggregate
+    /// here; any other plans on its first cycle, where the graph isolates a planning error.
     pub(super) async fn plan_managed_state(&mut self) -> Result<(), DbError> {
         if matches!(self.state, QueryState::Uninit) {
-            if let Err(error) = self.lazy_init().await {
-                // A query that declared no state reports its planning error on its first cycle,
-                // where the graph isolates it, instead of failing the whole pipeline's start.
-                if self.capability.managed_state.is_some() || error.requires_pipeline_halt() {
+            if self.capability.managed_state.is_some() {
+                self.lazy_init().await?;
+            } else if let Err(error) = self.init_aggregate().await {
+                if error.requires_pipeline_halt() {
                     return Err(error);
                 }
-                return Ok(());
             }
         }
-        match &self.state {
+        match &mut self.state {
             QueryState::Agg(aggregate) if self.capability.managed_state.is_none() => {
+                // Startup loads reference tables after this, so plan the input again on first use.
+                aggregate.discard_pre_aggregate_plan();
                 self.capability = OperatorCapability {
                     state_class: aggregate_state_class(aggregate),
                     managed_state: Some(ManagedStateContract::SqlAggregateV1),
@@ -33,6 +35,32 @@ impl SqlQueryOperator {
             _ => self.capability.managed_state = None,
         }
         Ok(())
+    }
+
+    /// Plan the query as an incremental aggregate, if it is one.
+    pub(super) async fn init_aggregate(&mut self) -> Result<bool, DbError> {
+        self.invalidate_local_aggregate_output_cache();
+        let Some(aggregate) = IncrementalAggState::try_from_sql(
+            &self.ctx,
+            &self.sql,
+            self.emit_changelog,
+            self.key_group_count,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        if self.emit_changelog && aggregate.having_filter().is_some() {
+            return Err(DbError::Pipeline(format!(
+                "aggregate '{}' cannot use HAVING with changelog output until transition-aware HAVING retractions are implemented",
+                self.op_name
+            )));
+        }
+        #[cfg(feature = "cluster")]
+        self.validate_cluster_aggregate(&aggregate)?;
+        self.log_execution_path(aggregate.compiled_projection().is_some());
+        self.state = QueryState::Agg(Box::new(aggregate));
+        Ok(true)
     }
 }
 
