@@ -299,19 +299,25 @@ async fn test_announce_updates_local_advertisement() {
     };
     let mut disc = StaticDiscovery::new(config);
     disc.start().await.unwrap();
+    let local_node = disc.local_node_watch();
 
-    let mut local = disc.local_info.read().clone();
+    let mut local = disc.local_info.borrow().clone();
     local.metadata.version = "0.0.0".into();
     assert!(disc.announce(local.clone()).await.is_err());
-    assert_ne!(disc.local_info.read().metadata.version, "0.0.0");
+    assert_ne!(disc.local_info.borrow().metadata.version, "0.0.0");
+    assert_ne!(local_node.borrow().metadata.version, "0.0.0");
 
     local.metadata.version = env!("CARGO_PKG_VERSION").into();
     local.state = NodeState::Draining;
-    disc.announce(local).await.unwrap();
+    disc.announce(local.clone()).await.unwrap();
 
     let peers = disc.peers().await.unwrap();
     assert!(peers.is_empty());
-    assert_eq!(disc.local_info.read().state, NodeState::Draining);
+    assert_eq!(disc.local_info.borrow().state, NodeState::Draining);
+
+    local.state = NodeState::Active;
+    disc.announce(local).await.unwrap();
+    assert_eq!(local_node.borrow().state, NodeState::Draining);
 
     disc.stop().await.unwrap();
 }
@@ -385,6 +391,16 @@ async fn test_two_node_draining_is_monotonic_across_healthy_heartbeats() {
     node2.state = NodeState::Draining;
     disc2.announce(node2.clone()).await.unwrap();
     wait_for_peer_state(&disc1, node2.id, Some(NodeState::Draining)).await;
+    let announced = disc2.local_node_watch().borrow().clone();
+    let mut seen_by_peer = disc1
+        .peers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|peer| peer.id == node2.id)
+        .unwrap();
+    seen_by_peer.last_heartbeat_ms = announced.last_heartbeat_ms;
+    assert_eq!(seen_by_peer, announced);
 
     disc2.stop().await.unwrap();
     node2.state = NodeState::Active;

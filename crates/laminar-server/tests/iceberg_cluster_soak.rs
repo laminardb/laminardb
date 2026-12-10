@@ -869,7 +869,7 @@ async fn wait_for_full_cluster(
         for node in nodes.iter_mut() {
             node.assert_running();
             ready &= node_ready(client, node).await;
-            ready &= active_peer_count(client, node).await == Some(NODE_COUNT - 1);
+            ready &= active_member_count(client, node).await == Some(NODE_COUNT);
         }
         if ready && observed_leader(client, nodes).await.is_some() {
             return;
@@ -935,13 +935,15 @@ async fn node_ready(client: &reqwest::Client, node: &Node) -> bool {
         .is_ok_and(|response| response.status().is_success())
 }
 
-async fn active_peer_count(client: &reqwest::Client, node: &Node) -> Option<usize> {
+async fn active_member_count(client: &reqwest::Client, node: &Node) -> Option<usize> {
     Some(
         node_json(client, node, "/api/v1/cluster/nodes")
             .await?
             .as_array()?
             .iter()
-            .filter(|peer| peer.get("state").and_then(serde_json::Value::as_str) == Some("Active"))
+            .filter(|member| {
+                member.get("state").and_then(serde_json::Value::as_str) == Some("Active")
+            })
             .count(),
     )
 }

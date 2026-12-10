@@ -463,6 +463,46 @@ async fn gossip_preserves_v0_wire_format_and_cluster_isolation() {
 }
 
 #[tokio::test]
+async fn local_node_watch_follows_announcements_as_peers_parse_them() {
+    let mut config = GossipDiscoveryConfig {
+        gossip_address: "127.0.0.1:0".into(),
+        ..GossipDiscoveryConfig::default()
+    };
+    config.local_node.metadata.failure_domain = Some("zone-a".into());
+    let mut discovery = GossipDiscovery::new(config);
+    discovery.start().await.unwrap();
+    let local_node = discovery.local_node_watch();
+
+    let mut draining = local_node.borrow().clone();
+    draining.state = NodeState::Draining;
+    draining.rpc_address = "127.0.0.1:9100".into();
+    draining.metadata.failure_domain = None;
+    discovery.announce(draining.clone()).await.unwrap();
+    assert_eq!(*local_node.borrow(), draining);
+
+    let mut rejected = draining.clone();
+    rejected.metadata.version = "0.0.0".into();
+    assert!(discovery.announce(rejected).await.is_err());
+    assert_eq!(*local_node.borrow(), draining);
+
+    let wire: HashMap<String, String> = discovery
+        .chitchat_handle()
+        .unwrap()
+        .with_chitchat(|chitchat| {
+            chitchat
+                .self_node_state()
+                .key_values()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        })
+        .await;
+    let mut seen_by_peer = GossipDiscovery::parse_node_info("node-1", &wire).unwrap();
+    seen_by_peer.last_heartbeat_ms = draining.last_heartbeat_ms;
+    assert_eq!(seen_by_peer, draining);
+    discovery.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn drop_cancels_membership_and_chitchat_tasks() {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap();

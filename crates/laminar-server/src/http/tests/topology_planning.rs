@@ -143,6 +143,7 @@ async fn topology_validation_http_is_local_bounded_authenticated_and_does_not_ad
         controller,
         snapshot_store: snapshots,
         membership_rx: members_rx,
+        local_node: local_node_watch(node),
     });
     let before_authority = authority.load().await.unwrap();
     let before_objects = objects.list(None).try_collect::<Vec<_>>().await.unwrap();

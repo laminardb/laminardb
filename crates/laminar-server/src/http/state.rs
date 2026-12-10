@@ -29,9 +29,26 @@ pub struct ClusterComponents {
     pub controller: Arc<laminar_core::cluster::control::ClusterController>,
     /// Durable vnode-assignment snapshot store.
     pub snapshot_store: Arc<laminar_core::cluster::control::AssignmentSnapshotStore>,
-    /// Live cluster membership feed.
+    /// Live cluster membership feed: every peer, excluding this node.
     pub membership_rx:
         tokio::sync::watch::Receiver<Vec<laminar_core::cluster::discovery::NodeInfo>>,
+    /// This node as it last announced itself to its peers.
+    pub local_node: tokio::sync::watch::Receiver<laminar_core::cluster::discovery::NodeInfo>,
+}
+
+#[cfg(feature = "cluster")]
+impl ClusterComponents {
+    /// Every known member, this node included, ordered by node id so each node answers
+    /// with the same list.
+    pub(crate) fn members(&self) -> Vec<laminar_core::cluster::discovery::NodeInfo> {
+        let mut members = self.membership_rx.borrow().clone();
+        let mut local_node = self.local_node.borrow().clone();
+        // The answering process is live, so its own heartbeat is now.
+        local_node.last_heartbeat_ms = chrono::Utc::now().timestamp_millis();
+        members.push(local_node);
+        members.sort_by_key(|member| member.id.0);
+        members
+    }
 }
 
 pub struct AppState {

@@ -222,6 +222,7 @@ pub struct GossipDiscovery {
     peers: Arc<RwLock<HashMap<u64, NodeInfo>>>,
     membership_tx: watch::Sender<Vec<NodeInfo>>,
     membership_rx: watch::Receiver<Vec<NodeInfo>>,
+    local_node_tx: watch::Sender<NodeInfo>,
     cancel: CancellationToken,
     started: bool,
     chitchat_handle: Option<chitchat::ChitchatHandle>,
@@ -234,6 +235,7 @@ impl GossipDiscovery {
     pub fn new(config: GossipDiscoveryConfig) -> Self {
         let (tx, rx) = watch::channel(Vec::new());
         Self {
+            local_node_tx: watch::Sender::new(config.local_node.clone()),
             config,
             peers: Arc::new(RwLock::new(HashMap::new())),
             membership_tx: tx,
@@ -700,9 +702,18 @@ impl Discovery for GossipDiscovery {
             let kvs = Self::local_kvs(&info)?;
             handle
                 .with_chitchat(|chitchat| {
+                    let local_state = chitchat.self_node_state();
                     for (key, value) in &kvs {
-                        chitchat.self_node_state().set(key.clone(), value.clone());
+                        local_state.set(key.clone(), value.clone());
                     }
+                    if info.metadata.failure_domain.is_none()
+                        && local_state.contains_key(keys::FAILURE_DOMAIN)
+                    {
+                        local_state.delete(keys::FAILURE_DOMAIN);
+                    }
+                    // Publish under the gossip lock so concurrent announcements reach the watch
+                    // in the order peers receive them.
+                    self.local_node_tx.send_replace(info.clone());
                 })
                 .await;
         }
@@ -711,6 +722,10 @@ impl Discovery for GossipDiscovery {
 
     fn membership_watch(&self) -> watch::Receiver<Vec<NodeInfo>> {
         self.membership_rx.clone()
+    }
+
+    fn local_node_watch(&self) -> watch::Receiver<NodeInfo> {
+        self.local_node_tx.subscribe()
     }
 
     async fn stop(&mut self) -> Result<(), DiscoveryError> {

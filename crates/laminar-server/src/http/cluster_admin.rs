@@ -184,18 +184,14 @@ pub(super) async fn pipeline_status(State(state): State<Arc<AppState>>) -> impl 
     (StatusCode::OK, Json(body)).into_response()
 }
 
-/// `GET /api/v1/cluster/nodes` — current cluster membership.
+/// `GET /api/v1/cluster/nodes` — current cluster membership, the answering node included.
 pub(super) async fn cluster_nodes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     #[cfg(feature = "cluster")]
     {
         let Some(cluster) = state.cluster.as_ref() else {
             return error_response(StatusCode::NOT_FOUND, CLUSTER_DISABLED_MSG).into_response();
         };
-        // Clone the snapshot out of the watch guard so it isn't held across
-        // serialization.
-        let nodes: Vec<laminar_core::cluster::discovery::NodeInfo> =
-            cluster.membership_rx.borrow().clone();
-        Json(nodes).into_response()
+        Json(cluster.members()).into_response()
     }
     #[cfg(not(feature = "cluster"))]
     {
@@ -286,14 +282,8 @@ pub(super) async fn cluster_leader(State(state): State<Arc<AppState>>) -> impl I
         };
         let leader_id = cluster.controller.current_leader();
         let is_leader = cluster.controller.is_leader();
-        let leader = leader_id.and_then(|id| {
-            cluster
-                .membership_rx
-                .borrow()
-                .iter()
-                .find(|n| n.id == id)
-                .cloned()
-        });
+        let leader =
+            leader_id.and_then(|id| cluster.members().into_iter().find(|node| node.id == id));
         Json(LeaderResponse { leader, is_leader }).into_response()
     }
     #[cfg(not(feature = "cluster"))]

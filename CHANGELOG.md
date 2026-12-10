@@ -11,6 +11,10 @@
   operation error: OperationTimedOut". The admin client that reads the topic's `cleanup.policy` was
   given rdkafka's masked placeholder instead of the secret. In every mode the same check at source
   start waited 5 s, logged a warning and skipped the refusal of compacted topics.
+- Cluster: `GET /api/v1/cluster/leader` answered by the leader itself now names it. It returned
+  `"leader": null` with `"is_leader": true`, so a console behind a load balancer showed the leader
+  alternating between its name and "Unknown". `GET /api/v1/cluster/nodes` now lists the answering
+  node with its peers, ordered by node id, so every node returns the same members.
 
 ## [0.45.5]
 

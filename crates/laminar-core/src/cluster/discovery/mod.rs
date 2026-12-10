@@ -242,6 +242,12 @@ pub trait Discovery: Send + Sync + 'static {
     /// changes. The value is the list of all known peers.
     fn membership_watch(&self) -> watch::Receiver<Vec<NodeInfo>>;
 
+    /// Subscribe to this node's own information as peers see it.
+    ///
+    /// Starts at the configured local node and follows every accepted
+    /// [`Self::announce`], after the implementation's state rules.
+    fn local_node_watch(&self) -> watch::Receiver<NodeInfo>;
+
     /// Gracefully stop the discovery service.
     async fn stop(&mut self) -> Result<(), DiscoveryError>;
 }

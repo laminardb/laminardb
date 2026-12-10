@@ -328,7 +328,7 @@ enum ObservationResult {
 #[derive(Debug)]
 pub struct StaticDiscovery {
     config: StaticDiscoveryConfig,
-    local_info: Arc<RwLock<NodeInfo>>,
+    local_info: watch::Sender<NodeInfo>,
     state: Arc<RwLock<StaticState>>,
     membership_tx: watch::Sender<Vec<NodeInfo>>,
     membership_rx: watch::Receiver<Vec<NodeInfo>>,
@@ -350,7 +350,7 @@ impl StaticDiscovery {
         );
         let (tx, rx) = watch::channel(Vec::new());
         Self {
-            local_info: Arc::new(RwLock::new(config.local_node.clone())),
+            local_info: watch::Sender::new(config.local_node.clone()),
             config,
             state: Arc::new(RwLock::new(StaticState::default())),
             membership_tx: tx,
@@ -449,7 +449,7 @@ impl StaticDiscovery {
     #[allow(clippy::cast_possible_truncation)]
     async fn run_listener(
         listener: TcpListener,
-        local_info: Arc<RwLock<NodeInfo>>,
+        local_info: watch::Receiver<NodeInfo>,
         local_identity: ProcessIdentity,
         state: Arc<RwLock<StaticState>>,
         membership_tx: watch::Sender<Vec<NodeInfo>>,
@@ -480,7 +480,7 @@ impl StaticDiscovery {
                             return Err(error.into());
                         }
                     };
-                    let local_info = Arc::clone(&local_info);
+                    let local_info = local_info.clone();
                     let state = Arc::clone(&state);
                     let membership_tx = membership_tx.clone();
                     let permit = Arc::clone(&semaphore);
@@ -507,7 +507,7 @@ impl StaticDiscovery {
                             }
 
                             if let Ok(remote_heartbeat) = Self::deserialize_heartbeat(&data) {
-                                let local_snapshot = local_info.read().clone();
+                                let local_snapshot = local_info.borrow().clone();
                                 // Skip self — don't add ourselves to the peer list
                                 if remote_heartbeat.node.id == local_snapshot.id {
                                     // Still respond so the heartbeater gets a reply
@@ -534,7 +534,7 @@ impl StaticDiscovery {
                                 publish_if_changed(&membership_tx, peer_list);
                             }
 
-                            let local_snapshot = local_info.read().clone();
+                            let local_snapshot = local_info.borrow().clone();
                             let heartbeat = StaticHeartbeat {
                                 protocol_version: STATIC_DISCOVERY_PROTOCOL_VERSION,
                                 node: local_snapshot,
@@ -578,7 +578,7 @@ impl StaticDiscovery {
             tokio::select! {
                 () = ctx.cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    let local_info = ctx.local_info.read().clone();
+                    let local_info = ctx.local_info.borrow().clone();
                     let local_id = local_info.id;
                     let heartbeat = StaticHeartbeat::new(
                         local_info,
@@ -703,7 +703,7 @@ impl StaticDiscovery {
 
     fn start_with_bound_listener(&mut self, listener: TcpListener) -> Result<(), DiscoveryError> {
         let local_heartbeat = StaticHeartbeat::new(
-            self.local_info.read().clone(),
+            self.local_info.borrow().clone(),
             self.config.process_generation,
             self.config.process_incarnation,
         );
@@ -713,7 +713,7 @@ impl StaticDiscovery {
         // Create a fresh cancellation token so restart after stop() works (W4 fix)
         self.cancel = CancellationToken::new();
 
-        let local_info = Arc::clone(&self.local_info);
+        let local_info = self.local_info.subscribe();
         let state = Arc::clone(&self.state);
         let membership_tx = self.membership_tx.clone();
         let cancel = self.cancel.clone();
@@ -722,7 +722,7 @@ impl StaticDiscovery {
         // listener task that is already destined to fail on an address conflict.
         self.listener_handle = Some(tokio::spawn(Self::run_listener(
             listener,
-            Arc::clone(&local_info),
+            local_info.clone(),
             local_identity,
             Arc::clone(&state),
             membership_tx.clone(),
@@ -782,7 +782,7 @@ struct SeedPeer {
 
 /// Shared context for the heartbeater background task.
 struct HeartbeatContext {
-    local_info: Arc<RwLock<NodeInfo>>,
+    local_info: watch::Receiver<NodeInfo>,
     state: Arc<RwLock<StaticState>>,
     membership_tx: watch::Sender<Vec<NodeInfo>>,
     cancel: CancellationToken,
@@ -820,19 +820,24 @@ impl Discovery for StaticDiscovery {
             self.config.process_incarnation,
         )
         .validate()?;
-        let mut local = self.local_info.write();
-        let current_state = local.state;
-        *local = info;
-        local.state = match (current_state, local.state) {
-            (NodeState::Left, _) | (_, NodeState::Left) => NodeState::Left,
-            (NodeState::Draining, _) | (_, NodeState::Draining) => NodeState::Draining,
-            (_, next) => next,
-        };
+        self.local_info.send_modify(|local| {
+            let current_state = local.state;
+            *local = info;
+            local.state = match (current_state, local.state) {
+                (NodeState::Left, _) | (_, NodeState::Left) => NodeState::Left,
+                (NodeState::Draining, _) | (_, NodeState::Draining) => NodeState::Draining,
+                (_, next) => next,
+            };
+        });
         Ok(())
     }
 
     fn membership_watch(&self) -> watch::Receiver<Vec<NodeInfo>> {
         self.membership_rx.clone()
+    }
+
+    fn local_node_watch(&self) -> watch::Receiver<NodeInfo> {
+        self.local_info.subscribe()
     }
 
     async fn stop(&mut self) -> Result<(), DiscoveryError> {
