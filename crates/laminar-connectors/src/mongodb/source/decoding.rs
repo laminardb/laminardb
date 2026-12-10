@@ -14,6 +14,7 @@ pub(super) struct DecodedChange<'a> {
     pub(super) collection_uuid: Option<Uuid>,
     pub(super) document_key: Option<&'a RawDocument>,
     pub(super) full_document: Option<&'a RawDocument>,
+    pub(super) full_document_before_change: Option<&'a RawDocument>,
     pub(super) update_description: Option<&'a RawDocument>,
     pub(super) cluster_time: Option<Timestamp>,
     pub(super) wall_time_us: Option<i64>,
@@ -71,6 +72,7 @@ pub(super) fn decode_change(raw: &RawDocument) -> Result<DecodedChange<'_>, Conn
         collection_uuid: None,
         document_key: None,
         full_document: None,
+        full_document_before_change: None,
         update_description: None,
         cluster_time: None,
         wall_time_us: None,
@@ -115,6 +117,9 @@ pub(super) fn decode_change(raw: &RawDocument) -> Result<DecodedChange<'_>, Conn
             },
             "documentKey" => decoded.document_key = optional_document(key, value)?,
             "fullDocument" => decoded.full_document = optional_document(key, value)?,
+            "fullDocumentBeforeChange" => {
+                decoded.full_document_before_change = optional_document(key, value)?;
+            }
             "updateDescription" => decoded.update_description = optional_document(key, value)?,
             "clusterTime" => {
                 decoded.cluster_time = Some(

@@ -8,16 +8,35 @@ fn schema(fields: Vec<Field>) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
+fn document_options<'a>(
+    objectid_columns: &'a [String],
+    document_json_column: Option<&'a str>,
+    change_time_column: Option<&'a str>,
+) -> ProjectionOptions<'a> {
+    ProjectionOptions {
+        output_mode: SourceOutputMode::Document,
+        objectid_columns,
+        document_json_column,
+        change_time_column,
+    }
+}
+
+const CHANGELOG: ProjectionOptions<'static> = ProjectionOptions {
+    output_mode: SourceOutputMode::Changelog,
+    objectid_columns: &[],
+    document_json_column: None,
+    change_time_column: None,
+};
+
 fn projection(fields: Vec<Field>, objectid: &[&str], json: Option<&str>) -> DocumentProjection {
+    let objectid = objectid
+        .iter()
+        .map(|c| (*c).to_string())
+        .collect::<Vec<_>>();
     DocumentProjection::try_new(
         &schema(fields),
         &["_id".to_string()],
-        &objectid
-            .iter()
-            .map(|c| (*c).to_string())
-            .collect::<Vec<_>>(),
-        json,
-        None,
+        &document_options(&objectid, json, None),
     )
     .unwrap()
 }
@@ -247,19 +266,24 @@ fn projection_validation_rejects_unsafe_declarations() {
         ),
     ];
     for (fields, primary_key, needle) in cases {
-        let error = DocumentProjection::try_new(&schema(fields), &primary_key, &[], None, None)
-            .unwrap_err();
+        let error = DocumentProjection::try_new(
+            &schema(fields),
+            &primary_key,
+            &document_options(&[], None, None),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains(needle), "{needle}: {error}");
     }
     let error = DocumentProjection::try_new(
         &schema(vec![key()]),
         &["_id".to_string()],
-        &["missing".to_string()],
-        None,
-        None,
+        &document_options(&["missing".to_string()], None, None),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("undeclared"), "{error}");
+    assert!(
+        error.to_string().contains("not a document column"),
+        "{error}"
+    );
 }
 
 fn string_id() -> Field {
@@ -283,9 +307,7 @@ fn the_change_time_column_holds_each_change_time_puts_and_deletes_alike() {
             changed_at(),
         ]),
         &["_id".to_string()],
-        &[],
-        None,
-        Some("changed_at"),
+        &document_options(&[], None, Some("changed_at")),
     )
     .unwrap();
     let key = raw(&doc! { "_id": "a" });
@@ -335,13 +357,114 @@ fn the_change_time_column_must_be_a_non_key_timestamp_not_null() {
         let error = DocumentProjection::try_new(
             &schema(vec![string_id(), column]),
             &primary_key,
-            &[],
-            None,
-            Some("changed_at"),
+            &document_options(&[], None, Some("changed_at")),
         )
         .unwrap_err();
         assert!(
             error.to_string().contains("non-key TIMESTAMP NOT NULL"),
+            "{error}"
+        );
+    }
+}
+
+fn weight() -> Field {
+    Field::new("__weight", DataType::Int64, false)
+}
+
+#[test]
+fn a_changelog_retracts_the_pre_image_and_adds_the_post_image() {
+    let projection = DocumentProjection::try_new(
+        &schema(vec![
+            string_id(),
+            Field::new("qty", DataType::Int64, true),
+            weight(),
+        ]),
+        &["_id".to_string()],
+        &CHANGELOG,
+    )
+    .unwrap();
+    let key = raw(&doc! { "_id": "a" });
+    let before = raw(&doc! { "_id": "a", "qty": 5_i64 });
+    let after = raw(&doc! { "_id": "a", "qty": 7_i64 });
+    let (batch, mutations) = projection
+        .build(&[
+            DocumentRow::Weighted {
+                key: &key,
+                image: &before,
+                weight: -1,
+            },
+            DocumentRow::Weighted {
+                key: &key,
+                image: &after,
+                weight: 1,
+            },
+        ])
+        .unwrap();
+    assert!(
+        mutations.is_empty(),
+        "a changelog carries weights, not mutations"
+    );
+    assert_eq!(batch.schema(), *projection.schema());
+    let column = |index: usize| {
+        batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values()
+            .to_vec()
+    };
+    assert_eq!(column(1), [5, 7]);
+    assert_eq!(column(2), [-1, 1]);
+
+    let error = projection
+        .build(&[DocumentRow::Put {
+            key: &key,
+            document: &after,
+            changed_at_ms: None,
+        }])
+        .unwrap_err();
+    assert!(matches!(error, ConnectorError::Internal(_)), "{error}");
+}
+
+#[test]
+fn a_changelog_declares_exactly_one_trailing_weight() {
+    for fields in [
+        vec![string_id(), Field::new("qty", DataType::Int64, true)],
+        vec![
+            string_id(),
+            weight(),
+            Field::new("qty", DataType::Int64, true),
+        ],
+        vec![string_id(), weight().with_nullable(true)],
+    ] {
+        let error = DocumentProjection::try_new(&schema(fields), &["_id".to_string()], &CHANGELOG)
+            .unwrap_err();
+        assert!(error.to_string().contains("__weight"), "{error}");
+        assert!(
+            error.to_string().contains("output.mode=changelog"),
+            "{error}"
+        );
+    }
+    let weight_name = ["__weight".to_string()];
+    for options in [
+        ProjectionOptions {
+            objectid_columns: &weight_name,
+            ..CHANGELOG
+        },
+        ProjectionOptions {
+            document_json_column: Some("__weight"),
+            ..CHANGELOG
+        },
+    ] {
+        let error = DocumentProjection::try_new(
+            &schema(vec![string_id(), weight()]),
+            &["_id".to_string()],
+            &options,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a document column"),
             "{error}"
         );
     }

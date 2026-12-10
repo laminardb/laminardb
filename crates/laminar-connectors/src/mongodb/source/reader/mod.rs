@@ -8,6 +8,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::super::change_event::ChangeOperation;
+use super::super::config::SourceOutputMode;
 use super::buffering::{buffered_retained_bytes, BufferedMongoPayload, ChangeRecord};
 use super::checkpoint::{
     canonical_resume_token, decode_resume_token, encode_resume_token, MongoCheckpointPosition,
@@ -44,7 +45,7 @@ pub(super) type ReadyTx =
 pub(super) enum MongoResumePosition {
     ResumeAfter(ResumeToken),
     StartAfter(ResumeToken),
-    /// Inclusive: every event at or after this cluster time.
+    /// Every event at or after this cluster time (after it, for a changelog).
     StartAt(Timestamp),
 }
 
@@ -139,6 +140,7 @@ pub(super) fn change_stream_options(
     config: &MongoDbSourceConfig,
     position: Option<&MongoResumePosition>,
 ) -> mongodb::options::ChangeStreamOptions {
+    let changelog = config.output_mode == SourceOutputMode::Changelog;
     let mut options = mongodb::options::ChangeStreamOptions::default();
     options.full_document = match config.full_document_mode {
         super::super::config::FullDocumentMode::Delta => None,
@@ -146,16 +148,39 @@ pub(super) fn change_stream_options(
             Some(mongodb::options::FullDocumentType::Required)
         }
     };
+    options.full_document_before_change =
+        changelog.then_some(mongodb::options::FullDocumentBeforeChangeType::Required);
     options.max_await_time = Some(CURSOR_MAX_AWAIT_TIME);
     options.batch_size = Some(config.cursor_batch_size());
     options.show_expanded_events = Some(true);
     match position {
         Some(MongoResumePosition::ResumeAfter(token)) => options.resume_after = Some(token.clone()),
         Some(MongoResumePosition::StartAfter(token)) => options.start_after = Some(token.clone()),
-        Some(MongoResumePosition::StartAt(at)) => options.start_at_operation_time = Some(*at),
+        Some(MongoResumePosition::StartAt(at)) => {
+            options.start_at_operation_time = Some(if changelog {
+                next_cluster_time(*at)
+            } else {
+                *at
+            });
+        }
         None => {}
     }
     options
+}
+
+/// The first cluster time after `at`. Every operation of a transaction shares its commit time,
+/// so starting here skips exactly the writes a snapshot at `at` already holds.
+fn next_cluster_time(at: Timestamp) -> Timestamp {
+    match at.increment.checked_add(1) {
+        Some(increment) => Timestamp {
+            time: at.time,
+            increment,
+        },
+        None => Timestamp {
+            time: at.time.saturating_add(1),
+            increment: 0,
+        },
+    }
 }
 
 pub(super) fn bootstrap_change_stream_options(
@@ -613,7 +638,7 @@ async fn run_change_stream_reader_loop(
     Ok(())
 }
 
-/// Copy the collection at `cut`, then return the inclusive stream start. A fresh cut first waits
+/// Copy the collection at `cut`, then return the stream start at its time. A fresh cut first waits
 /// for `committed`. `Ok(None)` means shutdown.
 async fn bootstrap_snapshot(
     session: &ReaderSession<'_>,

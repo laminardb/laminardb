@@ -376,8 +376,10 @@ nodes, and PostgreSQL, MongoDB or Kafka upsert sinks keyed by what each node own
 
 Read a collection's change stream and write it to PostgreSQL, Delta Lake, Iceberg, files or
 another MongoDB. `output.mode = 'document'` keeps a mirror of each document; the default
-`history` mode writes one row per change, deletes included, for audit logs and lake tables. It
-runs embedded or on a single-node server.
+`history` mode writes one row per change, deletes included, for audit logs and lake tables.
+`output.mode = 'changelog'` retracts each document's old version and adds the new one, so SQL
+totals, counts and materialized views over the collection stay exact as documents change or are
+deleted. It runs embedded or on a single-node server.
 [Try it locally](crates/laminar-connectors/README.md#try-mongodb-cdc-locally) or read the
 [guide](crates/laminar-connectors/README.md#mongodb-cdc).
 

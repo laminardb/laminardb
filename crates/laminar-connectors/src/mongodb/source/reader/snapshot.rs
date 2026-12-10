@@ -6,7 +6,8 @@
 //! A snapshot at `T` contains every write committed at or before `T`, and
 //! `startAtOperationTime: T` returns every change at or after `T`, so no write is missed;
 //! changes at exactly `T` (including whole transactions) are delivered twice, which full-image
-//! puts, deletes, and history consumers tolerate. Resume tokens are never decoded.
+//! puts, deletes, and history consumers tolerate. A changelog would count them twice, so its
+//! stream starts just after `T`. Resume tokens are never decoded.
 
 use futures_util::StreamExt;
 use mongodb::bson::{doc, Bson, RawDocumentBuf, Timestamp};

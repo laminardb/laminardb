@@ -2,7 +2,7 @@
 //!
 //! Routes streaming DDL (CREATE SOURCE/SINK/CONTINUOUS QUERY) to custom
 //! parsers that use sqlparser primitives. Routes standard SQL to sqlparser
-//! with `GenericDialect`.
+//! with [`LaminarDialect`].
 
 pub mod aggregation_parser;
 pub mod analytic_parser;
@@ -23,6 +23,7 @@ mod tokenizer;
 mod view_options;
 mod window_rewriter;
 
+pub use dialect::LaminarDialect;
 pub use lookup_table::CreateLookupTableStatement;
 pub use statements::{
     AlterSourceOperation, CreateSinkStatement, CreateSourceStatement, EmitClause, EmitStrategy,
@@ -32,7 +33,6 @@ pub use statements::{
 pub use view_options::MaterializedViewRetention;
 pub use window_rewriter::WindowRewriter;
 
-use dialect::LaminarDialect;
 use tokenizer::{detect_streaming_ddl, StreamingDdlKind};
 
 /// Parses SQL with streaming extensions.
