@@ -12,6 +12,15 @@
   checkpoint taken for other definitions, pipeline settings or state format now says so: use the
   ones the checkpoint was taken with, or start over from an empty checkpoint directory.
 
+### Fixed
+
+- Embedded and single-node: an aggregate stream or materialized view over a projecting, filtering
+  or `UNION ALL` subquery, or one that filters with `IN (SELECT ...)`, lost its state at every
+  restart, so its counts started again from zero after a checkpoint and restart. Its state is now checkpointed and restored like
+  any other aggregate's. A checkpoint taken by an earlier release holds none of that state: the
+  aggregate starts empty from it, as before, and keeps its state from the next checkpoint on. An
+  earlier release cannot restore a checkpoint that holds it. Cluster mode is unchanged.
+
 ## [0.45.6]
 
 ### Fixed

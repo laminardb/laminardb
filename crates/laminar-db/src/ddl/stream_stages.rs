@@ -481,22 +481,24 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn stage_state_survives_a_checkpoint_restart() {
-        let storage = tempfile::tempdir().unwrap();
-        let db = checkpointed_db(
-            storage.path(),
-            &format!("CREATE STREAM out AS {HISTOGRAM} EMIT CHANGES"),
-        )
-        .await;
-        db.start().await.unwrap();
+    type Changes = std::collections::BTreeMap<(i64, i64), i64>;
+
+    /// Push `before` and wait for `before_changes`, checkpoint and restart the pipeline, then push
+    /// `after` and wait for `after_changes`.
+    async fn changes_across_a_restart(
+        db: &Arc<LaminarDB>,
+        (before, before_changes): (&[i64], Changes),
+        (after, after_changes): (&[i64], Changes),
+    ) {
         let mut portal = db
             .open_subscription("out", None, crate::subscription::SubscribeStart::Tail)
             .await
             .unwrap();
-        push(&db, &[1, 2, 3]);
-        let expected = std::collections::BTreeMap::from([((1, 3), 1)]);
-        assert_eq!(consolidated_changes(&mut portal, &expected).await, expected);
+        push(db, before);
+        assert_eq!(
+            consolidated_changes(&mut portal, &before_changes).await,
+            before_changes
+        );
         assert!(db.checkpoint().await.unwrap().success);
         drop(portal);
         db.stop_pipeline().await.unwrap();
@@ -506,11 +508,61 @@ mod tests {
             .open_subscription("out", None, crate::subscription::SubscribeStart::Tail)
             .await
             .unwrap();
+        push(db, after);
+        assert_eq!(
+            consolidated_changes(&mut portal, &after_changes).await,
+            after_changes
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_state_survives_a_checkpoint_restart() {
+        let storage = tempfile::tempdir().unwrap();
+        let db = checkpointed_db(
+            storage.path(),
+            &format!("CREATE STREAM out AS {HISTOGRAM} EMIT CHANGES"),
+        )
+        .await;
+        db.start().await.unwrap();
         // Key 1 moves from one to two rows only if its stage count was restored.
-        push(&db, &[1]);
-        let expected = std::collections::BTreeMap::from([((1, 2), 1), ((1, 3), -1), ((2, 1), 1)]);
-        assert_eq!(consolidated_changes(&mut portal, &expected).await, expected);
+        changes_across_a_restart(
+            &db,
+            (&[1, 2, 3], Changes::from([((1, 3), 1)])),
+            (
+                &[1],
+                Changes::from([((1, 2), 1), ((1, 3), -1), ((2, 1), 1)]),
+            ),
+        )
+        .await;
         db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsplit_aggregates_survive_a_checkpoint_restart() {
+        for sql in [
+            "SELECT part AS n, COUNT(*) AS keys FROM (SELECT k + 10 AS part FROM events) AS parts \
+             GROUP BY part",
+            "SELECT MIN(part) AS n, COUNT(*) AS keys FROM (SELECT k + 10 AS part FROM events) AS parts",
+            "SELECT part AS n, COUNT(*) AS keys FROM (SELECT k + 10 AS part FROM events \
+             UNION ALL SELECT k + 10 AS part FROM events WHERE k > 100) AS parts GROUP BY part",
+            "SELECT k + 10 AS n, COUNT(*) AS keys FROM events WHERE k IN (SELECT 1) GROUP BY k + 10",
+        ] {
+            let storage = tempfile::tempdir().unwrap();
+            let db = checkpointed_db(
+                storage.path(),
+                &format!("CREATE STREAM out AS {sql} EMIT CHANGES"),
+            )
+            .await;
+            assert!(catalog_names(&db).iter().all(|name| !name.contains('$')), "{sql}");
+            db.start().await.unwrap();
+            changes_across_a_restart(
+                &db,
+                (&[1, 1], Changes::from([((11, 2), 1)])),
+                (&[1], Changes::from([((11, 2), -1), ((11, 3), 1)])),
+            )
+            .await;
+            db.shutdown().await.unwrap();
+        }
     }
 
     /// View `hist`'s `(n, keys)` rows once they equal `expected` or the deadline passes.
@@ -562,6 +614,30 @@ mod tests {
         // Key 1 moves from one to two rows only if its stage count and the view were restored.
         push(&db, &[1]);
         let expected = std::collections::BTreeMap::from([(1, 2), (2, 1)]);
+        assert_eq!(view_rows(&db, &expected).await, expected);
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsplit_view_state_survives_a_checkpoint_restart() {
+        let storage = tempfile::tempdir().unwrap();
+        let db = checkpointed_db(
+            storage.path(),
+            "CREATE MATERIALIZED VIEW hist AS SELECT part AS n, COUNT(*) AS keys FROM \
+             (SELECT k + 10 AS part FROM events) AS parts GROUP BY part",
+        )
+        .await;
+        assert!(catalog_names(&db).iter().all(|name| !name.contains('$')));
+        db.start().await.unwrap();
+        push(&db, &[1, 1]);
+        let expected = std::collections::BTreeMap::from([(11, 2)]);
+        assert_eq!(view_rows(&db, &expected).await, expected);
+        assert!(db.checkpoint().await.unwrap().success);
+        db.stop_pipeline().await.unwrap();
+
+        db.start().await.unwrap();
+        push(&db, &[1]);
+        let expected = std::collections::BTreeMap::from([(11, 3)]);
         assert_eq!(view_rows(&db, &expected).await, expected);
         db.shutdown().await.unwrap();
     }

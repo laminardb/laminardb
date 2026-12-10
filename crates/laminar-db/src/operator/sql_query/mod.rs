@@ -58,6 +58,7 @@ mod apply_failure;
 mod batch_coalescing;
 #[cfg(feature = "cluster")]
 mod cluster_frontiers;
+mod managed_state;
 #[cfg(feature = "cluster")]
 mod routing;
 mod state_accounting;
@@ -2553,26 +2554,18 @@ impl GraphOperator for SqlQueryOperator {
     }
 
     async fn initialize_managed_state(&mut self) -> Result<(), DbError> {
-        if matches!(self.state, QueryState::Uninit) {
-            self.lazy_init().await?;
-        }
-        if matches!(self.state, QueryState::Agg(_)) {
-            #[cfg(feature = "cluster")]
-            if self.cluster_shuffle.is_some() {
-                let accounted = self.checked_live_state_bytes()?;
-                if accounted > self.max_managed_state_bytes {
-                    return Err(DbError::ManagedStateBudgetExceeded {
-                        context: format!("aggregate '{}' topology", self.op_name),
-                        accounted_bytes: accounted,
-                        limit_bytes: self.max_managed_state_bytes,
-                    });
-                }
+        self.plan_managed_state().await?;
+        #[cfg(feature = "cluster")]
+        if self.cluster_shuffle.is_some() && matches!(self.state, QueryState::Agg(_)) {
+            let accounted = self.checked_live_state_bytes()?;
+            if accounted > self.max_managed_state_bytes {
+                return Err(DbError::ManagedStateBudgetExceeded {
+                    context: format!("aggregate '{}' topology", self.op_name),
+                    accounted_bytes: accounted,
+                    limit_bytes: self.max_managed_state_bytes,
+                });
             }
-            return Ok(());
         }
-        // The immutable AST classifier can over-approximate function syntax. Only an initialized
-        // incremental aggregate owns managed state.
-        self.capability.managed_state = None;
         Ok(())
     }
 

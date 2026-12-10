@@ -327,6 +327,12 @@ impl OperatorCapability {
         Self::fixed(OperatorImplementation::SqlQuery)
     }
 
+    /// Whether this is SQL a cluster rejects: its managed state is decided by its plan.
+    pub(crate) fn is_cluster_rejected_sql_query(self) -> bool {
+        self.implementation == OperatorImplementation::SqlQuery
+            && matches!(self.cluster_status, ClusterExecutionStatus::Rejected { .. })
+    }
+
     #[cfg(test)]
     pub(crate) const fn test_probe() -> Self {
         Self::fixed(OperatorImplementation::TestProbe)

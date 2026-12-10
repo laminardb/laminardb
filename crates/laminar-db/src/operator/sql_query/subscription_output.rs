@@ -9,7 +9,7 @@ use laminar_core::state::VnodeAssignmentSnapshot;
 use super::{ClusterShuffleConfig, QueryState, SqlQueryOperator};
 use crate::aggregate_state::IncrementalAggState;
 use crate::error::DbError;
-use crate::operator::capability::{ManagedStateContract, OperatorStateClass};
+use crate::operator::capability::ManagedStateContract;
 use crate::operator_graph::GraphExecutionMode;
 use crate::subscription::{CertifiedSubscriptionFrontiers, PreparedSubscriptionOutput};
 
@@ -69,13 +69,8 @@ impl SqlQueryOperator {
         if self.cluster_shuffle.is_none() {
             return Ok(());
         }
-        let expected_state_class = if aggregate.num_group_cols() == 0 {
-            OperatorStateClass::GlobalSingleton
-        } else {
-            OperatorStateClass::VnodeKeyed
-        };
         if self.capability.managed_state == Some(ManagedStateContract::SqlAggregateV1)
-            && self.capability.state_class == expected_state_class
+            && self.capability.state_class == super::managed_state::aggregate_state_class(aggregate)
         {
             return Ok(());
         }

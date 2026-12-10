@@ -6699,6 +6699,107 @@ async fn test_og_checkpoint_roundtrip_aggregate() {
 }
 
 #[tokio::test]
+async fn subquery_aggregate_starts_empty_from_a_checkpoint_without_its_frames() {
+    let vnode_count = u32::from(laminar_core::state::DEFAULT_KEY_GROUP_COUNT.get());
+    let initialized = || async {
+        let mut graph = test_graph();
+        graph.register_source_schema("trades".to_string(), test_schema());
+        graph.add_query(
+            "counts".to_string(),
+            "SELECT symbol, COUNT(*) AS n FROM (SELECT symbol FROM trades) AS t GROUP BY symbol"
+                .to_string(),
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        graph.initialize_managed_state().await.unwrap()
+    };
+    let source = trades_source();
+
+    let (mut graph, restored) = initialized()
+        .await
+        .restore_state_frames(&[], &[], vnode_count)
+        .unwrap();
+    assert_eq!(restored, 0);
+    let capability = graph.nodes[graph.find_node("counts").unwrap()].capability;
+    assert!(capability.is_cluster_rejected_sql_query());
+    assert_eq!(
+        capability.managed_state,
+        Some(crate::operator::capability::ManagedStateContract::SqlAggregateV1)
+    );
+    assert_eq!(capability.state_class, OperatorStateClass::VnodeKeyed);
+    graph.execute_cycle(&source, i64::MAX, None).await.unwrap();
+    let (whole, vnodes) = full_state_frames(graph.capture_state(u64::MAX).unwrap());
+    assert_eq!(
+        vnodes.iter().filter(|(name, ..)| name == "counts").count(),
+        vnode_count as usize
+    );
+
+    let Err(partial) = initialized()
+        .await
+        .restore_state_frames(&whole, &vnodes[..1], vnode_count)
+    else {
+        panic!("a partial vnode roster must fail");
+    };
+    assert!(
+        partial.to_string().contains("restore has vnode roster"),
+        "{partial}"
+    );
+    let (mut graph, _) = initialized()
+        .await
+        .restore_state_frames(&whole, &vnodes, vnode_count)
+        .unwrap();
+    let results = graph.execute_cycle(&source, i64::MAX, None).await.unwrap();
+    let counts: Vec<i64> = results["counts"]
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name("n")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(counts, [2, 2]);
+}
+
+#[tokio::test]
+async fn unplannable_unclassified_query_fails_on_its_first_cycle_not_at_initialization() {
+    let mut graph = test_graph();
+    graph.register_source_schema("trades".to_string(), test_schema());
+    graph.add_query(
+        "counts".to_string(),
+        "SELECT symbol, COUNT(*) + 1 AS n FROM (SELECT symbol FROM trades) AS t GROUP BY symbol"
+            .to_string(),
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    let mut graph = graph.initialize_managed_state().await.unwrap();
+    assert_eq!(
+        graph.nodes[graph.find_node("counts").unwrap()]
+            .capability
+            .managed_state,
+        None
+    );
+    let error = graph
+        .execute_cycle(&trades_source(), i64::MAX, None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("post-aggregate projections"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn test_og_aggregate_empty_source_emits_state() {
     // Aggregate queries should emit running state even with no new input
     let mut graph = test_graph();

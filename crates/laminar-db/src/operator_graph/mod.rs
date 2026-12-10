@@ -369,8 +369,8 @@ pub(crate) trait GraphOperator: Send {
     /// Build and install the operator's declared managed working state before recovery.
     ///
     /// The graph calls this only for operators whose capability declares a managed-state
-    /// contract. The rejecting default makes a newly declared participant fail during startup
-    /// instead of silently staging unvalidated checkpoint bytes.
+    /// contract, and for SQL a cluster rejects. The rejecting default makes a newly declared
+    /// participant fail during startup instead of silently staging unvalidated checkpoint bytes.
     async fn initialize_managed_state(&mut self) -> Result<(), DbError> {
         Err(DbError::Checkpoint(
             "operator declares managed state but does not implement managed-state initialization"
@@ -1873,7 +1873,8 @@ impl OperatorGraph {
             .insert(name.to_string(), Arc::clone(schema));
     }
 
-    /// Initialize every declared managed-state participant before checkpoint recovery begins.
+    /// Initialize every declared managed-state participant, and all SQL a cluster rejects, before
+    /// checkpoint recovery begins.
     ///
     /// This runs in embedded, single-node, and cluster pipelines. Cluster then layers vnode
     /// ownership and transition fencing over the same initialized operator state.
@@ -1902,7 +1903,9 @@ impl OperatorGraph {
             }
         }
         for node in &mut self.nodes {
-            if node.removed || node.capability.managed_state.is_none() {
+            let may_own_managed_state = node.capability.managed_state.is_some()
+                || node.capability.is_cluster_rejected_sql_query();
+            if node.removed || !may_own_managed_state {
                 continue;
             }
             node.operator

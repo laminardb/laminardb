@@ -17,13 +17,41 @@ impl OperatorGraph {
         let owned_vnodes = self.owned_vnodes_for_managed_state()?;
         #[cfg(not(feature = "cluster"))]
         let owned_vnodes = self.local_owned_vnodes_for_managed_state();
+        let unrecorded = self.unrecorded_sql_aggregates(whole, vnodes);
+        let empty_at_cut: Vec<&str> = unrecorded.iter().map(String::as_str).collect();
         self.restore_state_frames_inner(
             whole,
             vnodes,
             vnode_count,
             owned_vnodes.as_deref().unwrap_or(&[]),
-            &[],
+            &empty_at_cut,
         )
+    }
+
+    /// Aggregates planned by SQL a cluster rejects that the checkpoint holds no frame of: earlier
+    /// releases did not checkpoint them, so they start empty.
+    fn unrecorded_sql_aggregates(
+        &self,
+        whole: &[(String, bytes::Bytes)],
+        vnodes: &[(String, u32, bytes::Bytes)],
+    ) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter(|node| {
+                !node.removed
+                    && node.capability.managed_state.is_some()
+                    && node.capability.is_cluster_rejected_sql_query()
+                    && !whole.iter().any(|(name, _)| name == &*node.name)
+                    && !vnodes.iter().any(|(name, ..)| name == &*node.name)
+            })
+            .map(|node| {
+                tracing::warn!(
+                    operator = %node.name,
+                    "checkpoint holds no state for this aggregate; it starts empty"
+                );
+                node.name.to_string()
+            })
+            .collect()
     }
 
     /// Restore an isolated graph using the frozen local roster from current migration authority.
