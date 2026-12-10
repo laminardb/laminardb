@@ -1194,6 +1194,51 @@ async fn topology_validation_certifies_new_managed_state_at_a_future_only_cut_wi
     fixture.assert_no_effects();
 }
 
+#[tokio::test]
+async fn topology_validation_certifies_event_time_consumers_of_unnest_streams() {
+    let fixture = Fixture::new().await;
+    let mut statements = independent_pipeline();
+    statements.extend([
+        "CREATE STREAM exploded AS SELECT id, ts, unnest(make_array(value, value * 10)) AS part FROM trades".into(),
+        "CREATE STREAM exploded_nested AS SELECT id, at AS ts, part FROM (SELECT id, ts AS at, unnest(make_array(value)) AS part FROM trades) AS legs".into(),
+        "CREATE STREAM part_windows AS SELECT id, TUMBLE(ts, INTERVAL '1' SECOND) AS bucket, SUM(part) AS total FROM exploded GROUP BY id, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE".into(),
+        "CREATE STREAM part_join AS SELECT l.id AS id, l.part AS part, r.value AS right_value FROM exploded l JOIN added_source r ON l.id = r.id AND r.ts BETWEEN l.ts AND l.ts + INTERVAL '1' SECOND".into(),
+        "CREATE STREAM all_parts AS SELECT id, ts, part FROM exploded UNION ALL SELECT id, ts, part FROM exploded_nested".into(),
+    ]);
+    let report = fixture.validate(&statements).await.unwrap();
+    for (name, codec) in [
+        ("exploded", None),
+        ("exploded_nested", None),
+        ("all_parts", None),
+        ("part_windows", Some("core_window_v1")),
+        ("part_join", Some("bounded_interval_join_v3")),
+    ] {
+        let object = report
+            .objects
+            .iter()
+            .find(|object| object.name == name)
+            .unwrap();
+        assert_eq!(object.managed_state_contract.as_deref(), codec, "{name}");
+    }
+
+    let mut aggregate_in_select = independent_pipeline();
+    aggregate_in_select.push(
+        "CREATE STREAM part_counts AS SELECT unnest(make_array(value, value * 10)) AS part, \
+         COUNT(*) AS total FROM trades GROUP BY 1 EMIT CHANGES"
+            .into(),
+    );
+    let refused = fixture
+        .validate(&aggregate_in_select)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("an aggregate cannot UNNEST in its own SELECT"),
+        "{refused}"
+    );
+    fixture.assert_no_effects();
+}
+
 async fn object_paths(objects: &dyn ObjectStore) -> Vec<String> {
     let mut paths: Vec<_> = objects
         .list(None)

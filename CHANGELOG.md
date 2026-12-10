@@ -4,6 +4,16 @@
 
 ### Added
 
+- Streams that unnest or project through subqueries and CTEs forward their input's event-time
+  column when they repeat it unchanged, in every mode. A window, an interval join, a `UNION ALL` or
+  an append-only view's interval retention can read such a stream, for example legs exploded from
+  an RFQ's list of structs. Event time is not part of pipeline identity, so existing pipelines keep
+  their checkpoints.
+- Cluster: an aggregate over a subquery that projects, filters or unnests reads the subquery as an
+  internal stage (`<name>$stage<n>`), as it already did for an aggregating or joining subquery.
+  Embedded and single-node mode keep running such a query as one operator, so their existing
+  streams keep their identity. A subquery with a column alias list (`AS t(x)`) or a set operation
+  such as `UNION ALL` is not staged, and cluster mode still rejects an aggregate over one.
 - MongoDB CDC: `output.mode = 'changelog'` emits each document version with a trailing
   `__weight`: an insert adds the new document, a delete retracts the old one, and an update or
   replace retracts the old version, then adds the new one, both read from MongoDB's pre- and
@@ -24,6 +34,24 @@
 
 ### Fixed
 
+- Cluster: a stream that unnests a list column, or projects and filters through a subquery or CTE,
+  failed at `CREATE` or topology admission with "[LDB-6066] unsupported topology change: operator
+  '<name>' has no admitted cluster execution contract: Rejected { reason: "SQL execution shape has
+  not been classified" }". The planner now certifies a query whose plan only projects, filters and
+  unnests one named input, at any nesting, and the cluster runs it like a projection. A query that
+  joins, aggregates, sorts, limits, uses a window function or reads an expression subquery stays
+  rejected, and the message now names the shapes a cluster admits. Upgrade every node before
+  creating such a stream: an older node refuses it.
+- An aggregate or window with `UNNEST` in its own `SELECT` now fails at `CREATE` with "an
+  aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream that the aggregate reads, or
+  that reads the aggregate" instead of an internal `__unnest_placeholder` planning error or a
+  generic post-aggregate projection error, in every mode.
+- Cluster: `retain_history` on a stream that is split into stages now checks the owner's own
+  query over its stages, as `CREATE` does. Topology admission had checked the unsplit query and
+  refused durable history on every split aggregate, including existing ones.
+- Append-only views: a committed read with an event-time filter no longer skips a segment that
+  holds no event-time bounds. Such a segment holds only `NULL` event times, or was sealed before
+  the view's query forwarded an event-time column.
 - SQL comments no longer stop a checkpointed embedded or single-node database with "durable schema
   DDL cannot contain comments", for example in a server config's `sql`. They are removed before a
   definition is stored, so adding, editing or deleting one does not change the pipeline a
