@@ -4,10 +4,16 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use sqlparser::dialect::GenericDialect;
-use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
+use laminar_sql::parser::LaminarDialect;
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, TokenizerError, Whitespace};
 
 use crate::error::DbError;
+
+/// Tokenize with the streaming parser's dialect, so statements and comments end where the parser
+/// ends them: its block comments do not nest.
+pub(crate) fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>, TokenizerError> {
+    Tokenizer::new(&LaminarDialect::default(), sql).tokenize_with_location()
+}
 
 fn build_line_starts(sql: &str) -> Vec<usize> {
     let mut starts = vec![0usize];
@@ -35,9 +41,8 @@ fn location_to_byte_offset(sql: &str, line_starts: &[usize], line: u64, column: 
 /// Uses the sqlparser tokenizer to handle quoted strings, line comments, and block comments.
 /// Empty statements are skipped.
 pub fn split_statements(sql: &str) -> Vec<&str> {
-    let dialect = GenericDialect {};
     // On tokenizer failure, return the whole string so the parser can emit the real error.
-    let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+    let Ok(tokens) = tokenize(sql) else {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return Vec::new();
@@ -84,9 +89,9 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
 }
 
 /// Whether a token is a `--` or `/* */` comment.
-pub(crate) fn is_comment(token: &Token) -> bool {
+pub(crate) fn is_comment(token: &TokenWithSpan) -> bool {
     matches!(
-        token,
+        token.token,
         Token::Whitespace(Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_))
     )
 }
@@ -99,14 +104,14 @@ pub(crate) fn strip_comments(sql: &str) -> Cow<'_, str> {
     if !sql.contains("--") && !sql.contains("/*") {
         return Cow::Borrowed(sql);
     }
-    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location() else {
+    let Ok(tokens) = tokenize(sql) else {
         return Cow::Borrowed(sql);
     };
     let line_starts = build_line_starts(sql);
     let byte = |at: Location| location_to_byte_offset(sql, &line_starts, at.line, at.column);
     let comments: Vec<Range<usize>> = tokens
         .iter()
-        .filter(|token| is_comment(&token.token))
+        .filter(|token| is_comment(token))
         .map(|token| {
             let (start, end) = (byte(token.span.start), byte(token.span.end));
             // A line comment's token holds its newline, which stays as the line's end.
@@ -539,6 +544,7 @@ mod tests {
                 "SELECT a,\r\n  b FROM t",
             ),
             ("SELECT 1 -- end", "SELECT 1"),
+            ("SELECT a /* /* */, b -- */\nFROM t", "SELECT a , b\nFROM t"),
         ] {
             assert_eq!(
                 split_statements(&strip_comments(commented)),
@@ -554,12 +560,21 @@ mod tests {
             "SELECT '-- not a comment', '/* nor this */' FROM t",
             "CREATE SOURCE s (a INT)\n  WITH ('k' = 'v')",
             "SELECT \"a--b\" FROM t",
+            "SELECT $$a -- b /* c */$$",
         ] {
             assert!(
                 matches!(strip_comments(sql), Cow::Borrowed(text) if text == sql),
                 "{sql:?}"
             );
         }
+    }
+
+    #[test]
+    fn block_comments_do_not_nest_when_splitting() {
+        assert_eq!(
+            split_statements("SELECT 1 /* /* */; SELECT 2 -- */"),
+            ["SELECT 1 /* /* */", "SELECT 2 -- */"]
+        );
     }
 
     #[test]

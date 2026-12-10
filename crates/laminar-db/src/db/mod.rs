@@ -796,14 +796,10 @@ pub(crate) fn catalog_property_contains_unsupported_secret(
 
 #[cfg(feature = "cluster")]
 pub(crate) fn catalog_ddl_contains_comment(sql: &str) -> Result<bool, DbError> {
-    use sqlparser::tokenizer::Tokenizer;
-
-    let tokens = Tokenizer::new(&sqlparser::dialect::GenericDialect {}, sql)
-        .tokenize()
-        .map_err(|error| {
-            DbError::InvalidOperation(format!("catalog DDL tokenization failed: {error}"))
-        })?;
-    Ok(tokens.iter().any(crate::sql_utils::is_comment))
+    let tokens = sql_utils::tokenize(sql).map_err(|error| {
+        DbError::InvalidOperation(format!("catalog DDL tokenization failed: {error}"))
+    })?;
+    Ok(tokens.iter().any(sql_utils::is_comment))
 }
 
 pub(crate) fn sensitive_catalog_property(statement: &StreamingStatement) -> Option<String> {
