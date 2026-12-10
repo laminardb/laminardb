@@ -24,9 +24,9 @@
   joins, aggregates, sorts, limits, uses a window function or reads an expression subquery stays
   rejected, and the message now names the shapes a cluster admits. Upgrade every node before
   creating such a stream: an older node refuses it.
-- An aggregate with `UNNEST` in its own `SELECT` now fails with "an aggregate cannot UNNEST in its
-  own SELECT; UNNEST in a subquery it reads or in a named stream" instead of an internal
-  `__unnest_placeholder` planning error, in every mode.
+- An aggregate or window with `UNNEST` in its own `SELECT` now fails at `CREATE` with "an
+  aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream or a subquery it reads"
+  instead of an internal `__unnest_placeholder` planning error, in every mode.
 - Append-only views: a committed read with an event-time filter no longer skips a segment that
   holds no event-time bounds. Such a segment holds only `NULL` event times, or was sealed before
   the view's query forwarded an event-time column.

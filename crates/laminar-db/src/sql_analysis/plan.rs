@@ -10,6 +10,13 @@ use arrow::array::RecordBatch;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::{LogicalPlan, Volatility};
 
+pub(crate) fn unaliased(mut expr: &datafusion_expr::Expr) -> &datafusion_expr::Expr {
+    while let datafusion_expr::Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    expr
+}
+
 pub(crate) fn planned_functions_are_immutable(plan: &LogicalPlan) -> bool {
     let mut immutable = true;
     let _ = plan.apply(|node| {

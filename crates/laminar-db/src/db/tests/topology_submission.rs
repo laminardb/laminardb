@@ -61,12 +61,16 @@ where
 }
 
 fn sink_total(probe: &runtime_probe::InstallationProbe) -> i64 {
+    topic_total(probe, "old-output")
+}
+
+fn topic_total(probe: &runtime_probe::InstallationProbe, topic: &str) -> i64 {
     total(
         &probe
             .output
             .lock()
             .iter()
-            .filter(|(topic, _)| topic == "old-output")
+            .filter(|(output, _)| output == topic)
             .map(|(_, batch)| batch.clone())
             .collect::<Vec<_>>(),
     )
@@ -1035,18 +1039,6 @@ async fn topology_source_and_managed_stream_removal_preserves_survivors_through_
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }
 
-fn topic_total(probe: &runtime_probe::InstallationProbe, topic: &str) -> i64 {
-    total(
-        &probe
-            .output
-            .lock()
-            .iter()
-            .filter(|(output, _)| output == topic)
-            .map(|(_, batch)| batch.clone())
-            .collect::<Vec<_>>(),
-    )
-}
-
 #[tokio::test]
 async fn topology_adds_unnest_streams_and_a_staged_aggregate_to_a_running_cluster() {
     let (fixture, probe) = running_parent().await;
@@ -1096,21 +1088,6 @@ async fn topology_adds_unnest_streams_and_a_staged_aggregate_to_a_running_cluste
     );
     super::recovery::released(&fixture).await;
     wait_until(|| topic_total(&probe, "part-totals-output") == 6 * (5 + 50)).await;
-
-    let aggregate_in_select = request(
-        1702,
-        vec!["CREATE STREAM part_counts AS SELECT unnest(make_array(value, value * 10)) AS part, COUNT(*) AS total FROM trades GROUP BY 1 EMIT CHANGES".into()],
-    );
-    let refused = when_planning_idle(|| {
-        fixture.db.validate_cluster_topology_change(
-            TopologyVersion::new(2).unwrap(),
-            &aggregate_in_select.statements,
-        )
-    })
-    .await
-    .unwrap_err()
-    .to_string();
-    assert!(refused.contains("UNNEST"), "{refused}");
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }
 

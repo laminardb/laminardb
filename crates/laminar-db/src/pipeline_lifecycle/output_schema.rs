@@ -357,6 +357,18 @@ pub(crate) async fn resolve_stream_output_schemas(
             source_event_time,
         )
         .await?;
+        #[cfg(feature = "cluster")]
+        let stateless_row_transforms = plans
+            .iter()
+            .filter(|(name, plan)| {
+                exchange_plan.stream(name).is_some_and(|stream| {
+                    crate::sql_analysis::is_stateless_row_transform(plan, |table| {
+                        stream.inputs.keys().any(|port| port.upstream() == table.table())
+                    })
+                })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         Ok(ResolvedStreamOutputs {
             schemas,
             changelog_carrying,
@@ -367,13 +379,7 @@ pub(crate) async fn resolve_stream_output_schemas(
                 .map(|(name, _)| name.clone())
                 .collect(),
             #[cfg(feature = "cluster")]
-            stateless_row_transforms: plans
-                .iter()
-                .filter(|(name, plan)| {
-                    is_stateless_row_transform(plan, &stream_regs[*name].query_sql, reference_tables)
-                })
-                .map(|(name, _)| name.clone())
-                .collect(),
+            stateless_row_transforms,
         })
     }
     .await;
@@ -403,19 +409,6 @@ pub(super) struct StreamOutputShape {
     planned_functions_immutable: bool,
 }
 
-/// A stream's inputs are the tables its SQL names, less the reference tables it looks up.
-#[cfg(feature = "cluster")]
-fn is_stateless_row_transform(
-    plan: &datafusion_expr::LogicalPlan,
-    query_sql: &str,
-    reference_tables: &rustc_hash::FxHashSet<String>,
-) -> bool {
-    let inputs = crate::sql_analysis::extract_table_references(query_sql);
-    crate::sql_analysis::is_stateless_row_transform(plan, |table| {
-        inputs.contains(table.table()) && !reference_tables.contains(table.table())
-    })
-}
-
 /// Certify every aggregate and window against the inputs the operator graph installs for it.
 async fn certify_managed_aggregates(
     ctx: &datafusion::prelude::SessionContext,
@@ -443,21 +436,10 @@ async fn certify_managed_aggregates(
         )
         .await
         .map_err(|error| {
-            let capability =
-                crate::operator::sql_query::classify_sql_capability(&reg.query_sql, ctx);
-            if capability
-                == crate::operator::capability::OperatorCapability::aggregate_over_unnest()
-            {
-                DbError::Pipeline(format!(
-                    "stream '{}': {}",
-                    reg.name, capability.cluster_status
-                ))
-            } else {
-                DbError::Pipeline(format!(
-                    "stream '{}' aggregate could not be certified: {error}",
-                    reg.name
-                ))
-            }
+            DbError::Pipeline(format!(
+                "stream '{}' aggregate could not be certified: {error}",
+                reg.name
+            ))
         })?;
         if !certified {
             return Err(DbError::Pipeline(format!(

@@ -134,9 +134,8 @@ pub(super) fn row_transform_event_time(
         return None;
     }
     let event_time = input(name).event_time?;
-    let index = crate::sql_analysis::forwarded_output_column(logical, &event_time.column)?;
     Some(EventTime {
-        column: logical.schema().field(index).name().clone(),
+        column: crate::sql_analysis::forwarded_field_name(logical, &event_time.column)?,
         ..event_time
     })
 }

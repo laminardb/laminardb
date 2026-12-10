@@ -38,23 +38,21 @@ pub(crate) fn is_stateless_row_transform(
     stateless && scans == 1
 }
 
-/// The first output column of a stateless row transform that carries scan column `column`
-/// unchanged. Traced by position through bare column references, so a computed column that
-/// reuses the name does not count; `UNNEST` repeats a column it does not expand on every row.
-pub(crate) fn forwarded_output_column(plan: &LogicalPlan, column: &str) -> Option<usize> {
-    (0..plan.schema().fields().len())
+/// The name of the first output column of a stateless row transform that carries scan column
+/// `column` unchanged. Traced by position through bare column references, so a computed column
+/// that reuses the name does not count; `UNNEST` repeats a column it does not expand on every row.
+pub(crate) fn forwarded_field_name(plan: &LogicalPlan, column: &str) -> Option<String> {
+    let fields = plan.schema().fields();
+    (0..fields.len())
         .find(|&output| scan_column(plan, output).is_some_and(|name| name == column))
+        .map(|output| fields[output].name().clone())
 }
 
 /// The scan column that output `index` of `plan` carries unchanged.
 fn scan_column(plan: &LogicalPlan, index: usize) -> Option<&str> {
     match plan {
         LogicalPlan::Projection(projection) => {
-            let mut expr = projection.expr.get(index)?;
-            while let Expr::Alias(alias) = expr {
-                expr = &alias.expr;
-            }
-            let Expr::Column(column) = expr else {
+            let Expr::Column(column) = super::unaliased(projection.expr.get(index)?) else {
                 return None;
             };
             let input = projection.input.schema().index_of_column(column).ok()?;
@@ -138,8 +136,7 @@ mod tests {
 
     async fn forwarded(sql: &str, column: &str) -> Option<String> {
         let plan = context().state().create_logical_plan(sql).await.unwrap();
-        forwarded_output_column(&plan, column)
-            .map(|index| plan.schema().field(index).name().clone())
+        forwarded_field_name(&plan, column)
     }
 
     #[tokio::test]

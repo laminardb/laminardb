@@ -373,6 +373,24 @@ pub(crate) fn find_aggregate(plan: &LogicalPlan) -> Option<AggregateInfo> {
     find_aggregate_inner(plan, None)
 }
 
+/// Refuses an aggregate that unnests in its own `SELECT`: its input then names the planner's
+/// unnest placeholders, which no pre-aggregation query over the routed rows can name.
+pub(crate) fn reject_unnest_in_aggregate_select(plan: &LogicalPlan) -> Result<(), DbError> {
+    // A subquery, aliased or not, plans its own projection between the aggregate and its UNNEST.
+    let unnests = plan.exists(|node| {
+        Ok(matches!(node, LogicalPlan::Aggregate(aggregate)
+            if matches!(aggregate.input.as_ref(), LogicalPlan::Unnest(_))))
+    });
+    if unnests.unwrap_or(false) {
+        return Err(DbError::Unsupported(format!(
+            "[{}] an aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream or a \
+             subquery it reads",
+            laminar_core::error_codes::SQL_UNSUPPORTED
+        )));
+    }
+    Ok(())
+}
+
 /// Returns the sole logical projection on the unary path above the sole aggregate.
 ///
 /// Schema equality cannot prove that a projection is an identity: a derived expression or a

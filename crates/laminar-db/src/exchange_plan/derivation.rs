@@ -20,7 +20,7 @@ use super::{
     GLOBAL_VNODE,
 };
 use crate::connector_manager::StreamRegistration;
-use crate::sql_analysis::ProjectionFilterInfo;
+use crate::sql_analysis::{unaliased, ProjectionFilterInfo};
 
 /// Derive the plan of every stream from the logical plans schema resolution built for it.
 /// `changelog` names every changelog-carrying source and stream; `reference_tables` are lookup
@@ -416,13 +416,6 @@ fn keyed_aggregate(
             event_time,
         },
     }
-}
-
-fn unaliased(mut expr: &Expr) -> &Expr {
-    while let Expr::Alias(alias) = expr {
-        expr = &alias.expr;
-    }
-    expr
 }
 
 fn group_key(expr: &Expr, field: &Field) -> KeyColumn {

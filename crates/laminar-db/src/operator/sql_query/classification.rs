@@ -65,8 +65,7 @@ fn is_stream_window_marker(name: &str) -> bool {
 /// The parser analysis is exact for direct aggregate and single-source projection/filter shapes.
 /// Complex structure, unknown functions, analytics, and unrecognized grouping remain local-only;
 /// the descriptor must never guess "stateless". `UNNEST` is a planner form, not a registered
-/// function: it expands rows without state, but an aggregate over it in the same `SELECT` would
-/// route the unexpanded rows.
+/// function; it expands rows without state.
 pub(crate) fn classify_sql_capability(sql: &str, ctx: &SessionContext) -> OperatorCapability {
     let Ok(statements) = laminar_sql::parse_streaming_sql(sql) else {
         return OperatorCapability::unclassified_sql_query();
@@ -89,7 +88,6 @@ pub(crate) fn classify_sql_capability(sql: &str, ctx: &SessionContext) -> Operat
     let mut has_registered_aggregate = false;
     let mut has_stream_window = false;
     let mut has_ambiguous_expression = false;
-    let mut has_unnest = false;
     let _ = visit_expressions(statement.as_ref(), |expression| {
         if let Expr::Function(function) = expression {
             if function.over.is_some() {
@@ -105,11 +103,10 @@ pub(crate) fn classify_sql_capability(sql: &str, ctx: &SessionContext) -> Operat
                 has_registered_aggregate = true;
             } else if is_stream_window_marker(&name.to_ascii_uppercase()) {
                 has_stream_window = true;
-            } else if normalized == "unnest" {
-                has_unnest = true;
-            } else if !function_registry
-                .scalar_functions()
-                .contains_key(&normalized)
+            } else if normalized != "unnest"
+                && !function_registry
+                    .scalar_functions()
+                    .contains_key(&normalized)
             {
                 has_ambiguous_expression = true;
                 return ControlFlow::Break(());
@@ -129,14 +126,6 @@ pub(crate) fn classify_sql_capability(sql: &str, ctx: &SessionContext) -> Operat
 
     let aggregation =
         laminar_sql::parser::aggregation_parser::analyze_aggregates(statement.as_ref());
-    if has_unnest
-        && (aggregation.has_aggregates()
-            || has_registered_aggregate
-            || select.having.is_some()
-            || !matches!(&select.group_by, GroupByExpr::Expressions(expressions, _) if expressions.is_empty()))
-    {
-        return OperatorCapability::aggregate_over_unnest();
-    }
     let has_grouping = match &select.group_by {
         GroupByExpr::Expressions(expressions, _) => !expressions.is_empty(),
         GroupByExpr::All(_) => return OperatorCapability::uncertified_keyed_sql_aggregate(),
@@ -166,9 +155,7 @@ pub(crate) fn classify_sql_capability(sql: &str, ctx: &SessionContext) -> Operat
 
 #[cfg(feature = "cluster")]
 impl super::SqlQueryOperator {
-    /// The planner proved the query a stateless row transform: projections, filters and `UNNEST`
-    /// over one input, possibly nested in subqueries. Only an unclassified query is upgraded; a
-    /// classified one keeps its own descriptor.
+    /// A classified query keeps its own descriptor.
     pub(crate) fn certify_stateless_row_transform(&mut self) {
         if self.capability == OperatorCapability::unclassified_sql_query() {
             self.capability = OperatorCapability::stateless_sql_query();

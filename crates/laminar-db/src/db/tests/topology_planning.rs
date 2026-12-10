@@ -1220,6 +1220,22 @@ async fn topology_validation_certifies_event_time_consumers_of_unnest_streams() 
             .unwrap();
         assert_eq!(object.managed_state_contract.as_deref(), codec, "{name}");
     }
+
+    let mut aggregate_in_select = independent_pipeline();
+    aggregate_in_select.push(
+        "CREATE STREAM part_counts AS SELECT unnest(make_array(value, value * 10)) AS part, \
+         COUNT(*) AS total FROM trades GROUP BY 1 EMIT CHANGES"
+            .into(),
+    );
+    let refused = fixture
+        .validate(&aggregate_in_select)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("an aggregate cannot UNNEST in its own SELECT"),
+        "{refused}"
+    );
     fixture.assert_no_effects();
 }
 

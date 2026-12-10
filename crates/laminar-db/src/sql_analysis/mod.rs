@@ -46,10 +46,10 @@ pub(crate) use join::{
 };
 pub(crate) use lookup::{compute_lookup_projection, detect_lookup_enrich_query};
 pub(crate) use plan::{
-    apply_topk_filter, extract_projection_filter, planned_functions_are_immutable,
+    apply_topk_filter, extract_projection_filter, planned_functions_are_immutable, unaliased,
     ProjectionFilterInfo,
 };
-pub(crate) use row_transform::{forwarded_output_column, is_stateless_row_transform};
+pub(crate) use row_transform::{forwarded_field_name, is_stateless_row_transform};
 pub(crate) use statement_split::{
     owned_stages, split_stream_query, stage_owner, SplitQuery, StagedSubqueries,
 };

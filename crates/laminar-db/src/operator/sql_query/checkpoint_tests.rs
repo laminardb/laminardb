@@ -49,13 +49,11 @@ fn sql_capability_classification_is_shape_aware_and_fail_closed() {
     );
     for aggregate in [
         "SELECT unnest(tags) AS tag, COUNT(*) AS n FROM events GROUP BY 1",
-        "SELECT unnest(tags) AS tag FROM events GROUP BY ALL",
         "SELECT key, unnest(tags) AS tag FROM events GROUP BY key, tag",
-        "SELECT unnest(tags) AS tag FROM events HAVING COUNT(*) > 1",
     ] {
-        assert_eq!(
+        assert_ne!(
             classify(aggregate),
-            OperatorCapability::aggregate_over_unnest(),
+            OperatorCapability::stateless_sql_query(),
             "{aggregate}"
         );
     }

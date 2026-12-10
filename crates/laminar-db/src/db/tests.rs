@@ -12694,16 +12694,34 @@ async fn interval_join_reads_an_unnest_stream() {
     let lots: Vec<i64> = lots
         .iter()
         .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .unwrap()
+            arrow::array::AsArray::as_primitive::<arrow::datatypes::Int64Type>(batch.column(0))
                 .values()
                 .to_vec()
         })
         .collect();
     assert_eq!(lots, [2, 20]);
+}
+
+#[tokio::test]
+async fn aggregate_with_unnest_in_its_own_select_is_refused_readably() {
+    let db = LaminarDB::open().unwrap();
+    db.execute("CREATE SOURCE events (k BIGINT, ts TIMESTAMP NOT NULL)")
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE STREAM parts AS SELECT unnest(make_array(k, k + 1)) AS part, COUNT(*) AS n \
+         FROM events GROUP BY 1 EMIT CHANGES",
+        "CREATE STREAM shifted_parts AS SELECT unnest(make_array(k)) + 1 AS part, \
+         COUNT(*) AS n FROM events WHERE k > 0 GROUP BY 1 EMIT CHANGES",
+        "CREATE MATERIALIZED VIEW parts_view AS \
+         SELECT unnest(make_array(k, k + 1)) AS part, COUNT(*) AS n FROM events GROUP BY 1",
+    ] {
+        let error = db.execute(sql).await.unwrap_err().to_string();
+        assert!(
+            error.contains("an aggregate cannot UNNEST in its own SELECT"),
+            "{sql}: {error}"
+        );
+    }
 }
 
 /// Regression: a windowed aggregate over a SELECT-list `UNNEST` (in a

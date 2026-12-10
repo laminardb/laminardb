@@ -53,7 +53,8 @@ pub(crate) use compile::expr_to_sql;
 pub(crate) use compile::{
     apply_compiled_having, compile_having_filter, compile_plan_expr, extract_clauses,
     find_aggregate, find_post_aggregate_projection,
-    post_aggregate_projection_is_positional_identity, CompiledProjection, PreAggBuilder,
+    post_aggregate_projection_is_positional_identity, reject_unnest_in_aggregate_select,
+    CompiledProjection, PreAggBuilder,
 };
 pub(crate) use concrete::{AggregateInput, ConcreteAggregateState, ConcreteInputMode};
 #[cfg(feature = "cluster")]
@@ -948,6 +949,7 @@ impl IncrementalAggState {
         let Some(agg_info) = find_aggregate(plan) else {
             return Ok(None);
         };
+        reject_unnest_in_aggregate_select(plan)?;
 
         let group_exprs = agg_info.group_exprs;
         let aggr_exprs = agg_info.aggr_exprs;

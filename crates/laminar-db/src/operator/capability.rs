@@ -332,15 +332,6 @@ impl OperatorCapability {
             .with_managed_state(ManagedStateContract::ViewResultV1)
     }
 
-    /// An aggregate that unnests in its own `SELECT`: the cluster would route the unexpanded rows.
-    pub(crate) const fn aggregate_over_unnest() -> Self {
-        Self::rejected(
-            OperatorImplementation::SqlQuery,
-            OperatorStateClass::LocalOnly,
-            "an aggregate cannot UNNEST in its own SELECT; UNNEST in a subquery it reads or in a named stream",
-        )
-    }
-
     /// Fail-closed descriptor for SQL whose retained-state shape is ambiguous.
     pub(crate) const fn unclassified_sql_query() -> Self {
         Self::fixed(OperatorImplementation::SqlQuery)
