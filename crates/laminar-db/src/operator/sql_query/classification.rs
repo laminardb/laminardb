@@ -8,7 +8,7 @@ use sqlparser::ast::{
     visit_expressions, Expr, GroupByExpr, Query, Select, SetExpr, Statement, TableFactor,
 };
 
-use super::{union_all, SqlQueryOperator};
+use super::union_all;
 use crate::operator::capability::OperatorCapability;
 
 fn is_direct_single_source_shape(query: &Query, select: &Select) -> bool {
@@ -164,7 +164,8 @@ pub(crate) fn classify_sql_capability(sql: &str, ctx: &SessionContext) -> Operat
     }
 }
 
-impl SqlQueryOperator {
+#[cfg(feature = "cluster")]
+impl super::SqlQueryOperator {
     /// The planner proved the query a stateless row transform: projections, filters and `UNNEST`
     /// over one input, possibly nested in subqueries. Only an unclassified query is upgraded; a
     /// classified one keeps its own descriptor.

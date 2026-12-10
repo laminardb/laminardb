@@ -116,7 +116,6 @@ pub(crate) async fn resolve_stream_output_schemas(
                         StreamOutputShape {
                             aggregate: false,
                             projection_filter: false,
-                            stateless_row_transform: false,
                             planned_functions_immutable: true,
                         },
                     )
@@ -139,11 +138,6 @@ pub(crate) async fn resolve_stream_output_schemas(
                                 &plan,
                             )
                             .is_some(),
-                            stateless_row_transform: is_stateless_row_transform(
-                                &plan,
-                                &reg.query_sql,
-                                reference_tables,
-                            ),
                             planned_functions_immutable:
                                 crate::sql_analysis::planned_functions_are_immutable(&plan),
                         },
@@ -372,9 +366,12 @@ pub(crate) async fn resolve_stream_output_schemas(
                 .filter(|(_, shape)| shape.projection_filter)
                 .map(|(name, _)| name.clone())
                 .collect(),
-            stateless_row_transforms: shapes
+            #[cfg(feature = "cluster")]
+            stateless_row_transforms: plans
                 .iter()
-                .filter(|(_, shape)| shape.stateless_row_transform)
+                .filter(|(name, plan)| {
+                    is_stateless_row_transform(plan, &stream_regs[*name].query_sql, reference_tables)
+                })
                 .map(|(name, _)| name.clone())
                 .collect(),
         })
@@ -396,17 +393,18 @@ pub(crate) struct ResolvedStreamOutputs {
     /// Streams that only project and filter one input.
     pub(crate) projections: rustc_hash::FxHashSet<String>,
     /// Streams whose plan only projects, filters and unnests one input, at any nesting.
+    #[cfg(feature = "cluster")]
     pub(crate) stateless_row_transforms: rustc_hash::FxHashSet<String>,
 }
 
 pub(super) struct StreamOutputShape {
     aggregate: bool,
     projection_filter: bool,
-    stateless_row_transform: bool,
     planned_functions_immutable: bool,
 }
 
 /// A stream's inputs are the tables its SQL names, less the reference tables it looks up.
+#[cfg(feature = "cluster")]
 fn is_stateless_row_transform(
     plan: &datafusion_expr::LogicalPlan,
     query_sql: &str,
