@@ -1,11 +1,13 @@
 //! A split generator resumes from the cursor the engine committed: state and every split's
 //! position come from one checkpoint, so totals stay exact across a restart.
 
-use std::path::Path;
-use std::sync::Arc;
+#[path = "common/checkpointed_db.rs"]
+mod checkpointed_db;
+
 use std::time::Duration;
 
 use arrow::array::{Array, Int64Array};
+use checkpointed_db::{checkpoint, open};
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{ExecuteResult, LaminarDB};
 
@@ -33,38 +35,6 @@ fn commented_statements() -> Vec<String> {
             format!("-- definition\n{statement} -- end")
         })
         .collect()
-}
-
-async fn open(storage: &Path, delivery: DeliveryGuarantee, ddl: &[String]) -> Arc<LaminarDB> {
-    let deadline = tokio::time::Instant::now() + CONVERGE;
-    loop {
-        let db = LaminarDB::builder()
-            .storage_dir(storage)
-            .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
-                interval_ms: None,
-                ..Default::default()
-            })
-            .delivery_guarantee(delivery)
-            .build()
-            .await
-            .expect("open database");
-        let mut failure = None;
-        for statement in ddl {
-            if let Err(error) = db.execute(statement).await {
-                failure = Some(format!("{statement}: {error}"));
-                break;
-            }
-        }
-        match failure {
-            None => return db,
-            // The previous generation still holds the storage lock.
-            Some(error) if error.contains("LDB-0014") && tokio::time::Instant::now() < deadline => {
-                drop(db);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            Some(error) => panic!("{error}"),
-        }
-    }
 }
 
 /// `(rows counted, sum of seq)` in the view, `(0, 0)` before the first row.
@@ -97,11 +67,6 @@ async fn totals(db: &LaminarDB) -> (i64, i64) {
         .iter()
         .find(|batch| batch.num_rows() > 0)
         .map_or((0, 0), |batch| (value(batch, 0), value(batch, 1)))
-}
-
-async fn checkpoint(db: &LaminarDB) {
-    let result = db.checkpoint().await.expect("checkpoint");
-    assert!(result.success, "checkpoint failed: {result:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

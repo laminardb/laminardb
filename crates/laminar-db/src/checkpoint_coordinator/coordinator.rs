@@ -62,6 +62,7 @@ impl CheckpointCoordinator {
             active_sink_artifact_intents: None,
             prepared: HashMap::new(),
             last_committed_manifest: None,
+            committed_in_earlier_run: false,
             view_log_predecessor: None,
             last_committed_ref: None,
             last_committed_frontiers: None,
@@ -367,6 +368,19 @@ impl CheckpointCoordinator {
 
     pub(crate) fn last_committed_manifest(&self) -> Option<&CheckpointManifest> {
         self.last_committed_manifest.as_deref()
+    }
+
+    /// Whether this process may have committed a checkpoint through this coordinator or one it
+    /// replaced: it committed or recovered one, or a commit's outcome is in doubt until recovery.
+    pub(crate) fn may_have_committed_in_process(&self) -> bool {
+        self.committed_in_earlier_run
+            || self.last_committed_manifest.is_some()
+            || self.failure_requires_recovery
+    }
+
+    /// Carries over whether `earlier`, the coordinator this one replaces, may have committed.
+    pub(crate) fn inherit_commit_history(&mut self, earlier: &Self) {
+        self.committed_in_earlier_run = earlier.may_have_committed_in_process();
     }
 
     pub(crate) fn committed_manifest_needs_vnode_rebase(&self, attempt: CheckpointAttempt) -> bool {

@@ -220,6 +220,9 @@ pub struct CheckpointCoordinator {
     active_sink_artifact_intents: Option<ActiveSinkArtifactIntents>,
     prepared: HashMap<CheckpointAttempt, (Arc<CheckpointManifest>, Bytes)>,
     last_committed_manifest: Option<Arc<CheckpointManifest>>,
+    /// Whether a coordinator this one replaced had committed or recovered a checkpoint. A start
+    /// replaces the coordinator and can fail before it recovers that checkpoint again.
+    committed_in_earlier_run: bool,
     /// This participant's manifest in the last committed or recovered cut, whose view-log
     /// segments the next capture retains by position. Unlike `last_committed_manifest` it
     /// survives a reassigned recovery, which restores this participant's view logs too.

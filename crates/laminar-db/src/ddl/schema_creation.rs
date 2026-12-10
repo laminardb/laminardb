@@ -18,6 +18,19 @@ use super::schema_journal::SchemaJournal;
 use super::schema_resolution::{resolution_config, RESOLVED_SCHEMA};
 use super::source_sink::ConnectorKind;
 
+fn creates_if_not_exists(statement: &StreamingStatement) -> bool {
+    match statement {
+        StreamingStatement::CreateSource(create) => create.if_not_exists,
+        StreamingStatement::CreateSink(create) => create.if_not_exists,
+        StreamingStatement::CreateLookupTable(create) => create.if_not_exists,
+        StreamingStatement::CreateMaterializedView { if_not_exists, .. }
+        | StreamingStatement::CreateStream { if_not_exists, .. } => *if_not_exists,
+        StreamingStatement::Standard(statement) => matches!(statement.as_ref(),
+            sqlparser::ast::Statement::CreateTable(create) if create.if_not_exists),
+        _ => false,
+    }
+}
+
 impl LaminarDB {
     pub(crate) async fn execute_schema_ddl(
         &self,
@@ -29,6 +42,10 @@ impl LaminarDB {
         self.ensure_catalog_cleanup_unfenced("database mutation")?;
         #[cfg(feature = "cluster")]
         self.ensure_coordinated_recovery_mutation_unfenced("database mutation")?;
+        if !self.leaves_catalog_unchanged(statement)? {
+            self.ensure_local_checkpoint_allows_topology_change("topology DDL")
+                .await?;
+        }
         let operation = match statement {
             StreamingStatement::CreateSource(_) => Some("CREATE SOURCE"),
             StreamingStatement::CreateSink(_) => Some("CREATE SINK"),
@@ -146,6 +163,53 @@ impl LaminarDB {
         Ok(())
     }
 
+    /// Whether the statement leaves the catalog as it is: `IF NOT EXISTS` naming an object that
+    /// exists, or `IF EXISTS` naming none that does.
+    fn leaves_catalog_unchanged(&self, statement: &StreamingStatement) -> Result<bool, DbError> {
+        let in_use = |name: &sqlparser::ast::ObjectName| -> Result<bool, DbError> {
+            let name = canonical_object_name(name)?;
+            Ok(self.catalog_namespace.lock().contains_key(&name))
+        };
+        if let Some((name, _, _)) = crate::db::catalog_create_identity(statement)? {
+            let exists = self.catalog_namespace.lock().contains_key(&name);
+            return Ok(creates_if_not_exists(statement) && exists);
+        }
+        match statement {
+            StreamingStatement::DropSource {
+                name, if_exists, ..
+            }
+            | StreamingStatement::DropSink {
+                name, if_exists, ..
+            }
+            | StreamingStatement::DropMaterializedView {
+                name, if_exists, ..
+            }
+            | StreamingStatement::DropStream {
+                name, if_exists, ..
+            }
+            | StreamingStatement::DropLookupTable {
+                name, if_exists, ..
+            } => Ok(*if_exists && !in_use(name)?),
+            StreamingStatement::Standard(statement) => match statement.as_ref() {
+                sqlparser::ast::Statement::Drop {
+                    object_type: sqlparser::ast::ObjectType::Table,
+                    if_exists: true,
+                    names,
+                    ..
+                } => {
+                    for name in names {
+                        if in_use(name)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            _ => Ok(false),
+        }
+    }
+
     fn preflight_schema_creation(&self, statement: &StreamingStatement) -> Result<bool, DbError> {
         let replacement = match statement {
             StreamingStatement::CreateSource(create) if create.or_replace => Some("SOURCE"),
@@ -166,14 +230,7 @@ impl LaminarDB {
                 "CREATE OR REPLACE {kind} is not atomic; use DROP/CREATE"
             )));
         }
-        let if_not_exists = match statement {
-            StreamingStatement::CreateSource(create) => create.if_not_exists,
-            StreamingStatement::CreateSink(create) => create.if_not_exists,
-            StreamingStatement::CreateLookupTable(create) => create.if_not_exists,
-            StreamingStatement::Standard(statement) => matches!(statement.as_ref(),
-                sqlparser::ast::Statement::CreateTable(create) if create.if_not_exists),
-            _ => false,
-        };
+        let if_not_exists = creates_if_not_exists(statement);
         let schema_create = match statement {
             StreamingStatement::CreateSource(_)
             | StreamingStatement::CreateSink(_)

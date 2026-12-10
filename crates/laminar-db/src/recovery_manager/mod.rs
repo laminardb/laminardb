@@ -525,8 +525,12 @@ impl<'a> RecoveryManager<'a> {
             ));
         }
         if committed.pipeline_identity != self.pipeline_identity {
+            let steps = match self.scope {
+                CheckpointScope::Local => format!(": {}", changed_pipeline_steps()),
+                CheckpointScope::Cluster => String::new(),
+            };
             return Err(checkpoint_error(format!(
-                "checkpoint pipeline identity {} does not match runtime identity {}",
+                "checkpoint pipeline identity {} does not match runtime identity {}{steps}",
                 committed.pipeline_identity.sha256, self.pipeline_identity.sha256
             )));
         }
@@ -815,6 +819,19 @@ fn insert_chunk(
         }
     }
     Ok(())
+}
+
+/// How to leave behind a local checkpoint that the database cannot resume.
+pub(crate) const START_OVER: &str = "start over from an empty checkpoint directory, which \
+     discards the committed state and starts every source from its configured start position";
+
+/// Why a local checkpoint does not match the database, and what to do about it.
+pub(crate) fn changed_pipeline_steps() -> String {
+    format!(
+        "the definitions (sources, streams, views, sinks, tables, process functions), the pipeline \
+         settings such as the delivery guarantee, or the engine's state format differ from the \
+         ones the checkpoint was taken with; use the ones it was taken with, or {START_OVER}"
+    )
 }
 
 fn checkpoint_error(message: impl Into<String>) -> DbError {

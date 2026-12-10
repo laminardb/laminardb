@@ -119,12 +119,18 @@ impl CheckpointCoordinator {
         inventory: &CheckpointArtifactInventory,
     ) -> Result<(), DbError> {
         inventory.validate().map_err(DbError::Checkpoint)?;
-        if inventory.deployment_id != self.expected_deployment_id()?
-            || inventory.pipeline_identity != self.expected_pipeline_identity()?
-        {
-            return Err(DbError::Checkpoint(
-                "checkpoint artifact inventory does not belong to this pipeline deployment".into(),
-            ));
+        let foreign = "checkpoint artifact inventory does not belong to this pipeline deployment";
+        if inventory.deployment_id != self.expected_deployment_id()? {
+            return Err(DbError::Checkpoint(foreign.into()));
+        }
+        if inventory.pipeline_identity != self.expected_pipeline_identity()? {
+            return Err(DbError::Checkpoint(match inventory.assignment_fence {
+                None => format!(
+                    "{foreign}: {}",
+                    crate::recovery_manager::changed_pipeline_steps()
+                ),
+                Some(_) => foreign.into(),
+            }));
         }
         Ok(())
     }
