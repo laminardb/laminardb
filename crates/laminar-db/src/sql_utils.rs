@@ -15,25 +15,37 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>, TokenizerError> 
     Tokenizer::new(&LaminarDialect::default(), sql).tokenize_with_location()
 }
 
-fn build_line_starts(sql: &str) -> Vec<usize> {
-    let mut starts = vec![0usize];
-    for (i, b) in sql.bytes().enumerate() {
-        if b == b'\n' {
-            starts.push(i + 1);
-        }
-    }
-    starts
+/// Byte offsets of tokenizer locations, read in order in one forward pass. The tokenizer counts
+/// columns in characters and lines by `\n`.
+struct ByteCursor<'a> {
+    chars: std::str::CharIndices<'a>,
+    line: u64,
+    column: u64,
 }
 
-// sqlparser's column counts characters, not bytes — walk with char_indices for multi-byte safety.
-fn location_to_byte_offset(sql: &str, line_starts: &[usize], line: u64, column: u64) -> usize {
-    let line_idx = usize::try_from(line).unwrap_or(1).saturating_sub(1);
-    let line_start = line_starts.get(line_idx).copied().unwrap_or(0);
-    let col_chars = usize::try_from(column).unwrap_or(1).saturating_sub(1);
-    sql[line_start..]
-        .char_indices()
-        .nth(col_chars)
-        .map_or(sql.len(), |(byte_off, _)| line_start + byte_off)
+impl<'a> ByteCursor<'a> {
+    fn new(sql: &'a str) -> Self {
+        Self {
+            chars: sql.char_indices(),
+            line: 1,
+            column: 1,
+        }
+    }
+
+    fn byte_at(&mut self, at: Location) -> usize {
+        while (self.line, self.column) < (at.line, at.column) {
+            let Some((_, ch)) = self.chars.next() else {
+                break;
+            };
+            if ch == '\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += 1;
+            }
+        }
+        self.chars.offset()
+    }
 }
 
 /// Split a SQL string into individual statements on unquoted semicolons.
@@ -50,7 +62,7 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
         return vec![trimmed];
     };
 
-    let line_starts = build_line_starts(sql);
+    let mut cursor = ByteCursor::new(sql);
     let mut statements = Vec::new();
     let mut seg_start: usize = 0;
     let mut has_significant = false;
@@ -58,20 +70,13 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
     for tws in &tokens {
         if tws.token == Token::SemiColon {
             if has_significant {
-                let end = location_to_byte_offset(
-                    sql,
-                    &line_starts,
-                    tws.span.start.line,
-                    tws.span.start.column,
-                );
+                let end = cursor.byte_at(tws.span.start);
                 let stmt = sql[seg_start..end].trim();
                 if !stmt.is_empty() {
                     statements.push(stmt);
                 }
             }
-            let after_semi =
-                location_to_byte_offset(sql, &line_starts, tws.span.end.line, tws.span.end.column);
-            seg_start = after_semi;
+            seg_start = cursor.byte_at(tws.span.end);
             has_significant = false;
         } else if !matches!(tws.token, Token::Whitespace(_) | Token::EOF) {
             has_significant = true;
@@ -97,9 +102,10 @@ pub(crate) fn is_comment(token: &TokenWithSpan) -> bool {
 }
 
 /// Remove SQL comments, so that adding, editing or deleting one does not change a definition's
-/// stored text. A comment alone on its lines goes with those lines; any other comment goes with
-/// the spaces before it, leaving one space where it separated two tokens. SQL without comments,
-/// or that does not tokenize, is returned unchanged.
+/// stored text. A comment alone on its lines goes with those lines. Any other comment goes with
+/// the spaces before it when whitespace follows it, and otherwise leaves one space only where its
+/// neighbours would join into one token. SQL without comments, or that does not tokenize, is
+/// returned unchanged.
 pub(crate) fn strip_comments(sql: &str) -> Cow<'_, str> {
     if !sql.contains("--") && !sql.contains("/*") {
         return Cow::Borrowed(sql);
@@ -107,42 +113,94 @@ pub(crate) fn strip_comments(sql: &str) -> Cow<'_, str> {
     let Ok(tokens) = tokenize(sql) else {
         return Cow::Borrowed(sql);
     };
-    let line_starts = build_line_starts(sql);
-    let byte = |at: Location| location_to_byte_offset(sql, &line_starts, at.line, at.column);
-    let comments: Vec<Range<usize>> = tokens
-        .iter()
-        .filter(|token| is_comment(token))
-        .map(|token| {
-            let (start, end) = (byte(token.span.start), byte(token.span.end));
-            // A line comment's token holds its newline, which stays as the line's end.
-            start..end - usize::from(sql[start..end].ends_with('\n'))
-        })
-        .collect();
+    let mut cursor = ByteCursor::new(sql);
+    let mut comments: Vec<StrippedComment> = Vec::new();
+    let mut previous = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if !is_comment(token) {
+            for comment in comments
+                .iter_mut()
+                .rev()
+                .take_while(|comment| comment.next.is_none())
+            {
+                comment.next = Some(index);
+            }
+            previous = Some(index);
+            continue;
+        }
+        let (start, end) = (
+            cursor.byte_at(token.span.start),
+            cursor.byte_at(token.span.end),
+        );
+        // A line comment's token holds its newline, which stays as the line's end.
+        let end = end - usize::from(sql[start..end].ends_with('\n'));
+        comments.push(StrippedComment {
+            bytes: start..end,
+            previous,
+            next: None,
+        });
+    }
     if comments.is_empty() {
         return Cow::Borrowed(sql);
     }
-    let is_blank = |text: &str| text.chars().all(|ch| matches!(ch, ' ' | '\t' | '\r'));
     let mut stripped = String::with_capacity(sql.len());
     let mut copied = 0;
-    for comment in comments {
-        stripped.push_str(&sql[copied..comment.start]);
-        let line_start = stripped.rfind('\n').map_or(0, |newline| newline + 1);
-        let rest_of_line = sql[comment.end..].split('\n').next().unwrap_or_default();
-        if is_blank(&stripped[line_start..]) && is_blank(rest_of_line) {
-            stripped.truncate(line_start);
-            copied = (comment.end + rest_of_line.len() + 1).min(sql.len());
+    // Where the blanks that `stripped` ends with begin, kept so that no blank is scanned twice.
+    let mut blank_run = 0;
+    for StrippedComment {
+        bytes: comment,
+        previous,
+        next,
+    } in comments
+    {
+        let segment = &sql[copied..comment.start];
+        let kept = segment.trim_end_matches(BLANK).len();
+        if kept > 0 {
+            blank_run = stripped.len() + kept;
+        }
+        stripped.push_str(segment);
+        let after = &sql[comment.end..];
+        let blank_after = after.len() - after.trim_start_matches(BLANK).len();
+        let alone_on_line = (blank_run == 0 || stripped[..blank_run].ends_with('\n'))
+            && (blank_after == after.len() || after[blank_after..].starts_with('\n'));
+        copied = comment.end;
+        if alone_on_line {
+            stripped.truncate(blank_run);
+            copied = (comment.end + blank_after + 1).min(sql.len());
             continue;
         }
-        stripped.truncate(stripped.trim_end_matches([' ', '\t']).len());
-        copied = comment.end;
-        let separates_tokens = stripped.ends_with(|ch: char| !ch.is_whitespace())
-            && sql[copied..].starts_with(|ch: char| !ch.is_whitespace());
-        if separates_tokens {
-            stripped.push(' ');
+        if after.starts_with(char::is_whitespace) || after.is_empty() {
+            stripped.truncate(blank_run);
+            continue;
+        }
+        let touches_previous = stripped.ends_with(|ch: char| !ch.is_whitespace());
+        if let (true, Some(previous), Some(next)) = (touches_previous, previous, next) {
+            if tokens_join(&tokens[previous].token, &tokens[next].token) {
+                stripped.push(' ');
+                blank_run = stripped.len() - 1;
+            }
         }
     }
     stripped.push_str(&sql[copied..]);
     Cow::Owned(stripped)
+}
+
+const BLANK: [char; 3] = [' ', '\t', '\r'];
+
+/// A comment to remove, with the nearest tokens around it that are not comments.
+struct StrippedComment {
+    bytes: Range<usize>,
+    previous: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Whether `previous` and `next`, written without a space between them, would read as other
+/// tokens, as `a` and `b` or `-` and `-` do.
+fn tokens_join(previous: &Token, next: &Token) -> bool {
+    tokenize(&format!("{previous}{next}")).map_or(true, |joined| {
+        !matches!(joined.as_slice(),
+            [first, second] if first.token == *previous && second.token == *next)
+    })
 }
 
 /// Substitute `${VAR}` / `${VAR:-default}` placeholders via `lookup`; an unset
@@ -545,6 +603,16 @@ mod tests {
             ),
             ("SELECT 1 -- end", "SELECT 1"),
             ("SELECT a /* /* */, b -- */\nFROM t", "SELECT a , b\nFROM t"),
+            (
+                "FROM GENERATOR (/*note*/'splits' = '4')",
+                "FROM GENERATOR ('splits' = '4')",
+            ),
+            ("SELECT a /* x */,b FROM t", "SELECT a ,b FROM t"),
+            ("SELECT 1 -/* x */- 2", "SELECT 1 - - 2"),
+            ("SELECT a/* x */+b, f/* y */(1)", "SELECT a+b, f(1)"),
+            ("SELECT a/* x *//* y */b", "SELECT a b"),
+            ("SELECT x/* x */'ab'", "SELECT x 'ab'"),
+            ("SELECT 'a'/* x */'b'", "SELECT 'a' 'b'"),
         ] {
             assert_eq!(
                 split_statements(&strip_comments(commented)),
@@ -567,6 +635,19 @@ mod tests {
                 "{sql:?}"
             );
         }
+    }
+
+    #[test]
+    fn stripping_many_comments_on_one_line_stays_linear() {
+        let blanks = " ".repeat(100_000);
+        let sql = format!("SELECT{blanks}{}1", "/*x*/".repeat(200_000));
+        let started = std::time::Instant::now();
+        assert_eq!(strip_comments(&sql), format!("SELECT{blanks}1"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

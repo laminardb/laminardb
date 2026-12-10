@@ -27,7 +27,9 @@ fn commented_statements() -> Vec<String> {
     statements()
         .into_iter()
         .map(|statement| {
-            let statement = statement.replacen("'max.rows'", "/* exact */ 'max.rows'", 1);
+            let statement = statement
+                .replacen("'max.rows'", "/* exact */ 'max.rows'", 1)
+                .replacen("('splits'", "(/*four*/'splits'", 1);
             format!("-- definition\n{statement} -- end")
         })
         .collect()
