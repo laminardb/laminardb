@@ -12,6 +12,13 @@
   change stream starts just after the copy's snapshot time, so no write is counted twice. Embedded
   and single-node server.
 
+### Fixed
+
+- SQL comments no longer stop a checkpointed embedded or single-node database with "durable schema
+  DDL cannot contain comments", for example in a server config's `sql`. They are removed before a
+  definition is stored, so adding, editing or deleting one does not change the pipeline a
+  checkpoint was taken for. Cluster catalog DDL still rejects comments.
+
 ## [0.45.6]
 
 ### Fixed

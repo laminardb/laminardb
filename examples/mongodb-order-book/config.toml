@@ -1,6 +1,8 @@
 # The SQL below runs at every start; a restart resumes from the last checkpoint.
 
 sql = """
+-- One row per live price level. An update retracts the level's old version and adds the new
+-- one; a delete retracts it.
 CREATE SOURCE book (
     _id VARCHAR NOT NULL,
     symbol VARCHAR,
@@ -18,6 +20,7 @@ CREATE SOURCE book (
     'snapshot.mode' = 'initial'
 );
 
+-- Best bid and ask, quantity per side and level count for each symbol.
 CREATE MATERIALIZED VIEW top_of_book AS
 SELECT symbol,
        MAX(CASE WHEN side = 'bid' THEN price END) AS best_bid,

@@ -77,7 +77,9 @@ resume token, and `check.py` still reports equality.
 
 To start over, stop the server and delete `/tmp/laminardb-order-book` before
 `feeder.py --reset`. `--reset` drops the collection, and a source resuming a checkpoint of a dropped
-collection stops instead of guessing what changed.
+collection stops instead of guessing what changed. Changing the SQL in `config.toml` after the
+first checkpoint also needs that directory deleted: the server refuses to resume a checkpoint
+taken by a different pipeline.
 
 ## Measured
 

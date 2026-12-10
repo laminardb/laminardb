@@ -23,7 +23,17 @@ fn statements() -> Vec<String> {
     ]
 }
 
-async fn open(storage: &Path, delivery: DeliveryGuarantee) -> Arc<LaminarDB> {
+fn commented_statements() -> Vec<String> {
+    statements()
+        .into_iter()
+        .map(|statement| {
+            let statement = statement.replacen("'max.rows'", "/* exact */ 'max.rows'", 1);
+            format!("-- definition\n{statement} -- end")
+        })
+        .collect()
+}
+
+async fn open(storage: &Path, delivery: DeliveryGuarantee, ddl: &[String]) -> Arc<LaminarDB> {
     let deadline = tokio::time::Instant::now() + CONVERGE;
     loop {
         let db = LaminarDB::builder()
@@ -37,8 +47,8 @@ async fn open(storage: &Path, delivery: DeliveryGuarantee) -> Arc<LaminarDB> {
             .await
             .expect("open database");
         let mut failure = None;
-        for statement in statements() {
-            if let Err(error) = db.execute(&statement).await {
+        for statement in ddl {
+            if let Err(error) = db.execute(statement).await {
                 failure = Some(format!("{statement}: {error}"));
                 break;
             }
@@ -94,17 +104,22 @@ async fn checkpoint(db: &LaminarDB) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_split_generator_resumes_every_split_from_the_committed_cursor() {
-    resumes_every_split(DeliveryGuarantee::AtLeastOnce).await;
+    resumes_every_split(DeliveryGuarantee::AtLeastOnce, &statements()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_exactly_once_split_generator_resumes_every_split_from_the_committed_cursor() {
-    resumes_every_split(DeliveryGuarantee::ExactlyOnce).await;
+    resumes_every_split(DeliveryGuarantee::ExactlyOnce, &statements()).await;
 }
 
-async fn resumes_every_split(delivery: DeliveryGuarantee) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn definitions_that_only_gained_comments_resume_the_committed_checkpoint() {
+    resumes_every_split(DeliveryGuarantee::AtLeastOnce, &commented_statements()).await;
+}
+
+async fn resumes_every_split(delivery: DeliveryGuarantee, restart_ddl: &[String]) {
     let storage = tempfile::tempdir().unwrap();
-    let db = open(storage.path(), delivery).await;
+    let db = open(storage.path(), delivery, &statements()).await;
     db.start().await.expect("start");
     let deadline = tokio::time::Instant::now() + CONVERGE;
     while totals(&db).await.0 < ROWS / 8 {
@@ -117,7 +132,7 @@ async fn resumes_every_split(delivery: DeliveryGuarantee) {
     db.shutdown().await.expect("shutdown");
     drop(db);
 
-    let db = open(storage.path(), delivery).await;
+    let db = open(storage.path(), delivery, restart_ddl).await;
     db.start().await.expect("restart from the committed cursor");
     let expected = (ROWS, ROWS * (ROWS - 1) / 2);
     let deadline = tokio::time::Instant::now() + CONVERGE;

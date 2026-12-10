@@ -50,11 +50,6 @@ impl LaminarDB {
             if let Some(key) = crate::db::sensitive_catalog_property(statement) {
                 return Err(DbError::Config(format!("durable schema DDL cannot contain secret '{key}'; use an environment reference")));
             }
-            if crate::db::catalog_ddl_contains_comment(sql)? {
-                return Err(DbError::Config(
-                    "durable schema DDL cannot contain comments".into(),
-                ));
-            }
         }
         let snapshot = {
             let _catalog = self.topology_ddl_lock.read().await;

@@ -1,8 +1,11 @@
-//! SQL parsing utilities: statement splitting and config variable substitution.
+//! SQL parsing utilities: statement splitting, comment removal and config variable substitution.
 #![allow(clippy::disallowed_types)] // cold path
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use sqlparser::dialect::GenericDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 
 use crate::error::DbError;
 
@@ -78,6 +81,63 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
     }
 
     statements
+}
+
+/// Whether a token is a `--` or `/* */` comment.
+pub(crate) fn is_comment(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Whitespace(Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_))
+    )
+}
+
+/// Remove SQL comments, so that adding, editing or deleting one does not change a definition's
+/// stored text. A comment alone on its lines goes with those lines; any other comment goes with
+/// the spaces before it, leaving one space where it separated two tokens. SQL without comments,
+/// or that does not tokenize, is returned unchanged.
+pub(crate) fn strip_comments(sql: &str) -> Cow<'_, str> {
+    if !sql.contains("--") && !sql.contains("/*") {
+        return Cow::Borrowed(sql);
+    }
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location() else {
+        return Cow::Borrowed(sql);
+    };
+    let line_starts = build_line_starts(sql);
+    let byte = |at: Location| location_to_byte_offset(sql, &line_starts, at.line, at.column);
+    let comments: Vec<Range<usize>> = tokens
+        .iter()
+        .filter(|token| is_comment(&token.token))
+        .map(|token| {
+            let (start, end) = (byte(token.span.start), byte(token.span.end));
+            // A line comment's token holds its newline, which stays as the line's end.
+            start..end - usize::from(sql[start..end].ends_with('\n'))
+        })
+        .collect();
+    if comments.is_empty() {
+        return Cow::Borrowed(sql);
+    }
+    let is_blank = |text: &str| text.chars().all(|ch| matches!(ch, ' ' | '\t' | '\r'));
+    let mut stripped = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for comment in comments {
+        stripped.push_str(&sql[copied..comment.start]);
+        let line_start = stripped.rfind('\n').map_or(0, |newline| newline + 1);
+        let rest_of_line = sql[comment.end..].split('\n').next().unwrap_or_default();
+        if is_blank(&stripped[line_start..]) && is_blank(rest_of_line) {
+            stripped.truncate(line_start);
+            copied = (comment.end + rest_of_line.len() + 1).min(sql.len());
+            continue;
+        }
+        stripped.truncate(stripped.trim_end_matches([' ', '\t']).len());
+        copied = comment.end;
+        let separates_tokens = stripped.ends_with(|ch: char| !ch.is_whitespace())
+            && sql[copied..].starts_with(|ch: char| !ch.is_whitespace());
+        if separates_tokens {
+            stripped.push(' ');
+        }
+    }
+    stripped.push_str(&sql[copied..]);
+    Cow::Owned(stripped)
 }
 
 /// Substitute `${VAR}` / `${VAR:-default}` placeholders via `lookup`; an unset
@@ -455,6 +515,51 @@ mod tests {
     fn test_comments_between_statements() {
         let stmts = split_statements("SELECT 1;\n-- this is a comment\nSELECT 2");
         assert_eq!(stmts.len(), 2);
+    }
+
+    #[test]
+    fn stripped_statements_are_the_ones_written_without_comments() {
+        for (commented, plain) in [
+            (
+                "-- order book\nCREATE SOURCE s (a INT)",
+                "CREATE SOURCE s (a INT)",
+            ),
+            ("/* header */ SELECT 1", "SELECT 1"),
+            ("SELECT a,\n  -- why\n  b FROM t", "SELECT a,\n  b FROM t"),
+            ("SELECT a, -- why\n  b FROM t", "SELECT a,\n  b FROM t"),
+            (
+                "SELECT a,\n/* one\n   two */\nb FROM t",
+                "SELECT a,\nb FROM t",
+            ),
+            ("SELECT a /* x */ FROM t", "SELECT a FROM t"),
+            ("SELECT a/* x */FROM t", "SELECT a FROM t"),
+            ("SELECT a /* x */ /* y */\nFROM t", "SELECT a\nFROM t"),
+            (
+                "SELECT a,\r\n  -- why\r\n  b FROM t",
+                "SELECT a,\r\n  b FROM t",
+            ),
+            ("SELECT 1 -- end", "SELECT 1"),
+        ] {
+            assert_eq!(
+                split_statements(&strip_comments(commented)),
+                [plain],
+                "{commented:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stripping_comments_leaves_sql_without_them_untouched() {
+        for sql in [
+            "SELECT '-- not a comment', '/* nor this */' FROM t",
+            "CREATE SOURCE s (a INT)\n  WITH ('k' = 'v')",
+            "SELECT \"a--b\" FROM t",
+        ] {
+            assert!(
+                matches!(strip_comments(sql), Cow::Borrowed(text) if text == sql),
+                "{sql:?}"
+            );
+        }
     }
 
     #[test]
