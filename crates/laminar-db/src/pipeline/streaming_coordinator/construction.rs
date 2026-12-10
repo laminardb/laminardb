@@ -70,11 +70,8 @@ impl StreamingCoordinator {
                     SourceInputMode::FullChangelog => {
                         let weight = laminar_core::changelog::WEIGHT_COLUMN;
                         let fields = source.expected_schema.fields();
-                        let valid_weight = fields.last().is_some_and(|field| {
-                            field.name() == weight
-                                && field.data_type() == &arrow_schema::DataType::Int64
-                                && !field.is_nullable()
-                        });
+                        let valid_weight =
+                            laminar_core::changelog::fields_before_weight(fields).is_some();
                         let reserved_count = fields
                             .iter()
                             .filter(|field| {

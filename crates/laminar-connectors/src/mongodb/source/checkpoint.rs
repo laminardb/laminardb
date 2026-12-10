@@ -28,11 +28,12 @@ pub(super) enum StreamPosition {
     ResumeAfter(String),
     /// Invalidation tokens must be restored with `startAfter`, never `resumeAfter`.
     StartAfter(String),
-    /// Inclusive cluster time; used after a snapshot until the stream reports a token.
+    /// The snapshot's cluster time, used after the copy until the stream reports a token.
     StartAt(Timestamp),
 }
 
-/// Durable initial-snapshot progress. Every event at or after `at` is streamed after the scan.
+/// Durable initial-snapshot progress. Every event at or after `at` (after it, for a changelog) is
+/// streamed after the scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SnapshotCut {
     pub(super) at: Timestamp,
@@ -92,6 +93,7 @@ pub(super) fn mongodb_stream_identity(config: &MongoDbSourceConfig) -> String {
         match config.output_mode {
             SourceOutputMode::History => 0,
             SourceOutputMode::Document => 1,
+            SourceOutputMode::Changelog => 2,
         },
         match config.snapshot_mode {
             SnapshotMode::Never => 0,
@@ -238,9 +240,9 @@ pub(super) fn encode_checkpoint(
     );
     checkpoint.set_metadata(DEPLOYMENT_IDENTITY_METADATA, deployment_identity.encode());
     checkpoint.set_metadata(STREAM_IDENTITY_METADATA, mongodb_stream_identity(config));
-    // Document rows are positioned under the collection incarnation, the one input channel a
+    // Projected rows are positioned under the collection incarnation, the one input channel a
     // watermark on them follows.
-    if config.output_mode == SourceOutputMode::Document {
+    if config.output_mode.projects_documents() {
         checkpoint
             .set_input_channels(vec![collection_uuid.as_bytes().to_vec()])
             .expect("one channel is a valid inventory");

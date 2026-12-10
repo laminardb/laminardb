@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use arrow_schema::{DataType, Field, SchemaRef, TimeUnit};
+use laminar_core::changelog::{fields_before_weight, WEIGHT_COLUMN};
 
 use super::config::{OutputMode, PostgresCdcConfig};
 use super::postgres_io::{self, CaptureTable, InspectedSource};
@@ -17,7 +18,6 @@ use crate::schema::resolution::{
 };
 
 const NATIVE_FORMAT: &str = "pgoutput";
-const WEIGHT_COLUMN: &str = "__weight";
 
 pub(super) fn declared_primary_key(config: &ConnectorConfig) -> Vec<String> {
     config
@@ -144,23 +144,15 @@ pub(super) fn bind_layout(
     primary_key: &[String],
     table: &CaptureTable,
 ) -> Result<RowLayout, ConnectorError> {
-    let weighted = config.output_mode == OutputMode::Changelog;
     let fields = declared.fields();
-    let visible = if weighted {
-        let weight = fields.last().filter(|field| {
-            field.name() == WEIGHT_COLUMN
-                && field.data_type() == &DataType::Int64
-                && !field.is_nullable()
-        });
-        if weight.is_none() {
-            return Err(ConnectorError::ConfigurationError(
+    let visible = match config.output_mode {
+        OutputMode::Changelog => fields_before_weight(fields).ok_or_else(|| {
+            ConnectorError::ConfigurationError(
                 "output.mode=changelog requires a trailing '__weight BIGINT NOT NULL' column"
                     .into(),
-            ));
-        }
-        &fields[..fields.len() - 1]
-    } else {
-        &fields[..]
+            )
+        })?,
+        OutputMode::Upsert => &fields[..],
     };
     if let Some(field) = visible
         .iter()
@@ -230,7 +222,7 @@ pub(super) fn bind_layout(
         columns,
         tuple_width: relation.columns.len(),
         schema: SchemaRef::clone(declared),
-        weighted,
+        weighted: config.output_mode == OutputMode::Changelog,
     })
 }
 

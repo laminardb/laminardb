@@ -2560,6 +2560,8 @@ mod kafka;
 #[cfg(feature = "kafka")]
 #[path = "common/temporal_trades.rs"]
 mod temporal_trades;
+#[path = "common/view_totals.rs"]
+mod view_totals;
 
 /// Each trade id's joined rate in the output collection; an id seen twice must agree.
 #[cfg(feature = "kafka")]
@@ -2693,4 +2695,142 @@ async fn a_document_source_is_the_right_side_of_a_temporal_join_across_restart()
         db.shutdown().await.expect("shutdown");
     }
     kafka::delete_topic(brokers, &topic).await;
+}
+
+/// `side -> (SUM(qty), COUNT(*))` of the `totals` view.
+const SIDE_TOTALS: &str = "SELECT side, total, n FROM totals";
+
+/// What a `$group` over the collection holds right now.
+async fn collection_totals(levels: &mongodb::Collection<Document>) -> view_totals::Totals {
+    let mut cursor = levels
+        .aggregate([doc! { "$group": {
+            "_id": "$side",
+            "total": { "$sum": "$qty" },
+            "n": { "$sum": 1_i64 },
+        }}])
+        .await
+        .unwrap();
+    let mut totals = view_totals::Totals::new();
+    while let Some(group) = cursor.try_next().await.unwrap() {
+        totals.insert(
+            group.get_str("_id").unwrap().to_string(),
+            (group.get_i64("total").unwrap(), group.get_i64("n").unwrap()),
+        );
+    }
+    totals
+}
+
+/// A changelog retracts each document's old version and adds its new one, so a view over it
+/// stays equal to the collection: after the copy, while writes race the copy's snapshot time,
+/// through updates, replaces and deletes, and after a restart that resumes the change stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changelog_view_stays_equal_to_the_collection_through_changes_and_a_restart() {
+    let Some(client) = mongo(MONGO_URI).await else {
+        return;
+    };
+    let database = unique("book");
+    let source_db = client.database(&database);
+    collection_with_images(&source_db, "levels").await;
+    let levels = source_db.collection::<Document>("levels");
+    let level = |id: i64, side: &str, qty: i64| doc! { "_id": id, "side": side, "qty": qty };
+    levels
+        .insert_many((0..300_i64).map(|id| level(id, if id % 2 == 0 { "bid" } else { "ask" }, id)))
+        .await
+        .unwrap();
+    let statements = vec![
+        format!(
+            "CREATE SOURCE book (_id BIGINT NOT NULL, side VARCHAR, qty BIGINT, \
+             __weight BIGINT NOT NULL, PRIMARY KEY (_id)) FROM \"mongodb-cdc\" (\
+             'connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
+             'collection' = 'levels', 'output.mode' = 'changelog', \
+             'full.document.mode' = 'required', 'snapshot.mode' = 'initial')"
+        ),
+        "CREATE MATERIALIZED VIEW totals AS SELECT side, SUM(qty) AS total, COUNT(*) AS n \
+         FROM book GROUP BY side"
+            .to_string(),
+    ];
+    let storage = tempfile::tempdir().unwrap();
+    {
+        let db = open(storage.path()).await;
+        execute_all(&db, &statements).await;
+        // Writes race the copy, so some land at or just after its snapshot time.
+        let racing = {
+            let levels = levels.clone();
+            tokio::spawn(async move {
+                for id in 0..40_i64 {
+                    levels
+                        .update_one(doc! { "_id": id }, doc! { "$inc": { "qty": 1_000_i64 } })
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        db.start().await.expect("start");
+        racing.await.unwrap();
+        let expected = collection_totals(&levels).await;
+        let observed = eventually(
+            CONVERGE,
+            || view_totals::read(&db, SIDE_TOTALS, CONVERGE),
+            |got| got == &expected,
+        )
+        .await;
+        assert_eq!(observed, expected, "after the copy and the racing writes");
+
+        levels
+            .update_many(
+                doc! { "_id": { "$lt": 50_i64 } },
+                doc! { "$set": { "side": "ask" } },
+            )
+            .await
+            .unwrap();
+        levels
+            .replace_one(
+                doc! { "_id": 299_i64 },
+                doc! { "side": "bid", "qty": 7_i64 },
+            )
+            .await
+            .unwrap();
+        levels
+            .delete_many(doc! { "_id": { "$gte": 200_i64, "$lt": 260_i64 } })
+            .await
+            .unwrap();
+        levels.insert_one(level(1_000, "mid", 5)).await.unwrap();
+        let expected = collection_totals(&levels).await;
+        let observed = eventually(
+            CONVERGE,
+            || view_totals::read(&db, SIDE_TOTALS, CONVERGE),
+            |got| got == &expected,
+        )
+        .await;
+        assert_eq!(
+            observed, expected,
+            "updates, a replace and deletes retract exactly"
+        );
+        assert!(db.checkpoint().await.unwrap().success);
+        db.shutdown().await.expect("shutdown");
+    }
+    levels
+        .update_many(doc! {}, doc! { "$inc": { "qty": 1_i64 } })
+        .await
+        .unwrap();
+    levels.delete_one(doc! { "_id": 1_000_i64 }).await.unwrap();
+    {
+        let db = reopen(storage.path(), &statements).await;
+        db.start().await.expect("restart");
+        let expected = collection_totals(&levels).await;
+        assert!(!expected.contains_key("mid"), "the deleted group is gone");
+        let observed = eventually(
+            CONVERGE,
+            || view_totals::read(&db, SIDE_TOTALS, CONVERGE),
+            |got| got == &expected,
+        )
+        .await;
+        assert_eq!(
+            observed, expected,
+            "changes made while the pipeline was down"
+        );
+        assert_eq!(db.last_fault(), None);
+        db.shutdown().await.expect("shutdown");
+    }
 }

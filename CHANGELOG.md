@@ -12,7 +12,15 @@
 - Cluster: an aggregate over a subquery that projects, filters or unnests reads the subquery as an
   internal stage (`<name>$stage<n>`), as it already did for an aggregating or joining subquery.
   Embedded and single-node mode keep running such a query as one operator, so their existing
-  streams keep their identity.
+  streams keep their identity. A subquery with a column alias list (`AS t(x)`) or a set operation
+  such as `UNION ALL` is not staged, and cluster mode still rejects an aggregate over one.
+- MongoDB CDC: `output.mode = 'changelog'` emits each document version with a trailing
+  `__weight`: an insert adds the new document, a delete retracts the old one, and an update or
+  replace retracts the old version, then adds the new one, both read from MongoDB's pre- and
+  post-images. Filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates and materialized views over a
+  collection therefore stay equal to its current contents. It needs `snapshot.mode=initial`; the
+  change stream starts just after the copy's snapshot time, so no write is counted twice. Embedded
+  and single-node server.
 
 ### Changed
 
@@ -44,6 +52,10 @@
 - Append-only views: a committed read with an event-time filter no longer skips a segment that
   holds no event-time bounds. Such a segment holds only `NULL` event times, or was sealed before
   the view's query forwarded an event-time column.
+- SQL comments no longer stop a checkpointed embedded or single-node database with "durable schema
+  DDL cannot contain comments", for example in a server config's `sql`. They are removed before a
+  definition is stored, so adding, editing or deleting one does not change the pipeline a
+  checkpoint was taken for. Cluster catalog DDL still rejects comments.
 
 ## [0.45.6]
 

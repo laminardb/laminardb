@@ -445,6 +445,9 @@ GROUP BY trade_count;
 - In cluster mode an aggregate reads any other subquery in `FROM` as a stage too, so a projection,
   filter or `UNNEST` beneath it runs before its rows move to the aggregate's nodes. In embedded and
   single-node mode one operator runs such a query.
+- No subquery with a column alias list (`AS t(x)`) or a set operation such as `UNION ALL` is
+  staged, so cluster mode rejects an aggregate over one. Name the columns inside the subquery, or
+  write it as a named stream.
 - An aggregate or window cannot `UNNEST` in its own `SELECT` in any mode. `UNNEST` in a named
   stream that the aggregate reads, or that reads the aggregate; in cluster mode a subquery that
   unnests below the aggregate also works, because it becomes a stage.

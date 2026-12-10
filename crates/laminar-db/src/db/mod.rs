@@ -800,22 +800,12 @@ pub(crate) fn catalog_property_contains_unsupported_secret(
         && uri_contains_unsupported_secret(value, allow_reference)
 }
 
+#[cfg(feature = "cluster")]
 pub(crate) fn catalog_ddl_contains_comment(sql: &str) -> Result<bool, DbError> {
-    use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
-
-    let tokens = Tokenizer::new(&sqlparser::dialect::GenericDialect {}, sql)
-        .tokenize()
-        .map_err(|error| {
-            DbError::InvalidOperation(format!("catalog DDL tokenization failed: {error}"))
-        })?;
-    Ok(tokens.into_iter().any(|token| {
-        matches!(
-            token,
-            Token::Whitespace(
-                Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)
-            )
-        )
-    }))
+    let tokens = sql_utils::tokenize(sql).map_err(|error| {
+        DbError::InvalidOperation(format!("catalog DDL tokenization failed: {error}"))
+    })?;
+    Ok(tokens.iter().any(sql_utils::is_comment))
 }
 
 pub(crate) fn sensitive_catalog_property(statement: &StreamingStatement) -> Option<String> {
@@ -4199,7 +4189,14 @@ impl LaminarDB {
             return Err(DbError::Shutdown);
         }
 
-        let stmts = sql_utils::split_statements(sql);
+        // A local checkpoint binds each definition's text into the pipeline identity, so a
+        // comment must not change it. Cluster catalog DDL rejects comments instead.
+        let sql = if self.is_cluster_runtime() {
+            std::borrow::Cow::Borrowed(sql)
+        } else {
+            sql_utils::strip_comments(sql)
+        };
+        let stmts = sql_utils::split_statements(&sql);
         if stmts.is_empty() {
             return Err(DbError::InvalidOperation("Empty SQL statement".into()));
         }
