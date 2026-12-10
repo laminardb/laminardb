@@ -671,10 +671,7 @@ impl LaminarDB {
                  replicated topology-version barrier is implemented; stop the pipeline first"
             ))),
             DbState::Running if self.config.checkpoint.is_some() => {
-                Err(DbError::Pipeline(format!(
-                    "[LDB-6043] {operation} cannot change a running checkpointed topology; stop the \
-                 pipeline and reset/migrate its checkpoint state first"
-                )))
+                Err(active_checkpointed_topology_error(operation))
             }
             DbState::Running
                 if self.connector_manager.lock().streams().values().any(|stream| {
@@ -743,4 +740,47 @@ impl LaminarDB {
         }
         Ok(())
     }
+
+    /// A local checkpoint binds the topology it was taken with, and recovery refuses it under any
+    /// other. An active checkpointed pipeline keeps its topology, and so does a stopped one once
+    /// it may have committed or recovered a checkpoint. Only a start creates a coordinator, so
+    /// definitions issued before the first start still run. Callers hold a lock that every start
+    /// takes, and a stop in progress counts as active, so the state read here stays valid until
+    /// the change is applied. Call it before any preparation that has effects.
+    pub(crate) async fn ensure_local_checkpoint_allows_topology_change(
+        &self,
+        operation: &str,
+    ) -> Result<(), DbError> {
+        if self.is_cluster_runtime() || !self.is_checkpoint_enabled() {
+            return Ok(());
+        }
+        match DbState::load(&self.state) {
+            DbState::Starting | DbState::Running | DbState::ShuttingDown | DbState::Faulted => {
+                Err(active_checkpointed_topology_error(operation))
+            }
+            DbState::Created | DbState::Stopped => {
+                let committed = self.coordinator.lock().await.as_ref().is_some_and(
+                    crate::checkpoint_coordinator::CheckpointCoordinator::may_have_committed_in_process,
+                );
+                if !committed {
+                    return Ok(());
+                }
+                Err(DbError::Pipeline(format!(
+                    "[LDB-6043] {operation} is refused once a checkpoint has committed, because \
+                     the next start would refuse that checkpoint; keep the definitions it was \
+                     taken with, or {}",
+                    crate::recovery_manager::START_OVER
+                )))
+            }
+        }
+    }
+}
+
+fn active_checkpointed_topology_error(operation: &str) -> DbError {
+    DbError::Pipeline(format!(
+        "[LDB-6043] {operation} cannot change a checkpointed topology while its pipeline is \
+         active; stop the pipeline first. Once a checkpoint has committed, keep the definitions \
+         it was taken with, or {}",
+        crate::recovery_manager::START_OVER
+    ))
 }

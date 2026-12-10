@@ -14,6 +14,16 @@
   Embedded and single-node mode keep running such a query as one operator, so their existing
   streams keep their identity.
 
+### Changed
+
+- A checkpointed embedded or single-node database refuses to change its sources, streams, views,
+  sinks, tables or process functions once a checkpoint has committed, with `LDB-6043` and the
+  recovery steps; a refused statement leaves no schema record behind, and `IF NOT EXISTS` or
+  `IF EXISTS` statements that change nothing still run. A stopped pipeline used to accept the
+  change, and the next start then refused the checkpoint (`LDB-6041`). A start that finds a
+  checkpoint taken for other definitions, pipeline settings or state format now says so: use the
+  ones the checkpoint was taken with, or start over from an empty checkpoint directory.
+
 ### Fixed
 
 - Cluster: a stream that unnests a list column, or projects and filters through a subquery or CTE,
