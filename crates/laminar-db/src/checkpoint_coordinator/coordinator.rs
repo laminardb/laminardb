@@ -370,15 +370,17 @@ impl CheckpointCoordinator {
         self.last_committed_manifest.as_deref()
     }
 
-    /// Whether this process has committed or recovered a checkpoint through this coordinator or
-    /// one it replaced.
-    pub(crate) fn has_committed_in_process(&self) -> bool {
-        self.committed_in_earlier_run || self.last_committed_manifest.is_some()
+    /// Whether this process may have committed a checkpoint through this coordinator or one it
+    /// replaced: it committed or recovered one, or a commit's outcome is in doubt until recovery.
+    pub(crate) fn may_have_committed_in_process(&self) -> bool {
+        self.committed_in_earlier_run
+            || self.last_committed_manifest.is_some()
+            || self.failure_requires_recovery
     }
 
-    /// Carries over whether `earlier`, the coordinator this one replaces, had committed.
+    /// Carries over whether `earlier`, the coordinator this one replaces, may have committed.
     pub(crate) fn inherit_commit_history(&mut self, earlier: &Self) {
-        self.committed_in_earlier_run = earlier.has_committed_in_process();
+        self.committed_in_earlier_run = earlier.may_have_committed_in_process();
     }
 
     pub(crate) fn committed_manifest_needs_vnode_rebase(&self, attempt: CheckpointAttempt) -> bool {

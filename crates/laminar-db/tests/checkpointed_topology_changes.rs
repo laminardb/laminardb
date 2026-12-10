@@ -12,8 +12,11 @@ const SOURCE: &str = "CREATE SOURCE gen FROM GENERATOR ('max.rows' = '1000000', 
                       'rows.per.second' = '1000', 'batch.max.size' = '64')";
 const VIEW: &str = "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen";
 const ADDED_VIEW: &str = "CREATE MATERIALIZED VIEW peak AS SELECT MAX(seq) AS top FROM gen";
-const STEPS: &str = "use the definitions the checkpoint was taken with, or start over from an \
-                     empty checkpoint directory";
+const ADDED_SOURCE: &str = "CREATE SOURCE other FROM GENERATOR ('max.rows' = '1')";
+const STEPS: &str = "keep the definitions it was taken with, or start over from an empty \
+                     checkpoint directory";
+const RECOVERY_STEPS: &str = "use the ones it was taken with, or start over from an empty \
+                              checkpoint directory";
 const DELIVERY: DeliveryGuarantee = DeliveryGuarantee::AtLeastOnce;
 
 async fn assert_refused(db: &LaminarDB, sql: &str) {
@@ -34,11 +37,24 @@ async fn a_committed_checkpoint_keeps_the_topology_while_running_and_after_stop(
     checkpoint(&db).await;
 
     assert_refused(&db, ADDED_VIEW).await;
-    assert_refused(&db, "CREATE SOURCE other FROM GENERATOR ('max.rows' = '1')").await;
+    assert_refused(&db, ADDED_SOURCE).await;
 
     db.stop_pipeline().await.expect("stop");
     assert_refused(&db, ADDED_VIEW).await;
+    assert_refused(&db, ADDED_SOURCE).await;
     assert_refused(&db, "DROP MATERIALIZED VIEW totals").await;
+    db.execute(&SOURCE.replacen("CREATE SOURCE", "CREATE SOURCE IF NOT EXISTS", 1))
+        .await
+        .expect("an existing source is no change");
+    db.execute("DROP MATERIALIZED VIEW IF EXISTS missing")
+        .await
+        .expect("a missing view is no change");
+    let journal = std::fs::read_to_string(storage.path().join("catalog/schema-contracts-v1.json"))
+        .expect("schema journal");
+    assert!(
+        !journal.contains("\"other\""),
+        "a refused source left its schema binding: {journal}"
+    );
 
     db.start().await.expect("the unchanged topology resumes");
     db.shutdown().await.expect("shutdown");
@@ -74,5 +90,5 @@ async fn restarting_with_changed_definitions_names_the_recovery_steps() {
         .expect_err("the checkpoint was taken for other definitions")
         .to_string();
     assert!(error.contains("LDB-6041"), "{error}");
-    assert!(error.contains(STEPS), "{error}");
+    assert!(error.contains(RECOVERY_STEPS), "{error}");
 }

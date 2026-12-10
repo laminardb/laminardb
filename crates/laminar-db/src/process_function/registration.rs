@@ -112,7 +112,7 @@ impl LaminarDB {
     ) -> Result<(), DbError> {
         let _topology = self.topology_ddl_lock.write().await;
         self.ensure_topology_ddl_allowed("REGISTER PROCESS FUNCTION")?;
-        self.ensure_no_committed_local_checkpoint("REGISTER PROCESS FUNCTION")
+        self.ensure_local_checkpoint_allows_topology_change("REGISTER PROCESS FUNCTION")
             .await?;
         if DbState::load(&self.state) != DbState::Created {
             return Err(DbError::Unsupported(

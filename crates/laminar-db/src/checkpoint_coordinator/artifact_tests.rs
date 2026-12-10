@@ -1094,6 +1094,20 @@ async fn retention_reclaims_last_referenced_chunk_and_keeps_latest_cut() {
 }
 
 #[tokio::test]
+async fn a_commit_in_doubt_counts_as_committed_until_recovery() {
+    let objects: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
+    let (mut earlier, _decisions, _deployment) = coordinator_with_store(Arc::clone(&objects)).await;
+    assert!(!earlier.may_have_committed_in_process());
+    earlier.failure_requires_recovery = true;
+    assert!(earlier.may_have_committed_in_process());
+
+    let (mut replacement, _decisions, _deployment) = coordinator_with_store(objects).await;
+    replacement.inherit_commit_history(&earlier);
+    assert!(replacement.may_have_committed_in_process());
+}
+
+#[tokio::test]
 async fn a_local_inventory_for_other_definitions_names_the_recovery_steps() {
     let (coordinator, _decisions, deployment_id) =
         coordinator_with_store(Arc::new(object_store::memory::InMemory::new())).await;
@@ -1114,7 +1128,7 @@ async fn a_local_inventory_for_other_definitions_names_the_recovery_steps() {
         .to_string();
 
     assert!(
-        error.contains(crate::recovery_manager::CHANGED_TOPOLOGY_STEPS),
+        error.contains(&crate::recovery_manager::changed_pipeline_steps()),
         "{error}"
     );
 }

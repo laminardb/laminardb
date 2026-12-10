@@ -126,9 +126,8 @@ impl CheckpointCoordinator {
         if inventory.pipeline_identity != self.expected_pipeline_identity()? {
             return Err(DbError::Checkpoint(match inventory.assignment_fence {
                 None => format!(
-                    "{foreign}: {}; {}",
-                    crate::recovery_manager::CHANGED_TOPOLOGY,
-                    crate::recovery_manager::CHANGED_TOPOLOGY_STEPS
+                    "{foreign}: {}",
+                    crate::recovery_manager::changed_pipeline_steps()
                 ),
                 Some(_) => foreign.into(),
             }));
