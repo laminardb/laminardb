@@ -90,18 +90,12 @@ pub struct LocalTopologyCatalog {
 }
 
 impl LocalTopologyCatalog {
-    fn first(version: LocalTopologyVersion) -> Result<Self, LocalTopologyError> {
-        if version.migration.is_some() {
-            return Err(invalid(
-                version.sequence,
-                "the first version records a migration",
-            ));
-        }
-        Ok(Self {
+    fn first(version: LocalTopologyVersion) -> Self {
+        Self {
             bootstrap: version.clone(),
             latest: version,
             crossings: RecordedIdentityCrossings::default(),
-        })
+        }
     }
 
     /// The catalog once `version`, the version after `latest`, is the newest.
@@ -204,7 +198,7 @@ impl LocalTopologyLog {
             };
             catalog = Some(match catalog {
                 Some(catalog) => catalog.followed_by(version)?,
-                None => LocalTopologyCatalog::first(version)?,
+                None => LocalTopologyCatalog::first(version),
             });
         }
         Ok(catalog)
@@ -224,7 +218,13 @@ impl LocalTopologyLog {
         migration: Option<LocalTopologyMigration>,
     ) -> Result<LocalTopologyVersion, LocalTopologyError> {
         let sequence = previous.map_or(0, |version| version.sequence) + 1;
-        if sequence > MAX_LOCAL_TOPOLOGY_VERSIONS {
+        // A migration leaves room for the version that abandons it.
+        let last = if migration.is_some() {
+            MAX_LOCAL_TOPOLOGY_VERSIONS - 1
+        } else {
+            MAX_LOCAL_TOPOLOGY_VERSIONS
+        };
+        if sequence > last {
             return Err(LocalTopologyError::Full);
         }
         let bootstrap_sequence = match (bootstrap, previous) {
@@ -308,6 +308,9 @@ impl LocalTopologyVersion {
         }
         validate_catalog_entries(&self.entries).map_err(|error| invalid(sequence, &error))?;
         match &self.migration {
+            Some(_) if sequence == 1 => {
+                Err(invalid(sequence, "the first version records a migration"))
+            }
             Some(migration) => migration
                 .validate(&self.entries)
                 .map_err(|reason| invalid(sequence, reason)),
@@ -588,6 +591,30 @@ mod tests {
             .append(Some(&last), vec![], LocalTopologyBootstrap::Inherit, None)
             .await;
         assert!(matches!(full, Err(LocalTopologyError::Full)), "{full:?}");
+
+        let before_last = LocalTopologyVersion {
+            sequence: MAX_LOCAL_TOPOLOGY_VERSIONS - 1,
+            entries: vec![entry("a")],
+            ..last
+        };
+        let unabandonable = log
+            .append(
+                Some(&before_last),
+                vec![entry("a"), entry("b")],
+                LocalTopologyBootstrap::Inherit,
+                Some(migration(
+                    3,
+                    vec![
+                        object("a", LocalTopologyTransition::Keep),
+                        object("b", LocalTopologyTransition::Add),
+                    ],
+                )),
+            )
+            .await;
+        assert!(
+            matches!(unabandonable, Err(LocalTopologyError::Full)),
+            "{unabandonable:?}"
+        );
     }
 
     fn crossing(epoch: u64, parent: char, target: char) -> PipelineIdentityCrossing {
@@ -707,9 +734,18 @@ mod tests {
         ];
         for (migration, reason) in cases {
             let (log, store) = log();
-            let refused = log
+            let first = log
                 .append(
                     None,
+                    vec![entry("a")],
+                    LocalTopologyBootstrap::Inherit,
+                    None,
+                )
+                .await
+                .unwrap();
+            let refused = log
+                .append(
+                    Some(&first),
                     vec![entry("a")],
                     LocalTopologyBootstrap::Inherit,
                     Some(migration),
@@ -718,7 +754,27 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(refused.contains(reason), "{refused}");
-            assert!(store.head(&version_path(1)).await.is_err());
+            assert!(store.head(&version_path(2)).await.is_err());
         }
+
+        let (log, store) = log();
+        let mut first = migration(3, vec![object("a", LocalTopologyTransition::Keep)]);
+        first.crossing.parent_source_names = vec!["a".into()];
+        first.crossing.target_source_names = vec!["a".into()];
+        let refused = log
+            .append(
+                None,
+                vec![entry("a")],
+                LocalTopologyBootstrap::Inherit,
+                Some(first),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("the first version records a migration"),
+            "{refused}"
+        );
+        assert!(store.head(&version_path(1)).await.is_err());
     }
 }

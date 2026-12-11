@@ -11,7 +11,7 @@ use std::ops::Bound;
 
 use laminar_connectors::connector::{DeliveryGuarantee, SourceInputMode};
 use laminar_core::catalog::{
-    stage_owner, CatalogManifestEntry, CatalogObjectKind, LocalTopologyBootstrap,
+    operator_owner, stage_owner, CatalogManifestEntry, CatalogObjectKind, LocalTopologyBootstrap,
     LocalTopologyCatalog, LocalTopologyMigration, LocalTopologyObject, LocalTopologyTransition,
 };
 use laminar_core::checkpoint::{
@@ -96,6 +96,41 @@ impl TopologyMigrationReceipt {
     }
 }
 
+/// A catalog version this process is writing and has not yet installed. Dropped unfinished, as
+/// when its caller is cancelled, it fences the instance: the version may or may not be on disk,
+/// and only a new process reads which.
+struct CatalogChange<'a> {
+    db: &'a LaminarDB,
+    is_finished: bool,
+}
+
+impl<'a> CatalogChange<'a> {
+    fn begin(db: &'a LaminarDB) -> Self {
+        Self {
+            db,
+            is_finished: false,
+        }
+    }
+
+    /// The version was refused before it was written, or is installed.
+    fn finish(mut self) {
+        self.is_finished = true;
+    }
+}
+
+impl Drop for CatalogChange<'_> {
+    fn drop(&mut self) {
+        if !self.is_finished {
+            let error = self.db.fence_catalog(
+                "[LDB-6044] a topology migration stopped while it changed the local catalog; \
+                 this LaminarDB instance is permanently fenced: reopen the database"
+                    .into(),
+            );
+            tracing::error!(%error, "a local catalog change did not finish");
+        }
+    }
+}
+
 /// The committed state a migration continues.
 struct MigrationParent {
     catalog: LocalTopologyCatalog,
@@ -112,7 +147,8 @@ impl LaminarDB {
     /// with and recorded as the next catalog version; the next start continues from that
     /// checkpoint. Kept objects keep their state and source positions, added sources start from
     /// their initial position, added streams, views and sinks start empty at the checkpoint, and
-    /// removed objects' state is dropped. Definitions issued before the call must restate one
+    /// removed objects' state is dropped. An added source joins the pipeline's committed
+    /// watermark: its rows older than that watermark are late, as for any source. Definitions issued before the call must restate one
     /// catalog version, or be none.
     ///
     /// # Errors
@@ -132,8 +168,9 @@ impl LaminarDB {
         let (entries, migration) = self
             .compile_topology_migration(&parent, &statements)
             .await?;
-        let version = self
-            .local_topology_log()?
+        let log = self.local_topology_log()?;
+        let change = CatalogChange::begin(self);
+        let version = match log
             .append(
                 Some(&parent.catalog.latest),
                 entries,
@@ -141,7 +178,13 @@ impl LaminarDB {
                 Some(migration.clone()),
             )
             .await
-            .map_err(|error| catalog_error(&error))?;
+        {
+            Ok(version) => version,
+            Err(error) => {
+                change.finish();
+                return Err(catalog_error(&error));
+            }
+        };
         let receipt = TopologyMigrationReceipt::new(version.sequence, &migration);
         let installed = parent.catalog.latest.entries.clone();
         let catalog = parent
@@ -149,6 +192,7 @@ impl LaminarDB {
             .followed_by(version)
             .map_err(|error| catalog_error(&error))?;
         self.install_recorded_version(&installed, catalog).await?;
+        change.finish();
         Ok(receipt)
     }
 
@@ -196,7 +240,8 @@ impl LaminarDB {
             .version(catalog.latest.sequence - 1)
             .await
             .map_err(|error| catalog_error(&error))?;
-        let version = log
+        let change = CatalogChange::begin(self);
+        let version = match log
             .append(
                 Some(&catalog.latest),
                 parent.entries,
@@ -204,17 +249,24 @@ impl LaminarDB {
                 None,
             )
             .await
-            .map_err(|error| catalog_error(&error))?;
+        {
+            Ok(version) => version,
+            Err(error) => {
+                change.finish();
+                return Err(catalog_error(&error));
+            }
+        };
         let installed = catalog.latest.entries.clone();
         let catalog = catalog
             .followed_by(version)
             .map_err(|error| catalog_error(&error))?;
         if is_bound {
-            self.install_recorded_version(&installed, catalog).await
+            self.install_recorded_version(&installed, catalog).await?;
         } else {
             *self.local_catalog.lock() = LocalCatalog::Restating(Restatement::new(catalog));
-            Ok(())
         }
+        change.finish();
+        Ok(())
     }
 
     fn ensure_stopped_local_checkpoint(&self, operation: &str) -> Result<(), DbError> {
@@ -243,6 +295,9 @@ impl LaminarDB {
             "process functions, whose bindings are fixed for a checkpoint namespace"
         } else if self.has_custom_planning_extensions() {
             "custom functions or optimizer rules"
+        } else if self.has_injected_decision_store() {
+            "an injected checkpoint decision store, which does not carry the migration to the \
+             next start"
         } else {
             return Ok(());
         };
@@ -311,8 +366,11 @@ impl LaminarDB {
     /// The latest version, installed: a process that started the pipeline itself runs the
     /// version its start recorded.
     async fn installed_local_catalog(&self) -> Result<LocalTopologyCatalog, DbError> {
-        self.install_latest_local_catalog(Restated::OneVersionOrNone)
-            .await?;
+        {
+            let _topology = self.topology_ddl_lock.write().await;
+            self.install_latest_local_catalog(Restated::OneVersionOrNone)
+                .await?;
+        }
         match &*self.local_catalog.lock() {
             LocalCatalog::Bound(catalog) => return Ok(catalog.clone()),
             LocalCatalog::Appending => {}
@@ -359,6 +417,13 @@ impl LaminarDB {
         if target.identities.pipeline == parent_identities.pipeline {
             return Err(DbError::InvalidOperation(
                 "the migration leaves the topology unchanged".into(),
+            ));
+        }
+        if !target.pipeline.installs_runtime() {
+            return Err(DbError::InvalidOperation(
+                "the migrated topology has no connector or stream to run, so it could never \
+                 commit the checkpoint that completes the migration"
+                    .into(),
             ));
         }
         if target.identities.environment_sha256 != parent_identities.environment_sha256 {
@@ -409,6 +474,7 @@ impl LaminarDB {
         installed: &[CatalogManifestEntry],
         catalog: LocalTopologyCatalog,
     ) -> Result<(), DbError> {
+        let _topology = self.topology_ddl_lock.write().await;
         let recorded = &catalog.latest.entries;
         // Entries stay installed while they are a prefix of the recorded order; the rest are
         // created again in that order, so the installed order matches the catalog's.
@@ -515,6 +581,12 @@ fn classify_objects(
     let names = before.keys().chain(after.keys()).collect::<BTreeSet<_>>();
     let mut objects = Vec::with_capacity(names.len());
     for name in names {
+        if operator_owner(name) != *name {
+            return Err(DbError::Unsupported(format!(
+                "'{name}' ends like an internal operator of another object, so a topology \
+                 migration cannot tell its state apart"
+            )));
+        }
         let (entry, transition) = match (before.get(name), after.get(name)) {
             (Some(kept), Some(entry)) => {
                 if !kept.is_same_object(entry)

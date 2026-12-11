@@ -676,15 +676,11 @@ impl LaminarDB {
         &self,
         startup_runtime: RuntimeMode,
     ) -> Result<Option<Arc<dyn object_store::ObjectStore>>, DbError> {
-        #[cfg(feature = "cluster")]
-        let has_injected_decision_store = self.decision_store.lock().is_some();
-        #[cfg(not(feature = "cluster"))]
-        let has_injected_decision_store = false;
         if startup_runtime == RuntimeMode::Local
             && self.config.delivery_guarantee != DeliveryGuarantee::BestEffort
             && (self.config.object_store_url.as_deref().is_some_and(|url| {
                 StorageProvider::detect_uri(url) != Some(StorageProvider::Local)
-            }) || has_injected_decision_store)
+            }) || self.has_injected_decision_store())
         {
             return Err(DbError::Config(
                 "[LDB-0014] a local replay-capable deployment with a shared cloud checkpoint \

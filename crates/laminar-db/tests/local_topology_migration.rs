@@ -300,6 +300,11 @@ async fn refused_migrations_record_nothing() {
     committed_parent(storage.path(), &[SOURCE, TOTALS, DOUBLED, BUCKETS]).await;
 
     let db = reopen(storage.path()).await;
+    let zero_write_timeout = format!(
+        "CREATE SINK out FROM doubled INTO FILES (path = '{}', 'sink.write.timeout.ms' = '0') \
+         FORMAT JSON",
+        storage.path().join("out").display()
+    );
     for (sql, reason) in [
         ("", "no statements"),
         ("CREATE TABLE t (id BIGINT)", "creates and drops sources"),
@@ -329,6 +334,19 @@ async fn refused_migrations_record_nothing() {
             "CREATE STREAM counted AS SELECT bucket, n FROM buckets WHERE n > 0; \
              CREATE STREAM total AS SELECT SUM(n) AS rows FROM counted",
             "changes to rows from before the checkpoint",
+        ),
+        (
+            "CREATE STREAM \"x::view\" AS SELECT seq FROM gen",
+            "ends like an internal operator",
+        ),
+        (
+            "DROP MATERIALIZED VIEW totals; DROP STREAM doubled; DROP STREAM buckets; \
+             DROP SOURCE gen",
+            "no connector or stream to run",
+        ),
+        (
+            zero_write_timeout.as_str(),
+            "sink.write.timeout.ms must be > 0",
         ),
     ] {
         assert_migration_refused(&db, sql, reason).await;

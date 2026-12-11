@@ -447,7 +447,8 @@ impl CheckpointCoordinator {
         let predecessor_frontiers = self
             .predecessor_frontiers_until(predecessor.as_ref(), deadline)
             .await?;
-        let candidate = self.build_committed_index(
+        let candidate = self.build_committed_index_of(
+            inventory.pipeline_identity.clone(),
             inventory.attempt,
             scope,
             inventory.assignment_fence.clone(),

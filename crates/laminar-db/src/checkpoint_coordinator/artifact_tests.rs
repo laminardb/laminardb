@@ -1517,6 +1517,132 @@ async fn recovery_aborts_and_seals_unresolved_candidate_index() {
         .is_err());
 }
 
+/// A coordinator for `identity` whose decision store records `crossings`, as a local start binds
+/// the catalog's.
+async fn coordinator_across(
+    objects: &Arc<dyn object_store::ObjectStore>,
+    identity: PipelineIdentity,
+    crossings: laminar_core::checkpoint::RecordedIdentityCrossings,
+) -> (CheckpointCoordinator, Arc<CheckpointDecisionStore>) {
+    let decisions = Arc::new(
+        CheckpointDecisionStore::new(Arc::clone(objects)).with_identity_crossings(crossings),
+    );
+    let store = ObjectStoreCheckpointStore::new(Arc::clone(objects), "aborted-artifacts")
+        .with_key_group_count(KeyGroupCount::try_from(1_u16).unwrap());
+    let mut coordinator =
+        CheckpointCoordinator::new(CheckpointConfig::default(), Box::new(store)).unwrap();
+    coordinator
+        .bind_durable_decision_store(Arc::clone(&decisions))
+        .await
+        .unwrap();
+    coordinator.bind_pipeline_identity(identity).unwrap();
+    (coordinator, decisions)
+}
+
+#[tokio::test]
+async fn a_parent_seals_the_candidate_its_abandoned_migration_target_left() {
+    let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let (mut parent, _, deployment_id) = coordinator_with_store(Arc::clone(&objects)).await;
+    let committed = parent
+        .checkpoint(CheckpointRequest::default())
+        .await
+        .unwrap();
+    assert!(committed.success, "{committed:?}");
+    let parent_cut = parent.last_committed_ref.clone().unwrap();
+    drop(parent);
+
+    let target_identity = PipelineIdentity {
+        sha256: "cd".repeat(32),
+        ..PipelineIdentity::empty()
+    };
+    let crossing = laminar_core::checkpoint::PipelineIdentityCrossing {
+        parent_cut: parent_cut.clone(),
+        parent_pipeline: PipelineIdentity::empty(),
+        target_pipeline: target_identity.clone(),
+        deployment_id: deployment_id.clone(),
+        parent_source_names: Vec::new(),
+        target_source_names: Vec::new(),
+    };
+    let (target, decisions) = coordinator_across(
+        &objects,
+        target_identity.clone(),
+        laminar_core::checkpoint::RecordedIdentityCrossings {
+            current: Some(crossing.clone()),
+            recorded: vec![crossing.clone()],
+        },
+    )
+    .await;
+    let attempt = CheckpointAttempt::canonical(2);
+    target
+        .begin_checkpoint_artifacts_until(
+            attempt,
+            None,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let (mut manifest, payload) = manifest(2, &deployment_id, None);
+    manifest.pipeline_identity = target_identity.clone();
+    let encoded = target
+        .store
+        .save_checkpoint(&manifest, std::slice::from_ref(&payload))
+        .await
+        .unwrap();
+    let candidate =
+        decisions
+            .create_committed_checkpoint(&CommittedCheckpointIndex {
+                version: COMMITTED_CHECKPOINT_INDEX_VERSION,
+                deployment_id,
+                pipeline_identity: target_identity,
+                epoch: 2,
+                checkpoint_id: 2,
+                scope: CheckpointScope::Local,
+                vnode_count: 1,
+                assignment_fence: None,
+                reassignment_portable: false,
+                predecessor: Some(parent_cut.clone()),
+                participants: vec![
+                    CommittedParticipantRef::from_manifest(&manifest, &encoded).unwrap()
+                ],
+                source_names: Vec::new(),
+                source_offsets: BTreeMap::new(),
+                channel_progress: Vec::new(),
+                source_watermarks: BTreeMap::new(),
+                checkpoint_watermark: None,
+                view_frontiers: Default::default(),
+            })
+            .await
+            .unwrap();
+    drop(target);
+
+    let (mut abandoned, decisions) = coordinator_across(
+        &objects,
+        PipelineIdentity::empty(),
+        laminar_core::checkpoint::RecordedIdentityCrossings {
+            current: None,
+            recorded: vec![crossing],
+        },
+    )
+    .await;
+    assert_eq!(abandoned.recover().await.unwrap().unwrap().epoch(), 1);
+    assert!(decisions
+        .load_committed_checkpoint(&candidate)
+        .await
+        .is_err());
+    assert!(decisions
+        .load_committed_checkpoint(&parent_cut)
+        .await
+        .is_ok());
+    let head = decisions.checkpoint_decision_head().await.unwrap().unwrap();
+    assert!(head.active_artifacts.is_none());
+    assert!(abandoned
+        .store
+        .load_manifest_for_participant(1, 2)
+        .await
+        .is_err());
+}
+
 #[tokio::test]
 async fn commit_winner_prevents_prepared_artifact_sealing() {
     use laminar_core::checkpoint_decision::CheckpointVerdict;

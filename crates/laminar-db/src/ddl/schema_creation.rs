@@ -446,6 +446,7 @@ impl LaminarDB {
                 "sink '{name}' schema preparation is not admitted: {reason}"
             ))
         })?;
+        crate::pipeline_lifecycle::configured_sink_write_timeout(&name, &config)?;
         let cached = journal
             .map(|journal| journal.replay(&name, sql))
             .transpose()?

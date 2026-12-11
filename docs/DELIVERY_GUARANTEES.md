@@ -16,10 +16,13 @@ Restored state and source positions belong to the definitions the checkpoint was
 embedded or single-node database checkpointing to the local filesystem keeps its definitions beside
 its checkpoints and, once one has committed, restores them on every restart. The definitions issued
 before a start must be those or the ones the database was first started with; any other is refused
-before connector I/O (`LDB-6043`, or `LDB-6041` at the start). A stopped embedded database
-changes them with `LaminarDB::migrate_topology`: kept objects keep their state and source positions,
-added ones start at the checkpoint, and the delivery guarantee of what is kept does not change. A
-cluster keeps its catalog in the shared object store and changes it through topology migrations.
+before connector I/O (`LDB-6043`, or `LDB-6041` at the start). A stopped embedded database with
+at-least-once or best-effort delivery changes them with `LaminarDB::migrate_topology` (exactly-once
+databases are refused): kept objects keep their state and source positions, and their delivery
+guarantee does not change; added sources start from their configured initial position, so they may
+read history from before the checkpoint, and their rows older than the pipeline's committed
+watermark are late; added streams, views and sinks start empty at the checkpoint. A cluster keeps
+its catalog in the shared object store and changes it through topology migrations.
 
 ## Admission matrix
 

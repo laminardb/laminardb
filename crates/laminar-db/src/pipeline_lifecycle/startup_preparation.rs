@@ -77,13 +77,14 @@ impl LaminarDB {
                 },
             )
             .await?;
+        let install_runtime = pipeline.installs_runtime();
         let RegisteredPipeline {
             sources: source_regs,
             sinks: sink_regs,
             streams: stream_regs,
             tables: table_regs,
             has_external,
-            process_functions: process_regs,
+            process_functions: _,
             temporal_source_roles,
             ordered_interval_admissions,
             mutation_routes,
@@ -101,7 +102,6 @@ impl LaminarDB {
             .await?;
         }
 
-        let install_runtime = has_external || !stream_regs.is_empty() || !process_regs.is_empty();
         // Every cluster catalog change is a topology migration admitted through the live
         // checkpoint coordinator, so an empty cluster still needs one to accept its first object.
         #[cfg(feature = "cluster")]
@@ -455,6 +455,12 @@ pub(crate) struct RegisteredPipeline {
 }
 
 impl RegisteredPipeline {
+    /// Whether a start runs the connector pipeline: without external connectors, streams or
+    /// process functions there is nothing to run and no checkpoint to take.
+    pub(crate) fn installs_runtime(&self) -> bool {
+        self.has_external || !self.streams.is_empty() || !self.process_functions.is_empty()
+    }
+
     /// The registrations the checkpoint identity binds.
     pub(crate) fn identity_registrations(
         &self,

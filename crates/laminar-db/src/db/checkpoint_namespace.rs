@@ -81,4 +81,12 @@ impl LaminarDB {
             || !self.custom_udafs.is_empty()
             || !self.physical_optimizer_rules.is_empty()
     }
+
+    /// Whether the builder supplied the checkpoint decision store instead of the namespace.
+    pub(crate) fn has_injected_decision_store(&self) -> bool {
+        #[cfg(feature = "cluster")]
+        return self.decision_store.lock().is_some();
+        #[cfg(not(feature = "cluster"))]
+        false
+    }
 }
