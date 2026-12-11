@@ -96,45 +96,60 @@ impl LaminarDB {
     #[cfg(feature = "cluster")]
     pub(crate) fn catalog_manifest_inventory(
         &self,
-    ) -> Result<Vec<laminar_core::cluster::control::CatalogManifestEntry>, DbError> {
-        let ordered = self.connector_manager.lock().ordered_ddl();
-        let bindings = ordered
-            .iter()
-            .map(|(name, _, _)| {
-                (
-                    name.clone(),
-                    self.connector_manager.lock().schema_binding(name).cloned(),
-                )
-            })
-            .collect::<std::collections::HashMap<_, _>>();
-        let namespace = self.catalog_namespace.lock();
+    ) -> Result<Vec<laminar_core::catalog::CatalogManifestEntry>, DbError> {
+        let inventory = self.catalog_ddl_inventory()?;
         // A stage replays from its owner's DDL.
-        let objects = namespace
+        let objects = self
+            .catalog_namespace
+            .lock()
             .keys()
             .filter(|name| crate::sql_analysis::stage_owner(name).is_none())
             .count();
-        if ordered.len() != objects {
+        if inventory.len() != objects {
             return Err(DbError::Pipeline(format!(
                 "typed catalog has {objects} objects but the durable DDL inventory has {}",
-                ordered.len()
+                inventory.len()
             )));
         }
+        Ok(inventory)
+    }
+
+    /// Every object created by DDL, in creation order, with its stored DDL, generation and
+    /// resolved connector contract. Objects registered without DDL, such as process functions,
+    /// are not in it.
+    pub(crate) fn catalog_ddl_inventory(
+        &self,
+    ) -> Result<Vec<laminar_core::catalog::CatalogManifestEntry>, DbError> {
+        let ordered = {
+            let manager = self.connector_manager.lock();
+            manager
+                .ordered_ddl()
+                .into_iter()
+                .map(|(name, ddl, generation)| {
+                    let binding = manager.schema_binding(&name).cloned();
+                    (name, ddl, generation, binding)
+                })
+                .collect::<Vec<_>>()
+        };
+        let namespace = self.catalog_namespace.lock();
         ordered
             .into_iter()
-            .map(|(canonical_name, ddl, catalog_generation)| {
-                let kind = namespace.get(&canonical_name).copied().ok_or_else(|| {
-                    DbError::Pipeline(format!(
-                        "DDL inventory entry '{canonical_name}' has no typed catalog owner"
-                    ))
-                })?;
-                Ok(laminar_core::cluster::control::CatalogManifestEntry {
-                    schema_binding: bindings.get(&canonical_name).cloned().flatten(),
-                    canonical_name,
-                    kind,
-                    catalog_generation,
-                    ddl,
-                })
-            })
+            .map(
+                |(canonical_name, ddl, catalog_generation, schema_binding)| {
+                    let kind = namespace.get(&canonical_name).copied().ok_or_else(|| {
+                        DbError::Pipeline(format!(
+                            "DDL inventory entry '{canonical_name}' has no typed catalog owner"
+                        ))
+                    })?;
+                    Ok(laminar_core::catalog::CatalogManifestEntry {
+                        schema_binding,
+                        canonical_name,
+                        kind,
+                        catalog_generation,
+                        ddl,
+                    })
+                },
+            )
             .collect()
     }
 
@@ -743,10 +758,11 @@ impl LaminarDB {
 
     /// A local checkpoint binds the topology it was taken with, and recovery refuses it under any
     /// other. An active checkpointed pipeline keeps its topology, and so does a stopped one once
-    /// it may have committed or recovered a checkpoint. Only a start creates a coordinator, so
-    /// definitions issued before the first start still run. Callers hold a lock that every start
-    /// takes, and a stop in progress counts as active, so the state read here stays valid until
-    /// the change is applied. Call it before any preparation that has effects.
+    /// it may have committed or recovered a checkpoint, or installed a committed local catalog.
+    /// Before the first start, the local catalog decides which definitions run. Callers hold a
+    /// lock that every start takes, and a stop in progress counts as active, so the state read
+    /// here stays valid until the change is applied. Call it before any preparation that has
+    /// effects.
     pub(crate) async fn ensure_local_checkpoint_allows_topology_change(
         &self,
         operation: &str,
@@ -759,21 +775,26 @@ impl LaminarDB {
                 Err(active_checkpointed_topology_error(operation))
             }
             DbState::Created | DbState::Stopped => {
-                let committed = self.coordinator.lock().await.as_ref().is_some_and(
-                    crate::checkpoint_coordinator::CheckpointCoordinator::may_have_committed_in_process,
-                );
-                if !committed {
-                    return Ok(());
+                let committed = self.local_catalog_is_bound()
+                    || self.coordinator.lock().await.as_ref().is_some_and(
+                        crate::checkpoint_coordinator::CheckpointCoordinator::may_have_committed_in_process,
+                    );
+                if committed {
+                    Err(committed_topology_error(operation))
+                } else {
+                    Ok(())
                 }
-                Err(DbError::Pipeline(format!(
-                    "[LDB-6043] {operation} is refused once a checkpoint has committed, because \
-                     the next start would refuse that checkpoint; keep the definitions it was \
-                     taken with, or {}",
-                    crate::recovery_manager::START_OVER
-                )))
             }
         }
     }
+}
+
+pub(super) fn committed_topology_error(operation: &str) -> DbError {
+    DbError::Pipeline(format!(
+        "[LDB-6043] {operation} is refused once a checkpoint has committed, because the next \
+         start would refuse that checkpoint; keep the definitions it was taken with, or {}",
+        crate::recovery_manager::START_OVER
+    ))
 }
 
 fn active_checkpointed_topology_error(operation: &str) -> DbError {

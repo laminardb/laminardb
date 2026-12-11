@@ -390,10 +390,9 @@ impl ConnectorManager {
     }
 
     /// Bind the complete replayed inventory to its authoritative order and incarnations.
-    #[cfg(feature = "cluster")]
     pub(crate) fn apply_catalog_generations(
         &mut self,
-        entries: &[laminar_core::cluster::control::CatalogManifestEntry],
+        entries: &[laminar_core::catalog::CatalogManifestEntry],
     ) -> Result<(), DbError> {
         use laminar_core::catalog::CatalogObjectKind;
         if entries.len() != self.ddl_store.len()

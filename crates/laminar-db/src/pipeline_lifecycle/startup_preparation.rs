@@ -185,6 +185,7 @@ impl LaminarDB {
                 sinks = sink_regs.len(),
                 "Starting in embedded (in-memory) mode — no streams"
             );
+            self.seal_local_catalog_without_recovery().await?;
         }
 
         #[cfg(feature = "cluster")]

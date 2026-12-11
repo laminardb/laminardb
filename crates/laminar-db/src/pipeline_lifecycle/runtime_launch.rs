@@ -626,7 +626,7 @@ impl LaminarDB {
         let recovery = if let Some(metadata) = topology_metadata.as_ref() {
             self.install_topology_runtime_state(graph, metadata).await?
         } else {
-            self.recover_pipeline_state(
+            self.recover_pipeline_state_and_seal_catalog(
                 graph,
                 &mut sources,
                 runtime_mode,
@@ -636,7 +636,7 @@ impl LaminarDB {
         };
         #[cfg(not(feature = "cluster"))]
         let recovery = self
-            .recover_pipeline_state(
+            .recover_pipeline_state_and_seal_catalog(
                 graph,
                 &mut sources,
                 runtime_mode,

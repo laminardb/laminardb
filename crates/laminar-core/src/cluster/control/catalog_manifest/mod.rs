@@ -3,7 +3,6 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use ahash::AHashSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -11,100 +10,12 @@ use crate::checkpoint::LeaderProof;
 
 use super::{LeaderLeaseStore, LeaseError};
 
-pub use crate::catalog::CatalogObjectKind;
+pub use crate::catalog::{CatalogManifestEntry, CatalogObjectKind};
+use crate::catalog::{MAX_CATALOG_BYTES, MAX_CATALOG_ENTRIES};
 
 pub(super) const CATALOG_MANIFEST_FORMAT_VERSION: u16 = 1;
-pub(super) const MAX_CATALOG_MANIFEST_ENTRIES: usize = 4_096;
-pub(super) const MAX_CATALOG_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 
 const CATALOG_MANIFEST_PREFIX: &str = "control/catalog-manifest/v1/";
-
-fn validate_entries(entries: &[CatalogManifestEntry]) -> Result<(), CatalogManifestError> {
-    if entries.len() > MAX_CATALOG_MANIFEST_ENTRIES {
-        return Err(CatalogManifestError::Invalid(format!(
-            "catalog manifest has {} entries; maximum is {MAX_CATALOG_MANIFEST_ENTRIES}",
-            entries.len()
-        )));
-    }
-    let mut names = AHashSet::with_capacity(entries.len());
-    for entry in entries {
-        if entry.canonical_name.is_empty() || entry.canonical_name.trim() != entry.canonical_name {
-            return Err(CatalogManifestError::Invalid(format!(
-                "catalog manifest has a non-canonical name {:?}",
-                entry.canonical_name
-            )));
-        }
-        if entry.ddl.trim().is_empty() {
-            return Err(CatalogManifestError::Invalid(format!(
-                "catalog manifest entry '{}' has empty DDL",
-                entry.canonical_name
-            )));
-        }
-        if entry.catalog_generation == 0 {
-            return Err(CatalogManifestError::Invalid(format!(
-                "catalog manifest entry '{}' has a zero object generation",
-                entry.canonical_name
-            )));
-        }
-        if let Some(binding) = &entry.schema_binding {
-            binding
-                .canonical_bytes()
-                .map_err(|error| CatalogManifestError::Invalid(error.to_string()))?;
-            let matches_direction = match binding.direction {
-                crate::schema_binding::SchemaDirection::Source => matches!(
-                    entry.kind,
-                    CatalogObjectKind::Source
-                        | CatalogObjectKind::Table
-                        | CatalogObjectKind::LookupTable
-                ),
-                crate::schema_binding::SchemaDirection::Sink => {
-                    entry.kind == CatalogObjectKind::Sink
-                }
-            };
-            if !matches_direction {
-                return Err(CatalogManifestError::Invalid(
-                    "schema binding has the wrong catalog direction".into(),
-                ));
-            }
-        }
-        if !names.insert(entry.canonical_name.as_str()) {
-            return Err(CatalogManifestError::Invalid(format!(
-                "catalog manifest repeats canonical name '{}'",
-                entry.canonical_name
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// One catalog object's defining DDL.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogManifestEntry {
-    /// Resolved connector contract. Absent only in legacy or non-connector entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_binding: Option<crate::schema_binding::SchemaBinding>,
-    /// Canonical catalog identifier.
-    pub canonical_name: String,
-    /// Exact namespace owner.
-    pub kind: CatalogObjectKind,
-    /// Durable catalog-object incarnation. The initial sealed inventory uses generation one.
-    #[serde(
-        default = "initial_catalog_generation",
-        skip_serializing_if = "is_initial_catalog_generation"
-    )]
-    pub catalog_generation: u64,
-    /// Exact DDL text replayed on every node.
-    pub ddl: String,
-}
-
-const fn initial_catalog_generation() -> u64 {
-    1
-}
-
-const fn is_initial_catalog_generation(generation: &u64) -> bool {
-    *generation == initial_catalog_generation()
-}
 
 /// The complete ordered catalog sealed for one cluster control namespace.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,8 +46,19 @@ impl CatalogManifest {
     }
 
     pub(super) fn validate(&self) -> Result<(), CatalogManifestError> {
-        validate_entries(&self.entries)?;
-        Ok(())
+        crate::catalog::validate_catalog_entries(&self.entries)
+            .map_err(CatalogManifestError::Invalid)?;
+        match self
+            .entries
+            .iter()
+            .find(|entry| entry.canonical_name.trim() != entry.canonical_name)
+        {
+            Some(entry) => Err(CatalogManifestError::Invalid(format!(
+                "catalog manifest has a non-canonical name {:?}",
+                entry.canonical_name
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn encode_and_reference(
@@ -156,9 +78,9 @@ impl CatalogManifest {
         } else {
             serde_json::to_vec(self)?
         };
-        if encoded.len() > MAX_CATALOG_MANIFEST_BYTES {
+        if encoded.len() > MAX_CATALOG_BYTES {
             return Err(CatalogManifestError::Invalid(format!(
-                "encoded catalog manifest is {} bytes; maximum is {MAX_CATALOG_MANIFEST_BYTES}",
+                "encoded catalog manifest is {} bytes; maximum is {MAX_CATALOG_BYTES}",
                 encoded.len()
             )));
         }
@@ -218,20 +140,19 @@ impl CatalogManifestRef {
         }
         if self.encoded_len == 0
             || self.encoded_len
-                > u64::try_from(MAX_CATALOG_MANIFEST_BYTES)
-                    .expect("catalog manifest byte limit fits u64")
+                > u64::try_from(MAX_CATALOG_BYTES).expect("catalog manifest byte limit fits u64")
         {
             return Err(CatalogManifestError::Invalid(format!(
-                "catalog manifest encoded length {} is outside 1..={MAX_CATALOG_MANIFEST_BYTES}",
+                "catalog manifest encoded length {} is outside 1..={MAX_CATALOG_BYTES}",
                 self.encoded_len
             )));
         }
         if !matches!(
             usize::try_from(self.entry_count),
-            Ok(count) if count <= MAX_CATALOG_MANIFEST_ENTRIES
+            Ok(count) if count <= MAX_CATALOG_ENTRIES
         ) {
             return Err(CatalogManifestError::Invalid(format!(
-                "catalog manifest entry count {} exceeds {MAX_CATALOG_MANIFEST_ENTRIES}",
+                "catalog manifest entry count {} exceeds {MAX_CATALOG_ENTRIES}",
                 self.entry_count
             )));
         }

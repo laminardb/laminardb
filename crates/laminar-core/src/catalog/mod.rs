@@ -1,5 +1,16 @@
 //! Feature-neutral catalog identity types.
 
+mod entry;
+mod local_topology;
+
+pub use entry::CatalogManifestEntry;
+#[cfg(feature = "cluster")]
+pub(crate) use entry::MAX_CATALOG_ENTRIES;
+pub(crate) use entry::{validate_catalog_entries, MAX_CATALOG_BYTES};
+pub use local_topology::{
+    LocalTopologyBootstrap, LocalTopologyCatalog, LocalTopologyError, LocalTopologyLog,
+    LocalTopologyVersion,
+};
 use serde::{Deserialize, Serialize};
 
 /// Exclusive owner of a user catalog identifier.

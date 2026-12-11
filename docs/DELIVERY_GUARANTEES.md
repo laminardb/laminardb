@@ -12,6 +12,13 @@ A composition that is not admitted fails at startup; it is never downgraded sile
 - **Exactly-once (EO)**: requires a source certified for exact replay and a sink that publishes
   each checkpoint's output in one fenced, checkpoint-committed step. Committed output appears once.
 
+Restored state and source positions belong to the definitions the checkpoint was taken with. An
+embedded or single-node database checkpointing to the local filesystem keeps its definitions beside
+its checkpoints and, once one has committed, restores them on every restart. The definitions issued
+before a start must be those or the ones the database was first started with; any other is refused
+before connector I/O (`LDB-6043`, or `LDB-6041` at the start). A cluster keeps its catalog in the
+shared object store and changes it through topology migrations.
+
 ## Admission matrix
 
 Generated from the admission code by `delivery_matrix_doc_matches_admission`

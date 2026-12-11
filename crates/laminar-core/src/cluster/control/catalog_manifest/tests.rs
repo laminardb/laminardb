@@ -132,7 +132,7 @@ async fn legacy_generation_one_manifest_loads_through_the_sealed_blob_path() {
 
 #[test]
 fn manifest_bounds_are_enforced_before_durable_writes() {
-    let too_many = (0..=MAX_CATALOG_MANIFEST_ENTRIES)
+    let too_many = (0..=crate::catalog::MAX_CATALOG_ENTRIES)
         .map(|index| entry(&format!("source_{index}")))
         .collect();
     assert!(matches!(
@@ -145,7 +145,7 @@ fn manifest_bounds_are_enforced_before_durable_writes() {
         canonical_name: "events".into(),
         kind: CatalogObjectKind::Source,
         catalog_generation: 1,
-        ddl: "x".repeat(MAX_CATALOG_MANIFEST_BYTES),
+        ddl: "x".repeat(crate::catalog::MAX_CATALOG_BYTES),
     }]);
     assert!(matches!(oversized, Err(CatalogManifestError::Invalid(_))));
 }

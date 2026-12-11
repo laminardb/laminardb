@@ -441,12 +441,24 @@ Edit the TOML file while the server is running. The file watcher detects changes
 
 Changes to `[server]` and `[checkpoint]` require a restart. Disable the file watcher with `LAMINAR_DISABLE_FILE_WATCH=1`.
 
-With checkpointing on, a committed checkpoint binds the sources, streams, views, sinks and tables it
-was taken with, and a start refuses a checkpoint taken for other definitions (`LDB-6041`). Once a
-checkpoint has committed, the server therefore refuses to change them: reload, `POST /api/v1/sql`
-and DDL after `POST /api/v1/pipeline/stop` fail with `LDB-6043`. To change them on a single node,
-start over from an empty checkpoint directory, which discards the committed state and starts every
-source from its configured start position. Cluster mode migrates topologies in place.
+With checkpoints on the local filesystem, the server keeps its definitions in the checkpoint
+directory (`catalog/local-topology-v1/`). Until a checkpoint commits they change freely: an
+edited `sql` applies at the next start, and objects created with `POST /api/v1/sql` after
+`POST /api/v1/pipeline/stop` are recorded when the pipeline starts again, but a restart before the
+first commit starts from the configuration alone.
+
+A committed checkpoint binds the sources, streams, views, sinks and tables it was taken with. From
+then on every start restores them, including objects created over HTTP before the commit, and the
+configuration must restate either those definitions or the ones the server was first started with,
+in any order and layout. A definition that differs fails with `LDB-6043` before anything is created,
+and a configuration that leaves one out fails the start with `LDB-6041`. Reload, `POST /api/v1/sql`
+and DDL after a stop are refused with `LDB-6043`. To change the definitions on a single node, start
+over from an empty checkpoint directory, which discards the committed state and starts every source
+from its configured start position. Older releases ignore the directory; if one changes the
+definitions and commits a checkpoint, delete `catalog/local-topology-v1` before starting a newer
+release on it again, with the definitions that checkpoint was taken with; any others fail with
+`LDB-6041`. Checkpoints on a shared object store keep no local catalog, and cluster mode
+migrates topologies in place.
 
 ## Memory limits and production tuning
 

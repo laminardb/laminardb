@@ -339,6 +339,103 @@ pub struct LateDataClause {
     pub side_output: Option<String>,
 }
 
+impl StreamingStatement {
+    /// Whether this is a `CREATE … IF NOT EXISTS`.
+    #[must_use]
+    pub fn creates_if_not_exists(&self) -> bool {
+        match self {
+            Self::CreateSource(create) => create.if_not_exists,
+            Self::CreateSink(create) => create.if_not_exists,
+            Self::CreateLookupTable(create) => create.if_not_exists,
+            Self::CreateMaterializedView { if_not_exists, .. }
+            | Self::CreateStream { if_not_exists, .. } => *if_not_exists,
+            Self::Standard(statement) => {
+                matches!(statement.as_ref(), Statement::CreateTable(create) if create.if_not_exists)
+            }
+            _ => false,
+        }
+    }
+
+    /// The definition a `CREATE` gives its object, for comparing two creates of one object.
+    /// `IF NOT EXISTS` only decides whether the statement runs, and a query's source text
+    /// repeats its parsed form, so neither is part of it. Every other field is.
+    #[must_use]
+    pub fn into_definition(mut self) -> Self {
+        match &mut self {
+            Self::CreateSource(create) => {
+                let CreateSourceStatement {
+                    name: _,
+                    columns: _,
+                    primary_key: _,
+                    watermark: _,
+                    with_options: _,
+                    or_replace: _,
+                    if_not_exists,
+                    connector_type: _,
+                    connector_options: _,
+                    format: _,
+                } = create.as_mut();
+                *if_not_exists = false;
+            }
+            Self::CreateSink(create) => {
+                let CreateSinkStatement {
+                    name: _,
+                    from: _,
+                    or_replace: _,
+                    if_not_exists,
+                    filter: _,
+                    connector_type: _,
+                    connector_options: _,
+                    format: _,
+                } = create.as_mut();
+                *if_not_exists = false;
+            }
+            Self::CreateLookupTable(create) => {
+                let super::lookup_table::CreateLookupTableStatement {
+                    name: _,
+                    columns: _,
+                    primary_key: _,
+                    with_options: _,
+                    or_replace: _,
+                    if_not_exists,
+                } = create.as_mut();
+                *if_not_exists = false;
+            }
+            Self::CreateMaterializedView {
+                name: _,
+                query: _,
+                emit_clause: _,
+                late_data: _,
+                or_replace: _,
+                if_not_exists,
+                query_sql,
+                retention: _,
+                freshness: _,
+            }
+            | Self::CreateStream {
+                name: _,
+                query: _,
+                emit_clause: _,
+                late_data: _,
+                or_replace: _,
+                if_not_exists,
+                query_sql,
+                retention_bytes: _,
+            } => {
+                *if_not_exists = false;
+                query_sql.clear();
+            }
+            Self::Standard(statement) => {
+                if let Statement::CreateTable(create) = statement.as_mut() {
+                    create.if_not_exists = false;
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
 impl LateDataClause {
     /// Uses the given lateness without a side output.
     #[must_use]

@@ -442,7 +442,9 @@ async fn incompatible_profile_change_is_rejected_at_restart() {
     }
     let error = outcome.expect_err("a changed message selection must not resume the old journal");
     assert!(
-        error.contains("LDB-6041") || error.contains("capture contract") || error.contains("DDL"),
+        error.contains("LDB-6041")
+            || error.contains("LDB-6043")
+            || error.contains("capture contract"),
         "{error}"
     );
     let _ = db.shutdown().await;
