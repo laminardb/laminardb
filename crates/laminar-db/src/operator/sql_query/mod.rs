@@ -55,6 +55,7 @@ mod batch_coalescing;
 mod classification;
 #[cfg(feature = "cluster")]
 mod cluster_frontiers;
+mod managed_state;
 #[cfg(feature = "cluster")]
 mod routing;
 mod state_accounting;
@@ -865,25 +866,7 @@ impl SqlQueryOperator {
 
     #[allow(clippy::too_many_lines)]
     async fn lazy_init(&mut self) -> Result<(), DbError> {
-        self.invalidate_local_aggregate_output_cache();
-        if let Some(agg_state) = IncrementalAggState::try_from_sql(
-            &self.ctx,
-            &self.sql,
-            self.emit_changelog,
-            self.key_group_count,
-        )
-        .await?
-        {
-            if self.emit_changelog && agg_state.having_filter().is_some() {
-                return Err(DbError::Pipeline(format!(
-                    "aggregate '{}' cannot use HAVING with changelog output until transition-aware HAVING retractions are implemented",
-                    self.op_name
-                )));
-            }
-            #[cfg(feature = "cluster")]
-            self.validate_cluster_aggregate(&agg_state)?;
-            self.log_execution_path(agg_state.compiled_projection().is_some());
-            self.state = QueryState::Agg(Box::new(agg_state));
+        if self.init_aggregate().await? {
             return Ok(());
         }
 
@@ -1102,10 +1085,8 @@ impl SqlQueryOperator {
         } else if let Some(physical) = agg_state.cached_pre_agg_physical() {
             super::execute_cached_physical(self.task_ctx.clone(), &self.op_name, physical).await?
         } else {
-            return Err(DbError::Pipeline(format!(
-                "[LDB-8050] query '{}': no compiled projection or cached plan",
-                self.op_name
-            )));
+            let physical = agg_state.replan_pre_aggregate(&self.ctx).await?;
+            super::execute_cached_physical(self.task_ctx.clone(), &self.op_name, physical).await?
         };
         Ok(batches)
     }
@@ -2411,26 +2392,18 @@ impl GraphOperator for SqlQueryOperator {
     }
 
     async fn initialize_managed_state(&mut self) -> Result<(), DbError> {
-        if matches!(self.state, QueryState::Uninit) {
-            self.lazy_init().await?;
-        }
-        if matches!(self.state, QueryState::Agg(_)) {
-            #[cfg(feature = "cluster")]
-            if self.cluster_shuffle.is_some() {
-                let accounted = self.checked_live_state_bytes()?;
-                if accounted > self.max_managed_state_bytes {
-                    return Err(DbError::ManagedStateBudgetExceeded {
-                        context: format!("aggregate '{}' topology", self.op_name),
-                        accounted_bytes: accounted,
-                        limit_bytes: self.max_managed_state_bytes,
-                    });
-                }
+        self.plan_managed_state().await?;
+        #[cfg(feature = "cluster")]
+        if self.cluster_shuffle.is_some() && matches!(self.state, QueryState::Agg(_)) {
+            let accounted = self.checked_live_state_bytes()?;
+            if accounted > self.max_managed_state_bytes {
+                return Err(DbError::ManagedStateBudgetExceeded {
+                    context: format!("aggregate '{}' topology", self.op_name),
+                    accounted_bytes: accounted,
+                    limit_bytes: self.max_managed_state_bytes,
+                });
             }
-            return Ok(());
         }
-        // The immutable AST classifier can over-approximate function syntax. Only an initialized
-        // incremental aggregate owns managed state.
-        self.capability.managed_state = None;
         Ok(())
     }
 

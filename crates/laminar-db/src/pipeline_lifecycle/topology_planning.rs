@@ -338,6 +338,8 @@ impl LaminarDB {
             );
         }
         graph.set_max_managed_state_bytes(budget);
+        // Refuse an operator no cluster contract admits before initialization plans its SQL.
+        graph.topology_operator_contracts()?;
         // Only empty managed state is constructed. Historical state stays solely in the active
         // graph and its cut. Drop this graph before compiling the next candidate generation.
         let graph = graph.initialize_managed_state().await?;

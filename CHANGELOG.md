@@ -52,6 +52,12 @@
 - Append-only views: a committed read with an event-time filter no longer skips a segment that
   holds no event-time bounds. Such a segment holds only `NULL` event times, or was sealed before
   the view's query forwarded an event-time column.
+- Embedded and single-node: an aggregate stream or materialized view over a projecting, filtering,
+  unnesting or `UNION ALL` subquery, or one that filters with `IN (SELECT ...)`, lost its state at
+  every restart, so its counts started again from zero after a checkpoint and restart. Its state is
+  now checkpointed and restored like any other aggregate's. A checkpoint taken by an earlier release holds none of that state: the
+  aggregate starts empty from it, as before, and keeps its state from the next checkpoint on. An
+  earlier release cannot restore a checkpoint that holds it. Cluster mode is unchanged.
 - SQL comments no longer stop a checkpointed embedded or single-node database with "durable schema
   DDL cannot contain comments", for example in a server config's `sql`. They are removed before a
   definition is stored, so adding, editing or deleting one does not change the pipeline a

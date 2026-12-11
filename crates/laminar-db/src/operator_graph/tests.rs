@@ -1,5 +1,7 @@
 use super::*;
-use arrow::array::{Array, BinaryArray, Float64Array, Int64Array, StringArray, UInt32Array};
+use arrow::array::{
+    Array, AsArray, BinaryArray, Float64Array, Int64Array, StringArray, UInt32Array,
+};
 use arrow::datatypes::{DataType, Field, Schema};
 
 fn test_schema() -> Arc<Schema> {
@@ -6696,6 +6698,180 @@ async fn test_og_checkpoint_roundtrip_aggregate() {
     // New input is applied on top of the authoritative restored image.
     let r = graph2.execute_cycle(&source, i64::MAX, None).await.unwrap();
     assert_eq!(total_rows(&r, "agg"), 2);
+}
+
+#[tokio::test]
+async fn subquery_aggregate_starts_empty_from_a_checkpoint_without_its_frames() {
+    let vnode_count = u32::from(laminar_core::state::DEFAULT_KEY_GROUP_COUNT.get());
+    let initialized = || async {
+        let mut graph = test_graph();
+        graph.register_source_schema("trades".to_string(), test_schema());
+        graph.add_query(
+            "counts".to_string(),
+            "SELECT symbol, COUNT(*) AS n FROM (SELECT symbol FROM trades) AS t GROUP BY symbol"
+                .to_string(),
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        graph.initialize_managed_state().await.unwrap()
+    };
+    let source = trades_source();
+
+    let (mut graph, restored) = initialized()
+        .await
+        .restore_state_frames(&[], &[], vnode_count)
+        .unwrap();
+    assert_eq!(restored, 0);
+    let capability = graph.nodes[graph.find_node("counts").unwrap()].capability;
+    assert!(capability.is_cluster_rejected_sql_query());
+    assert_eq!(
+        capability.managed_state,
+        Some(crate::operator::capability::ManagedStateContract::SqlAggregateV1)
+    );
+    assert_eq!(capability.state_class, OperatorStateClass::VnodeKeyed);
+    graph.execute_cycle(&source, i64::MAX, None).await.unwrap();
+    let (whole, vnodes) = full_state_frames(graph.capture_state(u64::MAX).unwrap());
+    assert_eq!(
+        vnodes.iter().filter(|(name, ..)| name == "counts").count(),
+        vnode_count as usize
+    );
+
+    let Err(partial) = initialized()
+        .await
+        .restore_state_frames(&whole, &vnodes[..1], vnode_count)
+    else {
+        panic!("a partial vnode roster must fail");
+    };
+    assert!(
+        partial.to_string().contains("restore has vnode roster"),
+        "{partial}"
+    );
+    let (mut graph, _) = initialized()
+        .await
+        .restore_state_frames(&whole, &vnodes, vnode_count)
+        .unwrap();
+    let results = graph.execute_cycle(&source, i64::MAX, None).await.unwrap();
+    let counts: Vec<i64> = results["counts"]
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name("n")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(counts, [2, 2]);
+}
+
+/// Startup loads reference tables after it initializes managed state, so a query planned then
+/// must still read the rows loaded later.
+#[tokio::test]
+async fn unclassified_queries_read_reference_rows_loaded_after_initialization() {
+    for sql in [
+        "SELECT symbol FROM trades WHERE symbol IN (SELECT symbol FROM dim)",
+        "SELECT symbol, COUNT(*) AS n FROM trades WHERE symbol IN (SELECT symbol FROM dim) \
+         GROUP BY symbol",
+    ] {
+        let dim_schema = Arc::new(Schema::new(vec![Field::new(
+            "symbol",
+            DataType::Utf8,
+            false,
+        )]));
+        let store = Arc::new(parking_lot::RwLock::new(
+            crate::table_store::TableStore::new(),
+        ));
+        store
+            .write()
+            .create_table("dim", Arc::clone(&dim_schema), "symbol")
+            .unwrap();
+        let mut graph = test_graph();
+        graph
+            .ctx
+            .register_table(
+                "dim",
+                Arc::new(crate::table_provider::ReferenceTableProvider::new(
+                    "dim".to_string(),
+                    Arc::clone(&dim_schema),
+                    Arc::clone(&store),
+                )),
+            )
+            .unwrap();
+        graph.register_source_schema("trades".to_string(), test_schema());
+        graph.set_reference_tables(["dim".to_string()].into_iter().collect());
+        graph.add_query(
+            "out".to_string(),
+            sql.to_string(),
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        let mut graph = graph.initialize_managed_state().await.unwrap();
+        let aapl =
+            RecordBatch::try_new(dim_schema, vec![Arc::new(StringArray::from(vec!["AAPL"]))])
+                .unwrap();
+        store.write().upsert("dim", &aapl).unwrap();
+
+        let results = graph
+            .execute_cycle(&trades_source(), i64::MAX, None)
+            .await
+            .unwrap();
+        let symbols: Vec<String> = results
+            .get("out")
+            .into_iter()
+            .flatten()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("symbol")
+                    .unwrap()
+                    .as_string::<i32>()
+                    .iter()
+                    .flatten()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(symbols, ["AAPL"], "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn unplannable_unclassified_query_fails_on_its_first_cycle_not_at_initialization() {
+    let mut graph = test_graph();
+    graph.register_source_schema("trades".to_string(), test_schema());
+    graph.add_query(
+        "counts".to_string(),
+        "SELECT symbol, COUNT(*) + 1 AS n FROM (SELECT symbol FROM trades) AS t GROUP BY symbol"
+            .to_string(),
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
+    let mut graph = graph.initialize_managed_state().await.unwrap();
+    assert_eq!(
+        graph.nodes[graph.find_node("counts").unwrap()]
+            .capability
+            .managed_state,
+        None
+    );
+    let error = graph
+        .execute_cycle(&trades_source(), i64::MAX, None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("post-aggregate projections"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

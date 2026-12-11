@@ -1194,6 +1194,21 @@ async fn topology_validation_certifies_new_managed_state_at_a_future_only_cut_wi
     fixture.assert_no_effects();
 }
 
+/// Embedded and single-node checkpoint any aggregate an unclassified query plans; cluster
+/// execution still refuses unclassified queries.
+#[tokio::test]
+async fn topology_validation_rejects_an_unclassified_aggregate() {
+    let fixture = Fixture::new().await;
+    let mut statements = independent_pipeline();
+    statements.push("CREATE STREAM ids AS SELECT DISTINCT id FROM trades".into());
+    let error = fixture.validate(&statements).await.unwrap_err().to_string();
+    assert!(
+        error.contains("[LDB-6066]") && error.contains("'ids'"),
+        "{error}"
+    );
+    fixture.assert_no_effects();
+}
+
 #[tokio::test]
 async fn topology_validation_certifies_event_time_consumers_of_unnest_streams() {
     let fixture = Fixture::new().await;
