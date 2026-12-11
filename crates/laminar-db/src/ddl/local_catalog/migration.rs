@@ -12,7 +12,8 @@ use std::ops::Bound;
 use laminar_connectors::connector::{DeliveryGuarantee, SourceInputMode};
 use laminar_core::catalog::{
     operator_owner, stage_owner, CatalogManifestEntry, CatalogObjectKind, LocalTopologyBootstrap,
-    LocalTopologyCatalog, LocalTopologyMigration, LocalTopologyObject, LocalTopologyTransition,
+    LocalTopologyCatalog, LocalTopologyError, LocalTopologyMigration, LocalTopologyObject,
+    LocalTopologyTransition,
 };
 use laminar_core::checkpoint::{
     CommittedCheckpointIndex, CommittedCheckpointRef, PipelineIdentityCrossing,
@@ -112,9 +113,25 @@ impl<'a> CatalogChange<'a> {
         }
     }
 
-    /// The version was refused before it was written, or is installed.
+    /// The version is installed.
     fn finish(mut self) {
         self.is_finished = true;
+    }
+
+    /// The log returned an error instead of the version. A version that may exist fences the
+    /// instance; any other error proves the version was not created.
+    fn fail(&mut self, error: &LocalTopologyError) -> DbError {
+        self.is_finished = true;
+        match error {
+            LocalTopologyError::Unresolved { .. } => self.db.fence_catalog(format!(
+                "[LDB-6044] {error}; this LaminarDB instance is permanently fenced: restart the \
+                 process"
+            )),
+            LocalTopologyError::Store(_)
+            | LocalTopologyError::Invalid { .. }
+            | LocalTopologyError::Conflict(_)
+            | LocalTopologyError::Full => catalog_error(error),
+        }
     }
 }
 
@@ -147,9 +164,10 @@ impl LaminarDB {
     /// with and recorded as the next catalog version; the next start continues from that
     /// checkpoint. Kept objects keep their state and source positions, added sources start from
     /// their initial position, added streams, views and sinks start empty at the checkpoint, and
-    /// removed objects' state is dropped. An added source joins the pipeline's committed
-    /// watermark: its rows older than that watermark are late, as for any source. Definitions issued before the call must restate one
-    /// catalog version, or be none.
+    /// removed objects' state is dropped. An added source's rows older than the kept sources'
+    /// committed watermark are late, as for any source; with no kept source there is no committed
+    /// watermark. Definitions issued before the call must restate one catalog version, or be
+    /// none.
     ///
     /// # Errors
     /// Refuses, before recording anything: a pipeline that is not stopped, a database without a
@@ -157,9 +175,9 @@ impl LaminarDB {
     /// optimizer rules, other statements, an object dropped and created again, a kept object
     /// whose definition changes, table and lookup table changes, interval or temporal joins,
     /// added objects whose state cannot start empty, an added materialized view over a kept stream
-    /// or view, and added stateful objects that read changes made before the checkpoint. If the
-    /// recorded definitions then fail to install in this process, it is fenced and the next
-    /// process starts them.
+    /// or view, and added stateful objects that read changes made before the checkpoint. A version
+    /// a storage failure may have recorded, or recorded definitions that then fail to install,
+    /// fence this process; the next process reads the catalog as it was recorded.
     pub async fn migrate_topology(&self, sql: &str) -> Result<TopologyMigrationReceipt, DbError> {
         let statements = migration_statements(sql)?;
         let _creation = self.schema_creation_lock.lock().await;
@@ -169,8 +187,8 @@ impl LaminarDB {
             .compile_topology_migration(&parent, &statements)
             .await?;
         let log = self.local_topology_log()?;
-        let change = CatalogChange::begin(self);
-        let version = match log
+        let mut change = CatalogChange::begin(self);
+        let version = log
             .append(
                 Some(&parent.catalog.latest),
                 entries,
@@ -178,13 +196,7 @@ impl LaminarDB {
                 Some(migration.clone()),
             )
             .await
-        {
-            Ok(version) => version,
-            Err(error) => {
-                change.finish();
-                return Err(catalog_error(&error));
-            }
-        };
+            .map_err(|error| change.fail(&error))?;
         let receipt = TopologyMigrationReceipt::new(version.sequence, &migration);
         let installed = parent.catalog.latest.entries.clone();
         let catalog = parent
@@ -202,7 +214,8 @@ impl LaminarDB {
     ///
     /// # Errors
     /// Refuses a pipeline that is not stopped, a latest version without a migration, a migrated
-    /// pipeline that has already committed a checkpoint, and a process that issued definitions.
+    /// pipeline that has already committed a checkpoint, and a process that issued definitions. A
+    /// version a storage failure may have recorded fences this process.
     pub async fn abandon_topology_migration(&self) -> Result<(), DbError> {
         let _creation = self.schema_creation_lock.lock().await;
         self.ensure_stopped_local_checkpoint("abandoning a topology migration")?;
@@ -240,8 +253,8 @@ impl LaminarDB {
             .version(catalog.latest.sequence - 1)
             .await
             .map_err(|error| catalog_error(&error))?;
-        let change = CatalogChange::begin(self);
-        let version = match log
+        let mut change = CatalogChange::begin(self);
+        let version = log
             .append(
                 Some(&catalog.latest),
                 parent.entries,
@@ -249,13 +262,7 @@ impl LaminarDB {
                 None,
             )
             .await
-        {
-            Ok(version) => version,
-            Err(error) => {
-                change.finish();
-                return Err(catalog_error(&error));
-            }
-        };
+            .map_err(|error| change.fail(&error))?;
         let installed = catalog.latest.entries.clone();
         let catalog = catalog
             .followed_by(version)

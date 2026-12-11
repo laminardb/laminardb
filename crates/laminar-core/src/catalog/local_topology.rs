@@ -168,6 +168,15 @@ pub enum LocalTopologyError {
     /// The log holds its maximum number of versions.
     #[error("local catalog holds its maximum of {MAX_LOCAL_TOPOLOGY_VERSIONS} versions")]
     Full,
+    /// Creating the version failed after it may have been published: it can be visible without
+    /// being durable, so only a new process reads whether it exists.
+    #[error("local catalog version {sequence} may exist after a storage failure: {source}")]
+    Unresolved {
+        /// The version's sequence.
+        sequence: u64,
+        /// The failure.
+        source: object_store::Error,
+    },
 }
 
 /// The local catalog in one checkpoint namespace.
@@ -208,8 +217,9 @@ impl LocalTopologyLog {
     /// them, if one did.
     ///
     /// # Errors
-    /// Invalid entries or migration, a full log, a version another writer created first, and
-    /// storage failures.
+    /// Invalid entries or migration, a full log, a version another writer created first, storage
+    /// failures that created nothing, and [`LocalTopologyError::Unresolved`] when the version may
+    /// exist.
     pub async fn append(
         &self,
         previous: Option<&LocalTopologyVersion>,
@@ -250,16 +260,20 @@ impl LocalTopologyLog {
             mode: PutMode::Create,
             ..PutOptions::default()
         };
+        let path = version_path(sequence);
         match self
             .store
-            .put_opts(&version_path(sequence), Bytes::from(bytes).into(), options)
+            .put_opts(&path, Bytes::from(bytes).into(), options)
             .await
         {
             Ok(_) => Ok(version),
             Err(object_store::Error::AlreadyExists { .. }) => {
                 Err(LocalTopologyError::Conflict(sequence))
             }
-            Err(error) => Err(error.into()),
+            Err(source) => match self.store.head(&path).await {
+                Err(object_store::Error::NotFound { .. }) => Err(source.into()),
+                _ => Err(LocalTopologyError::Unresolved { sequence, source }),
+            },
         }
     }
 
@@ -414,6 +428,123 @@ mod tests {
             catalog_generation: 1,
             ddl: format!("CREATE SOURCE {name} (k BIGINT)"),
         }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum CreateFault {
+        /// The store creates the object, then fails, as a directory sync after a rename does.
+        AfterPublication,
+        /// The store fails before creating anything.
+        BeforePublication,
+    }
+
+    /// Fails every create with `fault`.
+    #[derive(Debug)]
+    struct CreateFaultStore {
+        inner: InMemory,
+        fault: CreateFault,
+    }
+
+    impl std::fmt::Display for CreateFaultStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CreateFaultStore({:?})", self.fault)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CreateFaultStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if matches!(self.fault, CreateFault::AfterPublication) {
+                self.inner.put_opts(location, payload, opts).await?;
+            }
+            Err(object_store::Error::Generic {
+                store: "CreateFaultStore",
+                source: "sync failed".into(),
+            })
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    async fn append_through(fault: CreateFault) -> LocalTopologyError {
+        let store = CreateFaultStore {
+            inner: InMemory::new(),
+            fault,
+        };
+        LocalTopologyLog::new(Arc::new(store))
+            .append(
+                None,
+                vec![entry("a")],
+                LocalTopologyBootstrap::Restart,
+                None,
+            )
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_create_that_fails_after_publication_is_unresolved() {
+        let failed = append_through(CreateFault::AfterPublication).await;
+        assert!(
+            matches!(failed, LocalTopologyError::Unresolved { sequence: 1, .. }),
+            "{failed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_that_fails_before_publication_is_a_storage_error() {
+        let failed = append_through(CreateFault::BeforePublication).await;
+        assert!(matches!(failed, LocalTopologyError::Store(_)), "{failed}");
     }
 
     fn log() -> (LocalTopologyLog, Arc<InMemory>) {

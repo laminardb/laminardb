@@ -20,9 +20,10 @@ before connector I/O (`LDB-6043`, or `LDB-6041` at the start). A stopped embedde
 at-least-once or best-effort delivery changes them with `LaminarDB::migrate_topology` (exactly-once
 databases are refused): kept objects keep their state and source positions, and their delivery
 guarantee does not change; added sources start from their configured initial position, so they may
-read history from before the checkpoint, and their rows older than the pipeline's committed
-watermark are late; added streams, views and sinks start empty at the checkpoint. A cluster keeps
-its catalog in the shared object store and changes it through topology migrations.
+read history from before the checkpoint, and their rows older than the kept sources' committed
+watermark are late (with no kept source there is no committed watermark); added streams, views and
+sinks start empty at the checkpoint. A cluster keeps its catalog in the shared object store and
+changes it through topology migrations.
 
 ## Admission matrix
 

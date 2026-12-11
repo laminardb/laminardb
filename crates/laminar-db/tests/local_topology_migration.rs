@@ -620,6 +620,40 @@ async fn a_catalog_version_torn_by_a_kill_does_not_block_a_migration() {
     db.shutdown().await.expect("shutdown");
 }
 
+/// A storage failure that created no catalog version leaves the process free to migrate again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_storage_failure_that_records_nothing_leaves_the_migration_retryable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let set_mode = |directory: &Path, mode| {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let probe = tempfile::tempdir().unwrap();
+    set_mode(probe.path(), 0o555);
+    if std::fs::write(probe.path().join("probe"), b"").is_ok() {
+        // A superuser writes through the permissions, so no storage failure can be caused.
+        return;
+    }
+    let storage = tempfile::tempdir().unwrap();
+    committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+    let catalog = storage.path().join(local_catalog::CATALOG);
+    let db = reopen(storage.path()).await;
+    set_mode(&catalog, 0o555);
+    let refused = db.migrate_topology(SINCE_CUT).await;
+    set_mode(&catalog, 0o755);
+    let error = refused.expect_err("the catalog is read-only").to_string();
+    assert!(!error.contains("fenced"), "{error}");
+    assert_eq!(version_count(storage.path()), 1);
+
+    let receipt = db
+        .migrate_topology(SINCE_CUT)
+        .await
+        .expect("migrate after the failure");
+    assert_eq!(receipt.catalog_version, 2);
+    db.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_append_only_view_starts_at_its_migration_keeps_its_log_and_can_be_dropped() {
     let storage = tempfile::tempdir().unwrap();
