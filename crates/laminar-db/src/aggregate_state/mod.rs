@@ -37,7 +37,7 @@ mod keys;
 mod output_column;
 #[cfg(feature = "cluster")]
 mod output_sequence;
-pub(crate) mod pre_aggregate_plan;
+mod pre_aggregate_plan;
 #[cfg(feature = "cluster")]
 mod seeding;
 mod vnode_state;
@@ -63,7 +63,7 @@ use grouping::BatchGroups;
 pub(crate) use grouping::{EncodedKeys, FixedWidthKeyGrouper};
 pub(crate) use keys::global_aggregate_key;
 pub(crate) use output_column::OutputColumn;
-pub(crate) use pre_aggregate_plan::extract_clauses;
+pub(crate) use pre_aggregate_plan::{extract_clauses, plan as plan_pre_aggregate};
 use vnode_state::{AggregateVnodeSlots, AggregateVnodeState};
 
 pub(crate) struct AggFuncSpec {

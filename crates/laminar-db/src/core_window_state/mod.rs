@@ -798,7 +798,7 @@ impl CoreWindowState {
         let having_filter = compile_having_filter(ctx, having_predicate.as_ref(), &agg_df_schema)?;
 
         let cached_pre_agg_physical = if compiled_projection.is_none() {
-            Some(crate::aggregate_state::pre_aggregate_plan::plan(ctx, &pre_agg_sql).await?)
+            Some(crate::aggregate_state::plan_pre_aggregate(ctx, &pre_agg_sql).await?)
         } else {
             None
         };

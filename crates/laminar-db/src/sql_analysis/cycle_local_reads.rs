@@ -1,6 +1,7 @@
 //! Stream reads no operator keeps state for: a join between streams below a statement's top-level
-//! `SELECT` (in a subquery, a CTE or a set operation branch), or a subquery expression that reads a
-//! stream. Such a read runs inside one cycle's plan, so it sees only that cycle's rows.
+//! `SELECT` (in a subquery, a CTE or a set operation branch), a subquery expression that reads a
+//! stream, and an `INTERSECT`, `EXCEPT` or `UNION` without `ALL` between streams. Such a read runs
+//! inside one cycle's plan, so it sees only that cycle's rows.
 
 use std::ops::ControlFlow;
 
@@ -14,8 +15,8 @@ use super::ast::{alias_names, parse_standard_query};
 use super::table_refs::{is_window_tvf, resolve_tvf_source};
 use crate::error::DbError;
 
-/// Refuses a stream read in `sql` that would see only one cycle's rows. `streams` names the
-/// catalog's sources, streams and views.
+/// Refuses a stream read in `sql` that would see only one cycle's rows. `streams` holds the
+/// catalog's source, stream and view names, lowercased.
 pub(crate) fn reject_cycle_local_stream_reads(
     sql: &str,
     streams: &FxHashSet<String>,
@@ -61,22 +62,22 @@ impl StreamReads<'_> {
             } => {
                 let left = self.set_expr(left, false)?;
                 let right = self.set_expr(right, false)?;
-                let union_all = *op == SetOperator::Union
+                let is_union_all = *op == SetOperator::Union
                     && matches!(
                         set_quantifier,
                         SetQuantifier::All | SetQuantifier::AllByName
                     );
-                if !union_all {
-                    if let (Some(left), Some(right)) = (&left, &right) {
-                        return Err(DbError::Unsupported(format!(
+                match (left, right) {
+                    (Some(left), Some(right)) if !is_union_all => {
+                        Err(DbError::Unsupported(format!(
                             "[{}] {op} of '{left}' and '{right}' compares the rows of two streams \
                              within one cycle; use UNION ALL, or a SEMI or ANTI join with a time \
                              bound",
                             laminar_core::error_codes::SQL_UNSUPPORTED
-                        )));
+                        )))
                     }
+                    (left, right) => Ok(left.or(right)),
                 }
-                Ok(left.or(right))
             }
             _ => Ok(None),
         }
@@ -87,15 +88,13 @@ impl StreamReads<'_> {
         for from in &select.from {
             self.table_with_joins(from, &mut streams)?;
         }
-        if !top_level {
-            if let [left, right, ..] = streams.as_slice() {
-                return Err(DbError::Unsupported(format!(
-                    "[{}] '{left}' and '{right}' are joined inside a subquery, CTE or set \
-                     operation, where each cycle would join only its own rows; join them in a \
-                     named stream with a time bound or a lookup table, and read that stream",
-                    laminar_core::error_codes::SQL_UNSUPPORTED
-                )));
-            }
+        if let (false, [left, right, ..]) = (top_level, streams.as_slice()) {
+            return Err(DbError::Unsupported(format!(
+                "[{}] '{left}' and '{right}' are joined inside a subquery, CTE or set operation, \
+                 where each cycle would join only its own rows; join them in a named stream with a \
+                 time bound or a lookup table, and read that stream",
+                laminar_core::error_codes::SQL_UNSUPPORTED
+            )));
         }
         let mut subqueries = ExpressionSubqueries {
             reads: self,
@@ -163,9 +162,7 @@ impl StreamReads<'_> {
             return *reads_stream;
         }
         let name = relation.rsplit('.').next().unwrap_or(relation);
-        self.streams
-            .iter()
-            .any(|stream| stream.eq_ignore_ascii_case(name))
+        self.streams.contains(&name.to_ascii_lowercase())
     }
 }
 
@@ -273,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_one_cycle_can_answer_are_accepted() {
+    fn reads_within_one_cycle_are_accepted() {
         for sql in [
             "SELECT a.k FROM a JOIN b ON a.k = b.k",
             "SELECT k FROM (SELECT a.k FROM a JOIN dim ON a.k = dim.k) AS j",

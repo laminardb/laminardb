@@ -10144,22 +10144,28 @@ async fn cluster_query_shape_admission_is_pre_mutation_and_mode_derived() {
             ] {
                 assert_cluster_rejection(&db, name, ddl).await;
             }
-            let error = db
-                .execute(
+            for (name, ddl, refusal) in [
+                (
+                    "rejected_indirect_eowc",
                     "CREATE STREAM rejected_indirect_eowc AS \
                      SELECT id, TUMBLE(ts, INTERVAL '1' MINUTE) AS bucket, \
                             (SELECT MAX(value) FROM right_events) AS other, COUNT(*) AS n \
                      FROM left_events GROUP BY id, TUMBLE(ts, INTERVAL '1' MINUTE) \
                      EMIT ON WINDOW CLOSE",
-                )
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("a subquery expression cannot read stream 'right_events'"),
-                "{error}"
-            );
-            assert_no_query_residue(&db, "rejected_indirect_eowc");
+                    "a subquery expression cannot read stream 'right_events'",
+                ),
+                (
+                    "rejected_distinct_input",
+                    "CREATE STREAM rejected_distinct_input AS \
+                     SELECT id, COUNT(*) AS n FROM (SELECT DISTINCT id FROM left_events) AS d \
+                     GROUP BY id",
+                    "an aggregate or window cannot read a DISTINCT",
+                ),
+            ] {
+                let error = db.execute(ddl).await.unwrap_err().to_string();
+                assert!(error.contains(refusal), "{name}: {error}");
+                assert_no_query_residue(&db, name);
+            }
             db.execute(
                 "CREATE STREAM interval_ok AS \
                  SELECT l.id AS id, l.value AS left_value, r.value AS right_value \

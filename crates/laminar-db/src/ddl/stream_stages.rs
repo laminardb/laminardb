@@ -432,6 +432,10 @@ mod tests {
                  SELECT k, COUNT(*) AS n FROM keys GROUP BY k",
                 "an aggregate or window cannot read a DISTINCT",
             ),
+            (
+                "SELECT k, COUNT(*) AS n FROM (SELECT DISTINCT k FROM orders) AS keys GROUP BY k",
+                "an aggregate or window cannot read a DISTINCT",
+            ),
         ] {
             for kind in ["STREAM", "MATERIALIZED VIEW"] {
                 let error = error(&db, &format!("CREATE {kind} out AS {sql}")).await;

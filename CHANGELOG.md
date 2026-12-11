@@ -62,19 +62,21 @@
   COUNT(*) FROM t GROUP BY ...`) failed at `CREATE` with "table 't' not found". It now reads its
   rows through the CTE, as the same query written with a subquery does, and keeps its state across
   restarts. Cluster mode still rejects it.
-- Every mode: `CREATE` refuses, with `LDB-1001`, SQL that one cycle's plan would compute over that
-  cycle's rows alone, with no error and wrong results. Such SQL includes:
+- Every mode: `CREATE` refuses, with `LDB-1001`, SQL that one cycle's plan computed over that
+  cycle's rows alone, which ran without error and gave wrong results. Such SQL includes:
   - a join between streams inside a subquery, CTE or set operation branch, where the planner does
     not split it into a stage;
   - a subquery expression (`IN`, `EXISTS` or a scalar subquery) that reads a stream;
   - `INTERSECT`, `EXCEPT` or `UNION` (without `ALL`) between two streams;
-  - a `DISTINCT`, row limit or window function below an aggregate or window in the same statement.
+  - a `DISTINCT`, row limit or window function below an aggregate or window in the same statement,
+    `FROM (SELECT DISTINCT ...)` included, which ran as a stage that deduplicated each cycle's rows
+    alone.
 
   For example, an aggregate over `SELECT k FROM a UNION ALL SELECT a.k FROM a JOIN b ON ...`
   undercounted. Joins at a statement's top level, joins the planner splits into stages, `UNION ALL`,
   and joins and subqueries over reference tables are unchanged. Write such a join as a named stream
-  with a time bound or a lookup table, and read that stream; `GROUP BY` the same columns in place of
-  `DISTINCT`. An application or server that creates such a statement at startup now fails there.
+  with a time bound or a lookup table, and read that stream; to deduplicate below an aggregate,
+  group in a `FROM` subquery that calls an aggregate function. An application or server that creates such a statement at startup now fails there.
   Its checkpoint holds the old definition, so rewriting the statement needs an empty checkpoint
   directory.
 - SQL comments no longer stop a checkpointed embedded or single-node database with "durable schema

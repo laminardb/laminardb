@@ -47,8 +47,9 @@ pub(crate) fn reject_aggregate_input_needing_a_stream(
     if per_cycle_state.unwrap_or(false) {
         return Err(crate::error::DbError::Unsupported(format!(
             "[{}] an aggregate or window cannot read a DISTINCT, a row limit or a window function \
-             in the same statement: each cycle would apply it to its own rows alone; GROUP BY the \
-             same columns in place of DISTINCT",
+             below it in the same statement: each cycle would apply it to its own rows alone; to \
+             deduplicate below an aggregate, group in a FROM subquery that calls an aggregate \
+             function",
             laminar_core::error_codes::SQL_UNSUPPORTED
         )));
     }
