@@ -34,7 +34,15 @@ pub(crate) fn extract_table_references(sql: &str) -> FxHashSet<String> {
 
 struct TableReferenceVisitor<'a> {
     tables: &'a mut FxHashSet<String>,
-    cte_scopes: Vec<Vec<Ident>>,
+    cte_scopes: Vec<CteScope>,
+}
+
+#[derive(Default)]
+struct CteScope {
+    aliases: Vec<String>,
+    /// How many of `aliases` are in scope: all of a `WITH RECURSIVE`, otherwise those already
+    /// defined.
+    visible: usize,
 }
 
 impl<'a> TableReferenceVisitor<'a> {
@@ -46,13 +54,10 @@ impl<'a> TableReferenceVisitor<'a> {
     }
 
     fn is_cte(&self, reference: &str) -> bool {
-        self.cte_scopes.iter().rev().flatten().any(|alias| {
-            if alias.quote_style.is_some() {
-                alias.value == reference
-            } else {
-                alias.value.eq_ignore_ascii_case(reference)
-            }
-        })
+        self.cte_scopes
+            .iter()
+            .flat_map(|scope| &scope.aliases[..scope.visible])
+            .any(|alias| alias == reference)
     }
 }
 
@@ -60,23 +65,26 @@ impl Visitor for TableReferenceVisitor<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
-        self.cte_scopes.push(
-            query
-                .with
-                .as_ref()
-                .map(|with| {
-                    with.cte_tables
-                        .iter()
-                        .map(|cte| cte.alias.name.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
-        );
+        let scope = query.with.as_ref().map_or_else(CteScope::default, |with| {
+            let aliases: Vec<String> = with
+                .cte_tables
+                .iter()
+                .map(|cte| cte.alias.name.value.clone())
+                .collect();
+            let visible = if with.recursive { aliases.len() } else { 0 };
+            CteScope { aliases, visible }
+        });
+        self.cte_scopes.push(scope);
         ControlFlow::Continue(())
     }
 
+    // The `WITH` definitions are a query's first child queries, so each one that ends brings the
+    // next alias into scope.
     fn post_visit_query(&mut self, _query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
         self.cte_scopes.pop();
+        if let Some(parent) = self.cte_scopes.last_mut() {
+            parent.visible = (parent.visible + 1).min(parent.aliases.len());
+        }
         ControlFlow::Continue(())
     }
 
@@ -187,20 +195,23 @@ pub(super) fn is_window_tvf(name: &str) -> bool {
 }
 
 fn first_ident_arg(args: &[FunctionArg]) -> Option<String> {
+    let parts = window_tvf_input(args)?;
+    Some(
+        parts
+            .iter()
+            .map(normalize_ident)
+            .collect::<Vec<_>>()
+            .join("."),
+    )
+}
+
+/// The name parts of a window function's input, its first argument.
+pub(super) fn window_tvf_input(args: &[FunctionArg]) -> Option<&[Ident]> {
     match args.first()? {
         FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(id))) => {
-            Some(normalize_ident(id))
+            Some(std::slice::from_ref(id))
         }
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::CompoundIdentifier(parts))) => {
-            let mut buf = String::new();
-            for (i, part) in parts.iter().enumerate() {
-                if i > 0 {
-                    buf.push('.');
-                }
-                buf.push_str(&normalize_ident(part));
-            }
-            Some(buf)
-        }
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::CompoundIdentifier(parts))) => Some(parts),
         _ => None,
     }
 }

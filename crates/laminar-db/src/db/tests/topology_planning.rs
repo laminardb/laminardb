@@ -1210,6 +1210,41 @@ async fn topology_validation_rejects_an_unclassified_aggregate() {
 }
 
 #[tokio::test]
+async fn topology_validation_refuses_a_nested_join_between_streams_of_the_same_batch() {
+    let fixture = Fixture::new().await;
+    let mut statements = independent_pipeline();
+    statements.extend([
+        "CREATE STREAM large AS SELECT id, value FROM added_source WHERE value > 100".into(),
+        "CREATE STREAM matched AS SELECT id FROM \
+         (SELECT a.id AS id FROM added_stream a JOIN large b ON a.id = b.id) AS pairs"
+            .into(),
+    ]);
+    let error = fixture.validate(&statements).await.unwrap_err().to_string();
+    assert!(
+        error.contains("'added_stream' and 'large' are joined inside a subquery"),
+        "{error}"
+    );
+    fixture.assert_no_effects();
+}
+
+#[tokio::test]
+async fn topology_validation_rejects_an_aggregate_over_a_cte() {
+    let fixture = Fixture::new().await;
+    let mut statements = independent_pipeline();
+    statements.push(
+        "CREATE STREAM ids AS WITH t AS (SELECT id FROM trades) \
+         SELECT id, COUNT(*) AS n FROM t GROUP BY id"
+            .into(),
+    );
+    let error = fixture.validate(&statements).await.unwrap_err().to_string();
+    assert!(
+        error.contains("[LDB-4007]") && error.contains("'ids'"),
+        "{error}"
+    );
+    fixture.assert_no_effects();
+}
+
+#[tokio::test]
 async fn topology_validation_certifies_event_time_consumers_of_unnest_streams() {
     let fixture = Fixture::new().await;
     let mut statements = independent_pipeline();

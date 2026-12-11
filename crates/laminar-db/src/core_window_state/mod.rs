@@ -536,7 +536,7 @@ impl CoreWindowState {
         let Some(agg_info) = find_aggregate(plan) else {
             return Ok(None);
         };
-        crate::sql_analysis::reject_unnest_in_aggregate_select(plan)?;
+        crate::sql_analysis::reject_aggregate_input_needing_a_stream(plan)?;
 
         let group_exprs = agg_info.group_exprs;
         let aggr_exprs = agg_info.aggr_exprs;
@@ -706,13 +706,7 @@ impl CoreWindowState {
             }
         }
 
-        let clauses = extract_clauses(sql);
-        let pre_agg_sql = format!(
-            "SELECT {} FROM {}{}",
-            pre_agg_select_items.join(", "),
-            clauses.from_clause,
-            clauses.where_clause,
-        );
+        let pre_agg_sql = extract_clauses(sql).pre_aggregate_sql(&pre_agg_select_items);
 
         let compiled_projection = if compile_ok {
             // A `now()` predicate can't be compiled once; apply it per cycle instead.
@@ -804,14 +798,7 @@ impl CoreWindowState {
         let having_filter = compile_having_filter(ctx, having_predicate.as_ref(), &agg_df_schema)?;
 
         let cached_pre_agg_physical = if compiled_projection.is_none() {
-            let df = ctx
-                .sql(&pre_agg_sql)
-                .await
-                .map_err(|e| DbError::Pipeline(format!("pre-agg SQL planning failed: {e}")))?;
-            let physical = crate::operator::create_cached_physical_plan(ctx, df.logical_plan())
-                .await
-                .map_err(|e| DbError::Pipeline(format!("pre-agg physical planning failed: {e}")))?;
-            Some(physical)
+            Some(crate::aggregate_state::plan_pre_aggregate(ctx, &pre_agg_sql).await?)
         } else {
             None
         };

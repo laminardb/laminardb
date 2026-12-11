@@ -470,6 +470,23 @@ impl LaminarDB {
             .collect()
     }
 
+    /// The catalog's sources, streams and views: the relations whose rows arrive cycle by cycle.
+    pub(crate) fn stream_relation_names(&self) -> rustc_hash::FxHashSet<String> {
+        self.catalog_namespace
+            .lock()
+            .iter()
+            .filter(|(_, kind)| {
+                matches!(
+                    kind,
+                    CatalogObjectKind::Source
+                        | CatalogObjectKind::Stream
+                        | CatalogObjectKind::MaterializedView
+                )
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Static (reference/dimension) table names — valid right sides for a changelog enrich join.
     pub(crate) fn static_table_names(&self) -> rustc_hash::FxHashSet<String> {
         let on_demand: rustc_hash::FxHashSet<String> = self

@@ -19,6 +19,7 @@
 mod ai;
 mod ast;
 mod changelog;
+mod cycle_local_reads;
 mod expr_sql;
 mod frame;
 mod hazards;
@@ -38,6 +39,7 @@ pub(crate) use changelog::{
     projection_sql_preserving_weight, query_has_order_or_row_limit, query_references_weight,
     ChangelogEnrichConfig, CHANGELOG_ENRICH_TMP,
 };
+pub(crate) use cycle_local_reads::reject_cycle_local_stream_reads;
 pub(crate) use frame::{plan_frame_query, FrameQueryPlan, FRAME_TMP_TABLE};
 pub(crate) use hazards::{cluster_query_hazards, managed_core_window_input};
 pub(crate) use join::{
@@ -47,7 +49,7 @@ pub(crate) use join::{
 pub(crate) use lookup::{compute_lookup_projection, detect_lookup_enrich_query};
 pub(crate) use plan::{
     apply_topk_filter, extract_projection_filter, planned_functions_are_immutable,
-    reject_unnest_in_aggregate_select, unaliased, ProjectionFilterInfo,
+    reject_aggregate_input_needing_a_stream, unaliased, ProjectionFilterInfo,
 };
 pub(crate) use row_transform::{forwarded_field_name, is_stateless_row_transform};
 pub(crate) use statement_split::{

@@ -51,9 +51,9 @@ pub(crate) use checkpoints::{
 #[cfg(test)]
 pub(crate) use compile::expr_to_sql;
 pub(crate) use compile::{
-    apply_compiled_having, compile_having_filter, compile_plan_expr, extract_clauses,
-    find_aggregate, find_post_aggregate_projection,
-    post_aggregate_projection_is_positional_identity, CompiledProjection, PreAggBuilder,
+    apply_compiled_having, compile_having_filter, compile_plan_expr, find_aggregate,
+    find_post_aggregate_projection, post_aggregate_projection_is_positional_identity,
+    CompiledProjection, PreAggBuilder,
 };
 pub(crate) use concrete::{AggregateInput, ConcreteAggregateState, ConcreteInputMode};
 #[cfg(feature = "cluster")]
@@ -63,6 +63,7 @@ use grouping::BatchGroups;
 pub(crate) use grouping::{EncodedKeys, FixedWidthKeyGrouper};
 pub(crate) use keys::global_aggregate_key;
 pub(crate) use output_column::OutputColumn;
+pub(crate) use pre_aggregate_plan::{extract_clauses, plan as plan_pre_aggregate};
 use vnode_state::{AggregateVnodeSlots, AggregateVnodeState};
 
 pub(crate) struct AggFuncSpec {
@@ -947,7 +948,7 @@ impl IncrementalAggState {
         let Some(agg_info) = find_aggregate(plan) else {
             return Ok(None);
         };
-        crate::sql_analysis::reject_unnest_in_aggregate_select(plan)?;
+        crate::sql_analysis::reject_aggregate_input_needing_a_stream(plan)?;
 
         let group_exprs = agg_info.group_exprs;
         let aggr_exprs = agg_info.aggr_exprs;
@@ -1058,8 +1059,6 @@ impl IncrementalAggState {
             )?;
         }
 
-        let clauses = extract_clauses(sql);
-
         let source_has_weight = query_reads_weighted_changelog(ctx, sql).await?;
         let input_mode = if source_has_weight {
             ConcreteInputMode::Weighted
@@ -1093,12 +1092,7 @@ impl IncrementalAggState {
             None
         };
 
-        let pre_agg_sql = format!(
-            "SELECT {} FROM {}{}",
-            pre_agg_select_items.join(", "),
-            clauses.from_clause,
-            clauses.where_clause,
-        );
+        let pre_agg_sql = extract_clauses(sql).pre_aggregate_sql(&pre_agg_select_items);
 
         // The compiled pre-agg evaluates on the operator's routed input batch. For a changelog
         // source it must carry the `__weight` column through (as the last column, at

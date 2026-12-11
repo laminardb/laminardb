@@ -10105,14 +10105,6 @@ async fn cluster_query_shape_admission_is_pre_mutation_and_mode_derived() {
             }
             for (name, ddl) in [
                 (
-                    "rejected_indirect_eowc",
-                    "CREATE STREAM rejected_indirect_eowc AS \
-                     SELECT id, TUMBLE(ts, INTERVAL '1' MINUTE) AS bucket, \
-                            (SELECT MAX(value) FROM right_events) AS other, COUNT(*) AS n \
-                     FROM left_events GROUP BY id, TUMBLE(ts, INTERVAL '1' MINUTE) \
-                     EMIT ON WINDOW CLOSE",
-                ),
-                (
                     "rejected_unwatermarked_eowc",
                     "CREATE STREAM rejected_unwatermarked_eowc AS \
                      SELECT id, TUMBLE(ts, INTERVAL '1' MINUTE) AS bucket, COUNT(*) AS n \
@@ -10151,6 +10143,28 @@ async fn cluster_query_shape_admission_is_pre_mutation_and_mode_derived() {
                 ),
             ] {
                 assert_cluster_rejection(&db, name, ddl).await;
+            }
+            for (name, ddl, refusal) in [
+                (
+                    "rejected_indirect_eowc",
+                    "CREATE STREAM rejected_indirect_eowc AS \
+                     SELECT id, TUMBLE(ts, INTERVAL '1' MINUTE) AS bucket, \
+                            (SELECT MAX(value) FROM right_events) AS other, COUNT(*) AS n \
+                     FROM left_events GROUP BY id, TUMBLE(ts, INTERVAL '1' MINUTE) \
+                     EMIT ON WINDOW CLOSE",
+                    "a subquery expression cannot read stream 'right_events'",
+                ),
+                (
+                    "rejected_distinct_input",
+                    "CREATE STREAM rejected_distinct_input AS \
+                     SELECT id, COUNT(*) AS n FROM (SELECT DISTINCT id FROM left_events) AS d \
+                     GROUP BY id",
+                    "an aggregate or window cannot read a DISTINCT",
+                ),
+            ] {
+                let error = db.execute(ddl).await.unwrap_err().to_string();
+                assert!(error.contains(refusal), "{name}: {error}");
+                assert_no_query_residue(&db, name);
             }
             db.execute(
                 "CREATE STREAM interval_ok AS \
@@ -12797,6 +12811,53 @@ async fn windowed_aggregate_over_projection_unnest_emits() {
         .unwrap()
         .value(0);
     assert_eq!(n, 2, "word 'a' appears in both docs within the window");
+}
+
+#[tokio::test]
+async fn windowed_aggregate_over_a_cte_reads_rows_through_the_cte() {
+    let db = LaminarDB::open().unwrap();
+    db.execute(
+        "CREATE SOURCE events (id BIGINT, ts TIMESTAMP, \
+         WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "CREATE MATERIALIZED VIEW counts AS \
+         WITH later AS (SELECT id, ts FROM events WHERE id > 1) \
+         SELECT TUMBLE(ts, INTERVAL '5' SECOND) AS bucket, COUNT(*) AS n FROM later \
+         GROUP BY TUMBLE(ts, INTERVAL '5' SECOND) EMIT ON WINDOW CLOSE",
+    )
+    .await
+    .unwrap();
+    db.start().await.unwrap();
+
+    let handle = db.source_untyped("events").unwrap();
+    let schema = handle.schema().clone();
+    // Ids 1 to 4: the CTE drops id 1, and id 4 at 6s closes [0, 5s).
+    handle
+        .push_arrow(make_ts_batch(&schema, &[1_000, 2_000, 3_000, 6_000]))
+        .unwrap();
+
+    assert!(
+        poll_mv(&db, "counts", 1).await >= 1,
+        "the window should close"
+    );
+    let batches = db
+        .ctx
+        .sql("SELECT n FROM counts")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let n = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(n, 2);
 }
 
 #[tokio::test]

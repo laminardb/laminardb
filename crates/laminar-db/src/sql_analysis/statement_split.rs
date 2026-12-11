@@ -149,6 +149,10 @@ impl Splitter<'_> {
             return Ok(false);
         };
         let changelog = self.aggregates(inner);
+        // A stage that only deduplicates would run per cycle; in place, the owner refuses it.
+        if changelog && !self.groups(inner) {
+            return Ok(false);
+        }
         let joins = inner.from.iter().any(|from| !from.joins.is_empty());
         if !changelog && !joins && self.staged_subqueries == StagedSubqueries::StatefulOnly {
             return Ok(false);
@@ -266,6 +270,11 @@ impl Splitter<'_> {
     }
 
     fn aggregates(&self, select: &Select) -> bool {
+        matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_))) || self.groups(select)
+    }
+
+    /// Whether `select` groups its rows or calls an aggregate function.
+    fn groups(&self, select: &Select) -> bool {
         let grouped = match &select.group_by {
             GroupByExpr::All(_) => true,
             GroupByExpr::Expressions(expressions, modifiers) => {
@@ -274,7 +283,6 @@ impl Splitter<'_> {
         };
         grouped
             || select.having.is_some()
-            || matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_)))
             || visit_expressions(&select.projection, |expr| match expr {
                 Expr::Function(function) if function.over.is_none() => {
                     match function.name.0.as_slice() {

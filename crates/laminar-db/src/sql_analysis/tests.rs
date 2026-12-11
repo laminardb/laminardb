@@ -247,6 +247,35 @@ fn extract_table_refs_plain() {
 }
 
 #[test]
+fn a_cte_definition_sees_only_the_ctes_defined_before_it() {
+    for (sql, expected) in [
+        (
+            "WITH events AS (SELECT k FROM events) SELECT k FROM events",
+            &["events"][..],
+        ),
+        (
+            "WITH a AS (SELECT k FROM src), b AS (SELECT k FROM a) SELECT k FROM b",
+            &["src"],
+        ),
+        (
+            "WITH b AS (SELECT k FROM a), a AS (SELECT k FROM src) SELECT k FROM b",
+            &["a", "src"],
+        ),
+        (
+            "WITH RECURSIVE r AS (SELECT k FROM src UNION ALL SELECT k FROM r) SELECT k FROM r",
+            &["src"],
+        ),
+        (
+            "WITH foo AS (SELECT k FROM src) SELECT k FROM Foo",
+            &["src", "Foo"],
+        ),
+    ] {
+        let expected: FxHashSet<String> = expected.iter().map(ToString::to_string).collect();
+        assert_eq!(extract_table_references(sql), expected, "{sql}");
+    }
+}
+
+#[test]
 fn extract_table_refs_tumble_in_from() {
     let refs = extract_table_references(
         "SELECT COUNT(*) FROM TUMBLE(events, ts, INTERVAL '10' SECOND) \

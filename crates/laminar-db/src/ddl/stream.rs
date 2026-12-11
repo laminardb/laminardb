@@ -538,6 +538,10 @@ impl LaminarDB {
         late_data: Option<laminar_sql::parser::LateDataClause>,
         query_sql: &str,
     ) -> Result<PlannedStreamingQuery, DbError> {
+        crate::sql_analysis::reject_cycle_local_stream_reads(
+            query_sql,
+            &self.stream_relation_names(),
+        )?;
         let admission = if crate::sql_analysis::has_join_clause(query_sql) {
             let current = self.resolve_catalog_stream_outputs(None).await?;
             if let Some(join) = crate::sql_analysis::detect_changelog_enrich_query(
