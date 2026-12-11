@@ -68,6 +68,7 @@
     not split it into a stage;
   - a subquery expression (`IN`, `EXISTS` or a scalar subquery) that reads a stream;
   - `INTERSECT`, `EXCEPT` or `UNION` (without `ALL`) between two streams;
+  - a recursive CTE that reads a stream;
   - a `DISTINCT`, row limit or window function below an aggregate or window in the same statement,
     `FROM (SELECT DISTINCT ...)` included, which ran as a stage that deduplicated each cycle's rows
     alone.

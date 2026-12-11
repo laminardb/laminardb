@@ -633,22 +633,31 @@ mod tests {
 
     #[tokio::test]
     async fn aggregate_over_a_cte_reads_rows_through_the_cte() {
-        let storage = tempfile::tempdir().unwrap();
-        let db = checkpointed_db(
-            storage.path(),
-            "CREATE STREAM out AS WITH kept AS (SELECT k + 10 AS part FROM events WHERE k <> 7) \
-             SELECT part AS n, COUNT(*) AS keys FROM kept GROUP BY part EMIT CHANGES",
-        )
-        .await;
-        db.start().await.unwrap();
-        let mut portal = db
-            .open_subscription("out", None, crate::subscription::SubscribeStart::Tail)
-            .await
-            .unwrap();
-        push(&db, &[1, 7, 1]);
-        let expected = Changes::from([((11, 2), 1)]);
-        assert_eq!(consolidated_changes(&mut portal, &expected).await, expected);
-        db.shutdown().await.unwrap();
+        for cte in ["kept", "events"] {
+            let storage = tempfile::tempdir().unwrap();
+            let db = checkpointed_db(
+                storage.path(),
+                &format!(
+                    "CREATE STREAM out AS WITH {cte} AS (SELECT k + 10 AS part FROM events \
+                     WHERE k <> 7) SELECT part AS n, COUNT(*) AS keys FROM {cte} GROUP BY part \
+                     EMIT CHANGES"
+                ),
+            )
+            .await;
+            db.start().await.unwrap();
+            let mut portal = db
+                .open_subscription("out", None, crate::subscription::SubscribeStart::Tail)
+                .await
+                .unwrap();
+            push(&db, &[1, 7, 1]);
+            let expected = Changes::from([((11, 2), 1)]);
+            assert_eq!(
+                consolidated_changes(&mut portal, &expected).await,
+                expected,
+                "{cte}"
+            );
+            db.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

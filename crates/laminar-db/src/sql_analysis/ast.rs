@@ -52,14 +52,6 @@ pub(super) fn wildcard_has_options(options: &WildcardAdditionalOptions) -> bool 
         || options.opt_rename.is_some()
 }
 
-/// Whether `alias` names `reference`: a quoted alias exactly, an unquoted one ignoring ASCII case.
-pub(super) fn alias_names(alias: &Ident, reference: &str) -> bool {
-    match alias.quote_style {
-        Some(_) => alias.value == reference,
-        None => alias.value.eq_ignore_ascii_case(reference),
-    }
-}
-
 /// Identifier equality for unquoted (case-insensitive) comparisons across join rewrites.
 pub(super) fn unquoted_identifier_eq(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)

@@ -7,16 +7,16 @@ use std::ops::ControlFlow;
 
 use rustc_hash::FxHashSet;
 use sqlparser::ast::{
-    Ident, Query, Select, SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins, Visit,
-    Visitor,
+    ObjectName, Query, Select, SetExpr, SetOperator, SetQuantifier, TableFactor, TableFunctionArgs,
+    TableWithJoins, Visit, Visitor,
 };
 
-use super::ast::{alias_names, parse_standard_query};
-use super::table_refs::{is_window_tvf, resolve_tvf_source};
+use super::ast::parse_standard_query;
+use super::table_refs::{is_window_tvf, window_tvf_input};
 use crate::error::DbError;
 
 /// Refuses a stream read in `sql` that would see only one cycle's rows. `streams` holds the
-/// catalog's source, stream and view names, lowercased.
+/// catalog's source, stream and view names.
 pub(crate) fn reject_cycle_local_stream_reads(
     sql: &str,
     streams: &FxHashSet<String>,
@@ -34,20 +34,32 @@ pub(crate) fn reject_cycle_local_stream_reads(
 struct StreamReads<'a> {
     streams: &'a FxHashSet<String>,
     /// CTEs in scope, innermost last, and whether each reads a stream.
-    ctes: Vec<(Ident, bool)>,
+    ctes: Vec<(String, bool)>,
 }
 
 impl StreamReads<'_> {
     /// The first stream `query` reads.
     fn query(&mut self, query: &Query, top_level: bool) -> Result<Option<String>, DbError> {
         let scope = self.ctes.len();
+        let recursive = query.with.as_ref().is_some_and(|with| with.recursive);
         for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+            let name = &cte.alias.name.value;
             let reads_stream = self.query(&cte.query, false)?.is_some();
-            self.ctes.push((cte.alias.name.clone(), reads_stream));
+            if recursive && reads_stream {
+                return Err(DbError::Unsupported(format!(
+                    "[{}] recursive CTE '{name}' reads a stream: each cycle would recurse over its \
+                     own rows alone; recurse over a reference table",
+                    laminar_core::error_codes::SQL_UNSUPPORTED
+                )));
+            }
+            self.ctes.push((name.clone(), reads_stream));
         }
-        let stream = self.set_expr(&query.body, top_level);
+        let stream = self.set_expr(&query.body, top_level)?;
+        self.refuse_stream_subqueries(&query.order_by)?;
+        self.refuse_stream_subqueries(&query.limit_clause)?;
+        self.refuse_stream_subqueries(&query.fetch)?;
         self.ctes.truncate(scope);
-        stream
+        Ok(stream)
     }
 
     fn set_expr(&mut self, body: &SetExpr, top_level: bool) -> Result<Option<String>, DbError> {
@@ -96,14 +108,19 @@ impl StreamReads<'_> {
                 laminar_core::error_codes::SQL_UNSUPPORTED
             )));
         }
+        self.refuse_stream_subqueries(select)?;
+        Ok(streams.into_iter().next())
+    }
+
+    fn refuse_stream_subqueries(&mut self, node: &impl Visit) -> Result<(), DbError> {
         let mut subqueries = ExpressionSubqueries {
             reads: self,
             nesting: 0,
         };
-        if let ControlFlow::Break(error) = select.visit(&mut subqueries) {
-            return Err(error);
+        match node.visit(&mut subqueries) {
+            ControlFlow::Break(error) => Err(error),
+            ControlFlow::Continue(()) => Ok(()),
         }
-        Ok(streams.into_iter().next())
     }
 
     fn table_with_joins(
@@ -121,13 +138,8 @@ impl StreamReads<'_> {
     fn relation(&mut self, factor: &TableFactor, streams: &mut Vec<String>) -> Result<(), DbError> {
         match factor {
             TableFactor::Table { name, args, .. } => {
-                let function = name.0.last().and_then(|part| part.as_ident());
-                if args.is_some() && !function.is_some_and(|ident| is_window_tvf(&ident.value)) {
-                    return Ok(());
-                }
-                let source = resolve_tvf_source(name, args.as_ref());
-                if self.reads_stream(&source) {
-                    streams.push(source);
+                if let Some(stream) = self.stream_read_by(name, args.as_ref()) {
+                    streams.push(stream);
                 }
             }
             TableFactor::Derived {
@@ -152,17 +164,36 @@ impl StreamReads<'_> {
         Ok(())
     }
 
+    /// The stream a named relation reads: a stream, a CTE that reads one, or a window function's
+    /// input. Names match exactly, as the session does not normalize identifiers, and only an
+    /// unqualified name can name a CTE.
+    fn stream_read_by(
+        &self,
+        name: &ObjectName,
+        args: Option<&TableFunctionArgs>,
+    ) -> Option<String> {
+        let last = name.0.last()?.as_ident()?;
+        let (relation, is_qualified) = match args {
+            None => (last, name.0.len() > 1),
+            Some(args) if is_window_tvf(&last.value) => {
+                let input = window_tvf_input(&args.args)?;
+                (input.last()?, input.len() > 1)
+            }
+            Some(_) => return None,
+        };
+        let reads_stream = if is_qualified {
+            self.streams.contains(&relation.value)
+        } else {
+            self.reads_stream(&relation.value)
+        };
+        reads_stream.then(|| relation.value.clone())
+    }
+
     fn reads_stream(&self, relation: &str) -> bool {
-        let cte = self
-            .ctes
-            .iter()
-            .rev()
-            .find(|(alias, _)| alias_names(alias, relation));
-        if let Some((_, reads_stream)) = cte {
-            return *reads_stream;
+        match self.ctes.iter().rev().find(|(alias, _)| alias == relation) {
+            Some((_, reads_stream)) => *reads_stream,
+            None => self.streams.contains(relation),
         }
-        let name = relation.rsplit('.').next().unwrap_or(relation);
-        self.streams.contains(&name.to_ascii_lowercase())
     }
 }
 
@@ -232,7 +263,8 @@ mod tests {
             "WITH p AS (SELECT k FROM a) SELECT k FROM (SELECT p.k FROM p JOIN b ON p.k = b.k) AS j",
             "SELECT k FROM (SELECT x.k FROM (a JOIN b ON a.k = b.k) AS x) AS j",
             "SELECT k FROM (SELECT a.k FROM TUMBLE(a, ts, INTERVAL '1' MINUTE) JOIN b ON a.k = b.k)",
-            "SELECT k FROM (SELECT x.k FROM public.a AS x JOIN B ON x.k = B.k) AS j",
+            "SELECT k FROM (SELECT x.k FROM public.a AS x JOIN b ON x.k = b.k) AS j",
+            "SELECT k FROM (SELECT b.k FROM TUMBLE(public.a, ts, INTERVAL '1' MINUTE) JOIN b ON true)",
         ] {
             let error = check(sql).unwrap_err();
             assert!(error.contains("joined inside a subquery"), "{sql}: {error}");
@@ -263,6 +295,8 @@ mod tests {
             "SELECT k, (SELECT MAX(v) FROM b) AS top FROM a",
             "WITH p AS (SELECT k FROM b) SELECT k FROM a WHERE k IN (SELECT k FROM p)",
             "SELECT k FROM (SELECT k FROM a WHERE k IN (SELECT k FROM b)) AS j",
+            "SELECT k FROM a ORDER BY (SELECT MAX(v) FROM b WHERE b.k = a.k) LIMIT 1",
+            "SELECT k FROM a LIMIT (SELECT COUNT(*) FROM b)",
         ] {
             let error = check(sql).unwrap_err();
             assert!(error.contains("subquery expression"), "{sql}: {error}");
@@ -286,6 +320,43 @@ mod tests {
             "WITH p AS (SELECT k FROM a) SELECT p.k FROM p JOIN b ON p.k = b.k",
         ] {
             check(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+    }
+
+    #[test]
+    fn recursive_ctes_over_streams_are_refused() {
+        let sql =
+            "WITH RECURSIVE r AS (SELECT k FROM a UNION ALL SELECT k + 1 FROM r WHERE k < 3) \
+                   SELECT k FROM r";
+        let error = check(sql).unwrap_err();
+        assert!(
+            error.contains("recursive CTE 'r' reads a stream"),
+            "{error}"
+        );
+        let sql =
+            "WITH RECURSIVE r AS (SELECT k FROM dim UNION ALL SELECT k + 1 FROM r WHERE k < 3) \
+                   SELECT a.k FROM a JOIN r ON a.k = r.k";
+        check(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+
+    #[test]
+    fn stream_and_cte_names_match_exactly() {
+        let streams = FxHashSet::from_iter(["Foo".to_string(), "a.b".to_string()]);
+        let analyze = |sql: &str| reject_cycle_local_stream_reads(sql, &streams);
+        for sql in [
+            "SELECT id FROM Foo WHERE id IN (SELECT id FROM Foo)",
+            "SELECT id FROM \"a.b\" WHERE id IN (SELECT id FROM \"a.b\")",
+            "WITH Foo AS (SELECT id FROM Foo), foo AS (SELECT id FROM dim) \
+             SELECT id FROM dim WHERE id IN (SELECT id FROM Foo)",
+        ] {
+            assert!(analyze(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM Foo WHERE id IN (SELECT id FROM foo)",
+            "SELECT id FROM Foo WHERE id IN (SELECT id FROM b)",
+            "WITH Foo AS (SELECT id FROM dim) SELECT id FROM dim WHERE id IN (SELECT id FROM Foo)",
+        ] {
+            analyze(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
     }
 }

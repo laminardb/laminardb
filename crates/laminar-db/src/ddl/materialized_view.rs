@@ -470,8 +470,7 @@ impl LaminarDB {
             .collect()
     }
 
-    /// The catalog's sources, streams and views, lowercased: the relations whose rows arrive cycle
-    /// by cycle.
+    /// The catalog's sources, streams and views: the relations whose rows arrive cycle by cycle.
     pub(crate) fn stream_relation_names(&self) -> rustc_hash::FxHashSet<String> {
         self.catalog_namespace
             .lock()
@@ -484,7 +483,7 @@ impl LaminarDB {
                         | CatalogObjectKind::MaterializedView
                 )
             })
-            .map(|(name, _)| name.to_ascii_lowercase())
+            .map(|(name, _)| name.clone())
             .collect()
     }
 
