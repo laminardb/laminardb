@@ -65,6 +65,9 @@
 
 ### Fixed
 
+- Every mode: `CREATE` refuses a stream or view named after a materialized view's result operator
+  (`"x::view"` beside view `x`), in either order. The two shared one checkpoint operator, so every
+  checkpoint of such a pipeline failed.
 - Every mode: a stream or view that read a source, stream or view by a name qualified with the
   default schema (`public.events`, `"public".events` or `datafusion.public.events`) was accepted but
   never produced rows, because the engine looked for an input named after the whole qualified name.

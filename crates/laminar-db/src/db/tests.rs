@@ -2336,6 +2336,33 @@ async fn if_exists_does_not_hide_wrong_kind_drop() {
 }
 
 #[tokio::test]
+async fn a_view_and_an_object_named_like_its_results_do_not_coexist() {
+    const VIEW: &str = "CREATE MATERIALIZED VIEW x AS SELECT COUNT(*) AS n FROM root";
+    const LIKE_RESULTS: [&str; 2] = [
+        "CREATE STREAM \"x::view\" AS SELECT id FROM root",
+        "CREATE MATERIALIZED VIEW \"x::view\" AS SELECT COUNT(*) AS n FROM root",
+    ];
+    for like_results in LIKE_RESULTS {
+        for (first, second) in [(VIEW, like_results), (like_results, VIEW)] {
+            let db = LaminarDB::open().unwrap();
+            db.execute("CREATE SOURCE root (id INT)").await.unwrap();
+            db.execute(first).await.unwrap();
+            let error = db.execute(second).await.unwrap_err().to_string();
+            assert!(
+                error.contains("keep") && error.contains("results"),
+                "{second}: {error}"
+            );
+        }
+    }
+    let db = LaminarDB::open().unwrap();
+    db.execute("CREATE SOURCE root (id INT)").await.unwrap();
+    db.execute(LIKE_RESULTS[0]).await.unwrap();
+    db.execute("CREATE MATERIALIZED VIEW y AS SELECT COUNT(*) AS n FROM root")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn manual_checkpoint_before_start_fails_closed() {
     let db = LaminarDB::open_with_config(LaminarConfig {
         checkpoint: Some(laminar_core::streaming::StreamCheckpointConfig {
