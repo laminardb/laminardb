@@ -257,8 +257,7 @@ A join between streams runs at a statement's top level, or in a stage the planne
 In every mode `CREATE` refuses the following, because each would see only the rows of one cycle:
 - a join between streams anywhere else: inside a subquery, a CTE or a set operation branch;
 - a subquery expression (`IN`, `EXISTS` or a scalar subquery) that reads a stream;
-- `INTERSECT`, `EXCEPT` or `UNION` without `ALL` between two streams;
-- a recursive CTE that reads a stream.
+- `INTERSECT`, `EXCEPT` or `UNION` without `ALL` between two streams.
 
 Write the join as a named stream and read that stream. A subquery may still join a reference table,
 and `IN (SELECT ... FROM <reference table>)` still filters.

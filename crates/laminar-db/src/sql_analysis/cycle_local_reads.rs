@@ -44,14 +44,11 @@ impl StreamReads<'_> {
         let recursive = query.with.as_ref().is_some_and(|with| with.recursive);
         for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
             let name = &cte.alias.name.value;
-            let reads_stream = self.query(&cte.query, false)?.is_some();
-            if recursive && reads_stream {
-                return Err(DbError::Unsupported(format!(
-                    "[{}] recursive CTE '{name}' reads a stream: each cycle would recurse over its \
-                     own rows alone; recurse over a reference table",
-                    laminar_core::error_codes::SQL_UNSUPPORTED
-                )));
-            }
+            let reads_stream = if recursive {
+                self.recursive_cte_reads_stream(name, &cte.query)?
+            } else {
+                self.query(&cte.query, false)?.is_some()
+            };
             self.ctes.push((name.clone(), reads_stream));
         }
         let stream = self.set_expr(&query.body, top_level)?;
@@ -60,6 +57,21 @@ impl StreamReads<'_> {
         self.refuse_stream_subqueries(&query.fetch)?;
         self.ctes.truncate(scope);
         Ok(stream)
+    }
+
+    /// A recursive CTE's references to itself read what its body reads, so a body that reads a
+    /// stream is checked again with them as stream reads.
+    fn recursive_cte_reads_stream(&mut self, name: &str, body: &Query) -> Result<bool, DbError> {
+        for self_reference_reads_stream in [false, true] {
+            self.ctes
+                .push((name.to_owned(), self_reference_reads_stream));
+            let reads_stream = self.query(body, false)?.is_some();
+            self.ctes.pop();
+            if !reads_stream {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn set_expr(&mut self, body: &SetExpr, top_level: bool) -> Result<Option<String>, DbError> {
@@ -324,19 +336,31 @@ mod tests {
     }
 
     #[test]
-    fn recursive_ctes_over_streams_are_refused() {
-        let sql =
+    fn recursive_ctes_are_checked_with_their_self_references_as_stream_reads() {
+        for (sql, refusal) in [
+            (
+                "WITH RECURSIVE r AS (SELECT k FROM a UNION SELECT k + 1 FROM r WHERE k < 3) \
+                 SELECT k FROM r",
+                "compares the rows of two streams",
+            ),
+            (
+                "WITH RECURSIVE r AS (SELECT k FROM dim UNION ALL \
+                 SELECT b.k FROM b JOIN r ON b.k = r.k + 1) SELECT k FROM r",
+                "joined inside a subquery",
+            ),
+        ] {
+            let error = check(sql).unwrap_err();
+            assert!(error.contains(refusal), "{sql}: {error}");
+        }
+        for sql in [
+            "WITH RECURSIVE p AS (SELECT k FROM a) SELECT k FROM p",
             "WITH RECURSIVE r AS (SELECT k FROM a UNION ALL SELECT k + 1 FROM r WHERE k < 3) \
-                   SELECT k FROM r";
-        let error = check(sql).unwrap_err();
-        assert!(
-            error.contains("recursive CTE 'r' reads a stream"),
-            "{error}"
-        );
-        let sql =
+             SELECT k FROM r",
             "WITH RECURSIVE r AS (SELECT k FROM dim UNION ALL SELECT k + 1 FROM r WHERE k < 3) \
-                   SELECT a.k FROM a JOIN r ON a.k = r.k";
-        check(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+             SELECT a.k FROM a JOIN r ON a.k = r.k",
+        ] {
+            check(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
     }
 
     #[test]
