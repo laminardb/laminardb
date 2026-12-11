@@ -42,10 +42,11 @@
   refused are admitted, such as a `UNION ALL` of qualified sources that forwards their event time,
   and checks it ran against no input now see the input. A quoted name containing a dot
   (`"public.events"`) still names the object of that name, a name in another schema keeps its
-  meaning, and joins still require unqualified names. The input's name is part of the pipeline
-  identity, so a checkpoint taken by a pipeline that holds such a statement no longer matches the
-  whole pipeline and the start fails with `LDB-6041`; the statement never read its input, so start
-  over from an empty checkpoint location.
+  meaning, and joins still require unqualified names. A `CORR`/`COVAR` frame or `ai_*` query whose
+  columns name their source (`events.k`, `public.events.k`) now binds them. The input's name is part
+  of the pipeline identity, so a checkpoint taken by a pipeline that holds such a statement no
+  longer matches the whole pipeline and the start fails with `LDB-6041`; the statement never read
+  its input, so start over from an empty checkpoint location.
 - Cluster: a stream that unnests a list column, or projects and filters through a subquery or CTE,
   failed at `CREATE` or topology admission with "[LDB-6066] unsupported topology change: operator
   '<name>' has no admitted cluster execution contract: Rejected { reason: "SQL execution shape has

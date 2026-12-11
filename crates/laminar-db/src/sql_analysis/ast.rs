@@ -4,7 +4,8 @@
 //! and each caller decides its fail-open/fail-closed response; this module never guesses.
 
 use sqlparser::ast::{
-    Ident, ObjectName, ObjectNamePart, Query, Statement, TableFactor, WildcardAdditionalOptions,
+    Ident, ObjectName, ObjectNamePart, Query, Statement, TableAlias, TableFactor,
+    WildcardAdditionalOptions,
 };
 
 /// Parse exactly one standard (non-streaming) SELECT statement from `sql`.
@@ -42,6 +43,27 @@ pub(super) fn is_inline_unnest_factor(factor: &TableFactor) -> bool {
         }
         _ => false,
     }
+}
+
+/// Points a single-table `FROM` at `replacement`. An unaliased table takes its own name as alias,
+/// so columns qualified by it (`events.k`, `public.events.k`) still bind.
+pub(super) fn replace_from_table(factor: &mut TableFactor, replacement: &str) {
+    let TableFactor::Table { name, alias, .. } = factor else {
+        return;
+    };
+    if alias.is_none() {
+        *alias = name
+            .0
+            .last()
+            .and_then(ObjectNamePart::as_ident)
+            .map(|table| TableAlias {
+                explicit: true,
+                name: table.clone(),
+                columns: Vec::new(),
+                at: None,
+            });
+    }
+    *name = ObjectName::from(vec![Ident::new(replacement)]);
 }
 
 pub(super) fn wildcard_has_options(options: &WildcardAdditionalOptions) -> bool {
