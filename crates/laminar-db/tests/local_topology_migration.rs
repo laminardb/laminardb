@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::Int64Array;
+use arrow::array::{Array, Int64Array};
 use checkpointed_db::{checkpoint, open};
 use killed_pipeline::{run_until_killed, ChildPipeline};
 use laminar_connectors::connector::DeliveryGuarantee;
@@ -76,7 +76,8 @@ async fn assert_parents_retired(storage: &Path) {
     .await;
 }
 
-/// The first row's integer columns at the latest committed cut, or `None` without rows.
+/// The first row's integer columns at the latest committed cut, or `None` without rows or while
+/// an aggregate over no rows is still null.
 async fn committed_row(db: &LaminarDB, sql: &str) -> Option<Vec<i64>> {
     let result = db
         .read(sql, ReadLevel::Committed(CommittedRead::Latest))
@@ -84,19 +85,26 @@ async fn committed_row(db: &LaminarDB, sql: &str) -> Option<Vec<i64>> {
         .expect(sql);
     let batches = result.rows.read_all().await.expect(sql);
     let batch = batches.iter().find(|batch| batch.num_rows() > 0)?;
-    Some(
-        batch
-            .columns()
-            .iter()
-            .map(|column| {
-                column
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("an integer column")
-                    .value(0)
-            })
-            .collect(),
-    )
+    batch
+        .columns()
+        .iter()
+        .map(|column| {
+            let values = column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("an integer column");
+            values.is_valid(0).then(|| values.value(0))
+        })
+        .collect()
+}
+
+/// Checkpoints until the committed cut holds a row for `sql`, and returns it.
+async fn committed_row_eventually(db: &LaminarDB, sql: &str) -> Vec<i64> {
+    wait_for(sql, Duration::from_millis(100), async || {
+        checkpoint(db).await;
+        committed_row(db, sql).await
+    })
+    .await
 }
 
 async fn committed_count(db: &LaminarDB, sql: &str) -> i64 {
@@ -113,7 +121,9 @@ async fn commit_parent(db: &LaminarDB) -> i64 {
         Duration::from_millis(100),
         async || {
             checkpoint(db).await;
-            let counted = committed_count(db, "SELECT n FROM totals").await;
+            let counted = committed_row(db, "SELECT n FROM totals")
+                .await
+                .map_or(0, |row| row[0]);
             (counted >= PARENT_ROWS).then_some(counted)
         },
     )
@@ -150,12 +160,8 @@ async fn assert_migration_refused(db: &LaminarDB, sql: &str, reason: &str) {
 /// `since_cut` counted from the cut.
 async fn assert_continues_from(db: &Arc<LaminarDB>, parent_count: i64) {
     db.start().await.expect("start the migrated pipeline");
-    checkpoint(db).await;
-    checkpoint(db).await;
+    let since_cut = committed_row_eventually(db, "SELECT n, lowest FROM since_cut").await;
     let totals = committed_count(db, "SELECT n FROM totals").await;
-    let since_cut = committed_row(db, "SELECT n, lowest FROM since_cut")
-        .await
-        .expect("the added view counted rows");
     assert_eq!(
         totals,
         parent_count + since_cut[0],
@@ -278,15 +284,7 @@ async fn an_added_source_starts_from_its_initial_position() {
         .await
         .expect("migrate");
     db.start().await.expect("start the migrated pipeline");
-    let other_rows = wait_for(
-        "no rows from the added source",
-        Duration::from_millis(100),
-        async || {
-            checkpoint(&db).await;
-            committed_row(&db, "SELECT n, lowest FROM other_rows").await
-        },
-    )
-    .await;
+    let other_rows = committed_row_eventually(&db, "SELECT n, lowest FROM other_rows").await;
     assert_eq!(
         other_rows[1], 0,
         "the added source starts from its first row"
@@ -634,11 +632,9 @@ async fn an_append_only_view_starts_at_its_migration_keeps_its_log_and_can_be_dr
     .await
     .expect("migrate");
     db.start().await.expect("start the migrated pipeline");
-    checkpoint(&db).await;
-    checkpoint(&db).await;
-    let lowest = committed_count(&db, "SELECT MIN(seq) AS lowest FROM recent").await;
+    let lowest = committed_row_eventually(&db, "SELECT MIN(seq) AS lowest FROM recent").await;
     assert_eq!(
-        lowest, parent_count,
+        lowest[0], parent_count,
         "the added view logs rows from the cut"
     );
     db.shutdown().await.expect("shutdown");
@@ -654,10 +650,9 @@ async fn an_append_only_view_starts_at_its_migration_keeps_its_log_and_can_be_dr
         .await
         .expect("migrate keeping the view");
     db.start().await.expect("start with the kept view");
-    checkpoint(&db).await;
-    let lowest = committed_count(&db, "SELECT MIN(seq) AS lowest FROM recent").await;
+    let lowest = committed_row_eventually(&db, "SELECT MIN(seq) AS lowest FROM recent").await;
     assert_eq!(
-        lowest, parent_count,
+        lowest[0], parent_count,
         "the kept view keeps its rows from before the cut"
     );
     db.shutdown().await.expect("shutdown");
