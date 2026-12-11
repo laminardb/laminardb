@@ -14,6 +14,16 @@
   Embedded and single-node mode keep running such a query as one operator, so their existing
   streams keep their identity. A subquery with a column alias list (`AS t(x)`) or a set operation
   such as `UNION ALL` is not staged, and cluster mode still rejects an aggregate over one.
+- Embedded and single-node: a database checkpointing to the local filesystem keeps its
+  definitions in the checkpoint directory (`catalog/local-topology-v1/`). Once a checkpoint has
+  committed, every restart restores the definitions it was taken with, including objects created
+  over `POST /api/v1/sql` or the embedded API after the first start, so a configuration that
+  lists only the original definitions still starts. The definitions issued before a start must be those the checkpoint
+  was taken with, or the ones the database was first started with, in any order; layout and
+  `IF NOT EXISTS` do not matter. One that differs is refused with `LDB-6043` before anything is
+  created, and a start missing one fails with `LDB-6041`. Before any checkpoint commits,
+  definitions change freely as before. Older releases ignore the directory; if one changes the
+  definitions and commits, delete `catalog/local-topology-v1` before upgrading again.
 - MongoDB CDC: `output.mode = 'changelog'` emits each document version with a trailing
   `__weight`: an insert adds the new document, a delete retracts the old one, and an update or
   replace retracts the old version, then adds the new one, both read from MongoDB's pre- and

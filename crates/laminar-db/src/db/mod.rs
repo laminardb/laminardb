@@ -52,6 +52,8 @@ use laminar_sql::planner::StreamingPlanner;
 
 use crate::builder::LaminarDbBuilder;
 use crate::catalog::SourceCatalog;
+#[cfg(feature = "cluster")]
+use crate::checkpoint_timing::CheckpointBarrierTimingLedger;
 use crate::config::LaminarConfig;
 use crate::error::DbError;
 use crate::handle::{
@@ -321,6 +323,8 @@ pub struct LaminarDB {
     pub(crate) topology_planning_ownership_scope: Option<bool>,
     /// Typed ownership for every user-visible catalog identifier.
     pub(crate) catalog_namespace: parking_lot::Mutex<HashMap<String, CatalogObjectKind>>,
+    /// What this process knows of a checkpointed local database's durable catalog.
+    pub(crate) local_catalog: parking_lot::Mutex<crate::ddl::LocalCatalog>,
     #[cfg(test)]
     pub(crate) topology_planning_gate:
         parking_lot::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -363,8 +367,7 @@ pub struct LaminarDB {
     /// Process-lifetime, fixed-capacity barrier timing evidence. Pipeline recovery generations share
     /// this ledger; an OS process restart creates a new sequence domain.
     #[cfg(feature = "cluster")]
-    pub(crate) checkpoint_barrier_timings:
-        Arc<crate::checkpoint_timing::CheckpointBarrierTimingLedger>,
+    pub(crate) checkpoint_barrier_timings: Arc<CheckpointBarrierTimingLedger>,
     pub(crate) prometheus_registry: parking_lot::Mutex<Option<Arc<prometheus::Registry>>>,
     pub(crate) start_time: Instant,
     pub(crate) session_properties: parking_lot::Mutex<HashMap<String, String>>,
@@ -534,9 +537,8 @@ fn checkpoint_participant_for_runtime(db: &LaminarDB) -> Option<u64> {
         .map(|controller| controller.instance_id().0)
 }
 
-#[cfg(feature = "cluster")]
 tokio::task_local! {
-    static CATALOG_MANIFEST_REPLAY: ();
+    pub(crate) static CATALOG_MANIFEST_REPLAY: ();
 }
 
 #[cfg(feature = "cluster")]
@@ -544,25 +546,30 @@ tokio::task_local! {
     static CATALOG_BOOTSTRAP: ();
 }
 
-#[cfg(feature = "cluster")]
-struct CatalogBootstrapGuard<'a> {
+pub(crate) struct CatalogBootstrapGuard<'a> {
     db: &'a LaminarDB,
     created: Vec<(String, CatalogObjectKind)>,
     sealed: bool,
 }
 
-#[cfg(feature = "cluster")]
-impl CatalogBootstrapGuard<'_> {
-    fn record(&mut self, name: String, kind: CatalogObjectKind) {
+impl<'a> CatalogBootstrapGuard<'a> {
+    pub(crate) fn new(db: &'a LaminarDB) -> Self {
+        Self {
+            db,
+            created: Vec::new(),
+            sealed: false,
+        }
+    }
+
+    pub(crate) fn record(&mut self, name: String, kind: CatalogObjectKind) {
         self.created.push((name, kind));
     }
 
-    fn sealed(mut self) {
+    pub(crate) fn sealed(mut self) {
         self.sealed = true;
     }
 }
 
-#[cfg(feature = "cluster")]
 impl Drop for CatalogBootstrapGuard<'_> {
     fn drop(&mut self) {
         if !self.sealed {
@@ -574,7 +581,6 @@ impl Drop for CatalogBootstrapGuard<'_> {
     }
 }
 
-#[cfg(feature = "cluster")]
 pub(crate) fn catalog_manifest_replay_active() -> bool {
     CATALOG_MANIFEST_REPLAY.try_with(|()| ()).is_ok()
 }
@@ -582,11 +588,6 @@ pub(crate) fn catalog_manifest_replay_active() -> bool {
 #[cfg(feature = "cluster")]
 fn catalog_bootstrap_active() -> bool {
     CATALOG_BOOTSTRAP.try_with(|()| ()).is_ok()
-}
-
-#[cfg(not(feature = "cluster"))]
-pub(crate) const fn catalog_manifest_replay_active() -> bool {
-    false
 }
 
 fn is_topology_ddl(statement: &StreamingStatement) -> bool {
@@ -1430,6 +1431,7 @@ impl LaminarDB {
             #[cfg(feature = "cluster")]
             topology_planning_ownership_scope: None,
             catalog_namespace: parking_lot::Mutex::new(HashMap::new()),
+            local_catalog: parking_lot::Mutex::default(),
             #[cfg(test)]
             topology_planning_gate: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -1450,9 +1452,7 @@ impl LaminarDB {
             assignment_restore_shutdown: tokio_util::sync::CancellationToken::new(),
             engine_metrics: parking_lot::Mutex::new(None),
             #[cfg(feature = "cluster")]
-            checkpoint_barrier_timings: Arc::new(
-                crate::checkpoint_timing::CheckpointBarrierTimingLedger::new(),
-            ),
+            checkpoint_barrier_timings: Arc::new(CheckpointBarrierTimingLedger::new()),
             prometheus_registry: parking_lot::Mutex::new(None),
             start_time: Instant::now(),
             session_properties: parking_lot::Mutex::new(HashMap::new()),
@@ -2296,11 +2296,7 @@ impl LaminarDB {
             return Ok(None);
         };
 
-        let mut replay_guard = CatalogBootstrapGuard {
-            db: self,
-            created: Vec::new(),
-            sealed: false,
-        };
+        let mut replay_guard = CatalogBootstrapGuard::new(self);
         topology::catalog_changes::validate_manifest_ddl(&manifest)?;
         self.reconcile_superseded_catalog_objects(&manifest, &store, &topology)
             .await?;
@@ -4258,8 +4254,10 @@ impl LaminarDB {
         }
     }
 
-    #[cfg(feature = "cluster")]
-    async fn execute_single_already_gated(&self, sql: &str) -> Result<ExecuteResult, DbError> {
+    pub(crate) async fn execute_single_already_gated(
+        &self,
+        sql: &str,
+    ) -> Result<ExecuteResult, DbError> {
         let statements = parse_streaming_sql(sql)?;
         if statements.len() != 1 || !is_topology_ddl(&statements[0]) {
             return Err(DbError::InvalidOperation(

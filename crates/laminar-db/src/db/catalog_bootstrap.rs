@@ -194,11 +194,7 @@ impl LaminarDB {
         manifest: &CatalogManifest,
         parsed: &[BootstrapEntry],
     ) -> Result<Vec<ExecuteResult>, DbError> {
-        let mut guard = CatalogBootstrapGuard {
-            db: self,
-            created: Vec::with_capacity(parsed.len()),
-            sealed: false,
-        };
+        let mut guard = CatalogBootstrapGuard::new(self);
         let mut results = Vec::with_capacity(parsed.len());
         for ((sql, statement, name, kind), entry) in parsed.iter().zip(&manifest.entries) {
             let result = CATALOG_BOOTSTRAP

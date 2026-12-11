@@ -18,6 +18,7 @@ mod cluster_checks;
 mod control;
 mod drop;
 mod event_time_admission;
+mod local_catalog;
 pub(crate) mod lookup_schema;
 mod materialized_view;
 mod running_state_inputs;
@@ -38,6 +39,7 @@ pub(crate) use stream::{
 
 #[cfg(test)]
 pub(crate) use control::CONTROL_ACK_DEADLINE;
+pub(crate) use local_catalog::LocalCatalog;
 
 #[cfg(test)]
 mod create_table_shape_tests;

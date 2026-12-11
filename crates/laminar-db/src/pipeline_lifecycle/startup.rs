@@ -571,22 +571,7 @@ impl LaminarDB {
             }
         }
 
-        #[cfg(feature = "cluster")]
-        let catalog_restore = match deadline {
-            Some(deadline) => {
-                tokio::time::timeout_at(deadline, self.restore_catalog_from_manifest())
-                    .await
-                    .map_err(|_| {
-                        DbError::Pipeline(
-                            "topology catalog replay exceeded the installation deadline".into(),
-                        )
-                    })
-                    .and_then(|result| result)
-            }
-            None => self.restore_catalog_from_manifest().await,
-        };
-        #[cfg(feature = "cluster")]
-        if let Err(error) = catalog_restore {
+        if let Err(error) = self.restore_startup_catalog(deadline).await {
             return self.fail_catalog_bootstrap_start(error);
         }
 
@@ -779,7 +764,31 @@ impl LaminarDB {
         Ok((topology, lifecycle))
     }
 
-    #[cfg(feature = "cluster")]
+    /// Replay the cluster's sealed catalog, or install a checkpointed local database's catalog.
+    async fn restore_startup_catalog(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), DbError> {
+        #[cfg(feature = "cluster")]
+        match deadline {
+            Some(deadline) => {
+                tokio::time::timeout_at(deadline, self.restore_catalog_from_manifest())
+                    .await
+                    .map_err(|_| {
+                        DbError::Pipeline(
+                            "topology catalog replay exceeded the installation deadline".into(),
+                        )
+                    })??;
+            }
+            None => {
+                self.restore_catalog_from_manifest().await?;
+            }
+        }
+        #[cfg(not(feature = "cluster"))]
+        let _ = deadline;
+        self.install_local_catalog().await
+    }
+
     fn fail_catalog_bootstrap_start(&self, error: DbError) -> Result<(), DbError> {
         if let Err(cleanup_error) =
             self.ensure_catalog_cleanup_unfenced("catalog bootstrap rollback")

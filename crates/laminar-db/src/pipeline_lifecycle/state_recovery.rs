@@ -322,7 +322,23 @@ impl LaminarDB {
         Ok(())
     }
 
-    pub(super) async fn recover_pipeline_state(
+    /// Recover, then seal a checkpointed local database's definitions once its recovery has
+    /// validated the latest checkpoint or found none.
+    pub(super) async fn recover_pipeline_state_and_seal_catalog(
+        &self,
+        graph: OperatorGraph,
+        sources: &mut [TrackedSourceRegistration],
+        runtime_mode: RuntimeMode,
+        vnode_state_report_timeout: std::time::Duration,
+    ) -> Result<PipelineRecoveryState, DbError> {
+        let recovery = self
+            .recover_pipeline_state(graph, sources, runtime_mode, vnode_state_report_timeout)
+            .await?;
+        self.seal_local_catalog().await?;
+        Ok(recovery)
+    }
+
+    async fn recover_pipeline_state(
         &self,
         mut graph: OperatorGraph,
         sources: &mut [TrackedSourceRegistration],

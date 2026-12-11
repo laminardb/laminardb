@@ -834,7 +834,7 @@ pub(crate) fn changed_pipeline_steps() -> String {
     )
 }
 
-fn checkpoint_error(message: impl Into<String>) -> DbError {
+pub(crate) fn checkpoint_error(message: impl Into<String>) -> DbError {
     DbError::Checkpoint(format!("[LDB-6041] {}", message.into()))
 }
 

@@ -327,3 +327,40 @@ fn test_eowc_requires_watermark_helper() {
     };
     assert!(!periodic.requires_watermark());
 }
+
+fn definition_of(sql: &str) -> StreamingStatement {
+    let mut statements = crate::parser::parse_streaming_sql(sql).unwrap();
+    assert_eq!(statements.len(), 1, "{sql}");
+    statements.pop().unwrap().into_definition()
+}
+
+#[test]
+fn layout_and_if_not_exists_are_not_part_of_a_definition() {
+    let view = "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen";
+    assert_eq!(
+        definition_of(view),
+        definition_of(
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS totals AS\n  SELECT COUNT(*) AS n\n  FROM gen"
+        )
+    );
+    assert_ne!(
+        definition_of(view),
+        definition_of(
+            "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen WHERE seq > 0"
+        )
+    );
+    assert_eq!(
+        definition_of("CREATE STREAM s AS SELECT id FROM gen"),
+        definition_of("CREATE STREAM IF NOT EXISTS s AS SELECT   id FROM gen")
+    );
+    assert_eq!(
+        definition_of("CREATE SOURCE gen FROM GENERATOR ('max.rows' = '1', 'rows.per.second' = '2')"),
+        definition_of(
+            "CREATE SOURCE IF NOT EXISTS gen FROM GENERATOR ('rows.per.second' = '2', 'max.rows' = '1')"
+        )
+    );
+    assert_ne!(
+        definition_of("CREATE SOURCE gen FROM GENERATOR ('max.rows' = '1')"),
+        definition_of("CREATE SOURCE gen FROM GENERATOR ('max.rows' = '2')")
+    );
+}

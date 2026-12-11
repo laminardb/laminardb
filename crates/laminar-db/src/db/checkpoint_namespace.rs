@@ -5,19 +5,24 @@ use crate::error::DbError;
 use laminar_connectors::storage::StorageProvider;
 
 impl LaminarDB {
-    pub(crate) fn ensure_local_checkpoint_namespace(&self) -> Result<(), DbError> {
+    /// Lock a local runtime's checkpoint namespace on the local filesystem and return its
+    /// directory, or `None` for a cluster, a database without checkpoints, or checkpoints on a
+    /// shared object store.
+    pub(crate) fn ensure_local_checkpoint_namespace(
+        &self,
+    ) -> Result<Option<std::path::PathBuf>, DbError> {
         if self.runtime_mode() != RuntimeMode::Local {
-            return Ok(());
+            return Ok(None);
         }
         let Some(config) = &self.config.checkpoint else {
-            return Ok(());
+            return Ok(None);
         };
         let root = match self.config.object_store_url.as_deref() {
             Some(url) if StorageProvider::detect_uri(url) == Some(StorageProvider::Local) => {
                 laminar_core::checkpoint::object_store_builder::file_url_path(url)
                     .map_err(|error| DbError::Config(format!("checkpoint directory: {error}")))?
             }
-            Some(_) => return Ok(()),
+            Some(_) => return Ok(None),
             None => config
                 .data_dir
                 .clone()
@@ -26,7 +31,7 @@ impl LaminarDB {
         };
         let mut namespace = self.checkpoint_namespace_lock.lock();
         if namespace.is_some() {
-            return Ok(());
+            return Ok(Some(root));
         }
         laminar_core::durable_fs::ensure_durable_directory(&root)
             .map_err(|error| DbError::Config(format!("checkpoint directory: {error}")))?;
@@ -45,6 +50,6 @@ impl LaminarDB {
             ))
         })?;
         *namespace = Some(std::sync::Arc::new(lock));
-        Ok(())
+        Ok(Some(root))
     }
 }
