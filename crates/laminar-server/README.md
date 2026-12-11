@@ -456,7 +456,8 @@ and DDL after a stop are refused with `LDB-6043`. To change the definitions on a
 over from an empty checkpoint directory, which discards the committed state and starts every source
 from its configured start position. Older releases ignore the directory; if one changes the
 definitions and commits a checkpoint, delete `catalog/local-topology-v1` before starting a newer
-release on it again. Checkpoints on a shared object store keep no local catalog, and cluster mode
+release on it again, with the definitions that checkpoint was taken with; any others fail with
+`LDB-6041`. Checkpoints on a shared object store keep no local catalog, and cluster mode
 migrates topologies in place.
 
 ## Memory limits and production tuning
