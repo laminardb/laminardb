@@ -65,6 +65,10 @@
 
 ### Fixed
 
+- Embedded and single-node server: a `start()` right after `stop_pipeline()` could fail with
+  `LDB-0014` (checkpoint namespace owned by another live process) while a checkpoint cleanup write
+  was still finishing. A stop or shutdown now releases the checkpoint namespace only after its
+  last write.
 - Every mode: `CREATE` refuses a stream or view named after a materialized view's result operator
   (`"x::view"` beside view `x`), in either order. The two shared one checkpoint operator, so every
   checkpoint of such a pipeline failed.

@@ -53,6 +53,43 @@ impl LaminarDB {
         Ok(Some(root))
     }
 
+    /// Release the checkpoint namespace once no durable write admitted under it still runs, so
+    /// its next owner, in this process or another, starts after them. A write keeps the
+    /// namespace's lock file open until it finishes, even after the task that issued it stopped.
+    ///
+    /// # Errors
+    ///
+    /// Keeps the namespace and returns `DbError::Checkpoint` if a write still runs at `deadline`.
+    pub(crate) async fn release_checkpoint_namespace_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), DbError> {
+        const RELEASE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+        loop {
+            {
+                let mut namespace = self.checkpoint_namespace_lock.lock();
+                let Some(owner) = namespace.take() else {
+                    return Ok(());
+                };
+                match std::sync::Arc::try_unwrap(owner) {
+                    Ok(lock) => {
+                        drop(lock);
+                        return Ok(());
+                    }
+                    Err(owner) => *namespace = Some(owner),
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DbError::Checkpoint(
+                    "a durable checkpoint write still holds the local checkpoint namespace; \
+                     retry"
+                        .into(),
+                ));
+            }
+            tokio::time::sleep(RELEASE_POLL).await;
+        }
+    }
+
     /// A catalog that compiles this database's definitions outside its checkpoint namespace: the
     /// same configuration, variables, optimizer rules, connector registry and vnode domain, with
     /// no checkpoints.
