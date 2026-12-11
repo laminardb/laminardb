@@ -250,11 +250,9 @@ pub(super) async fn load_cleanup_target(
         .load_committed_checkpoint(current)
         .await
         .map_err(|error| DbError::Checkpoint(format!("load retired checkpoint index: {error}")))?;
-    if index.deployment_id != protected.deployment_id
-        || index.pipeline_identity != protected.pipeline_identity
-        || index.scope != protected.scope
-        || index.vnode_count != protected.vnode_count
-        || index.epoch >= protected.epoch
+    if !decisions
+        .identity_crossings()
+        .admits_retired_cut(protected, &index, current)
         || index.predecessor.as_ref() != next
     {
         return Err(DbError::Checkpoint(format!(

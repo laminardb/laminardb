@@ -1,6 +1,7 @@
-#[cfg(feature = "cluster")]
-use super::RuntimeMode;
-use super::{DbError, HashMap, LaminarDB};
+use super::{
+    DbError, FxHashMap, HashMap, LaminarDB, OrderedIntervalAdmissions, ResolvedStreamOutputs,
+    RuntimeMode, TemporalSourceRole,
+};
 
 impl LaminarDB {
     pub(crate) fn build_registered_source_config(
@@ -36,70 +37,14 @@ impl LaminarDB {
             self.validate_topology_runtime_image(image).await?;
         }
 
-        let (source_regs, sink_regs, stream_regs, table_regs, has_external, process_regs) = {
-            let mgr = self.connector_manager.lock();
-            (
-                mgr.sources().clone(),
-                mgr.sinks().clone(),
-                mgr.streams().clone(),
-                mgr.tables().clone(),
-                mgr.has_external_connectors(),
-                mgr.process_functions()
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-        };
-
-        #[cfg(feature = "cluster")]
-        let mut stream_regs = stream_regs;
-
-        for (name, reg) in &source_regs {
-            tracing::debug!(source = %name, connector_type = ?reg.connector_type, "Registered source");
-        }
-        for (name, reg) in &sink_regs {
-            tracing::debug!(sink = %name, connector_type = ?reg.connector_type, "Registered sink");
-        }
-
         let startup_runtime = self.runtime_mode();
-        self.validate_process_source_orders(&process_regs, &source_regs)?;
-
-        let temporal_source_roles = self.validate_persisted_temporal_source_contracts(
-            &source_regs,
-            &sink_regs,
-            &stream_regs,
-            startup_runtime,
-        )?;
-        let ordered_interval_admissions = self
-            .validate_persisted_interval_source_contracts(
-                &source_regs,
-                &sink_regs,
-                &stream_regs,
-                startup_runtime,
-            )
-            .await?;
-        let mutation_routes = self.validate_mutation_source_routes(
-            (&source_regs, &sink_regs, &stream_regs),
-            &temporal_source_roles,
-            &ordered_interval_admissions,
-            startup_runtime,
-        )?;
-
+        let pipeline = self.admit_registered_pipeline(startup_runtime).await?;
         let injected_cluster_checkpoint_store =
             self.validate_startup_durability(startup_runtime)?;
-
         // Identity binds each stream's exchange plan, so resolve the plan before identity.
-        self.revalidate_persisted_cluster_query_shapes(&stream_regs)
+        self.revalidate_persisted_cluster_query_shapes(&pipeline.streams)
             .await?;
-        let resolved_stream_outputs = super::resolve_stream_output_schemas(
-            &self.ctx,
-            &stream_regs,
-            &self.static_table_names(),
-            &ordered_interval_admissions.joins,
-            &mutation_routes.changelog,
-            &crate::exchange_plan::source_event_times(&self.catalog),
-        )
-        .await?;
+        let resolved_stream_outputs = self.resolve_registered_outputs(&pipeline).await?;
 
         // Freeze assignment publication before checkpoint initialization snapshots the registry.
         // The previous, narrower guard in `start_connector_pipeline` left a window where a watcher
@@ -114,13 +59,7 @@ impl LaminarDB {
 
         let pipeline_identity = self
             .initialize_checkpointing(
-                crate::pipeline_identity::PipelineRegistrations::new(
-                    source_regs.values(),
-                    sink_regs.values(),
-                    stream_regs.values(),
-                    table_regs.values(),
-                )
-                .with_process_functions(process_regs.iter()),
+                pipeline.identity_registrations(),
                 &resolved_stream_outputs.exchange_plan,
                 startup_runtime,
                 injected_cluster_checkpoint_store,
@@ -138,6 +77,19 @@ impl LaminarDB {
                 },
             )
             .await?;
+        let RegisteredPipeline {
+            sources: source_regs,
+            sinks: sink_regs,
+            streams: stream_regs,
+            tables: table_regs,
+            has_external,
+            process_functions: process_regs,
+            temporal_source_roles,
+            ordered_interval_admissions,
+            mutation_routes,
+        } = pipeline;
+        #[cfg(feature = "cluster")]
+        let mut stream_regs = stream_regs;
 
         #[cfg(feature = "cluster")]
         if startup_runtime == RuntimeMode::Cluster {
@@ -192,6 +144,119 @@ impl LaminarDB {
         drop(startup_assignment_guard);
 
         Ok(())
+    }
+
+    /// Read the registered catalog and validate its admissions in the order a start does.
+    pub(crate) async fn admit_registered_pipeline(
+        &self,
+        runtime: RuntimeMode,
+    ) -> Result<RegisteredPipeline, DbError> {
+        let (sources, sinks, streams, tables, has_external, process_functions) = {
+            let mgr = self.connector_manager.lock();
+            (
+                mgr.sources().clone(),
+                mgr.sinks().clone(),
+                mgr.streams().clone(),
+                mgr.tables().clone(),
+                mgr.has_external_connectors(),
+                mgr.process_functions()
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (name, reg) in &sources {
+            tracing::debug!(source = %name, connector_type = ?reg.connector_type, "Registered source");
+        }
+        for (name, reg) in &sinks {
+            tracing::debug!(sink = %name, connector_type = ?reg.connector_type, "Registered sink");
+        }
+        self.validate_process_source_orders(&process_functions, &sources)?;
+        let temporal_source_roles =
+            self.validate_persisted_temporal_source_contracts(&sources, &sinks, &streams, runtime)?;
+        let ordered_interval_admissions = self
+            .validate_persisted_interval_source_contracts(&sources, &sinks, &streams, runtime)
+            .await?;
+        let mutation_routes = self.validate_mutation_source_routes(
+            (&sources, &sinks, &streams),
+            &temporal_source_roles,
+            &ordered_interval_admissions,
+            runtime,
+        )?;
+        Ok(RegisteredPipeline {
+            sources,
+            sinks,
+            streams,
+            tables,
+            has_external,
+            process_functions,
+            temporal_source_roles,
+            ordered_interval_admissions,
+            mutation_routes,
+        })
+    }
+
+    /// Compatibility identities of the registered catalog, derived exactly as a local start
+    /// derives its checkpoint identity.
+    pub(crate) async fn local_compatibility_identities(
+        &self,
+    ) -> Result<crate::pipeline_identity::PipelineCompatibilityIdentities, DbError> {
+        let pipeline = self.admit_registered_pipeline(RuntimeMode::Local).await?;
+        let outputs = self.resolve_registered_outputs(&pipeline).await?;
+        self.compatibility_identities_of(&pipeline, &outputs)
+    }
+
+    /// The registered catalog compiled as a local start compiles it, without starting anything.
+    pub(crate) async fn compile_local_topology(&self) -> Result<CompiledLocalTopology, DbError> {
+        let pipeline = self.admit_registered_pipeline(RuntimeMode::Local).await?;
+        let outputs = self.resolve_registered_outputs(&pipeline).await?;
+        let identities = self.compatibility_identities_of(&pipeline, &outputs)?;
+        let graph = self.build_connector_operator_graph(
+            &pipeline.streams,
+            &pipeline.tables,
+            &outputs,
+            &pipeline.ordered_interval_admissions.joins,
+            Some(&identities.pipeline),
+        )?;
+        Ok(CompiledLocalTopology {
+            identities,
+            pipeline,
+            outputs,
+            graph,
+        })
+    }
+
+    fn compatibility_identities_of(
+        &self,
+        pipeline: &RegisteredPipeline,
+        outputs: &ResolvedStreamOutputs,
+    ) -> Result<crate::pipeline_identity::PipelineCompatibilityIdentities, DbError> {
+        crate::pipeline_identity::compatibility_identities(
+            &crate::pipeline_identity::PipelineIdentityContext::new(
+                &self.config,
+                &self.catalog,
+                &self.connector_registry,
+                pipeline.identity_registrations(),
+                &outputs.exchange_plan,
+                self.checkpoint_key_groups().get(),
+            ),
+        )
+    }
+
+    /// Resolve every registered stream's output schema and exchange plan.
+    pub(crate) async fn resolve_registered_outputs(
+        &self,
+        pipeline: &RegisteredPipeline,
+    ) -> Result<ResolvedStreamOutputs, DbError> {
+        super::resolve_stream_output_schemas(
+            &self.ctx,
+            &pipeline.streams,
+            &self.static_table_names(),
+            &pipeline.ordered_interval_admissions.joins,
+            &pipeline.mutation_routes.changelog,
+            &crate::exchange_plan::source_event_times(&self.catalog),
+        )
+        .await
     }
 
     #[cfg(feature = "cluster")]
@@ -373,4 +438,41 @@ fn preserved_subscription_certificate(
         .into());
     }
     Ok(expected)
+}
+
+/// The registered catalog and the admissions a start derives from it before it binds a
+/// checkpoint identity.
+pub(crate) struct RegisteredPipeline {
+    pub(crate) sources: HashMap<String, crate::connector_manager::SourceRegistration>,
+    pub(crate) sinks: HashMap<String, crate::connector_manager::SinkRegistration>,
+    pub(crate) streams: HashMap<String, crate::connector_manager::StreamRegistration>,
+    pub(crate) tables: HashMap<String, crate::connector_manager::TableRegistration>,
+    pub(crate) has_external: bool,
+    pub(crate) process_functions: Vec<crate::process_function::ProcessFunctionRegistration>,
+    pub(crate) temporal_source_roles: FxHashMap<String, TemporalSourceRole>,
+    pub(crate) ordered_interval_admissions: OrderedIntervalAdmissions,
+    pub(crate) mutation_routes: super::direct_mutation_routes::MutationRoutes,
+}
+
+impl RegisteredPipeline {
+    /// The registrations the checkpoint identity binds.
+    pub(crate) fn identity_registrations(
+        &self,
+    ) -> crate::pipeline_identity::PipelineRegistrations<'_> {
+        crate::pipeline_identity::PipelineRegistrations::new(
+            self.sources.values(),
+            self.sinks.values(),
+            self.streams.values(),
+            self.tables.values(),
+        )
+        .with_process_functions(self.process_functions.iter())
+    }
+}
+
+/// A registered catalog compiled as a local start compiles it.
+pub(crate) struct CompiledLocalTopology {
+    pub(crate) identities: crate::pipeline_identity::PipelineCompatibilityIdentities,
+    pub(crate) pipeline: RegisteredPipeline,
+    pub(crate) outputs: ResolvedStreamOutputs,
+    pub(crate) graph: crate::operator_graph::OperatorGraph,
 }

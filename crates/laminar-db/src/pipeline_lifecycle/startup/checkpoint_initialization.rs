@@ -175,6 +175,7 @@ impl LaminarDB {
             };
             let mut coord = CheckpointCoordinator::new(config, store)?;
             coord.bind_pipeline_identity(pipeline_identity.clone())?;
+            coord.bind_topology_migration(self.local_topology_migration());
             if let Some(ref prom) = *self.engine_metrics.lock() {
                 coord.set_metrics(Arc::clone(prom));
             }
@@ -212,7 +213,8 @@ impl LaminarDB {
                                 DbError::Config(format!(
                                     "open durable local checkpoint metadata store: {error}"
                                 ))
-                            })?,
+                            })?
+                            .with_identity_crossings(self.local_identity_crossings()),
                         )
                     }
                 }
@@ -233,7 +235,8 @@ impl LaminarDB {
                                 DbError::Config(format!(
                                     "open durable local checkpoint metadata store: {error}"
                                 ))
-                            })?,
+                            })?
+                            .with_identity_crossings(self.local_identity_crossings()),
                         )
                     }
                 }

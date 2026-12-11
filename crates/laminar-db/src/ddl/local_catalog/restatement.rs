@@ -48,6 +48,15 @@ impl RestatedDefinition {
     }
 }
 
+/// What the definitions issued before the latest version installs must restate.
+#[derive(Clone, Copy)]
+pub(crate) enum Restated {
+    /// All of one version: a start runs exactly the definitions the catalog holds.
+    OneVersion,
+    /// All of one version, or none: a migration installs the latest version itself.
+    OneVersionOrNone,
+}
+
 /// Where a restated definition stands in the catalog.
 enum CatalogMatch {
     /// The latest version's entries the process has not installed yet, up to this definition.
@@ -65,6 +74,14 @@ impl Restatement {
             definitions: Vec::new(),
             installed: 0,
         }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.definitions.is_empty()
+    }
+
+    pub(super) fn catalog(&self) -> &LocalTopologyCatalog {
+        &self.catalog
     }
 
     fn find(&self, definition: &RestatedDefinition) -> CatalogMatch {
@@ -179,16 +196,21 @@ impl LaminarDB {
         Ok(Some(result))
     }
 
-    /// At the first start after a commit, require the restated definitions to be all of one
-    /// version and install the rest of the latest. The start holds the topology lock.
-    pub(crate) async fn install_local_catalog(&self) -> Result<(), DbError> {
+    /// Install the rest of the latest version once a checkpoint has committed. The definitions
+    /// issued so far must satisfy `restated`. Callers hold the topology lock.
+    pub(crate) async fn install_latest_local_catalog(
+        &self,
+        restated: Restated,
+    ) -> Result<(), DbError> {
         self.read_local_catalog().await?;
-        let (installed, latest) = {
+        let (installed, catalog) = {
             let state = self.local_catalog.lock();
             let LocalCatalog::Restating(restatement) = &*state else {
                 return Ok(());
             };
-            if !restatement.restates_one_version() {
+            let unrestated =
+                matches!(restated, Restated::OneVersionOrNone) && restatement.is_empty();
+            if !unrestated && !restatement.restates_one_version() {
                 return Err(checkpoint_error(format!(
                     "the {} definitions issued before start are neither the {} the committed \
                      checkpoint was taken with nor the {} the database was first started with; \
@@ -198,23 +220,32 @@ impl LaminarDB {
                     restatement.catalog.bootstrap.entries.len(),
                 )));
             }
-            (
-                restatement.installed,
-                restatement.catalog.latest.entries.clone(),
-            )
+            (restatement.installed, restatement.catalog.clone())
         };
-        if installed < latest.len() {
-            self.install_local_entries(&latest[installed..]).await?;
+        self.install_remaining_entries(&catalog.latest.entries, installed)
+            .await?;
+        *self.local_catalog.lock() = LocalCatalog::Bound(catalog);
+        Ok(())
+    }
+
+    /// Install the entries after the first `installed`, which are in place, then require the
+    /// catalog to hold exactly `entries` with their recorded generations.
+    pub(super) async fn install_remaining_entries(
+        &self,
+        entries: &[CatalogManifestEntry],
+        installed: usize,
+    ) -> Result<(), DbError> {
+        if installed < entries.len() {
+            self.install_local_entries(&entries[installed..]).await?;
         }
         self.connector_manager
             .lock()
-            .apply_catalog_generations(&latest)?;
-        if self.catalog_ddl_inventory()? != latest {
+            .apply_catalog_generations(entries)?;
+        if self.catalog_ddl_inventory()? != entries {
             return Err(checkpoint_error(
                 "the installed definitions differ from the local catalog",
             ));
         }
-        *self.local_catalog.lock() = LocalCatalog::Bound;
         Ok(())
     }
 

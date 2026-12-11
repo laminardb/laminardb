@@ -391,11 +391,15 @@ impl CheckpointCoordinator {
             self.validate_recovery_target_until(&outcome, &committed, target, deadline)
                 .await?;
         }
-        let recovered = self
+        let migration = self.continued_topology_migration(&outcome, &committed, recovery_scope)?;
+        let reader_identity = migration.as_ref().map_or(&pipeline_identity, |migration| {
+            &migration.crossing.parent_pipeline
+        });
+        let mut recovered = self
             .load_recovered_state_until(
                 &outcome,
                 &committed,
-                &pipeline_identity,
+                reader_identity,
                 &deployment_id,
                 recovery_scope,
                 cluster_target,
@@ -405,7 +409,41 @@ impl CheckpointCoordinator {
         self.continue_recovered_sinks_until(&outcome, &committed, &recovered, deadline)
             .await?;
         self.install_recovered_metadata(&outcome, &committed, &recovered)?;
+        if let Some(migration) = &migration {
+            recovered.continue_topology_migration(migration);
+        }
         Ok(recovered)
+    }
+
+    /// The bound local topology migration when the selected cut is its parent cut: this pipeline
+    /// is its target and recovers that cut, read under the parent's identity.
+    fn continued_topology_migration(
+        &self,
+        outcome: &CheckpointOutcome,
+        committed: &CommittedCheckpointIndex,
+        recovery_scope: CheckpointScope,
+    ) -> Result<Option<laminar_core::catalog::LocalTopologyMigration>, DbError> {
+        let Some(migration) = self.topology_migration.as_ref() else {
+            return Ok(None);
+        };
+        let crossing = &migration.crossing;
+        if outcome.committed_checkpoint.as_ref() != Some(&crossing.parent_cut) {
+            return Ok(None);
+        }
+        if recovery_scope != CheckpointScope::Local
+            || committed.pipeline_identity != crossing.parent_pipeline
+            || committed.deployment_id != crossing.deployment_id
+            || self.expected_deployment_id()? != crossing.deployment_id
+            || self.expected_pipeline_identity()? != crossing.target_pipeline
+        {
+            return Err(DbError::Checkpoint(format!(
+                "[LDB-6041] the topology migration recorded from checkpoint {} does not match \
+                 this pipeline: start the definitions it recorded, or abandon it with \
+                 LaminarDB::abandon_topology_migration",
+                crossing.parent_cut.checkpoint_id
+            )));
+        }
+        Ok(Some(migration.clone()))
     }
 }
 

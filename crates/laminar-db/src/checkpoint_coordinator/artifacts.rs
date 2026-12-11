@@ -123,7 +123,14 @@ impl CheckpointCoordinator {
         if inventory.deployment_id != self.expected_deployment_id()? {
             return Err(DbError::Checkpoint(foreign.into()));
         }
-        if inventory.pipeline_identity != self.expected_pipeline_identity()? {
+        let expected = self.expected_pipeline_identity()?;
+        let is_settleable = inventory.assignment_fence.is_none()
+            && self.decision_store.as_ref().is_some_and(|store| {
+                store
+                    .identity_crossings()
+                    .admits_attempt_of(&expected, &inventory.pipeline_identity)
+            });
+        if !is_settleable && inventory.pipeline_identity != expected {
             return Err(DbError::Checkpoint(match inventory.assignment_fence {
                 None => format!(
                     "{foreign}: {}",

@@ -216,6 +216,8 @@ pub struct CheckpointCoordinator {
     pipeline_identity: Option<PipelineIdentity>,
     deployment_id: Option<String>,
     decision_store: Option<Arc<laminar_core::checkpoint_decision::CheckpointDecisionStore>>,
+    /// The local topology migration whose parent cut this pipeline may recover.
+    topology_migration: Option<laminar_core::catalog::LocalTopologyMigration>,
     active_sink_witness: Option<laminar_core::checkpoint_decision::CheckpointSinkOpenWitness>,
     active_sink_artifact_intents: Option<ActiveSinkArtifactIntents>,
     prepared: HashMap<CheckpointAttempt, (Arc<CheckpointManifest>, Bytes)>,

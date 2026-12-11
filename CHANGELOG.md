@@ -26,6 +26,21 @@
   topology changes with `LDB-6043`. Older releases ignore the directory; if one changes the
   definitions and commits, delete `catalog/local-topology-v1` before upgrading again and start with
   the definitions that checkpoint was taken with, as any others fail with `LDB-6041`.
+- Embedded: `LaminarDB::migrate_topology` changes the topology of a stopped database that
+  checkpoints to the local filesystem and keeps its committed state. It takes `CREATE` and `DROP`
+  statements for sources, sinks, streams and materialized views, compiles them against the
+  definitions of the latest committed checkpoint and records them as the next catalog version; the
+  next start continues from that checkpoint. Kept objects keep their state and source positions, an
+  added source starts from its configured start position, added streams, views and sinks start
+  empty at the checkpoint, and removed objects' state is dropped. Once the migrated pipeline
+  commits, retention deletes the checkpoints taken before the migration. A restart with either the
+  original or the migrated definitions runs the migrated pipeline. Refused before anything is
+  recorded: exactly-once delivery, process functions, custom functions or optimizer rules, interval
+  or temporal joins, table and lookup table changes, an object dropped and created again in one
+  migration, an added materialized view over a kept stream or view, and an added stateful stream or
+  view over updates to rows from before the checkpoint (a keyed or changelog source, or an
+  `EMIT CHANGES` stream). `LaminarDB::abandon_topology_migration` restores the previous definitions
+  until the migrated pipeline commits a checkpoint.
 - MongoDB CDC: `output.mode = 'changelog'` emits each document version with a trailing
   `__weight`: an insert adds the new document, a delete retracts the old one, and an update or
   replace retracts the old version, then adds the new one, both read from MongoDB's pre- and

@@ -1,0 +1,658 @@
+//! A stopped, checkpointed local database migrates its topology and keeps its committed state:
+//! kept objects continue, added objects start empty at the checkpoint, removed objects' state is
+//! dropped, and the parent's checkpoints retire once the migrated pipeline commits. A migrated
+//! pipeline killed at any point continues the same way.
+
+#[path = "common/checkpointed_db.rs"]
+mod checkpointed_db;
+// The table location helper serves the tests whose children write tables.
+#[allow(dead_code)]
+#[path = "common/killed_pipeline.rs"]
+mod killed_pipeline;
+#[path = "common/local_catalog.rs"]
+mod local_catalog;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow::array::Int64Array;
+use checkpointed_db::{checkpoint, open};
+use killed_pipeline::{run_until_killed, ChildPipeline};
+use laminar_connectors::connector::DeliveryGuarantee;
+use laminar_db::{CommittedRead, LaminarDB, ObjectChange, ReadLevel, TopologyMigrationReceipt};
+use local_catalog::{await_namespace_released, version, version_count, version_path};
+
+const SOURCE: &str = "CREATE SOURCE gen FROM GENERATOR ('max.rows' = '1000000', \
+                      'rows.per.second' = '2000', 'batch.max.size' = '64')";
+const TOTALS: &str = "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen";
+const SINCE_CUT: &str =
+    "CREATE MATERIALIZED VIEW since_cut AS SELECT COUNT(*) AS n, MIN(seq) AS lowest FROM gen";
+const OTHER: &str = "CREATE SOURCE other FROM GENERATOR ('max.rows' = '1000000', \
+                     'rows.per.second' = '2000', 'batch.max.size' = '64')";
+const OTHER_ROWS: &str =
+    "CREATE MATERIALIZED VIEW other_rows AS SELECT COUNT(*) AS n, MIN(seq) AS lowest FROM other";
+const DOUBLED: &str = "CREATE STREAM doubled AS SELECT seq * 2 AS twice FROM gen";
+const BUCKETS: &str = "CREATE STREAM buckets AS SELECT seq % 4 AS bucket, COUNT(*) AS n \
+                       FROM gen GROUP BY seq % 4 EMIT CHANGES";
+const DELIVERY: DeliveryGuarantee = DeliveryGuarantee::AtLeastOnce;
+const PARENT_ROWS: i64 = 500;
+const DEADLINE: Duration = Duration::from_secs(60);
+const CHILD_STORAGE: &str = "LAMINARDB_MIGRATED_CHILD_STORAGE";
+const KILL_ATTEMPTS: usize = 5;
+
+async fn reopen(storage: &Path) -> Arc<LaminarDB> {
+    await_namespace_released(storage).await;
+    open(storage, DELIVERY, &[] as &[&str]).await
+}
+
+/// Polls `probe` every `interval` until it yields a value; fails with `what` after [`DEADLINE`].
+async fn wait_for<T>(
+    what: &str,
+    interval: Duration,
+    mut probe: impl AsyncFnMut() -> Option<T>,
+) -> T {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        if let Some(value) = probe().await {
+            return value;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(interval).await;
+    }
+}
+
+fn committed_epochs(storage: &Path) -> usize {
+    std::fs::read_dir(storage.join("committed-checkpoints")).map_or(0, Iterator::count)
+}
+
+/// Waits until retention leaves only the latest committed checkpoint.
+async fn assert_parents_retired(storage: &Path) {
+    wait_for(
+        "the parent's committed checkpoints remain",
+        Duration::from_millis(100),
+        async || (committed_epochs(storage) <= 1).then_some(()),
+    )
+    .await;
+}
+
+/// The first row's integer columns at the latest committed cut, or `None` without rows.
+async fn committed_row(db: &LaminarDB, sql: &str) -> Option<Vec<i64>> {
+    let result = db
+        .read(sql, ReadLevel::Committed(CommittedRead::Latest))
+        .await
+        .expect(sql);
+    let batches = result.rows.read_all().await.expect(sql);
+    let batch = batches.iter().find(|batch| batch.num_rows() > 0)?;
+    Some(
+        batch
+            .columns()
+            .iter()
+            .map(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("an integer column")
+                    .value(0)
+            })
+            .collect(),
+    )
+}
+
+async fn committed_count(db: &LaminarDB, sql: &str) -> i64 {
+    committed_row(db, sql)
+        .await
+        .unwrap_or_else(|| panic!("{sql}: no rows"))[0]
+}
+
+/// Checkpoints the running `db` until `totals` counts at least [`PARENT_ROWS`] rows, and returns
+/// the committed count.
+async fn commit_parent(db: &LaminarDB) -> i64 {
+    wait_for(
+        "the parent never counted enough rows",
+        Duration::from_millis(100),
+        async || {
+            checkpoint(db).await;
+            let counted = committed_count(db, "SELECT n FROM totals").await;
+            (counted >= PARENT_ROWS).then_some(counted)
+        },
+    )
+    .await
+}
+
+/// Runs `ddl` until the parent commits, then stops; returns the committed `totals` count.
+async fn committed_parent(storage: &Path, ddl: &[&str]) -> i64 {
+    let db = open(storage, DELIVERY, ddl).await;
+    db.start().await.expect("start");
+    let counted = commit_parent(&db).await;
+    db.shutdown().await.expect("shutdown");
+    counted
+}
+
+fn changes(receipt: &TopologyMigrationReceipt) -> Vec<(&str, ObjectChange)> {
+    receipt
+        .objects
+        .iter()
+        .map(|object| (object.name.as_str(), object.change))
+        .collect()
+}
+
+async fn assert_migration_refused(db: &LaminarDB, sql: &str, reason: &str) {
+    let error = db
+        .migrate_topology(sql)
+        .await
+        .expect_err("the migration must be refused")
+        .to_string();
+    assert!(error.contains(reason), "{sql}: {error}");
+}
+
+/// Starts the migrated `db` and checks that `totals` continued from the parent while
+/// `since_cut` counted from the cut.
+async fn assert_continues_from(db: &Arc<LaminarDB>, parent_count: i64) {
+    db.start().await.expect("start the migrated pipeline");
+    checkpoint(db).await;
+    checkpoint(db).await;
+    let totals = committed_count(db, "SELECT n FROM totals").await;
+    let since_cut = committed_row(db, "SELECT n, lowest FROM since_cut")
+        .await
+        .expect("the added view counted rows");
+    assert_eq!(
+        totals,
+        parent_count + since_cut[0],
+        "the kept view continues from the parent cut and the added view counts from it"
+    );
+    assert_eq!(
+        since_cut[1], parent_count,
+        "the kept source resumes at the cut"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_added_view_starts_at_the_checkpoint_and_kept_state_continues() {
+    let storage = tempfile::tempdir().unwrap();
+    let parent_count = committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+
+    let db = reopen(storage.path()).await;
+    let receipt = db.migrate_topology(SINCE_CUT).await.expect("migrate");
+    assert_eq!(receipt.catalog_version, 2);
+    assert_eq!(
+        changes(&receipt),
+        [
+            ("gen", ObjectChange::Kept),
+            ("since_cut", ObjectChange::Added),
+            ("totals", ObjectChange::Kept),
+        ]
+    );
+    assert_ne!(
+        receipt.parent_pipeline_sha256,
+        receipt.target_pipeline_sha256
+    );
+    assert_continues_from(&db, parent_count).await;
+    assert_parents_retired(storage.path()).await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start()
+        .await
+        .expect("the original definitions restart the migrated pipeline");
+    committed_count(&db, "SELECT n FROM since_cut").await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS, SINCE_CUT]).await;
+    db.start()
+        .await
+        .expect("the migrated definitions restart the migrated pipeline");
+    db.shutdown().await.expect("shutdown");
+    assert_eq!(version_count(storage.path()), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_migrates_the_pipeline_it_started() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("start");
+    let parent_count = commit_parent(&db).await;
+    assert_migration_refused(&db, SINCE_CUT, "stop the pipeline").await;
+    db.stop_pipeline().await.expect("stop");
+
+    db.migrate_topology(SINCE_CUT).await.expect("migrate");
+    assert_continues_from(&db, parent_count).await;
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_view_and_source_lose_their_state_and_the_rest_continues() {
+    let storage = tempfile::tempdir().unwrap();
+    let parent_count = committed_parent(storage.path(), &[SOURCE, OTHER, OTHER_ROWS, TOTALS]).await;
+
+    let db = reopen(storage.path()).await;
+    let receipt = db
+        .migrate_topology("DROP MATERIALIZED VIEW other_rows; DROP SOURCE other")
+        .await
+        .expect("migrate");
+    assert_eq!(
+        changes(&receipt),
+        [
+            ("gen", ObjectChange::Kept),
+            ("other", ObjectChange::Removed),
+            ("other_rows", ObjectChange::Removed),
+            ("totals", ObjectChange::Kept),
+        ]
+    );
+    db.start().await.expect("start the migrated pipeline");
+    assert_eq!(
+        committed_count(&db, "SELECT n FROM totals").await,
+        parent_count,
+        "before its first commit the migrated pipeline serves the parent cut"
+    );
+    checkpoint(&db).await;
+    assert!(committed_count(&db, "SELECT n FROM totals").await >= parent_count);
+    db.execute("SELECT n FROM other_rows")
+        .await
+        .expect_err("the dropped view is gone");
+    assert_parents_retired(storage.path()).await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = open(
+        storage.path(),
+        DELIVERY,
+        &[SOURCE, OTHER, OTHER_ROWS, TOTALS],
+    )
+    .await;
+    db.start()
+        .await
+        .expect("the original definitions restart the migrated pipeline");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_added_source_starts_from_its_initial_position() {
+    let storage = tempfile::tempdir().unwrap();
+    committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+
+    let db = reopen(storage.path()).await;
+    db.migrate_topology(&format!("{OTHER}; {OTHER_ROWS}"))
+        .await
+        .expect("migrate");
+    db.start().await.expect("start the migrated pipeline");
+    let other_rows = wait_for(
+        "no rows from the added source",
+        Duration::from_millis(100),
+        async || {
+            checkpoint(&db).await;
+            committed_row(&db, "SELECT n, lowest FROM other_rows").await
+        },
+    )
+    .await;
+    assert_eq!(
+        other_rows[1], 0,
+        "the added source starts from its first row"
+    );
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_migrations_record_nothing() {
+    let storage = tempfile::tempdir().unwrap();
+    committed_parent(storage.path(), &[SOURCE, TOTALS, DOUBLED, BUCKETS]).await;
+
+    let db = reopen(storage.path()).await;
+    for (sql, reason) in [
+        ("", "no statements"),
+        ("CREATE TABLE t (id BIGINT)", "creates and drops sources"),
+        (
+            "DROP MATERIALIZED VIEW totals; \
+             CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen",
+            "cannot be replaced in one migration",
+        ),
+        (
+            "CREATE OR REPLACE MATERIALIZED VIEW totals AS \
+             SELECT COUNT(*) AS n FROM gen WHERE seq >= 0",
+            "is not atomic",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS totals AS SELECT COUNT(*) AS n FROM gen",
+            "leaves the topology unchanged",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW peak AS SELECT MAX(twice) AS highest FROM doubled",
+            "reads a kept stream or view",
+        ),
+        (
+            "CREATE STREAM total AS SELECT SUM(n) AS rows FROM buckets",
+            "changes to rows from before the checkpoint",
+        ),
+        (
+            "CREATE STREAM counted AS SELECT bucket, n FROM buckets WHERE n > 0; \
+             CREATE STREAM total AS SELECT SUM(n) AS rows FROM counted",
+            "changes to rows from before the checkpoint",
+        ),
+    ] {
+        assert_migration_refused(&db, sql, reason).await;
+    }
+    assert_eq!(version_count(storage.path()), 1);
+    db.start()
+        .await
+        .expect("the parent pipeline starts unchanged");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_needs_a_commit_and_waits_for_the_previous_one_to_start() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    assert_migration_refused(&db, SINCE_CUT, "no checkpoint has committed").await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+    let db = reopen(storage.path()).await;
+    db.migrate_topology(SINCE_CUT).await.expect("migrate");
+    assert_migration_refused(&db, DOUBLED, "has not started").await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = reopen(storage.path()).await;
+    assert_migration_refused(&db, DOUBLED, "has not started").await;
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_migration_continues_the_first_and_retires_both_parents() {
+    let storage = tempfile::tempdir().unwrap();
+    let parent_count = committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+
+    let db = reopen(storage.path()).await;
+    db.migrate_topology(SINCE_CUT)
+        .await
+        .expect("first migration");
+    assert_continues_from(&db, parent_count).await;
+    db.stop_pipeline().await.expect("stop");
+    let receipt = db
+        .migrate_topology(&format!("{DOUBLED}; DROP MATERIALIZED VIEW since_cut"))
+        .await
+        .expect("second migration");
+    assert_eq!(receipt.catalog_version, 3);
+    db.start().await.expect("start the second migration");
+    checkpoint(&db).await;
+    checkpoint(&db).await;
+    assert!(committed_count(&db, "SELECT n FROM totals").await >= parent_count);
+    assert_parents_retired(storage.path()).await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("restart after two migrations");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abandoning_a_migration_restores_the_parent_definitions() {
+    let storage = tempfile::tempdir().unwrap();
+    let parent_count = committed_parent(storage.path(), &[SOURCE, DOUBLED, TOTALS]).await;
+
+    let db = reopen(storage.path()).await;
+    let error = db
+        .abandon_topology_migration()
+        .await
+        .expect_err("nothing to abandon")
+        .to_string();
+    assert!(error.contains("no topology migration"), "{error}");
+    db.migrate_topology(&format!("DROP STREAM doubled; {SINCE_CUT}"))
+        .await
+        .expect("migrate");
+    db.abandon_topology_migration().await.expect("abandon");
+    let abandoned = version(storage.path(), 3);
+    assert_eq!(abandoned["entries"], version(storage.path(), 1)["entries"]);
+    assert!(abandoned.get("migration").is_none());
+
+    db.start().await.expect("the parent pipeline starts again");
+    checkpoint(&db).await;
+    assert!(committed_count(&db, "SELECT n FROM totals").await >= parent_count);
+    db.execute("SELECT n FROM since_cut")
+        .await
+        .expect_err("the abandoned view is gone");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_process_abandons_a_migration_until_it_commits() {
+    let storage = tempfile::tempdir().unwrap();
+    committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+    let db = reopen(storage.path()).await;
+    db.migrate_topology(SINCE_CUT).await.expect("migrate");
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = reopen(storage.path()).await;
+    db.abandon_topology_migration().await.expect("abandon");
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("the parent definitions start");
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = reopen(storage.path()).await;
+    db.migrate_topology(SINCE_CUT).await.expect("migrate again");
+    db.start().await.expect("start the migrated pipeline");
+    checkpoint(&db).await;
+    db.stop_pipeline().await.expect("stop");
+    let error = db
+        .abandon_topology_migration()
+        .await
+        .expect_err("a committed migration cannot be abandoned")
+        .to_string();
+    assert!(error.contains("has committed a checkpoint"), "{error}");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_after_a_migration_refuses_other_definitions() {
+    let storage = tempfile::tempdir().unwrap();
+    committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+    let db = reopen(storage.path()).await;
+    db.migrate_topology(SINCE_CUT).await.expect("migrate");
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = reopen(storage.path()).await;
+    let error = db
+        .execute("CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen WHERE seq >= 0")
+        .await
+        .expect_err("a changed definition is refused")
+        .to_string();
+    assert!(error.contains("LDB-6043"), "{error}");
+    db.shutdown().await.expect("shutdown");
+}
+
+/// Child role: restart the migrated pipeline from the original definitions until killed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrated_child_pipeline() {
+    let Some(storage) = std::env::var_os(CHILD_STORAGE) else {
+        return;
+    };
+    let statements = [SOURCE.to_owned(), TOTALS.to_owned()];
+    run_until_killed(Path::new(&storage), &statements, DELIVERY, None).await;
+}
+
+fn decision_head(storage: &Path) -> Option<serde_json::Value> {
+    let deployment = std::fs::read_dir(storage.join("checkpoint-decisions"))
+        .ok()?
+        .next()?
+        .ok()?
+        .path();
+    serde_json::from_slice(&std::fs::read(deployment.join("head")).ok()?).ok()
+}
+
+/// When the parent kills the migrated child pipeline.
+#[derive(Clone, Copy)]
+enum KillPoint {
+    /// Once the child has begun its first checkpoint.
+    FirstCheckpoint,
+    /// Once the child has committed its first checkpoint.
+    FirstCommit,
+}
+
+/// A migrated pipeline killed in a child process.
+struct KilledMigration {
+    parent_count: i64,
+    has_target_commit: bool,
+}
+
+/// Commits a parent, migrates it to add `since_cut`, runs the migrated pipeline in a child
+/// process and kills it at `kill_point`.
+async fn kill_migrated_child(storage: &Path, kill_point: KillPoint) -> KilledMigration {
+    let parent_count = committed_parent(storage, &[SOURCE, TOTALS]).await;
+    let db = reopen(storage).await;
+    db.migrate_topology(SINCE_CUT).await.expect("migrate");
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+    let parent_commit =
+        decision_head(storage).expect("the parent's decision head")["latest_commit"].clone();
+
+    let mut child = ChildPipeline::spawn(
+        "migrated_child_pipeline",
+        &[(CHILD_STORAGE, storage.as_os_str())],
+    );
+    wait_for(
+        "the child never checkpointed",
+        Duration::from_millis(1),
+        async || {
+            child.assert_running();
+            let head = decision_head(storage)?;
+            let has_committed = head["latest_commit"] != parent_commit;
+            match kill_point {
+                KillPoint::FirstCheckpoint => has_committed || !head["active_artifacts"].is_null(),
+                KillPoint::FirstCommit => has_committed,
+            }
+            .then_some(())
+        },
+    )
+    .await;
+    drop(child);
+    let head = decision_head(storage).expect("the decision head");
+    KilledMigration {
+        parent_count,
+        has_target_commit: head["latest_commit"] != parent_commit,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migrated_pipeline_killed_in_its_first_checkpoints_continues() {
+    for kill_point in [KillPoint::FirstCheckpoint, KillPoint::FirstCommit] {
+        let storage = tempfile::tempdir().unwrap();
+        let killed = kill_migrated_child(storage.path(), kill_point).await;
+        let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+        assert_continues_from(&db, killed.parent_count).await;
+        assert_parents_retired(storage.path()).await;
+        db.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_killed_before_its_first_commit_can_be_abandoned() {
+    for _ in 0..KILL_ATTEMPTS {
+        let storage = tempfile::tempdir().unwrap();
+        let killed = kill_migrated_child(storage.path(), KillPoint::FirstCheckpoint).await;
+        let db = reopen(storage.path()).await;
+        let abandoned = db.abandon_topology_migration().await;
+        db.shutdown().await.expect("shutdown");
+        drop(db);
+        if killed.has_target_commit {
+            let error = abandoned.expect_err("a committed migration cannot be abandoned");
+            assert!(
+                error.to_string().contains("has committed a checkpoint"),
+                "{error}"
+            );
+            continue;
+        }
+        abandoned.expect("abandon a migration killed in its first checkpoint");
+        let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+        db.start()
+            .await
+            .expect("the parent starts past the killed checkpoint");
+        checkpoint(&db).await;
+        assert!(committed_count(&db, "SELECT n FROM totals").await >= killed.parent_count);
+        db.execute("SELECT n FROM since_cut")
+            .await
+            .expect_err("the abandoned view is gone");
+        db.shutdown().await.expect("shutdown");
+        return;
+    }
+    panic!("every kill landed after the migrated pipeline's first commit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catalog_version_torn_by_a_kill_does_not_block_a_migration() {
+    let storage = tempfile::tempdir().unwrap();
+    let parent_count = committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+    let torn = version_path(storage.path(), 2).with_extension("json#1");
+    std::fs::write(&torn, b"{\"format_version\":").unwrap();
+
+    let db = reopen(storage.path()).await;
+    let receipt = db.migrate_topology(SINCE_CUT).await.expect("migrate");
+    assert_eq!(receipt.catalog_version, 2);
+    assert_eq!(
+        version(storage.path(), 2)["migration"]["objects"][1]["name"],
+        "since_cut"
+    );
+    assert_continues_from(&db, parent_count).await;
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_only_view_starts_at_its_migration_keeps_its_log_and_can_be_dropped() {
+    let storage = tempfile::tempdir().unwrap();
+    let parent_count = committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+
+    let db = reopen(storage.path()).await;
+    db.migrate_topology(
+        "CREATE MATERIALIZED VIEW recent AS SELECT seq FROM gen WITH (retention = '100000 rows')",
+    )
+    .await
+    .expect("migrate");
+    db.start().await.expect("start the migrated pipeline");
+    checkpoint(&db).await;
+    checkpoint(&db).await;
+    let lowest = committed_count(&db, "SELECT MIN(seq) AS lowest FROM recent").await;
+    assert_eq!(
+        lowest, parent_count,
+        "the added view logs rows from the cut"
+    );
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("restart with the added view's log");
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = reopen(storage.path()).await;
+    db.migrate_topology(SINCE_CUT)
+        .await
+        .expect("migrate keeping the view");
+    db.start().await.expect("start with the kept view");
+    checkpoint(&db).await;
+    let lowest = committed_count(&db, "SELECT MIN(seq) AS lowest FROM recent").await;
+    assert_eq!(
+        lowest, parent_count,
+        "the kept view keeps its rows from before the cut"
+    );
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = reopen(storage.path()).await;
+    db.migrate_topology("DROP MATERIALIZED VIEW recent")
+        .await
+        .expect("migrate dropping the view");
+    db.start().await.expect("start without the dropped view");
+    checkpoint(&db).await;
+    db.execute("SELECT seq FROM recent")
+        .await
+        .expect_err("the dropped view is gone");
+    db.shutdown().await.expect("shutdown");
+}

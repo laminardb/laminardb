@@ -207,7 +207,9 @@ local catalog in `catalog/local-topology-v1/`. Once a checkpoint has committed, 
 start whose definitions restate the latest or the first-started version restores
 the latest's sources from those bindings without contacting their schemas again;
 any other set fails with `LDB-6041`. Before a commit, a start runs the definitions
-it is given. Cluster catalog entries carry the binding through the existing generation
+it is given. A topology migration (`LaminarDB::migrate_topology`) resolves an added
+source once, when it records the migration's catalog version, and later starts restore
+it from that version. Cluster catalog entries carry the binding through the existing generation
 and conditional manifest authority. Recovery identities include the contract.
 
 On a running cluster, the leader resolves a new or replaced source once, when it

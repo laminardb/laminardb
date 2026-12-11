@@ -9,7 +9,7 @@ pub(crate) use entry::MAX_CATALOG_ENTRIES;
 pub(crate) use entry::{validate_catalog_entries, MAX_CATALOG_BYTES};
 pub use local_topology::{
     LocalTopologyBootstrap, LocalTopologyCatalog, LocalTopologyError, LocalTopologyLog,
-    LocalTopologyVersion,
+    LocalTopologyMigration, LocalTopologyObject, LocalTopologyTransition, LocalTopologyVersion,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,15 @@ pub fn stage_owner(name: &str) -> Option<&str> {
     let (owner, index) = name.rsplit_once(STAGE_MARKER)?;
     (!owner.is_empty() && !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
         .then_some(owner)
+}
+
+/// The catalog object whose state the graph operator `operator` holds: a stream's or view's own
+/// operator, a stage split out of its query, or a view's result operator.
+#[must_use]
+pub fn operator_owner(operator: &str) -> &str {
+    stage_owner(operator)
+        .or_else(|| operator.strip_suffix(crate::mv::VIEW_RESULT_OPERATOR_SUFFIX))
+        .unwrap_or(operator)
 }
 
 #[cfg(test)]

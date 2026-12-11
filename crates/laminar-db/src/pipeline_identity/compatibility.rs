@@ -54,21 +54,24 @@ fn insert(
 ) -> Result<(), DbError> {
     let identity = digest(&("laminardb-topology-definition-v1", kind, definition))?;
     if objects.insert(name.to_owned(), identity).is_some() {
-        return Err(
-            laminar_core::cluster::control::TopologyError::Invalid(format!(
-                "canonical pipeline repeats object '{name}'"
-            ))
-            .into(),
-        );
+        return Err(identity_error(format!(
+            "canonical pipeline repeats object '{name}'"
+        )));
     }
     Ok(())
 }
 
 pub(crate) fn digest(value: &impl Serialize) -> Result<String, DbError> {
     let encoded = serde_json::to_vec(value).map_err(|error| {
-        laminar_core::cluster::control::TopologyError::Invalid(format!(
-            "topology compatibility encoding failed: {error}"
-        ))
+        identity_error(format!("topology compatibility encoding failed: {error}"))
     })?;
     Ok(format!("{:x}", Sha256::digest(encoded)))
+}
+
+/// Cluster planning reports a broken identity invariant as an invalid topology.
+fn identity_error(message: String) -> DbError {
+    #[cfg(feature = "cluster")]
+    return laminar_core::cluster::control::TopologyError::Invalid(message).into();
+    #[cfg(not(feature = "cluster"))]
+    DbError::Checkpoint(message)
 }

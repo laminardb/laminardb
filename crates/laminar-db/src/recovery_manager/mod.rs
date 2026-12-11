@@ -19,6 +19,7 @@ use crate::error::DbError;
 mod frame_selection;
 #[cfg(feature = "cluster")]
 mod subscription_output;
+mod topology_migration;
 
 use frame_selection::{
     select_local_state_frames, select_reassigned_state_frames, select_same_assignment_frames,
@@ -52,6 +53,10 @@ pub struct RecoveredState {
     pub state_frames: Vec<RecoveredStateFrame>,
     /// Whether the active assignment is newer than the committed assignment that owns the cut.
     pub(crate) reassigned: bool,
+    /// Objects a local topology migration added after this cut, which start empty at it.
+    pub(crate) added_at_cut: BTreeSet<String>,
+    /// Objects a local topology migration removed after this cut, whose state ends at it.
+    pub(crate) removed_at_cut: BTreeSet<String>,
     /// Committed owner of every vnode, in vnode order.
     #[cfg(any(feature = "cluster", test))]
     pub(crate) predecessor_owners: Vec<NodeId>,
@@ -445,6 +450,8 @@ impl<'a> RecoveryManager<'a> {
             manifests,
             state_frames,
             reassigned: selection.reassigned,
+            added_at_cut: BTreeSet::new(),
+            removed_at_cut: BTreeSet::new(),
             #[cfg(any(feature = "cluster", test))]
             predecessor_owners: selection.predecessor_owners,
             #[cfg(any(feature = "cluster", test))]

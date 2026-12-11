@@ -349,6 +349,7 @@ mod sink_preparation;
 mod source_contracts;
 mod startup;
 mod startup_preparation;
+pub(crate) use startup_preparation::CompiledLocalTopology;
 #[cfg(feature = "cluster")]
 mod topology_installation;
 #[cfg(feature = "cluster")]

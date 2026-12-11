@@ -52,4 +52,33 @@ impl LaminarDB {
         *namespace = Some(std::sync::Arc::new(lock));
         Ok(Some(root))
     }
+
+    /// A catalog that compiles this database's definitions outside its checkpoint namespace: the
+    /// same configuration, variables, optimizer rules, connector registry and vnode domain, with
+    /// no checkpoints.
+    pub(crate) fn isolated_local_catalog(&self) -> Result<LaminarDB, DbError> {
+        let mut config = self.config.clone();
+        config.checkpoint = None;
+        let mut candidate = Self::open_with_config_and_vars_and_rules(
+            config,
+            self.config_vars.as_ref().clone(),
+            &self.physical_optimizer_rules,
+            self.pipeline_target_partitions,
+            RuntimeMode::Local,
+        )?;
+        candidate.connector_registry = std::sync::Arc::clone(&self.connector_registry);
+        candidate
+            .vnode_registry
+            .lock()
+            .clone_from(&self.vnode_registry.lock());
+        Ok(candidate)
+    }
+
+    /// Whether the application registered functions or optimizer rules an isolated catalog
+    /// cannot reproduce.
+    pub(crate) fn has_custom_planning_extensions(&self) -> bool {
+        !self.custom_udfs.is_empty()
+            || !self.custom_udafs.is_empty()
+            || !self.physical_optimizer_rules.is_empty()
+    }
 }

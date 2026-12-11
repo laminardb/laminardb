@@ -534,13 +534,27 @@ impl MvStore {
     /// Restore a complete checkpoint into a private image: changelog views from the slices their
     /// graph nodes restored, append views from the logs `manifest` retains plus the logs
     /// `adopted` from participants that left. The live store is never mutated.
+    #[cfg(any(test, feature = "cluster"))]
     pub fn recovery_image(
         &self,
         restored_views: Vec<RestoredView>,
         manifest: Option<&laminar_core::checkpoint::CheckpointManifest>,
         adopted: &[laminar_core::checkpoint::AdoptedViewLog],
     ) -> Result<Self, DbError> {
-        let mut image = self.restored_image(restored_views, manifest, |_| true)?;
+        self.recovery_image_restoring(restored_views, manifest, adopted, |_| true)
+    }
+
+    /// As `recovery_image`, except that only the views `restores` names take their logs from
+    /// `manifest`: views a local topology migration adds start empty, and the logs of views it
+    /// removes are left behind.
+    pub(crate) fn recovery_image_restoring(
+        &self,
+        restored_views: Vec<RestoredView>,
+        manifest: Option<&laminar_core::checkpoint::CheckpointManifest>,
+        adopted: &[laminar_core::checkpoint::AdoptedViewLog],
+        restores: impl Fn(&str) -> bool,
+    ) -> Result<Self, DbError> {
+        let mut image = self.restored_image(restored_views, manifest, restores)?;
         image.adopt_view_logs(adopted)?;
         Ok(image)
     }

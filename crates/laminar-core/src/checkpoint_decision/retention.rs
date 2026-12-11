@@ -273,8 +273,8 @@ impl CheckpointDecisionStore {
                     }
                 }
                 let current_index = self.load_committed_checkpoint(current).await?;
-                protected_index
-                    .validate_predecessor_index(&current_index)
+                self.identity_crossings
+                    .validate_recorded_predecessor(&protected_index, &current_index)
                     .map_err(DecisionError::Conflict)?;
                 CheckpointRetentionState::DeleteData {
                     cursor: CheckpointRetentionCursor {

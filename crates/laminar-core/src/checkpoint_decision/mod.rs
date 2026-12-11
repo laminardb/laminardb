@@ -7,7 +7,7 @@ use crate::checkpoint::CheckpointAttempt;
 pub use crate::checkpoint::CheckpointScope;
 use crate::checkpoint::{
     CheckpointAssignmentFence, CommittedCheckpointIndex, CommittedCheckpointRef, LeaderProof,
-    PipelineIdentity, MAX_COMMITTED_CHECKPOINT_INDEX_BYTES,
+    PipelineIdentity, RecordedIdentityCrossings, MAX_COMMITTED_CHECKPOINT_INDEX_BYTES,
 };
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
@@ -31,6 +31,8 @@ pub struct CheckpointDecisionStore {
     /// IDs already covered by the current local durable reservation.
     local_reservation: parking_lot::Mutex<LocalReservation>,
     deployment_id: tokio::sync::OnceCell<String>,
+    /// Identity changes a local catalog records, which commits and retention may cross.
+    identity_crossings: RecordedIdentityCrossings,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -727,7 +729,21 @@ impl CheckpointDecisionStore {
             checkpoint_id_head: parking_lot::Mutex::new(None),
             local_reservation: parking_lot::Mutex::new(LocalReservation::default()),
             deployment_id: tokio::sync::OnceCell::new(),
+            identity_crossings: RecordedIdentityCrossings::default(),
         }
+    }
+
+    /// Let commits and retention cross the identity changes a local catalog records.
+    #[must_use]
+    pub fn with_identity_crossings(mut self, crossings: RecordedIdentityCrossings) -> Self {
+        self.identity_crossings = crossings;
+        self
+    }
+
+    /// The identity crossings this store accepts.
+    #[must_use]
+    pub fn identity_crossings(&self) -> &RecordedIdentityCrossings {
+        &self.identity_crossings
     }
 
     fn decision_head_path(deployment_id: &str) -> OsPath {

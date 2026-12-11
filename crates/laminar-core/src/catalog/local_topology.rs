@@ -1,9 +1,12 @@
 //! Create-only versions of a local database's catalog, kept in its checkpoint namespace.
 //!
-//! Each version is a complete ordered inventory. Loading probes `v1`, `v2`, … by exact name until
+//! Each version is a complete ordered inventory. Loading reads `v1`, `v2`, … by exact name until
 //! one is missing, so the namespace is never listed, and creating the next version is the only
-//! commit point. Versions are never replaced or pruned.
+//! commit point. Versions are never replaced or pruned. A version a topology migration created
+//! records it: the committed cut it continues, both pipelines' identities, and what happens to
+//! each object.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,7 +14,8 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::{Deserialize, Serialize};
 
-use super::{validate_catalog_entries, CatalogManifestEntry, MAX_CATALOG_BYTES};
+use super::{validate_catalog_entries, CatalogManifestEntry, CatalogObjectKind, MAX_CATALOG_BYTES};
+use crate::checkpoint::{PipelineIdentityCrossing, RecordedIdentityCrossings};
 
 const PREFIX: &str = "catalog/local-topology-v1";
 const FORMAT_VERSION: u16 = 1;
@@ -32,6 +36,46 @@ pub struct LocalTopologyVersion {
     pub bootstrap_sequence: u64,
     /// Definitions in creation order.
     pub entries: Vec<CatalogManifestEntry>,
+    /// The topology migration that created this version, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<LocalTopologyMigration>,
+}
+
+/// A topology migration: the committed cut the target pipeline continues and each object's fate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalTopologyMigration {
+    /// The parent cut and both pipelines' identities.
+    pub crossing: PipelineIdentityCrossing,
+    /// Every object of the parent or the target, sorted by name.
+    pub objects: Vec<LocalTopologyObject>,
+}
+
+/// One object of a topology migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalTopologyObject {
+    /// Catalog name.
+    pub name: String,
+    /// Catalog kind.
+    pub kind: CatalogObjectKind,
+    /// Incarnation of the name.
+    pub catalog_generation: u64,
+    /// What the migration does with the object.
+    pub transition: LocalTopologyTransition,
+}
+
+/// What a topology migration does with one object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalTopologyTransition {
+    /// The object, its state and a source's position continue from the parent cut.
+    Keep,
+    /// The object starts at the parent cut: a source from its initial position, anything else
+    /// empty.
+    Add,
+    /// The object and its state end at the parent cut.
+    Remove,
 }
 
 /// The versions a start compares its definitions with.
@@ -41,6 +85,64 @@ pub struct LocalTopologyCatalog {
     pub latest: LocalTopologyVersion,
     /// The version `latest` names as its bootstrap; equal to `latest` when it names itself.
     pub bootstrap: LocalTopologyVersion,
+    /// The identity crossings the versions record.
+    pub crossings: RecordedIdentityCrossings,
+}
+
+impl LocalTopologyCatalog {
+    fn first(version: LocalTopologyVersion) -> Result<Self, LocalTopologyError> {
+        if version.migration.is_some() {
+            return Err(invalid(
+                version.sequence,
+                "the first version records a migration",
+            ));
+        }
+        Ok(Self {
+            bootstrap: version.clone(),
+            latest: version,
+            crossings: RecordedIdentityCrossings::default(),
+        })
+    }
+
+    /// The catalog once `version`, the version after `latest`, is the newest.
+    ///
+    /// # Errors
+    /// A version that does not follow `latest`, or names a bootstrap other than its own or
+    /// `latest`'s.
+    pub fn followed_by(self, version: LocalTopologyVersion) -> Result<Self, LocalTopologyError> {
+        if version.sequence != self.latest.sequence + 1 {
+            return Err(invalid(
+                version.sequence,
+                "it does not follow the latest version",
+            ));
+        }
+        self.followed_by_unchecked(version)
+    }
+
+    fn followed_by_unchecked(
+        mut self,
+        version: LocalTopologyVersion,
+    ) -> Result<Self, LocalTopologyError> {
+        if version.bootstrap_sequence == version.sequence {
+            self.bootstrap = version.clone();
+        } else if version.bootstrap_sequence != self.bootstrap.sequence {
+            return Err(invalid(
+                version.sequence,
+                format!(
+                    "bootstrap {} is not the latest bootstrap",
+                    version.bootstrap_sequence
+                ),
+            ));
+        }
+        let crossing = version
+            .migration
+            .as_ref()
+            .map(|migration| migration.crossing.clone());
+        self.crossings.recorded.extend(crossing.clone());
+        self.crossings.current = crossing;
+        self.latest = version;
+        Ok(self)
+    }
 }
 
 /// Which bootstrap a new version names.
@@ -86,44 +188,40 @@ impl LocalTopologyLog {
         Self { store }
     }
 
-    /// Read the latest version and its bootstrap, or `None` before the first version.
+    /// Read the latest version, its bootstrap and every recorded crossing, or `None` before the
+    /// first version.
     ///
     /// # Errors
     /// Storage failures and any version that is malformed, too large, or names a bootstrap it
     /// cannot have.
     pub async fn load(&self) -> Result<Option<LocalTopologyCatalog>, LocalTopologyError> {
-        let mut latest = 0;
-        while latest < MAX_LOCAL_TOPOLOGY_VERSIONS {
-            match self.store.head(&version_path(latest + 1)).await {
-                Ok(_) => latest += 1,
-                Err(object_store::Error::NotFound { .. }) => break,
-                Err(error) => return Err(error.into()),
-            }
+        let mut catalog: Option<LocalTopologyCatalog> = None;
+        for sequence in 1..=MAX_LOCAL_TOPOLOGY_VERSIONS {
+            let version = match self.version(sequence).await {
+                Ok(version) => version,
+                Err(LocalTopologyError::Store(object_store::Error::NotFound { .. })) => break,
+                Err(error) => return Err(error),
+            };
+            catalog = Some(match catalog {
+                Some(catalog) => catalog.followed_by(version)?,
+                None => LocalTopologyCatalog::first(version)?,
+            });
         }
-        if latest == 0 {
-            return Ok(None);
-        }
-        let newest = self.read(latest).await?;
-        let bootstrap = if newest.bootstrap_sequence == latest {
-            newest.clone()
-        } else {
-            self.read(newest.bootstrap_sequence).await?
-        };
-        Ok(Some(LocalTopologyCatalog {
-            latest: newest,
-            bootstrap,
-        }))
+        Ok(catalog)
     }
 
-    /// Create the version after `previous` holding `entries`.
+    /// Create the version after `previous` holding `entries` and the migration that produced
+    /// them, if one did.
     ///
     /// # Errors
-    /// Invalid entries, a full log, a version another writer created first, and storage failures.
+    /// Invalid entries or migration, a full log, a version another writer created first, and
+    /// storage failures.
     pub async fn append(
         &self,
         previous: Option<&LocalTopologyVersion>,
         entries: Vec<CatalogManifestEntry>,
         bootstrap: LocalTopologyBootstrap,
+        migration: Option<LocalTopologyMigration>,
     ) -> Result<LocalTopologyVersion, LocalTopologyError> {
         let sequence = previous.map_or(0, |version| version.sequence) + 1;
         if sequence > MAX_LOCAL_TOPOLOGY_VERSIONS {
@@ -138,6 +236,7 @@ impl LocalTopologyLog {
             sequence,
             bootstrap_sequence,
             entries,
+            migration,
         };
         version.validate(sequence)?;
         let bytes = serde_json::to_vec(&version).map_err(|error| invalid(sequence, &error))?;
@@ -164,7 +263,11 @@ impl LocalTopologyLog {
         }
     }
 
-    async fn read(&self, sequence: u64) -> Result<LocalTopologyVersion, LocalTopologyError> {
+    /// Read version `sequence`.
+    ///
+    /// # Errors
+    /// Storage failures, including `NotFound` past the latest version, and a malformed version.
+    pub async fn version(&self, sequence: u64) -> Result<LocalTopologyVersion, LocalTopologyError> {
         let result = self.store.get(&version_path(sequence)).await?;
         if result.meta.size > MAX_CATALOG_BYTES as u64 {
             return Err(invalid(
@@ -203,7 +306,81 @@ impl LocalTopologyVersion {
                 ),
             ));
         }
-        validate_catalog_entries(&self.entries).map_err(|error| invalid(sequence, &error))
+        validate_catalog_entries(&self.entries).map_err(|error| invalid(sequence, &error))?;
+        match &self.migration {
+            Some(migration) => migration
+                .validate(&self.entries)
+                .map_err(|reason| invalid(sequence, reason)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl LocalTopologyMigration {
+    /// The objects the migration treats with `transition`, by name.
+    pub fn objects_with(
+        &self,
+        transition: LocalTopologyTransition,
+    ) -> impl Iterator<Item = &LocalTopologyObject> {
+        self.objects
+            .iter()
+            .filter(move |object| object.transition == transition)
+    }
+
+    fn validate(&self, entries: &[CatalogManifestEntry]) -> Result<(), String> {
+        self.crossing.validate()?;
+        if self
+            .objects
+            .windows(2)
+            .any(|pair| pair[0].name >= pair[1].name)
+        {
+            return Err("its migration objects are not sorted by unique name".into());
+        }
+        let entries_by_name = entries
+            .iter()
+            .map(|entry| (entry.canonical_name.as_str(), entry))
+            .collect::<BTreeMap<_, _>>();
+        let mut continuing = 0;
+        for object in &self.objects {
+            match (object.transition, entries_by_name.get(object.name.as_str())) {
+                (LocalTopologyTransition::Remove, None) => {}
+                (LocalTopologyTransition::Keep | LocalTopologyTransition::Add, Some(entry))
+                    if entry.kind == object.kind
+                        && entry.catalog_generation == object.catalog_generation =>
+                {
+                    continuing += 1;
+                }
+                _ => {
+                    return Err(format!(
+                        "migration object '{}' does not match the version's entries",
+                        object.name
+                    ));
+                }
+            }
+        }
+        if continuing != entries.len() {
+            return Err("its migration does not describe every entry".into());
+        }
+        let source_names = |transitions: [LocalTopologyTransition; 2]| {
+            self.objects
+                .iter()
+                .filter(|object| {
+                    object.kind == CatalogObjectKind::Source
+                        && transitions.contains(&object.transition)
+                })
+                .map(|object| object.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        if source_names([
+            LocalTopologyTransition::Keep,
+            LocalTopologyTransition::Remove,
+        ]) != self.crossing.parent_source_names
+            || source_names([LocalTopologyTransition::Keep, LocalTopologyTransition::Add])
+                != self.crossing.target_source_names
+        {
+            return Err("its crossing's sources differ from its source objects".into());
+        }
+        Ok(())
     }
 }
 
@@ -253,7 +430,12 @@ mod tests {
         let (log, _) = log();
         assert_eq!(log.load().await.unwrap(), None);
         let first = log
-            .append(None, vec![entry("a")], LocalTopologyBootstrap::Inherit)
+            .append(
+                None,
+                vec![entry("a")],
+                LocalTopologyBootstrap::Inherit,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!((first.sequence, first.bootstrap_sequence), (1, 1));
@@ -262,6 +444,7 @@ mod tests {
                 Some(&first),
                 vec![entry("a"), entry("b")],
                 LocalTopologyBootstrap::Inherit,
+                None,
             )
             .await
             .unwrap();
@@ -274,6 +457,7 @@ mod tests {
                 Some(&second),
                 vec![entry("c")],
                 LocalTopologyBootstrap::Restart,
+                None,
             )
             .await
             .unwrap();
@@ -286,13 +470,19 @@ mod tests {
     async fn a_racing_writer_of_the_same_version_is_refused() {
         let (log, _) = log();
         let first = log
-            .append(None, vec![entry("a")], LocalTopologyBootstrap::Inherit)
+            .append(
+                None,
+                vec![entry("a")],
+                LocalTopologyBootstrap::Inherit,
+                None,
+            )
             .await
             .unwrap();
         log.append(
             Some(&first),
             vec![entry("b")],
             LocalTopologyBootstrap::Inherit,
+            None,
         )
         .await
         .unwrap();
@@ -301,6 +491,7 @@ mod tests {
                 Some(&first),
                 vec![entry("c")],
                 LocalTopologyBootstrap::Inherit,
+                None,
             )
             .await;
         assert!(
@@ -313,7 +504,7 @@ mod tests {
     async fn malformed_versions_fail_closed() {
         let cases = [
             (
-                r#"{"format_version":1,"sequence":1,"bootstrap_sequence":1,"entries":[],"migration":null}"#,
+                r#"{"format_version":1,"sequence":1,"bootstrap_sequence":1,"entries":[],"extra":null}"#,
                 "unknown field",
             ),
             (
@@ -341,7 +532,12 @@ mod tests {
     async fn a_gap_ends_the_log_and_the_writer_past_it_conflicts() {
         let (log, store) = log();
         let first = log
-            .append(None, vec![entry("a")], LocalTopologyBootstrap::Inherit)
+            .append(
+                None,
+                vec![entry("a")],
+                LocalTopologyBootstrap::Inherit,
+                None,
+            )
             .await
             .unwrap();
         put_raw(
@@ -352,11 +548,11 @@ mod tests {
         .await;
         assert_eq!(log.load().await.unwrap().unwrap().latest, first);
         let second = log
-            .append(Some(&first), vec![], LocalTopologyBootstrap::Inherit)
+            .append(Some(&first), vec![], LocalTopologyBootstrap::Inherit, None)
             .await
             .unwrap();
         let past_gap = log
-            .append(Some(&second), vec![], LocalTopologyBootstrap::Inherit)
+            .append(Some(&second), vec![], LocalTopologyBootstrap::Inherit, None)
             .await;
         assert!(
             matches!(past_gap, Err(LocalTopologyError::Conflict(3))),
@@ -372,6 +568,7 @@ mod tests {
                 None,
                 vec![entry("a"), entry("a")],
                 LocalTopologyBootstrap::Inherit,
+                None,
             )
             .await;
         assert!(
@@ -385,10 +582,143 @@ mod tests {
             sequence: MAX_LOCAL_TOPOLOGY_VERSIONS,
             bootstrap_sequence: 1,
             entries: Vec::new(),
+            migration: None,
         };
         let full = log
-            .append(Some(&last), vec![], LocalTopologyBootstrap::Inherit)
+            .append(Some(&last), vec![], LocalTopologyBootstrap::Inherit, None)
             .await;
         assert!(matches!(full, Err(LocalTopologyError::Full)), "{full:?}");
+    }
+
+    fn crossing(epoch: u64, parent: char, target: char) -> PipelineIdentityCrossing {
+        use crate::checkpoint::{CommittedCheckpointRef, PipelineIdentity};
+        let identity = |digit: char| PipelineIdentity {
+            canonical_version: crate::checkpoint::PIPELINE_IDENTITY_VERSION,
+            sha256: digit.to_string().repeat(64),
+        };
+        PipelineIdentityCrossing {
+            parent_cut: CommittedCheckpointRef {
+                epoch,
+                checkpoint_id: epoch,
+                sha256: "ab".repeat(32),
+                len: 10,
+            },
+            parent_pipeline: identity(parent),
+            target_pipeline: identity(target),
+            deployment_id: "deployment".into(),
+            parent_source_names: vec!["a".into()],
+            target_source_names: vec!["a".into(), "b".into()],
+        }
+    }
+
+    fn object(name: &str, transition: LocalTopologyTransition) -> LocalTopologyObject {
+        LocalTopologyObject {
+            name: name.into(),
+            kind: CatalogObjectKind::Source,
+            catalog_generation: 1,
+            transition,
+        }
+    }
+
+    fn migration(epoch: u64, objects: Vec<LocalTopologyObject>) -> LocalTopologyMigration {
+        LocalTopologyMigration {
+            crossing: crossing(epoch, '1', '2'),
+            objects,
+        }
+    }
+
+    #[tokio::test]
+    async fn migrations_round_trip_and_only_the_latest_is_current() {
+        let (log, _) = log();
+        let first = log
+            .append(
+                None,
+                vec![entry("a")],
+                LocalTopologyBootstrap::Inherit,
+                None,
+            )
+            .await
+            .unwrap();
+        let added = migration(
+            3,
+            vec![
+                object("a", LocalTopologyTransition::Keep),
+                object("b", LocalTopologyTransition::Add),
+            ],
+        );
+        let second = log
+            .append(
+                Some(&first),
+                vec![entry("a"), entry("b")],
+                LocalTopologyBootstrap::Inherit,
+                Some(added.clone()),
+            )
+            .await
+            .unwrap();
+        let loaded = log.load().await.unwrap().unwrap();
+        assert_eq!(loaded.latest, second);
+        assert_eq!(loaded.bootstrap, first);
+        assert_eq!(loaded.crossings.current.as_ref(), Some(&added.crossing));
+        assert_eq!(loaded.crossings.recorded, vec![added.crossing.clone()]);
+
+        let abandoned = log
+            .append(
+                Some(&second),
+                vec![entry("a")],
+                LocalTopologyBootstrap::Inherit,
+                None,
+            )
+            .await
+            .unwrap();
+        let loaded = log.load().await.unwrap().unwrap();
+        assert_eq!(loaded.latest, abandoned);
+        assert_eq!(loaded.crossings.current, None);
+        assert_eq!(loaded.crossings.recorded, vec![added.crossing]);
+    }
+
+    #[tokio::test]
+    async fn a_migration_that_does_not_describe_its_entries_is_refused() {
+        let mut generation = object("a", LocalTopologyTransition::Keep);
+        generation.catalog_generation = 2;
+        let mut unchanged = migration(3, vec![object("a", LocalTopologyTransition::Keep)]);
+        unchanged.crossing.target_pipeline = unchanged.crossing.parent_pipeline.clone();
+        let cases = [
+            (migration(3, vec![]), "does not describe every entry"),
+            (
+                migration(3, vec![object("a", LocalTopologyTransition::Remove)]),
+                "does not match",
+            ),
+            (migration(3, vec![generation]), "does not match"),
+            (
+                migration(
+                    3,
+                    vec![
+                        object("a", LocalTopologyTransition::Keep),
+                        object("b", LocalTopologyTransition::Add),
+                    ],
+                ),
+                "does not match",
+            ),
+            (unchanged, "must change the pipeline identity"),
+            (
+                migration(3, vec![object("a", LocalTopologyTransition::Keep)]),
+                "crossing's sources differ",
+            ),
+        ];
+        for (migration, reason) in cases {
+            let (log, store) = log();
+            let refused = log
+                .append(
+                    None,
+                    vec![entry("a")],
+                    LocalTopologyBootstrap::Inherit,
+                    Some(migration),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains(reason), "{refused}");
+            assert!(store.head(&version_path(1)).await.is_err());
+        }
     }
 }
