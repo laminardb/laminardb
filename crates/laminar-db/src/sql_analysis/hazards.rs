@@ -15,7 +15,7 @@ use sqlparser::ast::{
 
 use super::ai::is_ai_function_name;
 use super::ast::{ident_is_wallclock, parse_standard_query, single_function_ident};
-use super::table_refs::resolve_tvf_source;
+use super::table_refs::relation_ref;
 
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
@@ -279,7 +279,7 @@ pub(crate) fn managed_core_window_input(
     {
         return None;
     }
-    Some(resolve_tvf_source(name, None))
+    Some(relation_ref(name, None).name())
 }
 
 #[cfg(test)]

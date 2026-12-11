@@ -39,7 +39,7 @@ pub(crate) fn plan_ai_query(sql: &str) -> Option<AiQueryPlan> {
         return None;
     }
     let source_table = match &select.from[0].relation {
-        TableFactor::Table { name, .. } => name.to_string(),
+        TableFactor::Table { name, .. } => super::table_refs::relation_ref(name, None).name(),
         _ => return None,
     };
 

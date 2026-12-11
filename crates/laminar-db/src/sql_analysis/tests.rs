@@ -4,7 +4,6 @@ use arrow::datatypes::SchemaRef;
 use laminar_sql::translator::TemporalJoinTranslatorConfig;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::table_refs::is_window_tvf;
 use super::*;
 
 #[test]
@@ -247,6 +246,28 @@ fn extract_table_refs_plain() {
 }
 
 #[test]
+fn a_name_qualified_by_the_default_schema_refers_to_the_catalog_object() {
+    for (sql, expected) in [
+        ("SELECT k FROM public.events", "events"),
+        ("SELECT k FROM \"public\".events", "events"),
+        ("SELECT k FROM datafusion.public.events", "events"),
+        (
+            "SELECT k FROM TUMBLE(public.events, ts, INTERVAL '1' MINUTE)",
+            "events",
+        ),
+        ("SELECT k FROM \"public.events\"", "public.events"),
+        ("SELECT k FROM laminar.pipelines", "laminar.pipelines"),
+        (
+            "WITH events AS (SELECT k FROM src) SELECT k FROM public.events",
+            "events",
+        ),
+    ] {
+        let refs = extract_table_references(sql);
+        assert!(refs.contains(expected), "{sql}: {refs:?}");
+    }
+}
+
+#[test]
 fn a_cte_definition_sees_only_the_ctes_defined_before_it() {
     for (sql, expected) in [
         (
@@ -309,15 +330,6 @@ fn inline_unnest_is_not_a_second_stream_or_join() {
 fn single_source_tumble() {
     let name = single_source_table("SELECT COUNT(*) FROM TUMBLE(trades, ts, INTERVAL '5' SECOND)");
     assert_eq!(name.as_deref(), Some("trades"));
-}
-
-#[test]
-fn is_window_tvf_case_insensitive() {
-    assert!(is_window_tvf("TUMBLE"));
-    assert!(is_window_tvf("tumble"));
-    assert!(is_window_tvf("Hop"));
-    assert!(is_window_tvf("SESSION"));
-    assert!(!is_window_tvf("my_func"));
 }
 
 fn temporal_projection_config() -> TemporalJoinTranslatorConfig {

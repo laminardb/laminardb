@@ -12,7 +12,7 @@ use sqlparser::ast::{
 };
 
 use super::ast::parse_standard_query;
-use super::table_refs::{is_window_tvf, window_tvf_input};
+use super::table_refs::{relation_ref, RelationRef};
 use crate::error::DbError;
 
 /// Refuses a stream read in `sql` that would see only one cycle's rows. `streams` holds the
@@ -177,28 +177,24 @@ impl StreamReads<'_> {
     }
 
     /// The stream a named relation reads: a stream, a CTE that reads one, or a window function's
-    /// input. Names match exactly, as the session does not normalize identifiers, and only an
-    /// unqualified name can name a CTE.
+    /// input. Names match exactly, as the session does not normalize identifiers.
     fn stream_read_by(
         &self,
         name: &ObjectName,
         args: Option<&TableFunctionArgs>,
     ) -> Option<String> {
-        let last = name.0.last()?.as_ident()?;
-        let (relation, is_qualified) = match args {
-            None => (last, name.0.len() > 1),
-            Some(args) if is_window_tvf(&last.value) => {
-                let input = window_tvf_input(&args.args)?;
-                (input.last()?, input.len() > 1)
+        let (relation, reads_stream) = match relation_ref(name, args) {
+            RelationRef::Unqualified(table) => {
+                let reads_stream = self.reads_stream(&table);
+                (table, reads_stream)
             }
-            Some(_) => return None,
+            RelationRef::Catalog(table) => {
+                let reads_stream = self.streams.contains(&table);
+                (table, reads_stream)
+            }
+            RelationRef::Other(_) => return None,
         };
-        let reads_stream = if is_qualified {
-            self.streams.contains(&relation.value)
-        } else {
-            self.reads_stream(&relation.value)
-        };
-        reads_stream.then(|| relation.value.clone())
+        reads_stream.then_some(relation)
     }
 
     fn reads_stream(&self, relation: &str) -> bool {
@@ -277,6 +273,7 @@ mod tests {
             "SELECT k FROM (SELECT a.k FROM TUMBLE(a, ts, INTERVAL '1' MINUTE) JOIN b ON a.k = b.k)",
             "SELECT k FROM (SELECT x.k FROM public.a AS x JOIN b ON x.k = b.k) AS j",
             "SELECT k FROM (SELECT b.k FROM TUMBLE(public.a, ts, INTERVAL '1' MINUTE) JOIN b ON true)",
+            "WITH a AS (SELECT k FROM dim) SELECT k FROM (SELECT x.k FROM public.a x JOIN b ON true)",
         ] {
             let error = check(sql).unwrap_err();
             assert!(error.contains("joined inside a subquery"), "{sql}: {error}");
@@ -330,6 +327,7 @@ mod tests {
             "SELECT k FROM (SELECT k FROM a) AS p, unnest(make_array(1, 2)) AS u(x)",
             "SELECT k FROM (SELECT a.k FROM a, generate_series(1, 3) AS g) AS j",
             "WITH p AS (SELECT k FROM a) SELECT p.k FROM p JOIN b ON p.k = b.k",
+            "SELECT k FROM (SELECT x.k FROM laminar.a AS x JOIN b ON x.k = b.k) AS j",
         ] {
             check(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         }

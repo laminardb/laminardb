@@ -93,6 +93,11 @@ use datafusion_expr::ScalarUDF;
 
 use crate::planner::streaming_optimizer::{StreamingPhysicalValidator, StreamingValidatorMode};
 
+/// The catalog every session resolves an unqualified or partly qualified table name in.
+pub const DEFAULT_CATALOG: &str = "datafusion";
+/// The schema every session resolves an unqualified table name in.
+pub const DEFAULT_SCHEMA: &str = "public";
+
 /// Returns a base `SessionConfig` with identifier normalization disabled.
 ///
 /// DataFusion's default behaviour lowercases all unquoted SQL identifiers
@@ -101,7 +106,8 @@ use crate::planner::streaming_optimizer::{StreamingPhysicalValidator, StreamingV
 /// referenced without double-quoting.
 #[must_use]
 pub fn base_session_config() -> SessionConfig {
-    let mut config = SessionConfig::new();
+    let mut config =
+        SessionConfig::new().with_default_catalog_and_schema(DEFAULT_CATALOG, DEFAULT_SCHEMA);
     config.options_mut().sql_parser.enable_ident_normalization = false;
     // Single partition for streaming micro-batch execution. Multi-partition
     // plans contain stateful operators (RepartitionExec) that cannot be

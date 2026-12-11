@@ -612,6 +612,8 @@ mod tests {
             "SELECT k + 10 AS n, COUNT(*) AS keys FROM events WHERE k IN (SELECT 1) GROUP BY k + 10",
             "WITH parts AS (SELECT k + 10 AS part FROM events) \
              SELECT part AS n, COUNT(*) AS keys FROM parts GROUP BY part",
+            "SELECT k + 10 AS n, COUNT(*) AS keys FROM public.events GROUP BY k + 10",
+            "SELECT k + 10 AS n, COUNT(*) AS keys FROM datafusion.public.events GROUP BY k + 10",
         ] {
             let storage = tempfile::tempdir().unwrap();
             let db = checkpointed_db(

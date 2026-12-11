@@ -47,8 +47,11 @@ pub(crate) fn register_ai_catalog(
             .map_err(|e| DbError::InvalidOperation(format!("register laminar.{name}: {e}")))?;
     }
 
-    let catalog = ctx.catalog("datafusion").ok_or_else(|| {
-        DbError::InvalidOperation("default catalog 'datafusion' is not present".to_string())
+    let default_catalog = laminar_sql::datafusion::DEFAULT_CATALOG;
+    let catalog = ctx.catalog(default_catalog).ok_or_else(|| {
+        DbError::InvalidOperation(format!(
+            "default catalog '{default_catalog}' is not present"
+        ))
     })?;
     catalog
         .register_schema(LAMINAR_SCHEMA, schema)

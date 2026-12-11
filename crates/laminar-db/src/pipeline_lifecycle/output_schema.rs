@@ -363,7 +363,7 @@ pub(crate) async fn resolve_stream_output_schemas(
             .filter(|(name, plan)| {
                 exchange_plan.stream(name).is_some_and(|stream| {
                     crate::sql_analysis::is_stateless_row_transform(plan, |table| {
-                        stream.inputs.keys().any(|port| port.upstream() == table.table())
+                        stream.inputs.keys().any(|port| port.upstream() == table)
                     })
                 })
             })

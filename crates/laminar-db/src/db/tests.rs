@@ -9978,24 +9978,28 @@ async fn cluster_query_shape_admission_is_pre_mutation_and_mode_derived() {
             )
             .await
             .unwrap();
-            let message = assert_cluster_rejection(
-                &db,
-                "rejected_multi_input_union",
-                "CREATE STREAM rejected_multi_input_union AS \
-                 SELECT id FROM left_events UNION ALL SELECT id FROM right_events",
-            )
-            .await;
-            assert!(
-                message.contains("a UNION ALL whose every branch forwards one source event-time column"),
-                "{message}"
-            );
-            db.execute(
-                "CREATE STREAM event_time_union AS \
-                 SELECT id, ts FROM left_events UNION ALL SELECT id, ts FROM right_events",
-            )
-            .await
-            .expect("a union that forwards both sources' event-time column is admitted");
-            db.execute("DROP STREAM event_time_union").await.unwrap();
+            for input in ["", "public."] {
+                let message = assert_cluster_rejection(
+                    &db,
+                    "rejected_multi_input_union",
+                    &format!(
+                        "CREATE STREAM rejected_multi_input_union AS SELECT id FROM \
+                         {input}left_events UNION ALL SELECT id FROM {input}right_events"
+                    ),
+                )
+                .await;
+                assert!(
+                    message.contains("a UNION ALL whose every branch forwards one source event-time column"),
+                    "{message}"
+                );
+                db.execute(&format!(
+                    "CREATE STREAM event_time_union AS SELECT id, ts FROM {input}left_events \
+                     UNION ALL SELECT id, ts FROM {input}right_events"
+                ))
+                .await
+                .expect("a union that forwards both sources' event-time column is admitted");
+                db.execute("DROP STREAM event_time_union").await.unwrap();
+            }
             db.execute(
                 "CREATE SOURCE unwatermarked_events (id BIGINT, value DOUBLE, ts TIMESTAMP NOT NULL) \
                  FROM GENERATOR ('max.rows' = '1')",

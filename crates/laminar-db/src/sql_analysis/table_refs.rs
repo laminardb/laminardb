@@ -5,10 +5,13 @@
 
 use std::ops::ControlFlow;
 
+use datafusion::sql::planner::object_name_to_table_reference;
+use datafusion_common::TableReference;
+use laminar_sql::datafusion::{DEFAULT_CATALOG, DEFAULT_SCHEMA};
 use rustc_hash::FxHashSet;
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, Ident, ObjectNamePart, SetExpr, Statement, TableFactor,
-    Visit, Visitor,
+    Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, ObjectNamePart, SetExpr, Statement,
+    TableFactor, TableFunctionArgs, Visit, Visitor,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -91,12 +94,12 @@ impl Visitor for TableReferenceVisitor<'_> {
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
         match factor {
             TableFactor::Table { .. } if is_inline_unnest_factor(factor) => {}
-            TableFactor::Table { name, args, .. } => {
-                let source = resolve_tvf_source(name, args.as_ref());
-                if !self.is_cte(&source) {
-                    self.tables.insert(source);
+            TableFactor::Table { name, args, .. } => match relation_ref(name, args.as_ref()) {
+                RelationRef::Unqualified(table) if self.is_cte(&table) => {}
+                relation => {
+                    self.tables.insert(relation.name());
                 }
-            }
+            },
             _ => {}
         }
         ControlFlow::Continue(())
@@ -146,7 +149,7 @@ fn collect_tables_counting(set_expr: &SetExpr, tables: &mut Vec<String>) {
 fn collect_factor_counting(factor: &TableFactor, tables: &mut Vec<String>) {
     match factor {
         TableFactor::Table { name, args, .. } => {
-            tables.push(resolve_tvf_source(name, args.as_ref()));
+            tables.push(relation_ref(name, args.as_ref()).name());
         }
         TableFactor::Derived { subquery, .. } => {
             collect_tables_counting(subquery.body.as_ref(), tables);
@@ -164,49 +167,79 @@ fn collect_factor_counting(factor: &TableFactor, tables: &mut Vec<String>) {
     }
 }
 
-/// Resolve the real source table from a `TableFactor::Table`.
-///
-/// sqlparser parses `FROM TUMBLE(events, ts, ...)` as a table named `TUMBLE` with args;
-/// for window TVFs the first arg is the actual source.
-pub(super) fn resolve_tvf_source(
-    name: &sqlparser::ast::ObjectName,
-    args: Option<&sqlparser::ast::TableFunctionArgs>,
-) -> String {
-    let name_str = match name.0.as_slice() {
-        [ObjectNamePart::Identifier(ident)] => normalize_ident(ident),
-        _ => name.to_string(),
-    };
-    let base_name = name_str.rsplit('.').next().unwrap_or(&name_str);
-    if let Some(tfa) = args {
-        if is_window_tvf(base_name) {
-            if let Some(source) = first_ident_arg(&tfa.args) {
-                return source;
-            }
-        }
-    }
-    name_str
+/// The relation a `FROM` table factor reads, as the session resolves its name.
+pub(super) enum RelationRef {
+    /// An unqualified name: a CTE in scope, otherwise the catalog object of that name.
+    Unqualified(String),
+    /// A name qualified by the default schema: the catalog object of its table part.
+    Catalog(String),
+    /// A name in another schema, or a table function other than a window over a named input, as
+    /// written.
+    Other(String),
 }
 
-pub(super) fn is_window_tvf(name: &str) -> bool {
+impl RelationRef {
+    /// The name source discovery records.
+    pub(super) fn name(self) -> String {
+        match self {
+            Self::Unqualified(name) | Self::Catalog(name) | Self::Other(name) => name,
+        }
+    }
+}
+
+/// Resolves a table factor's name as the session does; sqlparser parses
+/// `FROM TUMBLE(events, ts, ...)` as a table named `TUMBLE` whose first argument is the relation
+/// it reads.
+pub(super) fn relation_ref(name: &ObjectName, args: Option<&TableFunctionArgs>) -> RelationRef {
+    let relation = match args {
+        None => Some(name.clone()),
+        Some(args)
+            if name
+                .0
+                .last()
+                .and_then(ObjectNamePart::as_ident)
+                .is_some_and(|function| is_window_tvf(&function.value)) =>
+        {
+            window_tvf_input(&args.args).map(|parts| ObjectName::from(parts.to_vec()))
+        }
+        Some(_) => None,
+    };
+    let Some(reference) =
+        relation.and_then(|relation| object_name_to_table_reference(relation, false).ok())
+    else {
+        return RelationRef::Other(match name.0.as_slice() {
+            [ObjectNamePart::Identifier(ident)] => ident.value.clone(),
+            _ => name.to_string(),
+        });
+    };
+    match (&reference, catalog_object_name(&reference)) {
+        (TableReference::Bare { table }, _) => RelationRef::Unqualified(table.to_string()),
+        (_, Some(table)) => RelationRef::Catalog(table.to_owned()),
+        (_, None) => RelationRef::Other(reference.to_string()),
+    }
+}
+
+/// The catalog object a table reference names: its table part when it resolves to the default
+/// schema, which holds every catalog object.
+pub(super) fn catalog_object_name(reference: &TableReference) -> Option<&str> {
+    let in_default_schema = reference
+        .catalog()
+        .is_none_or(|catalog| catalog == DEFAULT_CATALOG)
+        && reference
+            .schema()
+            .is_none_or(|schema| schema == DEFAULT_SCHEMA);
+    in_default_schema.then(|| reference.table())
+}
+
+fn is_window_tvf(name: &str) -> bool {
     name.eq_ignore_ascii_case("TUMBLE")
         || name.eq_ignore_ascii_case("HOP")
         || name.eq_ignore_ascii_case("SESSION")
         || name.eq_ignore_ascii_case("SLIDE")
 }
 
-fn first_ident_arg(args: &[FunctionArg]) -> Option<String> {
-    let parts = window_tvf_input(args)?;
-    Some(
-        parts
-            .iter()
-            .map(normalize_ident)
-            .collect::<Vec<_>>()
-            .join("."),
-    )
-}
-
 /// The name parts of a window function's input, its first argument.
-pub(super) fn window_tvf_input(args: &[FunctionArg]) -> Option<&[Ident]> {
+fn window_tvf_input(args: &[FunctionArg]) -> Option<&[Ident]> {
     match args.first()? {
         FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(id))) => {
             Some(std::slice::from_ref(id))
@@ -216,6 +249,16 @@ pub(super) fn window_tvf_input(args: &[FunctionArg]) -> Option<&[Ident]> {
     }
 }
 
-fn normalize_ident(ident: &Ident) -> String {
-    ident.value.clone()
+#[cfg(test)]
+mod tests {
+    use super::is_window_tvf;
+
+    #[test]
+    fn is_window_tvf_case_insensitive() {
+        assert!(is_window_tvf("TUMBLE"));
+        assert!(is_window_tvf("tumble"));
+        assert!(is_window_tvf("Hop"));
+        assert!(is_window_tvf("SESSION"));
+        assert!(!is_window_tvf("my_func"));
+    }
 }

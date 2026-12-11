@@ -278,7 +278,7 @@ pub(crate) fn analyze_temporal_filter(sql: &str) -> TemporalFilterAnalysis {
         let sqlparser::ast::TableFactor::Table { name, .. } = &twj.relation else {
             return None;
         };
-        let source_table = name.to_string();
+        let source_table = super::table_refs::relation_ref(name, None).name();
         let where_expr = select.selection.as_ref()?;
         let (time_col, lower, upper) = parse_temporal_predicate(where_expr)?;
         if lower.is_none() && upper.is_none() {

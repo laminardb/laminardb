@@ -56,7 +56,7 @@ pub(crate) fn plan_frame_query(sql: &str) -> Option<FrameQueryPlan> {
         return None;
     }
     let source_table = match &select.from[0].relation {
-        TableFactor::Table { name, .. } => name.to_string(),
+        TableFactor::Table { name, .. } => super::table_refs::relation_ref(name, None).name(),
         _ => return None,
     };
 
