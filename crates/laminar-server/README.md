@@ -444,8 +444,8 @@ Changes to `[server]` and `[checkpoint]` require a restart. Disable the file wat
 With checkpoints on the local filesystem, the server keeps its definitions in the checkpoint
 directory (`catalog/local-topology-v1/`). Until a checkpoint commits they change freely: an
 edited `sql` applies at the next start, and objects created with `POST /api/v1/sql` after
-`POST /api/v1/pipeline/stop` are recorded, but a restart before the first commit starts from the
-configuration alone.
+`POST /api/v1/pipeline/stop` are recorded when the pipeline starts again, but a restart before the
+first commit starts from the configuration alone.
 
 A committed checkpoint binds the sources, streams, views, sinks and tables it was taken with. From
 then on every start restores them, including objects created over HTTP before the commit, and the

@@ -47,7 +47,18 @@ impl CatalogManifest {
 
     pub(super) fn validate(&self) -> Result<(), CatalogManifestError> {
         crate::catalog::validate_catalog_entries(&self.entries)
-            .map_err(CatalogManifestError::Invalid)
+            .map_err(CatalogManifestError::Invalid)?;
+        match self
+            .entries
+            .iter()
+            .find(|entry| entry.canonical_name.trim() != entry.canonical_name)
+        {
+            Some(entry) => Err(CatalogManifestError::Invalid(format!(
+                "catalog manifest has a non-canonical name {:?}",
+                entry.canonical_name
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn encode_and_reference(

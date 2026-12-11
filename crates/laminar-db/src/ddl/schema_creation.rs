@@ -131,7 +131,6 @@ impl LaminarDB {
                 ));
             }
         }
-        self.append_local_catalog_version(&result).await?;
         Ok(result)
     }
 

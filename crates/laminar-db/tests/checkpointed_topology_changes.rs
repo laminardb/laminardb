@@ -83,6 +83,7 @@ async fn a_committed_checkpoint_keeps_the_topology_while_running_and_after_stop(
     let storage = tempfile::tempdir().unwrap();
     let db = open(storage.path(), DELIVERY, &[SOURCE, VIEW]).await;
     db.start().await.expect("start");
+    assert_refused(&db, ADDED_VIEW).await;
     checkpoint(&db).await;
 
     assert_refused(&db, ADDED_VIEW).await;
@@ -277,7 +278,7 @@ async fn restating_installs_the_catalog_in_its_own_order() {
     let changes = ["DROP MATERIALIZED VIEW totals", ADDED_VIEW, VIEW];
     committed(storage.path(), &[SOURCE, VIEW], &changes).await;
     assert_eq!(
-        names(&version(storage.path(), 4)),
+        names(&version(storage.path(), 2)),
         ["gen", "peak", "totals"]
     );
 
@@ -348,27 +349,104 @@ async fn an_application_source_and_a_table_restore_after_a_commit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_change_the_catalog_cannot_record_fences_the_instance() {
+async fn a_start_that_cannot_record_its_definitions_fails() {
     let storage = tempfile::tempdir().unwrap();
     let db = open(storage.path(), DELIVERY, &[SOURCE, VIEW]).await;
     db.start().await.expect("start");
     db.stop_pipeline().await.expect("stop");
+    db.execute(ADDED_VIEW).await.expect("add");
     std::fs::write(version_path(storage.path(), 2), b"{}").unwrap();
 
     let error = db
-        .execute(ADDED_VIEW)
+        .start()
         .await
-        .expect_err("the next version is taken")
-        .to_string();
-    assert!(error.contains("LDB-6044"), "{error}");
-    let error = db
-        .execute(ADDED_SOURCE)
-        .await
-        .expect_err("a fenced instance takes no further change")
+        .expect_err("the catalog holds an unreadable version")
         .to_string();
     assert!(
-        error.contains("rejected by terminal catalog cleanup fence"),
+        error.contains("local catalog version 2 is invalid"),
         "{error}"
     );
     let _ = db.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_first_started_empty_restores_what_was_added_after_a_commit() {
+    let storage = tempfile::tempdir().unwrap();
+    committed(storage.path(), &[], &[SOURCE, VIEW]).await;
+    assert_eq!(names(&version(storage.path(), 1)), [] as [&str; 0]);
+
+    let db = reopen(storage.path()).await;
+    db.start()
+        .await
+        .expect("no definitions restate the empty bootstrap");
+    db.execute("SELECT n FROM totals")
+        .await
+        .expect("the view was restored");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_start_does_not_seal_a_committed_namespace_without_a_catalog() {
+    let storage = tempfile::tempdir().unwrap();
+    committed(storage.path(), &[SOURCE, VIEW], &[]).await;
+    std::fs::remove_dir_all(storage.path().join(CATALOG)).unwrap();
+
+    let db = reopen(storage.path()).await;
+    db.start().await.expect("an empty start runs no pipeline");
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+    assert_eq!(version_count(storage.path()), 0);
+
+    let db = open(storage.path(), DELIVERY, &[SOURCE, VIEW]).await;
+    db.start()
+        .await
+        .expect("the definitions the checkpoint was taken with");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_records_its_definitions_over_another_process_s_version() {
+    let storage = tempfile::tempdir().unwrap();
+    let first = open(storage.path(), DELIVERY, &[SOURCE, VIEW]).await;
+    first.start().await.expect("start");
+    first
+        .stop_pipeline()
+        .await
+        .expect("stop releases the namespace");
+
+    let second = open(storage.path(), DELIVERY, &[SOURCE, VIEW, ADDED_VIEW]).await;
+    second.start().await.expect("another process starts");
+    second
+        .shutdown()
+        .await
+        .expect("shutdown without a checkpoint");
+    drop(second);
+    assert_eq!(
+        names(&version(storage.path(), 2)),
+        ["gen", "totals", "peak"]
+    );
+
+    first.start().await.expect("restart");
+    assert_eq!(names(&version(storage.path(), 3)), ["gen", "totals"]);
+    checkpoint(&first).await;
+    first.shutdown().await.expect("shutdown");
+    drop(first);
+
+    let db = open(storage.path(), DELIVERY, &[SOURCE, VIEW]).await;
+    db.start()
+        .await
+        .expect("the definitions the checkpoint was taken with");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quoted_name_with_surrounding_spaces_restores_after_a_commit() {
+    let storage = tempfile::tempdir().unwrap();
+    let padded = r#"CREATE MATERIALIZED VIEW " totals " AS SELECT COUNT(*) AS n FROM gen"#;
+    committed(storage.path(), &[SOURCE, padded], &[]).await;
+    assert_eq!(names(&version(storage.path(), 1)), ["gen", " totals "]);
+
+    let db = open(storage.path(), DELIVERY, &[SOURCE, padded]).await;
+    db.start().await.expect("the padded view restates");
+    db.shutdown().await.expect("shutdown");
 }

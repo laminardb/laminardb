@@ -40,7 +40,7 @@ const fn is_initial_catalog_generation(generation: &u64) -> bool {
     *generation == initial_catalog_generation()
 }
 
-/// Check an ordered inventory: bounded size, canonical unique names, non-empty DDL, non-zero
+/// Check an ordered inventory: bounded size, non-empty unique names, non-empty DDL, non-zero
 /// generations, and schema bindings whose direction fits their object. The error names the first
 /// rule the inventory breaks.
 pub(crate) fn validate_catalog_entries(entries: &[CatalogManifestEntry]) -> Result<(), String> {
@@ -52,11 +52,8 @@ pub(crate) fn validate_catalog_entries(entries: &[CatalogManifestEntry]) -> Resu
     }
     let mut names = AHashSet::with_capacity(entries.len());
     for entry in entries {
-        if entry.canonical_name.is_empty() || entry.canonical_name.trim() != entry.canonical_name {
-            return Err(format!(
-                "catalog has a non-canonical name {:?}",
-                entry.canonical_name
-            ));
+        if entry.canonical_name.is_empty() {
+            return Err("catalog has an entry without a name".into());
         }
         if entry.ddl.trim().is_empty() {
             return Err(format!(

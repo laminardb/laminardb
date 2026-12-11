@@ -202,9 +202,12 @@ timestamp units/timezones. The original user DDL is retained separately from the
 resolved contract. Unchanged schema-less startup configuration and `IF NOT EXISTS`
 reuse a binding; real defining-configuration drift fails. Local contracts are in
 `catalog/schema-contracts-v1.json` under the checkpoint namespace's exclusive OS
-lease, and each version of the local catalog in `catalog/local-topology-v1/`
-carries its objects' bindings, so a restart restores a source without contacting
-its schema again. Cluster catalog entries carry the binding through the existing generation
+lease. Each start records its definitions with their bindings as a version of the
+local catalog in `catalog/local-topology-v1/`. Once a checkpoint has committed, a
+start whose definitions restate the latest or the first-started version restores
+the latest's sources from those bindings without contacting their schemas again;
+any other set fails with `LDB-6041`. Before a commit, a start runs the definitions
+it is given. Cluster catalog entries carry the binding through the existing generation
 and conditional manifest authority. Recovery identities include the contract.
 
 On a running cluster, the leader resolves a new or replaced source once, when it

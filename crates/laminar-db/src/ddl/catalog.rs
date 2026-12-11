@@ -585,13 +585,9 @@ impl LaminarDB {
         kind: CatalogObjectKind,
         error: &DbError,
     ) -> DbError {
-        self.fence_catalog(format!(
+        let reason = format!(
             "[LDB-6044] {context} left {kind} '{name}' incompletely cleaned; this LaminarDB instance is permanently fenced: {error}"
-        ))
-    }
-
-    /// Fence this instance terminally after a catalog change it cannot complete or undo.
-    pub(crate) fn fence_catalog(&self, reason: String) -> DbError {
+        );
         let was_fenced = self
             .catalog_cleanup_fenced
             .swap(true, std::sync::atomic::Ordering::AcqRel);
