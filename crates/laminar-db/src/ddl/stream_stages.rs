@@ -612,6 +612,8 @@ mod tests {
             "SELECT k + 10 AS n, COUNT(*) AS keys FROM events WHERE k IN (SELECT 1) GROUP BY k + 10",
             "WITH parts AS (SELECT k + 10 AS part FROM events) \
              SELECT part AS n, COUNT(*) AS keys FROM parts GROUP BY part",
+            "SELECT k + 10 AS n, COUNT(*) AS keys FROM public.events GROUP BY k + 10",
+            "SELECT k + 10 AS n, COUNT(*) AS keys FROM datafusion.public.events GROUP BY k + 10",
         ] {
             let storage = tempfile::tempdir().unwrap();
             let db = checkpointed_db(
@@ -658,6 +660,74 @@ mod tests {
             );
             db.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_qualified_input_plans_the_exchange_of_the_unqualified_one() {
+        let mut inputs = Vec::new();
+        for source in ["events", "public.events"] {
+            let db = LaminarDB::open().unwrap();
+            db.execute("CREATE SOURCE events (k BIGINT, v BIGINT)")
+                .await
+                .unwrap();
+            db.execute(&format!(
+                "CREATE STREAM out AS SELECT k, COUNT(*) AS c FROM {source} GROUP BY k"
+            ))
+            .await
+            .unwrap();
+            let resolved = db.resolve_catalog_stream_outputs(None).await.unwrap();
+            let plan = resolved.exchange_plan.stream("out").unwrap();
+            inputs.push(
+                plan.inputs
+                    .iter()
+                    .map(|(port, exchange)| format!("{} {exchange}", port.upstream()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(inputs[0], ["events repartition on (k Int64)"]);
+        assert_eq!(inputs[0], inputs[1]);
+    }
+
+    #[tokio::test]
+    async fn a_time_filter_over_a_qualified_source_reads_it() {
+        let db = LaminarDB::open().unwrap();
+        db.execute("CREATE SOURCE events (id BIGINT, ts TIMESTAMP)")
+            .await
+            .unwrap();
+        db.execute(
+            "CREATE STREAM out AS SELECT * FROM public.events \
+             WHERE ts > now() - INTERVAL '10' SECOND EMIT CHANGES",
+        )
+        .await
+        .unwrap();
+        db.source_untyped("events")
+            .unwrap()
+            .set_event_time_column("ts");
+        db.start().await.unwrap();
+        let mut portal = db
+            .open_subscription("out", None, crate::subscription::SubscribeStart::Tail)
+            .await
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        db.execute(&format!("INSERT INTO events VALUES (1, {now})"))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let rows = loop {
+            let Ok(Some(envelope)) =
+                tokio::time::timeout_at(deadline, portal.next_envelope()).await
+            else {
+                break 0;
+            };
+            if let crate::subscription::PortalFrame::Batch { batch, .. } = envelope.frame {
+                break batch.num_rows();
+            }
+        };
+        assert_eq!(rows, 1);
+        db.shutdown().await.unwrap();
     }
 
     #[tokio::test]

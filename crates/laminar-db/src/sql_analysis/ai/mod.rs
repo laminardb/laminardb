@@ -2,8 +2,8 @@
 //! projection planning for `ai_*` calls over a single source table.
 
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    SelectItem, SetExpr, Statement, TableFactor,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, SelectItem, SetExpr,
+    Statement, TableFactor,
 };
 
 use crate::ai::{BackendKind, ModelRegistry, Task};
@@ -39,7 +39,7 @@ pub(crate) fn plan_ai_query(sql: &str) -> Option<AiQueryPlan> {
         return None;
     }
     let source_table = match &select.from[0].relation {
-        TableFactor::Table { name, .. } => name.to_string(),
+        TableFactor::Table { name, .. } => super::table_refs::relation_ref(name, None).name(),
         _ => return None,
     };
 
@@ -66,9 +66,7 @@ pub(crate) fn plan_ai_query(sql: &str) -> Option<AiQueryPlan> {
     };
     let alias = alias.clone();
     select.projection[index] = SelectItem::UnnamedExpr(Expr::Identifier(alias));
-    if let TableFactor::Table { name, .. } = &mut select.from[0].relation {
-        *name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(AI_TMP_TABLE))]);
-    }
+    super::ast::replace_from_table(&mut select.from[0].relation, AI_TMP_TABLE);
     let projection_sql = statement.to_string();
 
     Some(AiQueryPlan {

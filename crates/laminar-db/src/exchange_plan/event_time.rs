@@ -130,7 +130,7 @@ pub(super) fn row_transform_event_time(
     let [name] = inputs else {
         return None;
     };
-    if !crate::sql_analysis::is_stateless_row_transform(logical, |table| table.table() == name) {
+    if !crate::sql_analysis::is_stateless_row_transform(logical, |table| table == name) {
         return None;
     }
     let event_time = input(name).event_time?;

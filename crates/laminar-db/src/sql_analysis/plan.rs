@@ -140,6 +140,11 @@ pub(crate) fn extract_projection_filter(plan: &LogicalPlan) -> Option<Projection
     }
 }
 
+fn scanned_input(scan: &datafusion_expr::TableScan) -> String {
+    super::table_refs::catalog_object_name(&scan.table_name)
+        .map_or_else(|| scan.table_name.to_string(), str::to_owned)
+}
+
 fn extract_filter_or_scan(
     plan: &LogicalPlan,
 ) -> Option<(
@@ -152,14 +157,14 @@ fn extract_filter_or_scan(
             LogicalPlan::TableScan(scan) => Some((
                 Some(filter.predicate.clone()),
                 Arc::clone(filter.input.schema()),
-                scan.table_name.to_string(),
+                scanned_input(scan),
             )),
             LogicalPlan::SubqueryAlias(alias) => {
                 if let LogicalPlan::TableScan(scan) = &*alias.input {
                     Some((
                         Some(filter.predicate.clone()),
                         Arc::clone(filter.input.schema()),
-                        scan.table_name.to_string(),
+                        scanned_input(scan),
                     ))
                 } else {
                     None
@@ -168,7 +173,7 @@ fn extract_filter_or_scan(
             _ => None,
         },
         LogicalPlan::TableScan(scan) => {
-            Some((None, Arc::clone(plan.schema()), scan.table_name.to_string()))
+            Some((None, Arc::clone(plan.schema()), scanned_input(scan)))
         }
         LogicalPlan::SubqueryAlias(alias) => extract_filter_or_scan(&alias.input),
         _ => None,

@@ -4,8 +4,8 @@
 //! for the managed window-frame operator and renders their residual projection.
 
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    SelectItem, SetExpr, Statement, TableFactor,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, SelectItem, SetExpr, Statement,
+    TableFactor,
 };
 
 use crate::operator::window_frame::MomentFn;
@@ -56,7 +56,7 @@ pub(crate) fn plan_frame_query(sql: &str) -> Option<FrameQueryPlan> {
         return None;
     }
     let source_table = match &select.from[0].relation {
-        TableFactor::Table { name, .. } => name.to_string(),
+        TableFactor::Table { name, .. } => super::table_refs::relation_ref(name, None).name(),
         _ => return None,
     };
 
@@ -77,11 +77,7 @@ pub(crate) fn plan_frame_query(sql: &str) -> Option<FrameQueryPlan> {
     // Rewrite: stat call → bare alias column; FROM → temp table.
     select.projection[index] =
         SelectItem::UnnamedExpr(Expr::Identifier(Ident::new(output_alias.clone())));
-    if let TableFactor::Table { name, .. } = &mut select.from[0].relation {
-        *name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
-            FRAME_TMP_TABLE,
-        ))]);
-    }
+    super::ast::replace_from_table(&mut select.from[0].relation, FRAME_TMP_TABLE);
 
     Some(FrameQueryPlan {
         func,

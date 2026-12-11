@@ -6,14 +6,13 @@
 //! fail it, as does any node `DataFusion` adds later.
 
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::TableReference;
 use datafusion_expr::{Expr, LogicalPlan};
 
 /// Whether `plan` is a stateless row transform over exactly one scan of a table `is_input`
 /// accepts.
 pub(crate) fn is_stateless_row_transform(
     plan: &LogicalPlan,
-    is_input: impl Fn(&TableReference) -> bool,
+    is_input: impl Fn(&str) -> bool,
 ) -> bool {
     let mut scans = 0_usize;
     let mut stateless = true;
@@ -25,7 +24,10 @@ pub(crate) fn is_stateless_row_transform(
             | LogicalPlan::SubqueryAlias(_) => true,
             LogicalPlan::TableScan(scan) => {
                 scans += 1;
-                scan.fetch.is_none() && scan.filters.is_empty() && is_input(&scan.table_name)
+                scan.fetch.is_none()
+                    && scan.filters.is_empty()
+                    && super::table_refs::catalog_object_name(&scan.table_name)
+                        .is_some_and(&is_input)
             }
             _ => false,
         };
@@ -115,7 +117,7 @@ mod tests {
 
     async fn certified(sql: &str) -> bool {
         let plan = context().state().create_logical_plan(sql).await.unwrap();
-        is_stateless_row_transform(&plan, |table| matches!(table.table(), "rfqs" | "quotes"))
+        is_stateless_row_transform(&plan, |table| matches!(table, "rfqs" | "quotes"))
     }
 
     #[tokio::test]
