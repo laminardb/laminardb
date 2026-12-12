@@ -7,6 +7,8 @@
 //! the definitions a process issues before its first start restate the catalog, and the topology
 //! stays the one the checkpoint was taken with.
 
+mod abandon;
+mod declaration;
 mod live_migration;
 mod migration;
 mod receipt;
@@ -18,6 +20,7 @@ use laminar_core::catalog::{
 use laminar_core::checkpoint::RecordedIdentityCrossings;
 use laminar_core::checkpoint_decision::{CheckpointDecisionStore, CheckpointOutcome};
 
+pub use declaration::TopologyDeclaration;
 pub(crate) use live_migration::LiveMigrationControl;
 pub use receipt::{MigratedObject, ObjectChange, TopologyMigrationPhase, TopologyMigrationReceipt};
 pub(crate) use restatement::Restated;
@@ -164,6 +167,18 @@ async fn latest_committed_outcome(
         .latest_committed_outcome()
         .await
         .map_err(|error| decision_error("read the latest committed checkpoint", &error))
+}
+
+/// Whether `migration`'s pipeline has yet to commit a checkpoint: its parent is still the latest
+/// committed checkpoint in `root`.
+async fn is_migration_uncommitted(
+    root: &std::path::Path,
+    migration: &LocalTopologyMigration,
+) -> Result<bool, DbError> {
+    let latest_cut = latest_committed_outcome(root)
+        .await?
+        .and_then(|outcome| outcome.committed_checkpoint);
+    Ok(latest_cut.as_ref() == Some(&migration.crossing.parent_cut))
 }
 
 fn decision_error(operation: &str, error: &impl std::fmt::Display) -> DbError {

@@ -27,8 +27,8 @@ use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 use laminar_sql::translator::JoinOperatorConfig;
 
 use super::{
-    catalog_error, decision_error, latest_committed_outcome, open_local_decisions, LocalCatalog,
-    Restated, Restatement, TopologyMigrationReceipt,
+    catalog_error, decision_error, open_local_decisions, LocalCatalog, Restated,
+    TopologyMigrationReceipt,
 };
 use crate::db::{canonical_object_name, DbState, LaminarDB, RuntimeMode};
 use crate::error::DbError;
@@ -43,13 +43,13 @@ const MAX_MIGRATION_STATEMENTS: usize = 256;
 /// A catalog version this process is writing and has not yet installed. Dropped unfinished, as
 /// when its caller is cancelled, it fences the instance: the version may or may not be on disk,
 /// and only a new process reads which.
-struct CatalogChange<'a> {
+pub(super) struct CatalogChange<'a> {
     db: &'a LaminarDB,
     is_finished: bool,
 }
 
 impl<'a> CatalogChange<'a> {
-    fn begin(db: &'a LaminarDB) -> Self {
+    pub(super) fn begin(db: &'a LaminarDB) -> Self {
         Self {
             db,
             is_finished: false,
@@ -57,13 +57,13 @@ impl<'a> CatalogChange<'a> {
     }
 
     /// The version is installed.
-    fn finish(mut self) {
+    pub(super) fn finish(mut self) {
         self.is_finished = true;
     }
 
     /// The log returned an error instead of the version. A version that may exist fences the
     /// instance; any other error proves the version was not created.
-    fn fail(&mut self, error: &LocalTopologyError) -> DbError {
+    pub(super) fn fail(&mut self, error: &LocalTopologyError) -> DbError {
         self.is_finished = true;
         match error {
             LocalTopologyError::Unresolved { .. } => self.db.fence_catalog(format!(
@@ -195,24 +195,37 @@ impl LaminarDB {
         }
     }
 
-    /// Run the migration as a task on the database's control runtime, which neither a cancelled
-    /// caller nor the end of the caller's runtime stops: once a running pipeline is stopped, only
-    /// the migration starts it again. Returns the receipt, or the last statement's result when
-    /// the statements leave the topology unchanged. The boxed future ends the type recursion
-    /// through the candidate catalog's `execute`.
+    /// Run the migration on the database's control runtime (see [`Self::detached_topology_change`]).
+    /// Returns the receipt, or the last statement's result when the statements leave the topology
+    /// unchanged.
     pub(crate) fn migrate_detached(
         self: &Arc<Self>,
         statements: Vec<String>,
     ) -> BoxFuture<'static, Result<ExecuteResult, DbError>> {
+        self.detached_topology_change(move |db| async move {
+            db.migrate_topology_statements(&statements).await
+        })
+    }
+
+    /// Run `change` as a task on the database's control runtime, which neither a cancelled caller
+    /// nor the end of the caller's runtime stops: once a running pipeline is stopped, only the
+    /// change starts it again. The boxed future ends the type recursion through the candidate
+    /// catalog's `execute`.
+    pub(super) fn detached_topology_change<T, F>(
+        self: &Arc<Self>,
+        change: impl FnOnce(Arc<Self>) -> F,
+    ) -> BoxFuture<'static, Result<T, DbError>>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T, DbError>> + Send + 'static,
+    {
         let executor = match self.control_runtime.handle() {
             Ok(executor) => executor,
             Err(error) => return Box::pin(std::future::ready(Err(error))),
         };
-        let db = Arc::clone(self);
-        let migration =
-            executor.spawn(async move { db.migrate_topology_statements(&statements).await });
+        let task = executor.spawn(change(Arc::clone(self)));
         Box::pin(async move {
-            migration.await.map_err(|error| {
+            task.await.map_err(|error| {
                 DbError::Pipeline(format!("the topology migration task failed: {error}"))
             })?
         })
@@ -223,10 +236,21 @@ impl LaminarDB {
         statements: &[String],
     ) -> Result<ExecuteResult, DbError> {
         let _creation = self.schema_creation_lock.lock().await;
+        self.migrate_locked_topology(statements, LocalTopologyBootstrap::Inherit)
+            .await
+    }
+
+    /// Migrate a stopped or running pipeline; the version it records names `bootstrap`. Callers
+    /// hold the schema creation lock.
+    pub(super) async fn migrate_locked_topology(
+        self: &Arc<Self>,
+        statements: &[String],
+        bootstrap: LocalTopologyBootstrap,
+    ) -> Result<ExecuteResult, DbError> {
         self.ensure_topology_migration_allowed()?;
         match DbState::load(&self.state) {
-            DbState::Created => self.migrate_stopped_topology(statements).await,
-            DbState::Running => self.migrate_running_topology(statements).await,
+            DbState::Created => self.migrate_stopped_topology(statements, bootstrap).await,
+            DbState::Running => self.migrate_running_topology(statements, bootstrap).await,
             DbState::Starting | DbState::ShuttingDown | DbState::Faulted | DbState::Stopped => {
                 Err(DbError::InvalidOperation(
                     "a topology migration needs a stopped or running pipeline".into(),
@@ -238,6 +262,7 @@ impl LaminarDB {
     async fn migrate_stopped_topology(
         &self,
         statements: &[String],
+        bootstrap: LocalTopologyBootstrap,
     ) -> Result<ExecuteResult, DbError> {
         let parent = self.committed_parent().await?;
         let compiled = match self
@@ -249,19 +274,20 @@ impl LaminarDB {
         };
         let (entries, migration) = compiled.continuing(parent.cut_ref, &parent.cut)?;
         let receipt = self
-            .record_topology_migration(parent.catalog, entries, migration)
+            .record_topology_migration(parent.catalog, entries, migration, bootstrap)
             .await?;
         Ok(ExecuteResult::TopologyMigration(Box::new(receipt)))
     }
 
-    /// Create the catalog version recording `migration` over `catalog` and install its
-    /// definitions. The topology lock is held throughout, so a shutdown cannot release the
-    /// checkpoint namespace while the version is written.
+    /// Create the catalog version recording `migration` over `catalog`, naming `bootstrap`, and
+    /// install its definitions. The topology lock is held throughout, so a shutdown cannot
+    /// release the checkpoint namespace while the version is written.
     pub(super) async fn record_topology_migration(
         &self,
         catalog: LocalTopologyCatalog,
         entries: Vec<CatalogManifestEntry>,
         migration: LocalTopologyMigration,
+        bootstrap: LocalTopologyBootstrap,
     ) -> Result<TopologyMigrationReceipt, DbError> {
         let _topology = self.topology_ddl_lock.write().await;
         if self.is_closed() {
@@ -273,7 +299,7 @@ impl LaminarDB {
             .append(
                 Some(&catalog.latest),
                 entries,
-                LocalTopologyBootstrap::Inherit,
+                bootstrap,
                 Some(migration.clone()),
             )
             .await
@@ -289,78 +315,6 @@ impl LaminarDB {
         Ok(receipt)
     }
 
-    /// Abandon the topology migration the latest catalog version records, before its pipeline
-    /// has committed a checkpoint: the next version restores the definitions it started from,
-    /// and the next start continues the checkpoint as before the migration.
-    ///
-    /// # Errors
-    /// Refuses a pipeline that is not stopped, a latest version without a migration, a migrated
-    /// pipeline that has already committed a checkpoint, and a process that issued definitions. A
-    /// version a storage failure may have recorded fences this process.
-    pub async fn abandon_topology_migration(&self) -> Result<(), DbError> {
-        let _creation = self.schema_creation_lock.lock().await;
-        self.ensure_stopped_local_checkpoint("abandoning a topology migration")?;
-        let root = self.local_namespace_root()?;
-        self.read_local_catalog().await?;
-        let (catalog, is_bound) = match &*self.local_catalog.lock() {
-            LocalCatalog::Bound(catalog) => (catalog.clone(), true),
-            LocalCatalog::Restating(restatement) if restatement.is_empty() => {
-                (restatement.catalog().clone(), false)
-            }
-            LocalCatalog::Restating(_) => {
-                return Err(DbError::InvalidOperation(
-                    "abandon a topology migration before issuing definitions".into(),
-                ))
-            }
-            _ => return Err(no_migration_to_abandon()),
-        };
-        let migration = catalog
-            .latest
-            .migration
-            .as_ref()
-            .ok_or_else(no_migration_to_abandon)?;
-        let latest_cut = latest_committed_outcome(&root)
-            .await?
-            .and_then(|outcome| outcome.committed_checkpoint);
-        if latest_cut.as_ref() != Some(&migration.crossing.parent_cut) {
-            return Err(DbError::InvalidOperation(format!(
-                "the topology migration in catalog version {} has committed a checkpoint; \
-                 migrate again instead of abandoning it",
-                catalog.latest.sequence
-            )));
-        }
-        let log = self.local_topology_log()?;
-        let parent = log
-            .version(catalog.latest.sequence - 1)
-            .await
-            .map_err(|error| catalog_error(&error))?;
-        let _topology = self.topology_ddl_lock.write().await;
-        if self.is_closed() {
-            return Err(DbError::Shutdown);
-        }
-        let mut change = CatalogChange::begin(self);
-        let version = log
-            .append(
-                Some(&catalog.latest),
-                parent.entries,
-                LocalTopologyBootstrap::Inherit,
-                None,
-            )
-            .await
-            .map_err(|error| change.fail(&error))?;
-        let installed = catalog.latest.entries.clone();
-        let catalog = catalog
-            .followed_by(version)
-            .map_err(|error| catalog_error(&error))?;
-        if is_bound {
-            self.install_recorded_version(&installed, catalog).await?;
-        } else {
-            *self.local_catalog.lock() = LocalCatalog::Restating(Restatement::new(catalog));
-        }
-        change.finish();
-        Ok(())
-    }
-
     fn ensure_local_checkpoint(&self, operation: &str) -> Result<(), DbError> {
         if self.is_closed() {
             return Err(DbError::Shutdown);
@@ -374,7 +328,7 @@ impl LaminarDB {
         Ok(())
     }
 
-    fn ensure_stopped_local_checkpoint(&self, operation: &str) -> Result<(), DbError> {
+    pub(super) fn ensure_stopped_local_checkpoint(&self, operation: &str) -> Result<(), DbError> {
         self.ensure_local_checkpoint(operation)?;
         if DbState::load(&self.state) != DbState::Created {
             return Err(DbError::InvalidOperation(format!(
@@ -403,7 +357,7 @@ impl LaminarDB {
         )))
     }
 
-    fn local_namespace_root(&self) -> Result<std::path::PathBuf, DbError> {
+    pub(super) fn local_namespace_root(&self) -> Result<std::path::PathBuf, DbError> {
         self.ensure_local_checkpoint_namespace()?.ok_or_else(|| {
             DbError::Unsupported(
                 "a topology migration needs checkpoints in a local directory".into(),
@@ -563,7 +517,7 @@ impl LaminarDB {
     /// Bring the installed catalog from `installed` to `catalog`'s latest version and bind it. A
     /// failure fences this instance with the catalog between the two; the next process installs
     /// the latest version. Callers hold the topology lock.
-    async fn install_recorded_version(
+    pub(super) async fn install_recorded_version(
         &self,
         installed: &[CatalogManifestEntry],
         catalog: LocalTopologyCatalog,
@@ -720,7 +674,7 @@ fn classify_objects(
     Ok(objects)
 }
 
-fn by_name(entries: &[CatalogManifestEntry]) -> BTreeMap<&str, &CatalogManifestEntry> {
+pub(super) fn by_name(entries: &[CatalogManifestEntry]) -> BTreeMap<&str, &CatalogManifestEntry> {
     entries
         .iter()
         .map(|entry| (entry.canonical_name.as_str(), entry))
@@ -918,10 +872,6 @@ fn kept_input_carries_changes(
         .catalog
         .get_source(name)
         .is_some_and(|source| !source.primary_key.is_empty()))
-}
-
-fn no_migration_to_abandon() -> DbError {
-    DbError::InvalidOperation("no topology migration to abandon".into())
 }
 
 fn unrecorded_definitions() -> DbError {

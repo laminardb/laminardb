@@ -57,28 +57,11 @@ async fn reload_changed_config(
         return None;
     }
 
-    let result = reload::apply_reload(&state.db, &diff).await;
+    let reload =
+        reload::apply_config_reload(&state.db, &state.current_config, new_config, &diff).await;
     state.server_metrics.reload_total.inc();
-
-    if result.success {
-        let mut current = state.current_config.write();
-        reload::commit_reloadable_config(&mut current, new_config);
-        info!(
-            "File-triggered reload complete: {} ops applied",
-            result.applied.len()
-        );
-    } else {
-        warn!(
-            "File-triggered reload partial failure: {} applied, {} failed",
-            result.applied.len(),
-            result.failed.len()
-        );
-    }
-
-    for warning in &result.warnings {
-        warn!("Reload warning: {warning}");
-    }
-    Some(result)
+    reload.log("File-triggered reload");
+    Some(reload.result)
 }
 
 /// Watch the config file and trigger reload on changes. Runs until aborted.

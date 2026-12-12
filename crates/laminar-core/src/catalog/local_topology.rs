@@ -30,9 +30,9 @@ pub struct LocalTopologyVersion {
     pub format_version: u16,
     /// Position in the log, starting at one; the object's name carries the same number.
     pub sequence: u64,
-    /// Version holding the definitions the database was first started with since its last
-    /// change before any checkpoint committed. A configuration may restate it instead of the
-    /// latest inventory.
+    /// Version holding the definitions last declared: those the database was first started with
+    /// since its last change before any checkpoint committed, or a later declared topology. A
+    /// configuration may restate it instead of the latest inventory.
     pub bootstrap_sequence: u64,
     /// Definitions in creation order.
     pub entries: Vec<CatalogManifestEntry>,

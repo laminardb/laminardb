@@ -465,11 +465,18 @@ fn test_state_with_config_path(
     config_path: PathBuf,
     current_config: crate::config::ServerConfig,
 ) -> Arc<AppState> {
+    test_state_with_db_and_config(LaminarDB::open().unwrap(), config_path, current_config)
+}
+
+fn test_state_with_db_and_config(
+    db: Arc<LaminarDB>,
+    config_path: PathBuf,
+    current_config: crate::config::ServerConfig,
+) -> Arc<AppState> {
     let registry = Arc::new(crate::metrics::build_registry([
         ("instance".into(), "test".into()),
         ("pipeline".into(), "test".into()),
     ]));
-    let db = LaminarDB::open().unwrap();
     let engine_metrics = Arc::new(laminar_db::EngineMetrics::new(&registry));
     db.set_engine_metrics(engine_metrics);
     let server_metrics = crate::metrics::ServerMetrics::new(&registry);
@@ -1512,7 +1519,11 @@ async fn ddl_on_a_running_checkpointed_database_returns_its_migration() {
         migration["objects"]
             .as_array()
             .unwrap()
-            .contains(&serde_json::json!({"name": "peak", "change": "added"})),
+            .contains(&serde_json::json!({
+                "name": "peak",
+                "kind": "materialized_view",
+                "change": "added"
+            })),
         "{migration}"
     );
     db.shutdown().await.unwrap();
@@ -4340,4 +4351,78 @@ async fn test_cluster_checkpoints_returns_metadata() {
         row.get("completed_this_runtime").is_some(),
         "row should carry completed_this_runtime: {row:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reload_of_a_checkpointed_database_migrates_or_refuses_as_a_whole() {
+    const SOURCE: &str = "CREATE SOURCE gen FROM GENERATOR ('rows.per.second' = '1000')";
+    const TOTALS: &str = "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen";
+    const CHANGED_TOTALS: &str =
+        "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen WHERE seq >= 0";
+    const PEAK: &str = "CREATE MATERIALIZED VIEW peak AS SELECT MAX(seq) AS highest FROM gen";
+    let storage = tempfile::tempdir().unwrap();
+    let db = LaminarDB::builder()
+        .storage_dir(storage.path())
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
+            interval_ms: None,
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    for definition in [SOURCE, TOTALS] {
+        db.execute(definition).await.unwrap();
+    }
+    db.start().await.unwrap();
+    assert!(db.checkpoint().await.unwrap().success);
+    let config_file = tempfile::NamedTempFile::new().unwrap();
+    let write_sql = |definitions: &[&str]| {
+        let sql = definitions.join(";\n");
+        std::fs::write(
+            config_file.path(),
+            format!("sql = '''\n{sql}\n'''\n[server]\n"),
+        )
+        .unwrap();
+    };
+    write_sql(&[SOURCE, TOTALS]);
+    let current = crate::config::load_config(config_file.path()).unwrap();
+    let state =
+        test_state_with_db_and_config(Arc::clone(&db), config_file.path().to_path_buf(), current);
+    let reload = || async {
+        let response = build_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, json)
+    };
+
+    write_sql(&[SOURCE, CHANGED_TOTALS]);
+    let before = state.current_config.read().clone();
+    let (status, json) = reload().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{json}");
+    assert_eq!(json["success"], false);
+    assert_eq!(*state.current_config.read(), before);
+
+    write_sql(&[SOURCE, TOTALS, PEAK]);
+    let (status, json) = reload().await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["topology_migration"]["phase"], "active");
+    assert_eq!(
+        json["applied"],
+        serde_json::json!([
+            {"action": "create", "object_type": "materialized view", "name": "peak"}
+        ])
+    );
+    db.shutdown().await.unwrap();
 }

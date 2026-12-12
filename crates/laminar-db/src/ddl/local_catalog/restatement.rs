@@ -21,18 +21,37 @@ use crate::recovery_manager::{checkpoint_error, START_OVER};
 /// The definitions a process whose checkpoint has committed issued before its first start.
 pub(crate) struct Restatement {
     catalog: LocalTopologyCatalog,
-    definitions: Vec<RestatedDefinition>,
+    definitions: Vec<CatalogDefinition>,
     installed: usize,
 }
 
-struct RestatedDefinition {
-    canonical_name: String,
-    kind: CatalogObjectKind,
+/// The definition a statement gives a catalog object, compared with catalog entries by name,
+/// kind and parsed definition.
+pub(super) struct CatalogDefinition {
+    pub(super) canonical_name: String,
+    pub(super) kind: CatalogObjectKind,
     statement: StreamingStatement,
 }
 
-impl RestatedDefinition {
-    fn defines(&self, entry: &CatalogManifestEntry) -> bool {
+impl CatalogDefinition {
+    /// The definition `statement` gives its catalog object, with the statement's type, or `None`
+    /// for a statement that defines no catalog object.
+    pub(super) fn of(
+        statement: &StreamingStatement,
+    ) -> Result<Option<(Self, &'static str)>, DbError> {
+        Ok(crate::db::catalog_create_identity(statement)?.map(
+            |(canonical_name, kind, statement_type)| {
+                let definition = Self {
+                    canonical_name,
+                    kind,
+                    statement: statement.clone().into_definition(),
+                };
+                (definition, statement_type)
+            },
+        ))
+    }
+
+    pub(super) fn defines(&self, entry: &CatalogManifestEntry) -> bool {
         if entry.canonical_name != self.canonical_name || entry.kind != self.kind {
             return false;
         }
@@ -84,7 +103,7 @@ impl Restatement {
         &self.catalog
     }
 
-    fn find(&self, definition: &RestatedDefinition) -> CatalogMatch {
+    fn find(&self, definition: &CatalogDefinition) -> CatalogMatch {
         let latest = &self.catalog.latest.entries;
         match latest.iter().position(|entry| definition.defines(entry)) {
             Some(index) if index >= self.installed => {
@@ -108,7 +127,7 @@ impl Restatement {
         }
     }
 
-    fn accept(&mut self, definition: RestatedDefinition, newly_installed: usize) {
+    fn accept(&mut self, definition: CatalogDefinition, newly_installed: usize) {
         self.installed += newly_installed;
         if !self
             .definitions
@@ -120,14 +139,22 @@ impl Restatement {
     }
 
     fn restates_one_version(&self) -> bool {
-        let restates = |entries: &[CatalogManifestEntry]| {
-            entries.len() == self.definitions.len()
-                && entries
-                    .iter()
-                    .all(|entry| self.definitions.iter().any(|known| known.defines(entry)))
-        };
-        restates(&self.catalog.latest.entries) || restates(&self.catalog.bootstrap.entries)
+        defines_exactly(&self.definitions, &self.catalog.latest.entries)
+            || defines_exactly(&self.definitions, &self.catalog.bootstrap.entries)
     }
+}
+
+/// Whether `definitions`, one per object, define exactly the objects of `entries`.
+pub(super) fn defines_exactly(
+    definitions: &[impl std::borrow::Borrow<CatalogDefinition>],
+    entries: &[CatalogManifestEntry],
+) -> bool {
+    entries.len() == definitions.len()
+        && entries.iter().all(|entry| {
+            definitions
+                .iter()
+                .any(|known| known.borrow().defines(entry))
+        })
 }
 
 impl LaminarDB {
@@ -144,16 +171,9 @@ impl LaminarDB {
             let LocalCatalog::Restating(restatement) = &*state else {
                 return Ok(None);
             };
-            crate::db::catalog_create_identity(statement)?.map(
-                |(canonical_name, kind, statement_type)| {
-                    let definition = RestatedDefinition {
-                        canonical_name,
-                        kind,
-                        statement: statement.clone().into_definition(),
-                    };
-                    (restatement.find(&definition), definition, statement_type)
-                },
-            )
+            CatalogDefinition::of(statement)?.map(|(definition, statement_type)| {
+                (restatement.find(&definition), definition, statement_type)
+            })
         };
         let Some((found, definition, statement_type)) = restated else {
             return if self.leaves_catalog_unchanged(statement)? {
@@ -213,8 +233,8 @@ impl LaminarDB {
             if !unrestated && !restatement.restates_one_version() {
                 return Err(checkpoint_error(format!(
                     "the {} definitions issued before start are neither the {} the committed \
-                     checkpoint was taken with nor the {} the database was first started with; \
-                     issue all of either, or {START_OVER}",
+                     checkpoint was taken with nor the {} declared last, when the database first \
+                     started or by a declared topology; issue all of either, or {START_OVER}",
                     restatement.definitions.len(),
                     restatement.catalog.latest.entries.len(),
                     restatement.catalog.bootstrap.entries.len(),

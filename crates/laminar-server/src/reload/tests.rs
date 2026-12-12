@@ -460,11 +460,22 @@ function = "handle"
     }));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reload_does_not_migrate_a_running_checkpointed_topology() {
-    let storage = tempfile::tempdir().unwrap();
+const GENERATED: &str = "CREATE SOURCE gen FROM GENERATOR ('rows.per.second' = '1000')";
+const SPARE: &str = "CREATE SOURCE spare FROM GENERATOR ('rows.per.second' = '1000')";
+const TOTALS: &str = "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen";
+const PEAK: &str = "CREATE MATERIALIZED VIEW peak AS SELECT MAX(seq) AS highest FROM gen";
+
+fn sql_config(definitions: &[&str]) -> ServerConfig {
+    ServerConfig {
+        sql: Some(definitions.join(";\n")),
+        ..empty_config()
+    }
+}
+
+/// A running database that has committed a checkpoint of `config`'s definitions.
+async fn running_checkpointed(storage: &std::path::Path, config: &ServerConfig) -> Arc<LaminarDB> {
     let db = LaminarDB::builder()
-        .storage_dir(storage.path())
+        .storage_dir(storage)
         .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
             interval_ms: None,
             ..Default::default()
@@ -472,21 +483,134 @@ async fn reload_does_not_migrate_a_running_checkpointed_topology() {
         .build()
         .await
         .unwrap();
-    for ddl in [
-        "CREATE SOURCE gen FROM GENERATOR ('rows.per.second' = '1000')",
-        "CREATE SOURCE spare FROM GENERATOR ('rows.per.second' = '1000')",
-        "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen",
-    ] {
-        db.execute(ddl).await.unwrap();
-    }
+    db.execute(config.sql.as_deref().unwrap()).await.unwrap();
     db.start().await.unwrap();
     assert!(db.checkpoint().await.unwrap().success);
+    db
+}
 
-    let mut diff = ConfigDiff::default();
-    diff.sources_removed.push(make_source("spare"));
-    let result = apply_reload(&db, &diff).await;
-    assert!(!result.success);
-    let error = &result.failed[0].error;
-    assert!(error.contains("LDB-6043"), "{error}");
+async fn reload_to(
+    db: &Arc<LaminarDB>,
+    current: &parking_lot::RwLock<ServerConfig>,
+    new: &ServerConfig,
+) -> AppliedReload {
+    let diff = diff_configs(&current.read(), new);
+    apply_config_reload(db, current, new.clone(), &diff).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpointed_reload_is_one_migration_including_sql() {
+    let storage = tempfile::tempdir().unwrap();
+    let original = sql_config(&[GENERATED, SPARE, TOTALS]);
+    let db = running_checkpointed(storage.path(), &original).await;
+    let current = parking_lot::RwLock::new(original);
+
+    let reloaded = sql_config(&[GENERATED, TOTALS, PEAK]);
+    let AppliedReload { result, status } = reload_to(&db, &current, &reloaded).await;
+    assert_eq!(status, ReloadStatus::Applied, "{:?}", result.failed);
+    let receipt = result.topology_migration.expect("the reload migrated");
+    assert_eq!(receipt.phase, laminar_db::TopologyMigrationPhase::Active);
+    let applied = result
+        .applied
+        .iter()
+        .map(|op| {
+            (
+                op.action.as_str(),
+                op.object_type.as_str(),
+                op.name.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        applied,
+        [
+            ("create", "materialized view", "peak"),
+            ("drop", "source", "spare")
+        ]
+    );
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    assert_eq!(*current.read(), reloaded, "the sql field is committed");
+    assert!(db.checkpoint().await.unwrap().success);
+    db.execute("SELECT highest FROM peak").await.unwrap();
     db.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trailing_line_comment_ends_only_its_definition() {
+    let storage = tempfile::tempdir().unwrap();
+    let original = sql_config(&[GENERATED, TOTALS]);
+    let db = running_checkpointed(storage.path(), &original).await;
+    let current = parking_lot::RwLock::new(original.clone());
+
+    let reloaded = ServerConfig {
+        pipelines: vec![PipelineConfig {
+            name: "doubled".into(),
+            sql: "SELECT seq * 2 AS twice FROM gen -- every row".into(),
+        }],
+        ..original
+    };
+    let AppliedReload { result, status } = reload_to(&db, &current, &reloaded).await;
+    assert_eq!(status, ReloadStatus::Applied, "{:?}", result.failed);
+    let created = result
+        .applied
+        .iter()
+        .map(|op| (op.action.as_str(), op.name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(created, [("create", "doubled")]);
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_reload_applies_and_commits_nothing() {
+    let storage = tempfile::tempdir().unwrap();
+    let original = sql_config(&[GENERATED, SPARE, TOTALS]);
+    let db = running_checkpointed(storage.path(), &original).await;
+    let current = parking_lot::RwLock::new(original.clone());
+
+    let mut reloaded = sql_config(&[
+        GENERATED,
+        "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen WHERE seq >= 0",
+    ]);
+    reloaded.sources.push(make_source("added"));
+    let AppliedReload { result, status } = reload_to(&db, &current, &reloaded).await;
+    assert_eq!(status, ReloadStatus::Refused);
+    assert!(result.applied.is_empty());
+    assert!(
+        result.failed[0]
+            .error
+            .contains("'totals' differs from the running definition"),
+        "{:?}",
+        result.failed
+    );
+    assert_eq!(*current.read(), original);
+    assert!(
+        db.checkpoint().await.unwrap().success,
+        "the pipeline still runs"
+    );
+    db.execute("SELECT * FROM spare").await.unwrap();
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_uncheckpointed_reload_applies_statements_and_leaves_sql_for_a_restart() {
+    let db = LaminarDB::open().unwrap();
+    db.execute("CREATE SOURCE events (id BIGINT)")
+        .await
+        .unwrap();
+    let current = parking_lot::RwLock::new(empty_config());
+    let mut reloaded = sql_config(&[GENERATED]);
+    reloaded
+        .pipelines
+        .push(make_pipeline("ids", "SELECT id FROM events"));
+
+    let AppliedReload { result, status } = reload_to(&db, &current, &reloaded).await;
+    assert_eq!(status, ReloadStatus::Applied, "{:?}", result.failed);
+    assert!(result.topology_migration.is_none());
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("sql field changed")));
+    let current = current.read();
+    assert_eq!(current.pipelines, reloaded.pipelines);
+    assert_eq!(current.sql, None, "the sql field waits for a restart");
 }

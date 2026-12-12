@@ -1,4 +1,8 @@
 //! Hot-reload: config diff engine and incremental DDL application.
+//!
+//! On a checkpointed single-node database whose checkpoint has committed, the new configuration
+//! is declared as the whole topology, which applies as one topology migration or not at all.
+//! Otherwise its changes apply statement by statement.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -6,7 +10,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tracing::{info, warn};
 
-use laminar_db::LaminarDB;
+use laminar_db::{DbError, LaminarDB, ObjectChange, TopologyDeclaration, TopologyMigrationReceipt};
 
 use crate::config::{LookupConfig, PipelineConfig, ServerConfig, SinkConfig, SourceConfig};
 use crate::server;
@@ -29,6 +33,9 @@ pub struct ConfigDiff {
     pub sinks_removed: Vec<SinkConfig>,
     pub sinks_changed: Vec<SinkConfig>,
 
+    /// The `sql` field changed; only a declared topology applies it live.
+    pub is_sql_changed: bool,
+
     pub warnings: Vec<String>,
 }
 
@@ -46,6 +53,7 @@ impl ConfigDiff {
             && self.sinks_added.is_empty()
             && self.sinks_removed.is_empty()
             && self.sinks_changed.is_empty()
+            && !self.is_sql_changed
     }
 }
 
@@ -55,6 +63,83 @@ pub struct ReloadResult {
     pub applied: Vec<ReloadOp>,
     pub failed: Vec<ReloadFailure>,
     pub warnings: Vec<String>,
+    /// The topology migration the reload recorded, if it recorded one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology_migration: Option<Box<TopologyMigrationReceipt>>,
+}
+
+impl ReloadResult {
+    /// The result of applying a diff statement by statement, which leaves the `sql` field for a
+    /// restart.
+    fn from_statements(
+        applied: Vec<ReloadOp>,
+        failed: Vec<ReloadFailure>,
+        diff: &ConfigDiff,
+    ) -> Self {
+        let mut warnings = diff.warnings.clone();
+        if diff.is_sql_changed {
+            warnings.push("sql field changed — requires restart".to_string());
+        }
+        Self {
+            success: failed.is_empty(),
+            applied,
+            failed,
+            warnings,
+            topology_migration: None,
+        }
+    }
+}
+
+/// How a reload ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReloadStatus {
+    /// Everything applied, and the configuration was committed.
+    Applied,
+    /// Some statements failed; the configuration was not committed.
+    PartiallyApplied,
+    /// The declared topology was refused; nothing applied or was committed.
+    Refused,
+    /// The topology migration was recorded but the pipeline did not start again; the
+    /// configuration was committed, and the next start runs the migration.
+    NotStarted,
+    /// A terminal fault fenced the database, possibly after the catalog recorded the migration;
+    /// the configuration was not committed, and the next start decides what the topology is.
+    Terminal,
+}
+
+/// A reload's result and how it ended.
+pub(crate) struct AppliedReload {
+    pub result: ReloadResult,
+    pub status: ReloadStatus,
+}
+
+impl AppliedReload {
+    /// Log how the reload `trigger` started ended, and its warnings.
+    pub(crate) fn log(&self, trigger: &str) {
+        let result = &self.result;
+        match self.status {
+            ReloadStatus::Applied => {
+                info!("{trigger} applied {} operations", result.applied.len());
+            }
+            ReloadStatus::PartiallyApplied => warn!(
+                "{trigger} partially failed: {} applied, {} failed",
+                result.applied.len(),
+                result.failed.len()
+            ),
+            ReloadStatus::Refused => warn!("{trigger} refused: {:?}", result.failed),
+            ReloadStatus::NotStarted => warn!(
+                "{trigger} migrated the topology but the pipeline did not start: {:?}",
+                result.failed
+            ),
+            ReloadStatus::Terminal => warn!(
+                "{trigger} fenced the database; restart the server: {:?}",
+                result.failed
+            ),
+        }
+        for warning in &result.warnings {
+            warn!("{trigger} warning: {warning}");
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -126,10 +211,7 @@ pub fn diff_configs(old: &ServerConfig, new: &ServerConfig) -> ConfigDiff {
         diff.warnings
             .push("[discovery] section changed — requires restart".to_string());
     }
-    if old.sql != new.sql {
-        diff.warnings
-            .push("sql field changed — requires restart".to_string());
-    }
+    diff.is_sql_changed = old.sql != new.sql;
     // Restart policy / coordinated recovery is captured once at startup (to_policy /
     // enable_supervision), so a live edit needs a restart rather than being silently dropped.
     if old.supervision != new.supervision {
@@ -164,6 +246,106 @@ pub(crate) fn commit_reloadable_config(current: &mut ServerConfig, new: ServerCo
     current.lookups = new.lookups;
     current.pipelines = new.pipelines;
     current.sinks = new.sinks;
+}
+
+/// Apply `diff`, the change from `current` to `new_config`, and commit what it applied to
+/// `current`: as the declared topology of a checkpointed database, which also applies the `sql`
+/// field, or otherwise statement by statement.
+pub(crate) async fn apply_config_reload(
+    db: &Arc<LaminarDB>,
+    current: &parking_lot::RwLock<ServerConfig>,
+    mut new_config: ServerConfig,
+    diff: &ConfigDiff,
+) -> AppliedReload {
+    if diff.is_empty() {
+        return apply_statements(db, current, new_config, diff).await;
+    }
+    let declaration = match server::config_declaration(&new_config) {
+        Ok(sql) => db.declare_topology(&sql).await,
+        Err(error) => Err(DbError::Config(error.to_string())),
+    };
+    let (status, receipt, failed) = match declaration {
+        Ok(TopologyDeclaration::Uncataloged) => {
+            return apply_statements(db, current, new_config, diff).await
+        }
+        Ok(TopologyDeclaration::Unchanged) => (ReloadStatus::Applied, None, Vec::new()),
+        Ok(TopologyDeclaration::Migrated(receipt)) => {
+            (ReloadStatus::Applied, Some(receipt), Vec::new())
+        }
+        Err(DbError::TopologyMigrationNotStarted { receipt, source }) => (
+            ReloadStatus::NotStarted,
+            Some(receipt),
+            vec![topology_failure(&source)],
+        ),
+        Err(error @ DbError::PipelineTerminal(_)) => {
+            (ReloadStatus::Terminal, None, vec![topology_failure(&error)])
+        }
+        Err(error) => (ReloadStatus::Refused, None, vec![topology_failure(&error)]),
+    };
+    if matches!(status, ReloadStatus::Applied | ReloadStatus::NotStarted) {
+        let mut current = current.write();
+        current.sql = new_config.sql.take();
+        commit_reloadable_config(&mut current, new_config);
+    }
+    AppliedReload {
+        result: ReloadResult {
+            success: status == ReloadStatus::Applied,
+            applied: receipt.as_deref().map_or_else(Vec::new, migrated_objects),
+            failed,
+            warnings: diff.warnings.clone(),
+            topology_migration: receipt,
+        },
+        status,
+    }
+}
+
+async fn apply_statements(
+    db: &LaminarDB,
+    current: &parking_lot::RwLock<ServerConfig>,
+    new_config: ServerConfig,
+    diff: &ConfigDiff,
+) -> AppliedReload {
+    let result = apply_reload(db, diff).await;
+    if !result.success {
+        return AppliedReload {
+            result,
+            status: ReloadStatus::PartiallyApplied,
+        };
+    }
+    commit_reloadable_config(&mut current.write(), new_config);
+    AppliedReload {
+        result,
+        status: ReloadStatus::Applied,
+    }
+}
+
+fn topology_failure(error: &dyn std::fmt::Display) -> ReloadFailure {
+    ReloadFailure {
+        action: "migrate".to_string(),
+        object_type: "topology".to_string(),
+        name: "configuration".to_string(),
+        error: error.to_string(),
+    }
+}
+
+/// The objects a migration added and removed, as reload operations.
+fn migrated_objects(receipt: &TopologyMigrationReceipt) -> Vec<ReloadOp> {
+    receipt
+        .objects
+        .iter()
+        .filter_map(|object| {
+            let action = match object.change {
+                ObjectChange::Kept => return None,
+                ObjectChange::Added => "create",
+                ObjectChange::Removed => "drop",
+            };
+            Some(ReloadOp {
+                action: action.to_string(),
+                object_type: object.kind.to_string(),
+                name: object.name.clone(),
+            })
+        })
+        .collect()
 }
 
 fn diff_named_section<T: Clone + PartialEq>(
@@ -344,12 +526,7 @@ pub async fn apply_reload(db: &LaminarDB, diff: &ConfigDiff) -> ReloadResult {
         .await;
     }
 
-    ReloadResult {
-        success: failed.is_empty(),
-        applied,
-        failed,
-        warnings: diff.warnings.clone(),
-    }
+    ReloadResult::from_statements(applied, failed, diff)
 }
 
 async fn exec_ddl(

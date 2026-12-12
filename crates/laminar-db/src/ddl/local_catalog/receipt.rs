@@ -1,6 +1,6 @@
 //! What a topology migration reports to its caller.
 
-use laminar_core::catalog::{LocalTopologyMigration, LocalTopologyTransition};
+use laminar_core::catalog::{CatalogObjectKind, LocalTopologyMigration, LocalTopologyTransition};
 
 /// A topology migration recorded in a checkpointed local database's catalog.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -36,6 +36,8 @@ pub enum TopologyMigrationPhase {
 pub struct MigratedObject {
     /// Canonical object name.
     pub name: String,
+    /// What kind of object it is.
+    pub kind: CatalogObjectKind,
     /// What the migration does with the object.
     pub change: ObjectChange,
 }
@@ -68,6 +70,7 @@ impl TopologyMigrationReceipt {
                 .iter()
                 .map(|object| MigratedObject {
                     name: object.name.clone(),
+                    kind: object.kind,
                     change: match object.transition {
                         LocalTopologyTransition::Keep => ObjectChange::Kept,
                         LocalTopologyTransition::Add => ObjectChange::Added,

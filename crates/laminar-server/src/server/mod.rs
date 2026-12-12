@@ -23,8 +23,13 @@ use crate::http::ClusterComponents;
 use crate::metrics::ServerMetrics;
 use crate::reload::ReloadGuard;
 
+mod config_topology;
 mod single_database;
 mod single_lifecycle;
+
+pub(crate) use config_topology::config_declaration;
+#[cfg(any(test, feature = "cluster"))]
+pub(crate) use config_topology::execute_config_ddl;
 
 use single_lifecycle::abort_and_join_server_task;
 
@@ -182,7 +187,7 @@ pub async fn run_server(
         Err(error) => return Err(cleanup_failed_single_start(&db, Vec::new(), error).await),
     };
 
-    if let Err(error) = execute_config_ddl(&db, &config, false).await {
+    if let Err(error) = config_topology::apply_config_topology(&db, &config).await {
         return Err(cleanup_failed_single_start(
             &db,
             #[cfg(feature = "process-remote")]
@@ -340,87 +345,6 @@ pub(crate) fn resolved_checkpoint_node_data_bytes(
         max_node_data_bytes,
     )?;
     Ok(max_node_data_bytes)
-}
-
-/// Execute DDL for all config sections (sources, lookups, pipelines, sinks, raw SQL).
-pub(crate) async fn execute_config_ddl(
-    db: &LaminarDB,
-    config: &ServerConfig,
-    cluster_bootstrap: bool,
-) -> Result<(), ServerError> {
-    let mut definitions = Vec::new();
-    for source in &config.sources {
-        definitions.push(("source", source.name.clone(), source_to_ddl(source)));
-    }
-    #[cfg(feature = "cluster")]
-    if cluster_bootstrap {
-        for process in &config.process_functions {
-            definitions.push((
-                "process source",
-                process.source.clone(),
-                process.source_sql.clone(),
-            ));
-            let sql = db
-                .process_function_bootstrap_sql(&process.output)
-                .map_err(|source| ServerError::Ddl {
-                    section: "process binding".into(),
-                    name: process.output.clone(),
-                    source: Box::new(source),
-                })?;
-            definitions.push(("process binding", process.output.clone(), sql));
-        }
-    }
-    for lookup in &config.lookups {
-        definitions.push(("lookup", lookup.name.clone(), lookup_to_ddl(lookup)?));
-    }
-    for pipeline in &config.pipelines {
-        definitions.push(("pipeline", pipeline.name.clone(), pipeline_to_ddl(pipeline)));
-    }
-    for sink in &config.sinks {
-        definitions.push(("sink", sink.name.clone(), sink_to_ddl(sink)));
-    }
-    if let Some(ref sql) = config.sql {
-        let trimmed = sql.trim();
-        if !trimmed.is_empty() {
-            definitions.push((
-                "sql",
-                trimmed.chars().take(80).collect(),
-                trimmed.to_owned(),
-            ));
-        }
-    }
-
-    #[cfg(feature = "cluster")]
-    if cluster_bootstrap {
-        let sql = definitions
-            .iter()
-            .map(|(_, _, sql)| sql.clone())
-            .collect::<Vec<_>>();
-        db.execute_cluster_bootstrap_batch(&sql)
-            .await
-            .map_err(|source| ServerError::Ddl {
-                section: "cluster catalog".to_string(),
-                name: "startup inventory".to_string(),
-                source: Box::new(source),
-            })?;
-        info!(
-            entries = definitions.len(),
-            "Sealed cluster catalog inventory"
-        );
-        return Ok(());
-    }
-    #[cfg(not(feature = "cluster"))]
-    let _ = cluster_bootstrap;
-
-    for (section, name, sql) in definitions {
-        db.execute(&sql).await.map_err(|source| ServerError::Ddl {
-            section: section.to_string(),
-            name: name.clone(),
-            source: Box::new(source),
-        })?;
-        info!(section, %name, "Applied configuration DDL");
-    }
-    Ok(())
 }
 
 /// Start HTTP API server and return (shared state, join handle).

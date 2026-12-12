@@ -2097,6 +2097,13 @@ function = "handle"
     .unwrap();
     assert_eq!(config.process_functions[0].max_in_flight, 2);
     assert_eq!(config.process_functions[0].timeout, Duration::from_secs(15));
+    config.server.config_topology = ConfigTopology::Migrate;
+    let error = validate_config(&config).unwrap_err().to_string();
+    assert!(
+        error.contains("cannot be combined with [[process_function]]"),
+        "{error}"
+    );
+    config.server.config_topology = ConfigTopology::Refuse;
     if cfg!(feature = "process-remote") {
         assert!(validate_process_functions(&config).is_ok());
     } else {
@@ -2187,6 +2194,26 @@ ttl = "1500ms"
 }
 
 #[test]
+fn test_lookup_requires_a_schema() {
+    let toml = r#"
+[[lookup]]
+name = "instruments"
+connector = "postgres"
+"#;
+    let config: ServerConfig = toml::from_str(toml).unwrap();
+    let ConfigError::ValidationErrors { errors } = validate_config(&config).unwrap_err() else {
+        panic!("expected validation errors");
+    };
+    assert!(
+        errors.contains(
+            &"lookup 'instruments': requires a [[lookup.schema]] section with at least one column"
+                .to_string()
+        ),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn test_lookup_cache_ttl_accepts_whole_seconds() {
     let toml = r#"
 [[lookup]]
@@ -2204,4 +2231,17 @@ ttl = "2m"
             "{errors:?}"
         );
     }
+}
+
+#[test]
+fn config_topology_defaults_to_refuse_and_migrate_is_single_node_only() {
+    let config: ServerConfig = toml::from_str("[server]\n").unwrap();
+    assert_eq!(config.server.config_topology, ConfigTopology::Refuse);
+    let mut config: ServerConfig =
+        toml::from_str("[server]\nconfig_topology = \"migrate\"\n").unwrap();
+    assert_eq!(config.server.config_topology, ConfigTopology::Migrate);
+    validate_config(&config).unwrap();
+    config.server.mode = ServerMode::Cluster;
+    let error = validate_config(&config).unwrap_err().to_string();
+    assert!(error.contains("applies to single-node servers"), "{error}");
 }

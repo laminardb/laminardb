@@ -108,7 +108,7 @@ pub(super) fn validate_config(config: &ServerConfig) -> Result<(), ConfigError> 
     let mut errors = Vec::new();
 
     collect_connector_graph_errors(config, &mut errors);
-    collect_lookup_cache_errors(config, &mut errors);
+    collect_lookup_errors(config, &mut errors);
     collect_process_function_errors(config, &mut errors);
     collect_http_auth_errors(config, &mut errors);
     collect_pgwire_errors(config, &mut errors);
@@ -141,6 +141,13 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
     }
     if config.process_functions.len() > 32 {
         errors.push("at most 32 process functions may be configured per server".to_string());
+    }
+    if config.server.config_topology == ConfigTopology::Migrate {
+        errors.push(
+            "server.config_topology = \"migrate\" cannot be combined with [[process_function]]: \
+             a topology migration cannot carry process function state"
+                .to_string(),
+        );
     }
     match (config.server.mode, config.server.delivery) {
         (ServerMode::Single, DeliveryGuarantee::BestEffort) => {}
@@ -265,8 +272,14 @@ fn collect_connector_graph_errors(config: &ServerConfig, errors: &mut Vec<String
 }
 
 // WHY: lookup DDL carries cache.ttl in whole seconds, so a finer TTL would be silently truncated.
-fn collect_lookup_cache_errors(config: &ServerConfig, errors: &mut Vec<String>) {
+fn collect_lookup_errors(config: &ServerConfig, errors: &mut Vec<String>) {
     for lookup in &config.lookups {
+        if lookup.schema.is_empty() {
+            errors.push(format!(
+                "lookup '{}': requires a [[lookup.schema]] section with at least one column",
+                lookup.name
+            ));
+        }
         if lookup.cache.ttl.subsec_nanos() != 0 {
             errors.push(format!(
                 "lookup '{}': cache.ttl must be a whole number of seconds, got {:?}",
@@ -395,6 +408,13 @@ fn collect_delivery_errors(config: &ServerConfig, errors: &mut Vec<String>) {
         }
         if config.node_id.is_none() {
             errors.push("mode = \"cluster\" requires node_id to be set".to_string());
+        }
+        if config.server.config_topology == ConfigTopology::Migrate {
+            errors.push(
+                "server.config_topology = \"migrate\" applies to single-node servers; a cluster \
+                 changes its topology through topology migrations"
+                    .to_string(),
+            );
         }
         // The leader's handoff checkpoint may take the full checkpoint timeout.
         let drain = config
