@@ -38,7 +38,6 @@ mod catalog_context;
 mod cold_metrics;
 mod input_admission;
 mod process;
-#[cfg(feature = "cluster")]
 mod seeding;
 mod state_restore;
 mod views;
@@ -632,7 +631,6 @@ pub(crate) trait GraphOperator: Send {
 
     /// The consolidated changelog this operator holds at the restored cut, one `+1` row per row
     /// it holds, or `None` when it keeps none.
-    #[cfg(feature = "cluster")]
     fn changelog_at_cut(&self) -> Option<Result<Vec<RecordBatch>, DbError>> {
         None
     }

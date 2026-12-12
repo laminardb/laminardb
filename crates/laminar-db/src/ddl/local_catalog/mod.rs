@@ -8,6 +8,7 @@
 //! stays the one the checkpoint was taken with.
 
 mod abandon;
+mod additions;
 mod declaration;
 mod live_migration;
 mod migration;

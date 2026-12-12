@@ -20,19 +20,22 @@ impl OperatorGraph {
     }
 
     /// Restore the frames of a recovered cut. Managed operators of objects a local topology
-    /// migration added after the cut start empty.
+    /// migration added after the cut start empty, its views seeded from the kept changelogs they
+    /// read.
     pub(crate) fn restore_recovered_frames(
         self,
         whole: &[(String, bytes::Bytes)],
         vnodes: &[(String, u32, bytes::Bytes)],
         recovered: &crate::recovery_manager::RecoveredState,
     ) -> Result<(Self, usize), DbError> {
-        self.restore_state_frames_after(
+        let (mut graph, restored) = self.restore_state_frames_after(
             whole,
             vnodes,
             u32::from(recovered.committed.vnode_count),
             &recovered.added_at_cut,
-        )
+        )?;
+        graph.seed_added_views(&recovered.added_views_at_cut, &recovered.added_at_cut)?;
+        Ok((graph, restored))
     }
 
     fn restore_state_frames_after(

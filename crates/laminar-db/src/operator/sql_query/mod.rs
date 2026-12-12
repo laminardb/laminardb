@@ -2354,7 +2354,6 @@ impl GraphOperator for SqlQueryOperator {
         self.capability
     }
 
-    #[cfg(feature = "cluster")]
     fn changelog_at_cut(&self) -> Option<Result<Vec<RecordBatch>, DbError>> {
         match &self.state {
             QueryState::Agg(aggregate) if self.emit_changelog => {

@@ -55,6 +55,9 @@ pub struct RecoveredState {
     pub(crate) reassigned: bool,
     /// Objects a local topology migration added after this cut, which start empty at it.
     pub(crate) added_at_cut: BTreeSet<String>,
+    /// The materialized views among them, which start from the rows at the cut of the kept
+    /// changelogs they read.
+    pub(crate) added_views_at_cut: BTreeSet<String>,
     /// Objects a local topology migration removed after this cut, whose state ends at it.
     pub(crate) removed_at_cut: BTreeSet<String>,
     /// Committed owner of every vnode, in vnode order.
@@ -451,6 +454,7 @@ impl<'a> RecoveryManager<'a> {
             state_frames,
             reassigned: selection.reassigned,
             added_at_cut: BTreeSet::new(),
+            added_views_at_cut: BTreeSet::new(),
             removed_at_cut: BTreeSet::new(),
             #[cfg(any(feature = "cluster", test))]
             predecessor_owners: selection.predecessor_owners,

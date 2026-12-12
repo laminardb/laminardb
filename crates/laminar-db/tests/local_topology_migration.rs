@@ -1,6 +1,6 @@
 //! A checkpointed local database migrates its topology and keeps its committed state: kept
-//! objects continue, added objects start empty at the checkpoint, removed objects' state is
-//! dropped, and the parent's checkpoints retire once the migrated pipeline commits. A stopped
+//! objects continue, added objects start empty at the checkpoint (an added view over a kept
+//! changelog from that changelog's rows there), removed objects' state is dropped, and the parent's checkpoints retire once the migrated pipeline commits. A stopped
 //! pipeline migrates for its next start; a running one checkpoints, stops and starts again. A
 //! pipeline killed at any point of a migration continues from what is on disk. A declared
 //! topology migrates to exactly its definitions, and those definitions restart the database after
@@ -41,6 +41,18 @@ const OTHER_ROWS: &str =
 const DOUBLED: &str = "CREATE STREAM doubled AS SELECT seq * 2 AS twice FROM gen";
 const BUCKETS: &str = "CREATE STREAM buckets AS SELECT seq % 4 AS bucket, COUNT(*) AS n \
                        FROM gen GROUP BY seq % 4 EMIT CHANGES";
+const PER_BUCKET: &str = "CREATE MATERIALIZED VIEW per_bucket AS \
+                          SELECT seq % 4 AS bucket, COUNT(*) AS n FROM gen GROUP BY seq % 4";
+const POSITIVE: &str = "CREATE STREAM positive AS SELECT bucket, n FROM buckets WHERE n > 0";
+const STREAM_TOTAL: &str =
+    "CREATE MATERIALIZED VIEW stream_total AS SELECT SUM(n) AS n FROM buckets";
+const VIEW_TOTAL: &str =
+    "CREATE MATERIALIZED VIEW view_total AS SELECT SUM(n) AS n FROM per_bucket";
+const STAGED_TOTAL: &str = "CREATE MATERIALIZED VIEW staged_total AS SELECT SUM(s) AS n \
+                            FROM (SELECT bucket, SUM(n) AS s FROM buckets GROUP BY bucket) AS b";
+const SEEDED_TOTALS: &str = "SELECT t.n, s.n, v.n, g.n FROM totals t CROSS JOIN stream_total s \
+                             CROSS JOIN view_total v CROSS JOIN staged_total g";
+const STREAM_TOTALS: &str = "SELECT t.n, s.n FROM totals t CROSS JOIN stream_total s";
 const DELIVERY: DeliveryGuarantee = DeliveryGuarantee::AtLeastOnce;
 const PARENT_ROWS: i64 = 500;
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -340,7 +352,11 @@ async fn an_added_source_starts_from_its_initial_position() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_migrations_record_nothing() {
     let storage = tempfile::tempdir().unwrap();
-    committed_parent(storage.path(), &[SOURCE, TOTALS, DOUBLED, BUCKETS]).await;
+    committed_parent(
+        storage.path(),
+        &[SOURCE, TOTALS, DOUBLED, BUCKETS, POSITIVE],
+    )
+    .await;
 
     let db = reopen(storage.path()).await;
     let zero_write_timeout = format!(
@@ -366,10 +382,6 @@ async fn refused_migrations_record_nothing() {
             "leaves the topology unchanged",
         ),
         (
-            "CREATE MATERIALIZED VIEW peak AS SELECT MAX(twice) AS highest FROM doubled",
-            "reads a kept stream or view",
-        ),
-        (
             "CREATE STREAM total AS SELECT SUM(n) AS rows FROM buckets",
             "changes to rows from before the checkpoint",
         ),
@@ -379,12 +391,21 @@ async fn refused_migrations_record_nothing() {
             "changes to rows from before the checkpoint",
         ),
         (
+            "CREATE STREAM counted AS SELECT bucket, n FROM buckets WHERE n > 0; \
+             CREATE MATERIALIZED VIEW total AS SELECT SUM(n) AS rows FROM counted",
+            "changes to rows from before the checkpoint",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW total AS SELECT SUM(n) AS rows FROM positive",
+            "keeps no rows to seed it from",
+        ),
+        (
             "CREATE STREAM \"x::view\" AS SELECT seq FROM gen",
             "ends like an internal operator",
         ),
         (
-            "DROP MATERIALIZED VIEW totals; DROP STREAM doubled; DROP STREAM buckets; \
-             DROP SOURCE gen",
+            "DROP MATERIALIZED VIEW totals; DROP STREAM doubled; DROP STREAM positive; \
+             DROP STREAM buckets; DROP SOURCE gen",
             "no connector or stream to run",
         ),
         (
@@ -531,13 +552,43 @@ async fn a_restart_after_a_migration_refuses_other_definitions() {
 }
 
 /// Child role: restart the migrated pipeline from the original definitions until killed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn migrated_child_pipeline() {
+/// A parent topology, the migration a killed child continues, and the child test that runs the
+/// parent's definitions.
+struct MigratedChild {
+    parent: &'static [&'static str],
+    migration: &'static str,
+    child_test: &'static str,
+}
+
+const SINCE_CUT_CHILD: MigratedChild = MigratedChild {
+    parent: &[SOURCE, TOTALS],
+    migration: SINCE_CUT,
+    child_test: "migrated_child_pipeline",
+};
+
+const SEEDED_CHILD: MigratedChild = MigratedChild {
+    parent: &[SOURCE, TOTALS, BUCKETS],
+    migration: STREAM_TOTAL,
+    child_test: "seeded_child_pipeline",
+};
+
+async fn run_child(child: &MigratedChild) {
     let Some(storage) = std::env::var_os(CHILD_STORAGE) else {
         return;
     };
-    let statements = [SOURCE.to_owned(), TOTALS.to_owned()];
+    let statements = child.parent.iter().map(|statement| (*statement).to_owned());
+    let statements = statements.collect::<Vec<_>>();
     run_until_killed(Path::new(&storage), &statements, DELIVERY, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrated_child_pipeline() {
+    run_child(&SINCE_CUT_CHILD).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seeded_child_pipeline() {
+    run_child(&SEEDED_CHILD).await;
 }
 
 fn decision_head(storage: &Path) -> Option<serde_json::Value> {
@@ -564,26 +615,28 @@ struct KilledMigration {
     has_target_commit: bool,
 }
 
-/// Commits a parent, migrates it to add `since_cut`, runs the migrated pipeline in a child
-/// process and kills it at `kill_point`.
-async fn kill_migrated_child(storage: &Path, kill_point: KillPoint) -> KilledMigration {
-    let parent_count = committed_parent(storage, &[SOURCE, TOTALS]).await;
+/// Commits `child`'s parent, migrates it, runs the migrated pipeline in a child process and kills
+/// it at `kill_point`.
+async fn kill_migrated_child(
+    storage: &Path,
+    kill_point: KillPoint,
+    child: &MigratedChild,
+) -> KilledMigration {
+    let parent_count = committed_parent(storage, child.parent).await;
     let db = reopen(storage).await;
-    db.migrate_topology(SINCE_CUT).await.expect("migrate");
+    db.migrate_topology(child.migration).await.expect("migrate");
     db.shutdown().await.expect("shutdown");
     drop(db);
     let parent_commit =
         decision_head(storage).expect("the parent's decision head")["latest_commit"].clone();
 
-    let mut child = ChildPipeline::spawn(
-        "migrated_child_pipeline",
-        &[(CHILD_STORAGE, storage.as_os_str())],
-    );
+    let mut child_pipeline =
+        ChildPipeline::spawn(child.child_test, &[(CHILD_STORAGE, storage.as_os_str())]);
     wait_for(
         "the child never checkpointed",
         Duration::from_millis(1),
         async || {
-            child.assert_running();
+            child_pipeline.assert_running();
             let head = decision_head(storage)?;
             let has_committed = head["latest_commit"] != parent_commit;
             match kill_point {
@@ -594,7 +647,7 @@ async fn kill_migrated_child(storage: &Path, kill_point: KillPoint) -> KilledMig
         },
     )
     .await;
-    drop(child);
+    drop(child_pipeline);
     let head = decision_head(storage).expect("the decision head");
     KilledMigration {
         parent_count,
@@ -606,7 +659,7 @@ async fn kill_migrated_child(storage: &Path, kill_point: KillPoint) -> KilledMig
 async fn a_migrated_pipeline_killed_in_its_first_checkpoints_continues() {
     for kill_point in [KillPoint::FirstCheckpoint, KillPoint::FirstCommit] {
         let storage = tempfile::tempdir().unwrap();
-        let killed = kill_migrated_child(storage.path(), kill_point).await;
+        let killed = kill_migrated_child(storage.path(), kill_point, &SINCE_CUT_CHILD).await;
         let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
         assert_continues_from(&db, killed.parent_count).await;
         assert_parents_retired(storage.path()).await;
@@ -618,7 +671,8 @@ async fn a_migrated_pipeline_killed_in_its_first_checkpoints_continues() {
 async fn a_migration_killed_before_its_first_commit_can_be_abandoned() {
     for _ in 0..KILL_ATTEMPTS {
         let storage = tempfile::tempdir().unwrap();
-        let killed = kill_migrated_child(storage.path(), KillPoint::FirstCheckpoint).await;
+        let killed =
+            kill_migrated_child(storage.path(), KillPoint::FirstCheckpoint, &SINCE_CUT_CHILD).await;
         let db = reopen(storage.path()).await;
         let abandoned = db.abandon_topology_migration().await;
         db.shutdown().await.expect("shutdown");
@@ -740,6 +794,107 @@ async fn an_append_only_view_starts_at_its_migration_keeps_its_log_and_can_be_dr
     db.shutdown().await.expect("shutdown");
 }
 
+/// Checkpoints until the committed cut counts more than `floor` rows in `totals`, the first column
+/// of `query`, and checks there that every other column, an added view's total, equals it.
+/// Returns that count.
+async fn assert_seeded_totals(db: &LaminarDB, query: &str, floor: i64) -> i64 {
+    let row = wait_for(query, Duration::from_millis(100), async || {
+        checkpoint(db).await;
+        committed_row(db, query).await.filter(|row| row[0] > floor)
+    })
+    .await;
+    assert!(
+        row.iter().all(|total| *total == row[0]),
+        "every added view counts the rows before the checkpoint once: {query} = {row:?}"
+    );
+    row[0]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn added_views_over_kept_changelogs_start_from_their_rows_at_the_checkpoint() {
+    let storage = tempfile::tempdir().unwrap();
+    let parent = [SOURCE, TOTALS, DOUBLED, BUCKETS, PER_BUCKET];
+    let parent_count = committed_parent(storage.path(), &parent).await;
+
+    let db = reopen(storage.path()).await;
+    let peak = "CREATE MATERIALIZED VIEW peak AS SELECT MIN(twice) AS lowest FROM doubled";
+    let added = [STREAM_TOTAL, VIEW_TOTAL, STAGED_TOTAL, peak];
+    let receipt = db
+        .migrate_topology(&added.join(";"))
+        .await
+        .expect("migrate");
+    assert_eq!(
+        changes(&receipt),
+        [
+            ("buckets", ObjectChange::Kept),
+            ("doubled", ObjectChange::Kept),
+            ("gen", ObjectChange::Kept),
+            ("peak", ObjectChange::Added),
+            ("per_bucket", ObjectChange::Kept),
+            ("staged_total", ObjectChange::Added),
+            ("stream_total", ObjectChange::Added),
+            ("totals", ObjectChange::Kept),
+            ("view_total", ObjectChange::Added),
+        ]
+    );
+    db.start().await.expect("start the migrated pipeline");
+    let migrated = assert_seeded_totals(&db, SEEDED_TOTALS, parent_count).await;
+    assert_eq!(
+        committed_count(&db, "SELECT lowest FROM peak").await,
+        2 * parent_count,
+        "a view over a kept append-only stream starts at the checkpoint"
+    );
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = open(
+        storage.path(),
+        DELIVERY,
+        &[&parent[..], &added[..]].concat(),
+    )
+    .await;
+    db.start()
+        .await
+        .expect("the migrated definitions restart the migrated pipeline");
+    assert_seeded_totals(&db, SEEDED_TOTALS, migrated).await;
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_pipeline_seeds_the_views_it_adds_by_sql_and_by_declaration() {
+    let storage = tempfile::tempdir().unwrap();
+    let parent = [SOURCE, TOTALS, BUCKETS, PER_BUCKET];
+    let db = open(storage.path(), DELIVERY, &parent).await;
+    db.start().await.expect("start");
+    let parent_count = commit_parent(&db).await;
+
+    migrate_running(&db, STREAM_TOTAL).await;
+    let migrated = assert_seeded_totals(&db, STREAM_TOTALS, parent_count).await;
+
+    let receipt =
+        declare_migrating(&db, &[&parent[..], &[STREAM_TOTAL, VIEW_TOTAL]].concat()).await;
+    assert_eq!(receipt.phase, TopologyMigrationPhase::Active);
+    assert_seeded_totals(
+        &db,
+        "SELECT t.n, s.n, v.n FROM totals t CROSS JOIN stream_total s CROSS JOIN view_total v",
+        migrated,
+    )
+    .await;
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seeded_view_killed_before_or_after_its_first_commit_counts_each_row_once() {
+    for kill_point in [KillPoint::FirstCheckpoint, KillPoint::FirstCommit] {
+        let storage = tempfile::tempdir().unwrap();
+        let killed = kill_migrated_child(storage.path(), kill_point, &SEEDED_CHILD).await;
+        let db = open(storage.path(), DELIVERY, SEEDED_CHILD.parent).await;
+        db.start().await.expect("start the migrated pipeline");
+        assert_seeded_totals(&db, STREAM_TOTALS, killed.parent_count).await;
+        db.shutdown().await.expect("shutdown");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_running_pipeline_migrates_and_its_kept_state_continues_from_the_checkpoint() {
     let storage = tempfile::tempdir().unwrap();
@@ -798,11 +953,12 @@ async fn a_refused_or_unchanged_script_leaves_the_running_pipeline_alone() {
             "cannot be replaced in one migration",
         ),
         (
-            "CREATE MATERIALIZED VIEW peak AS SELECT MAX(twice) AS highest FROM doubled",
-            "reads a kept stream or view",
+            "CREATE STREAM total AS SELECT SUM(n) AS rows FROM buckets",
+            "changes to rows from before the checkpoint",
         ),
         (
-            "CREATE STREAM total AS SELECT SUM(n) AS rows FROM buckets",
+            "CREATE STREAM counted AS SELECT bucket, n FROM buckets WHERE n > 0; \
+             CREATE MATERIALIZED VIEW total AS SELECT SUM(n) AS rows FROM counted",
             "changes to rows from before the checkpoint",
         ),
         (
