@@ -1474,6 +1474,50 @@ async fn test_execute_sql_create_source() {
     assert_eq!(json["result_type"], "CREATE SOURCE");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ddl_on_a_running_checkpointed_database_returns_its_migration() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = LaminarDB::builder()
+        .storage_dir(storage.path())
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
+            interval_ms: None,
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    db.execute("CREATE SOURCE gen FROM GENERATOR ('rows.per.second' = '1000')")
+        .await
+        .unwrap();
+    db.execute("CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen")
+        .await
+        .unwrap();
+    db.start().await.unwrap();
+    assert!(db.checkpoint().await.unwrap().success);
+    let app = build_router(test_state_with_db(Arc::clone(&db)));
+
+    let (status, json) = post_sql(
+        &app,
+        serde_json::json!({
+            "sql": "CREATE MATERIALIZED VIEW peak AS SELECT MAX(seq) AS highest FROM gen"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["result_type"], "TOPOLOGY MIGRATION");
+    let migration = &json["topology_migration"];
+    assert_eq!(migration["phase"], "active");
+    assert_eq!(migration["catalog_version"], 2);
+    assert!(
+        migration["objects"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({"name": "peak", "change": "added"})),
+        "{migration}"
+    );
+    db.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_execute_sql_metadata_returns_rows() {
     let state = test_state();

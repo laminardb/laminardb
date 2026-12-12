@@ -2,12 +2,14 @@
 //!
 //! Definitions are kept as create-only versions in the checkpoint namespace. Before any
 //! checkpoint has committed, definitions run as they always did and every start records them
-//! once its recovery succeeds; a checkpointed pipeline refuses topology changes while active, so
-//! a checkpoint is always taken with the latest version. Once one has committed, the definitions
-//! a process issues before its first start restate the catalog, and the topology stays the one
-//! the checkpoint was taken with.
+//! once its recovery succeeds; an active checkpointed pipeline changes its topology only through
+//! a migration, so a checkpoint is always taken with the latest version. Once one has committed,
+//! the definitions a process issues before its first start restate the catalog, and the topology
+//! stays the one the checkpoint was taken with.
 
+mod live_migration;
 mod migration;
+mod receipt;
 mod restatement;
 
 use laminar_core::catalog::{
@@ -16,7 +18,8 @@ use laminar_core::catalog::{
 use laminar_core::checkpoint::RecordedIdentityCrossings;
 use laminar_core::checkpoint_decision::{CheckpointDecisionStore, CheckpointOutcome};
 
-pub use migration::{MigratedObject, ObjectChange, TopologyMigrationReceipt};
+pub(crate) use live_migration::LiveMigrationControl;
+pub use receipt::{MigratedObject, ObjectChange, TopologyMigrationPhase, TopologyMigrationReceipt};
 pub(crate) use restatement::Restated;
 use restatement::Restatement;
 

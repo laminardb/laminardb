@@ -100,6 +100,13 @@ impl Connection {
                 code: super::error::codes::QUERY_FAILED,
                 message: format!("Expected query result, got DDL: {}", info.statement_type),
             }),
+            ExecuteResult::TopologyMigration(receipt) => Err(ApiError::Query {
+                code: super::error::codes::QUERY_FAILED,
+                message: format!(
+                    "Expected query result, got a topology migration to catalog version {}",
+                    receipt.catalog_version
+                ),
+            }),
         }
     }
 
@@ -485,6 +492,8 @@ pub enum ExecuteResult {
     RowsAffected(u64),
     /// Metadata result (SHOW, DESCRIBE).
     Metadata(RecordBatch),
+    /// A running checkpointed local database migrated its topology for a script of DDL.
+    TopologyMigration(Box<crate::TopologyMigrationReceipt>),
 }
 
 impl From<crate::ExecuteResult> for ExecuteResult {
@@ -494,6 +503,7 @@ impl From<crate::ExecuteResult> for ExecuteResult {
             crate::ExecuteResult::Query(handle) => Self::Query(QueryStream::from_handle(handle)),
             crate::ExecuteResult::RowsAffected(n) => Self::RowsAffected(n),
             crate::ExecuteResult::Metadata(batch) => Self::Metadata(batch),
+            crate::ExecuteResult::TopologyMigration(receipt) => Self::TopologyMigration(receipt),
         }
     }
 }

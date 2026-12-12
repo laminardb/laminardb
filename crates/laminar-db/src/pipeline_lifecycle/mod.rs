@@ -43,7 +43,8 @@ const KEYED_SOURCE_PRIMARY_KEY: &str =
     "[LDB-5038] keyed-upsert sources require an explicit CREATE SOURCE PRIMARY KEY";
 #[cfg(feature = "cluster")]
 const CLUSTER_COMPUTE_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
-const PUBLIC_PIPELINE_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const PUBLIC_PIPELINE_STOP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
 #[cfg(feature = "cluster")]
 const COORDINATED_RECOVERY_STOP_FINALIZATION_MARGIN: std::time::Duration =
     std::time::Duration::from_secs(30);
@@ -89,12 +90,43 @@ fn coordinated_recovery_stop_ceiling(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PipelineLifecycleAuthority {
     Public,
+    /// A live topology migration of a checkpointed local pipeline: its stop keeps the checkpoint
+    /// namespace and the `ShuttingDown` fence, and its start takes the pipeline from there.
+    LocalTopologyMigration,
     #[cfg(feature = "cluster")]
     CoordinatedRecovery,
     #[cfg(feature = "cluster")]
     TopologyRetirement,
     #[cfg(feature = "cluster")]
     TopologyInstallation,
+}
+
+impl PipelineLifecycleAuthority {
+    /// Whether a stop under this authority keeps the checkpoint namespace and leaves the pipeline
+    /// `ShuttingDown` for a later start to take over.
+    fn holds_stop(self) -> bool {
+        match self {
+            Self::LocalTopologyMigration => true,
+            #[cfg(feature = "cluster")]
+            Self::TopologyRetirement => true,
+            Self::Public => false,
+            #[cfg(feature = "cluster")]
+            Self::CoordinatedRecovery | Self::TopologyInstallation => false,
+        }
+    }
+
+    /// Whether a start under this authority takes over a pipeline a held stop left
+    /// `ShuttingDown`.
+    fn starts_from_held_stop(self) -> bool {
+        match self {
+            Self::LocalTopologyMigration => true,
+            #[cfg(feature = "cluster")]
+            Self::TopologyInstallation => true,
+            Self::Public => false,
+            #[cfg(feature = "cluster")]
+            Self::CoordinatedRecovery | Self::TopologyRetirement => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -1,13 +1,18 @@
-//! Offline topology migrations of a checkpointed embedded or single-node database.
+//! Topology migrations of a checkpointed embedded or single-node database.
 //!
 //! A migration compiles the changed definitions in an isolated catalog, refuses any change whose
 //! state could not continue from the latest committed checkpoint, and creates the next catalog
 //! version with a record of the migration. The next start recovers that checkpoint for the new
 //! topology: kept objects continue, added sources start from their initial position, added
 //! streams, views and sinks start empty at the checkpoint, and removed objects' state is dropped.
+//! A stopped pipeline migrates here; a running one first checkpoints and stops (see
+//! `live_migration`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
 
 use laminar_connectors::connector::{DeliveryGuarantee, SourceInputMode};
 use laminar_core::catalog::{
@@ -16,86 +21,24 @@ use laminar_core::catalog::{
     LocalTopologyTransition,
 };
 use laminar_core::checkpoint::{
-    CommittedCheckpointIndex, CommittedCheckpointRef, PipelineIdentityCrossing,
+    CommittedCheckpointIndex, CommittedCheckpointRef, PipelineIdentity, PipelineIdentityCrossing,
 };
 use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 use laminar_sql::translator::JoinOperatorConfig;
 
 use super::{
     catalog_error, decision_error, latest_committed_outcome, open_local_decisions, LocalCatalog,
-    Restated, Restatement,
+    Restated, Restatement, TopologyMigrationReceipt,
 };
 use crate::db::{canonical_object_name, DbState, LaminarDB, RuntimeMode};
 use crate::error::DbError;
+use crate::handle::ExecuteResult;
 use crate::pipeline_identity::{compatibility_digest, PipelineCompatibilityIdentities};
 use crate::pipeline_lifecycle::CompiledLocalTopology;
 use crate::recovery_manager::checkpoint_error;
 
 /// Most statements one migration applies.
 const MAX_MIGRATION_STATEMENTS: usize = 256;
-
-/// A topology migration recorded in a checkpointed local database's catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopologyMigrationReceipt {
-    /// Catalog version that records the migration; the next start runs its definitions.
-    pub catalog_version: u64,
-    /// Epoch of the committed checkpoint the migrated pipeline continues.
-    pub parent_epoch: u64,
-    /// The committed checkpoint the migrated pipeline continues.
-    pub parent_checkpoint_id: u64,
-    /// Identity of the pipeline that committed the parent checkpoint.
-    pub parent_pipeline_sha256: String,
-    /// Identity of the migrated pipeline.
-    pub target_pipeline_sha256: String,
-    /// Every object of either pipeline, by name.
-    pub objects: Vec<MigratedObject>,
-}
-
-/// An object of a topology migration and what the migration does with it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MigratedObject {
-    /// Canonical object name.
-    pub name: String,
-    /// What the migration does with the object.
-    pub change: ObjectChange,
-}
-
-/// What a topology migration does with an object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObjectChange {
-    /// Keeps the object and its committed state.
-    Kept,
-    /// Adds the object; a source starts from its initial position, anything else starts empty
-    /// at the parent checkpoint.
-    Added,
-    /// Removes the object and drops its committed state.
-    Removed,
-}
-
-impl TopologyMigrationReceipt {
-    fn new(catalog_version: u64, migration: &LocalTopologyMigration) -> Self {
-        let crossing = &migration.crossing;
-        Self {
-            catalog_version,
-            parent_epoch: crossing.parent_cut.epoch,
-            parent_checkpoint_id: crossing.parent_cut.checkpoint_id,
-            parent_pipeline_sha256: crossing.parent_pipeline.sha256.clone(),
-            target_pipeline_sha256: crossing.target_pipeline.sha256.clone(),
-            objects: migration
-                .objects
-                .iter()
-                .map(|object| MigratedObject {
-                    name: object.name.clone(),
-                    change: match object.transition {
-                        LocalTopologyTransition::Keep => ObjectChange::Kept,
-                        LocalTopologyTransition::Add => ObjectChange::Added,
-                        LocalTopologyTransition::Remove => ObjectChange::Removed,
-                    },
-                })
-                .collect(),
-        }
-    }
-}
 
 /// A catalog version this process is writing and has not yet installed. Dropped unfinished, as
 /// when its caller is cancelled, it fences the instance: the version may or may not be on disk,
@@ -155,42 +98,180 @@ struct MigrationParent {
     cut_ref: CommittedCheckpointRef,
 }
 
+/// What a migration's statements compile to.
+pub(super) enum MigrationCompilation {
+    /// They leave the topology unchanged; the last statement's result.
+    Unchanged(ExecuteResult),
+    /// They change it.
+    Changed(CompiledMigration),
+}
+
+/// A migration compiled against the parent's definitions, before it is bound to the committed
+/// checkpoint it continues.
+pub(super) struct CompiledMigration {
+    entries: Vec<CatalogManifestEntry>,
+    objects: Vec<LocalTopologyObject>,
+    pub(super) parent_pipeline: PipelineIdentity,
+    target_pipeline: PipelineIdentity,
+    parent_source_names: Vec<String>,
+    target_source_names: Vec<String>,
+}
+
+impl CompiledMigration {
+    /// The migration continuing `cut`, which must have been taken with the parent's definitions.
+    pub(super) fn continuing(
+        self,
+        cut_ref: CommittedCheckpointRef,
+        cut: &CommittedCheckpointIndex,
+    ) -> Result<(Vec<CatalogManifestEntry>, LocalTopologyMigration), DbError> {
+        if self.parent_pipeline != cut.pipeline_identity
+            || self.parent_source_names != cut.source_names
+        {
+            return Err(checkpoint_error(
+                "the latest committed checkpoint was not taken with the latest catalog version, \
+                 or its definitions resolve differently now; start the pipeline once, then \
+                 migrate",
+            ));
+        }
+        let migration = LocalTopologyMigration {
+            crossing: PipelineIdentityCrossing {
+                parent_cut: cut_ref,
+                parent_pipeline: self.parent_pipeline,
+                target_pipeline: self.target_pipeline,
+                deployment_id: cut.deployment_id.clone(),
+                parent_source_names: self.parent_source_names,
+                target_source_names: self.target_source_names,
+            },
+            objects: self.objects,
+        };
+        Ok((self.entries, migration))
+    }
+}
+
 impl LaminarDB {
-    /// Change the topology of a stopped, checkpointed embedded or single-node database and keep
-    /// its committed state.
+    /// Change the topology of a checkpointed embedded or single-node database and keep its
+    /// committed state.
     ///
     /// `sql` holds `CREATE` and `DROP` statements for sources, sinks, streams and materialized
     /// views. They are compiled against the definitions the latest committed checkpoint was taken
-    /// with and recorded as the next catalog version; the next start continues from that
-    /// checkpoint. Kept objects keep their state and source positions, added sources start from
-    /// their initial position, added streams, views and sinks start empty at the checkpoint, and
-    /// removed objects' state is dropped. An added source's rows older than the kept sources'
-    /// committed watermark are late, as for any source; with no kept source there is no committed
-    /// watermark. Definitions issued before the call must restate one catalog version, or be
-    /// none.
+    /// with and recorded as the next catalog version. Kept objects keep their state and source
+    /// positions, added sources start from their initial position, added streams, views and
+    /// sinks start empty at the checkpoint, and removed objects' state is dropped. An added
+    /// source's rows older than the kept sources' committed watermark are late, as for any
+    /// source; with no kept source there is no committed watermark. Definitions issued before the
+    /// call must restate one catalog version, or be none.
+    ///
+    /// A stopped pipeline's next start runs the migration, and the receipt's phase is
+    /// [`TopologyMigrationPhase::Committed`](super::TopologyMigrationPhase::Committed). A running pipeline holds its periodic checkpoints,
+    /// takes one, stops, records the migration and starts again from that checkpoint, and the
+    /// phase is [`TopologyMigrationPhase::Active`](super::TopologyMigrationPhase::Active). Its sources are not paused: rows read after
+    /// that checkpoint are processed again after the restart, as on any restart, so sinks may
+    /// receive them twice. The migration finishes even if the caller stops waiting for it.
     ///
     /// # Errors
-    /// Refuses, before recording anything: a pipeline that is not stopped, a database without a
-    /// committed local checkpoint, exactly-once delivery, process functions, custom functions or
-    /// optimizer rules, other statements, an object dropped and created again, a kept object
-    /// whose definition changes, table and lookup table changes, interval or temporal joins,
-    /// added objects whose state cannot start empty, an added materialized view over a kept stream
-    /// or view, and added stateful objects that read changes made before the checkpoint. A version
-    /// a storage failure may have recorded, or recorded definitions that then fail to install,
-    /// fence this process; the next process reads the catalog as it was recorded.
-    pub async fn migrate_topology(&self, sql: &str) -> Result<TopologyMigrationReceipt, DbError> {
-        let statements = migration_statements(sql)?;
+    /// Refuses, before recording anything or stopping the pipeline: a pipeline that is neither
+    /// stopped nor running, a database without a committed local checkpoint, exactly-once
+    /// delivery, process functions, custom functions or optimizer rules, other statements, an
+    /// object dropped and created again, a kept object whose definition changes, table and lookup
+    /// table changes, interval or temporal joins, added objects whose state cannot start empty, an
+    /// added materialized view over a kept stream or view, and added stateful objects that read
+    /// changes made before the checkpoint. A running pipeline whose migration fails before it is
+    /// recorded starts again unchanged and returns the failure. A migration that is recorded but
+    /// whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
+    /// receipt; the next start runs it. A version a storage failure may have recorded, or
+    /// recorded definitions that then fail to install, fence this process; the next process reads
+    /// the catalog as it was recorded.
+    pub async fn migrate_topology(
+        self: &Arc<Self>,
+        sql: &str,
+    ) -> Result<TopologyMigrationReceipt, DbError> {
+        let sql = crate::sql_utils::strip_comments(sql);
+        let statements = migration_statements(&crate::sql_utils::split_statements(&sql))?;
+        match self.migrate_detached(statements).await? {
+            ExecuteResult::TopologyMigration(receipt) => Ok(*receipt),
+            _ => Err(DbError::InvalidOperation(
+                "the migration leaves the topology unchanged".into(),
+            )),
+        }
+    }
+
+    /// Run the migration as a task on the database's control runtime, which neither a cancelled
+    /// caller nor the end of the caller's runtime stops: once a running pipeline is stopped, only
+    /// the migration starts it again. Returns the receipt, or the last statement's result when
+    /// the statements leave the topology unchanged. The boxed future ends the type recursion
+    /// through the candidate catalog's `execute`.
+    pub(crate) fn migrate_detached(
+        self: &Arc<Self>,
+        statements: Vec<String>,
+    ) -> BoxFuture<'static, Result<ExecuteResult, DbError>> {
+        let executor = match self.control_runtime.handle() {
+            Ok(executor) => executor,
+            Err(error) => return Box::pin(std::future::ready(Err(error))),
+        };
+        let db = Arc::clone(self);
+        let migration =
+            executor.spawn(async move { db.migrate_topology_statements(&statements).await });
+        Box::pin(async move {
+            migration.await.map_err(|error| {
+                DbError::Pipeline(format!("the topology migration task failed: {error}"))
+            })?
+        })
+    }
+
+    async fn migrate_topology_statements(
+        self: &Arc<Self>,
+        statements: &[String],
+    ) -> Result<ExecuteResult, DbError> {
         let _creation = self.schema_creation_lock.lock().await;
         self.ensure_topology_migration_allowed()?;
+        match DbState::load(&self.state) {
+            DbState::Created => self.migrate_stopped_topology(statements).await,
+            DbState::Running => self.migrate_running_topology(statements).await,
+            DbState::Starting | DbState::ShuttingDown | DbState::Faulted | DbState::Stopped => {
+                Err(DbError::InvalidOperation(
+                    "a topology migration needs a stopped or running pipeline".into(),
+                ))
+            }
+        }
+    }
+
+    async fn migrate_stopped_topology(
+        &self,
+        statements: &[String],
+    ) -> Result<ExecuteResult, DbError> {
         let parent = self.committed_parent().await?;
-        let (entries, migration) = self
-            .compile_topology_migration(&parent, &statements)
+        let compiled = match self
+            .compile_topology_migration(&parent.catalog.latest.entries, statements)
+            .await?
+        {
+            MigrationCompilation::Unchanged(result) => return Ok(result),
+            MigrationCompilation::Changed(compiled) => compiled,
+        };
+        let (entries, migration) = compiled.continuing(parent.cut_ref, &parent.cut)?;
+        let receipt = self
+            .record_topology_migration(parent.catalog, entries, migration)
             .await?;
+        Ok(ExecuteResult::TopologyMigration(Box::new(receipt)))
+    }
+
+    /// Create the catalog version recording `migration` over `catalog` and install its
+    /// definitions. The topology lock is held throughout, so a shutdown cannot release the
+    /// checkpoint namespace while the version is written.
+    pub(super) async fn record_topology_migration(
+        &self,
+        catalog: LocalTopologyCatalog,
+        entries: Vec<CatalogManifestEntry>,
+        migration: LocalTopologyMigration,
+    ) -> Result<TopologyMigrationReceipt, DbError> {
+        let _topology = self.topology_ddl_lock.write().await;
+        if self.is_closed() {
+            return Err(DbError::Shutdown);
+        }
         let log = self.local_topology_log()?;
         let mut change = CatalogChange::begin(self);
         let version = log
             .append(
-                Some(&parent.catalog.latest),
+                Some(&catalog.latest),
                 entries,
                 LocalTopologyBootstrap::Inherit,
                 Some(migration.clone()),
@@ -198,13 +279,13 @@ impl LaminarDB {
             .await
             .map_err(|error| change.fail(&error))?;
         let receipt = TopologyMigrationReceipt::new(version.sequence, &migration);
-        let installed = parent.catalog.latest.entries.clone();
-        let catalog = parent
-            .catalog
+        let installed = catalog.latest.entries.clone();
+        let catalog = catalog
             .followed_by(version)
             .map_err(|error| catalog_error(&error))?;
-        self.install_recorded_version(&installed, catalog).await?;
+        let installation = self.install_recorded_version(&installed, catalog).await;
         change.finish();
+        installation?;
         Ok(receipt)
     }
 
@@ -253,6 +334,10 @@ impl LaminarDB {
             .version(catalog.latest.sequence - 1)
             .await
             .map_err(|error| catalog_error(&error))?;
+        let _topology = self.topology_ddl_lock.write().await;
+        if self.is_closed() {
+            return Err(DbError::Shutdown);
+        }
         let mut change = CatalogChange::begin(self);
         let version = log
             .append(
@@ -276,7 +361,7 @@ impl LaminarDB {
         Ok(())
     }
 
-    fn ensure_stopped_local_checkpoint(&self, operation: &str) -> Result<(), DbError> {
+    fn ensure_local_checkpoint(&self, operation: &str) -> Result<(), DbError> {
         if self.is_closed() {
             return Err(DbError::Shutdown);
         }
@@ -286,6 +371,11 @@ impl LaminarDB {
                 "{operation} needs a checkpointed embedded or single-node database"
             )));
         }
+        Ok(())
+    }
+
+    fn ensure_stopped_local_checkpoint(&self, operation: &str) -> Result<(), DbError> {
+        self.ensure_local_checkpoint(operation)?;
         if DbState::load(&self.state) != DbState::Created {
             return Err(DbError::InvalidOperation(format!(
                 "stop the pipeline before {operation}"
@@ -295,7 +385,7 @@ impl LaminarDB {
     }
 
     fn ensure_topology_migration_allowed(&self) -> Result<(), DbError> {
-        self.ensure_stopped_local_checkpoint("migrating a topology")?;
+        self.ensure_local_checkpoint("migrating a topology")?;
         let refusal = if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce {
             "exactly-once delivery"
         } else if !self.connector_manager.lock().process_functions().is_empty() {
@@ -323,29 +413,7 @@ impl LaminarDB {
 
     /// Install the latest version and read the committed checkpoint it was taken with.
     async fn committed_parent(&self) -> Result<MigrationParent, DbError> {
-        let decisions = open_local_decisions(&self.local_namespace_root()?)?;
-        let head = decisions
-            .checkpoint_decision_head()
-            .await
-            .map_err(|error| decision_error("read the checkpoint decisions", &error))?;
-        if head
-            .as_ref()
-            .is_some_and(|head| head.active_artifacts.is_some())
-        {
-            return Err(DbError::InvalidOperation(
-                "an interrupted checkpoint has not settled: start the pipeline and stop it \
-                 again, then migrate"
-                    .into(),
-            ));
-        }
-        let cut_ref = head
-            .and_then(|head| head.latest_commit)
-            .and_then(|commit| commit.committed_checkpoint)
-            .ok_or_else(|| {
-                DbError::InvalidOperation(
-                    "no checkpoint has committed: change the definitions directly".into(),
-                )
-            })?;
+        let (cut_ref, cut) = self.settled_committed_cut().await?;
         let catalog = self.installed_local_catalog().await?;
         if catalog
             .latest
@@ -359,10 +427,6 @@ impl LaminarDB {
                 catalog.latest.sequence
             )));
         }
-        let cut = decisions
-            .load_committed_checkpoint(&cut_ref)
-            .await
-            .map_err(|error| decision_error("read the latest committed checkpoint", &error))?;
         Ok(MigrationParent {
             catalog,
             cut,
@@ -370,9 +434,43 @@ impl LaminarDB {
         })
     }
 
+    /// The latest committed checkpoint, once no checkpoint attempt is left unsettled.
+    pub(super) async fn settled_committed_cut(
+        &self,
+    ) -> Result<(CommittedCheckpointRef, CommittedCheckpointIndex), DbError> {
+        let decisions = open_local_decisions(&self.local_namespace_root()?)?;
+        let head = decisions
+            .checkpoint_decision_head()
+            .await
+            .map_err(|error| decision_error("read the checkpoint decisions", &error))?;
+        if head
+            .as_ref()
+            .is_some_and(|head| head.active_artifacts.is_some())
+        {
+            return Err(DbError::InvalidOperation(
+                "an interrupted checkpoint has not settled: start the pipeline, then migrate \
+                 again"
+                    .into(),
+            ));
+        }
+        let cut_ref = head
+            .and_then(|head| head.latest_commit)
+            .and_then(|commit| commit.committed_checkpoint)
+            .ok_or_else(|| {
+                DbError::InvalidOperation(
+                    "no checkpoint has committed: change the definitions directly".into(),
+                )
+            })?;
+        let cut = decisions
+            .load_committed_checkpoint(&cut_ref)
+            .await
+            .map_err(|error| decision_error("read the latest committed checkpoint", &error))?;
+        Ok((cut_ref, cut))
+    }
+
     /// The latest version, installed: a process that started the pipeline itself runs the
     /// version its start recorded.
-    async fn installed_local_catalog(&self) -> Result<LocalTopologyCatalog, DbError> {
+    pub(super) async fn installed_local_catalog(&self) -> Result<LocalTopologyCatalog, DbError> {
         {
             let _topology = self.topology_ddl_lock.write().await;
             self.install_latest_local_catalog(Restated::OneVersionOrNone)
@@ -393,38 +491,30 @@ impl LaminarDB {
     }
 
     /// Compile the parent's definitions with `statements` applied in an isolated catalog and
-    /// describe the result, refusing any change the parent cut cannot carry.
-    async fn compile_topology_migration(
+    /// describe the result, refusing any change a checkpoint of the parent cannot carry.
+    pub(super) async fn compile_topology_migration(
         &self,
-        parent: &MigrationParent,
+        parent_entries: &[CatalogManifestEntry],
         statements: &[String],
-    ) -> Result<(Vec<CatalogManifestEntry>, LocalTopologyMigration), DbError> {
+    ) -> Result<MigrationCompilation, DbError> {
         refuse_join_state(self.connector_manager.lock().streams())?;
         let candidate = self.isolated_local_catalog()?;
         candidate
-            .install_remaining_entries(&parent.catalog.latest.entries, 0)
+            .install_remaining_entries(parent_entries, 0)
             .await?;
         let parent_identities = candidate.local_compatibility_identities().await?;
         let mut parent_source_names = candidate.catalog.list_sources();
         parent_source_names.sort_unstable();
-        if parent_identities.pipeline != parent.cut.pipeline_identity
-            || parent_source_names != parent.cut.source_names
-        {
-            return Err(checkpoint_error(
-                "the latest committed checkpoint was not taken with the latest catalog version, \
-                 or its definitions resolve differently now; start the pipeline once, then \
-                 migrate",
-            ));
-        }
+        let mut last = None;
         for statement in statements {
-            candidate.execute(statement).await?;
+            last = Some(candidate.execute(statement).await?);
         }
         let entries = candidate.catalog_ddl_inventory()?;
         let target = candidate.compile_local_topology().await?;
         if target.identities.pipeline == parent_identities.pipeline {
-            return Err(DbError::InvalidOperation(
-                "the migration leaves the topology unchanged".into(),
-            ));
+            return last.map(MigrationCompilation::Unchanged).ok_or_else(|| {
+                DbError::InvalidOperation("the migration has no statements".into())
+            });
         }
         if !target.pipeline.installs_runtime() {
             return Err(DbError::InvalidOperation(
@@ -442,24 +532,14 @@ impl LaminarDB {
         }
         let mut target_source_names = candidate.catalog.list_sources();
         target_source_names.sort_unstable();
-        let migration = LocalTopologyMigration {
-            crossing: PipelineIdentityCrossing {
-                parent_cut: parent.cut_ref.clone(),
-                parent_pipeline: parent.cut.pipeline_identity.clone(),
-                target_pipeline: target.identities.pipeline.clone(),
-                deployment_id: parent.cut.deployment_id.clone(),
-                parent_source_names,
-                target_source_names,
-            },
-            objects: classify_objects(
-                &parent.catalog.latest.entries,
-                &parent_identities,
-                &entries,
-                &target.identities,
-            )?,
-        };
+        let objects = classify_objects(
+            parent_entries,
+            &parent_identities,
+            &entries,
+            &target.identities,
+        )?;
         refuse_join_state(&target.pipeline.streams)?;
-        refuse_unseeded_additions(&candidate, &target, &migration)?;
+        refuse_unseeded_additions(&candidate, &target, &objects)?;
 
         // The next start installs these entries alone: they must compile to the same target.
         let reopened = self.isolated_local_catalog()?;
@@ -470,18 +550,24 @@ impl LaminarDB {
                     .into(),
             ));
         }
-        Ok((entries, migration))
+        Ok(MigrationCompilation::Changed(CompiledMigration {
+            entries,
+            objects,
+            parent_pipeline: parent_identities.pipeline,
+            target_pipeline: target.identities.pipeline,
+            parent_source_names,
+            target_source_names,
+        }))
     }
 
     /// Bring the installed catalog from `installed` to `catalog`'s latest version and bind it. A
     /// failure fences this instance with the catalog between the two; the next process installs
-    /// the latest version.
+    /// the latest version. Callers hold the topology lock.
     async fn install_recorded_version(
         &self,
         installed: &[CatalogManifestEntry],
         catalog: LocalTopologyCatalog,
     ) -> Result<(), DbError> {
-        let _topology = self.topology_ddl_lock.write().await;
         let recorded = &catalog.latest.entries;
         // Entries stay installed while they are a prefix of the recorded order; the rest are
         // created again in that order, so the installed order matches the catalog's.
@@ -518,11 +604,9 @@ impl LaminarDB {
     }
 }
 
-/// Split a migration script into its statements and refuse any but the creation and removal of
-/// sources, sinks, streams and materialized views, and an object dropped and created again.
-fn migration_statements(sql: &str) -> Result<Vec<String>, DbError> {
-    let sql = crate::sql_utils::strip_comments(sql);
-    let statements = crate::sql_utils::split_statements(&sql);
+/// Refuse a migration script's statements unless they create and remove sources, sinks, streams
+/// and materialized views, without dropping and creating one object again.
+pub(super) fn migration_statements(statements: &[&str]) -> Result<Vec<String>, DbError> {
     if statements.is_empty() {
         return Err(DbError::InvalidOperation(
             "the migration has no statements".into(),
@@ -534,7 +618,7 @@ fn migration_statements(sql: &str) -> Result<Vec<String>, DbError> {
         )));
     }
     let mut dropped = BTreeSet::new();
-    for statement in &statements {
+    for statement in statements {
         let parsed = parse_streaming_sql(statement)?;
         let [parsed] = parsed.as_slice() else {
             return Err(DbError::InvalidOperation(format!(
@@ -573,7 +657,10 @@ fn migration_statements(sql: &str) -> Result<Vec<String>, DbError> {
             }
         }
     }
-    Ok(statements.into_iter().map(str::to_owned).collect())
+    Ok(statements
+        .iter()
+        .map(|statement| (*statement).to_owned())
+        .collect())
 }
 
 /// Each object of the parent or the target and what the migration does with it. A kept object
@@ -687,10 +774,11 @@ fn refuse_join_state(
 fn refuse_unseeded_additions(
     candidate: &LaminarDB,
     target: &CompiledLocalTopology,
-    migration: &LocalTopologyMigration,
+    objects: &[LocalTopologyObject],
 ) -> Result<(), DbError> {
-    let added = migration
-        .objects_with(LocalTopologyTransition::Add)
+    let added = objects
+        .iter()
+        .filter(|object| object.transition == LocalTopologyTransition::Add)
         .map(|object| (object.name.as_str(), object.kind))
         .collect::<BTreeMap<_, _>>();
     let added_names = added.keys().map(|name| (*name).to_owned()).collect();
@@ -712,7 +800,7 @@ fn refuse_unseeded_additions(
     let KeptInputReaders {
         mut reads_kept_rows,
         mut reads_changes,
-    } = kept_input_readers(candidate, target, migration, &added_streams)?;
+    } = kept_input_readers(candidate, target, objects, &added_streams)?;
     close_over_added_streams(&added_streams, &mut reads_kept_rows);
     close_over_added_streams(&added_streams, &mut reads_changes);
     let is_view = |object: &str| added.get(object) == Some(&CatalogObjectKind::MaterializedView);
@@ -756,11 +844,12 @@ struct KeptInputReaders<'a> {
 fn kept_input_readers<'a>(
     candidate: &LaminarDB,
     target: &CompiledLocalTopology,
-    migration: &LocalTopologyMigration,
+    objects: &[LocalTopologyObject],
     added_streams: &[(&'a str, rustc_hash::FxHashSet<String>)],
 ) -> Result<KeptInputReaders<'a>, DbError> {
-    let kept = migration
-        .objects_with(LocalTopologyTransition::Keep)
+    let kept = objects
+        .iter()
+        .filter(|object| object.transition == LocalTopologyTransition::Keep)
         .map(|object| (object.name.as_str(), object.kind))
         .collect::<BTreeMap<_, _>>();
     let mut carries_changes = BTreeMap::new();

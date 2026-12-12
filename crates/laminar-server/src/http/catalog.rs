@@ -67,6 +67,16 @@ struct SqlResponse {
     #[cfg(feature = "cluster")]
     #[serde(skip_serializing_if = "Option::is_none")]
     topology_operation: Option<Box<laminar_core::cluster::control::TopologyAdmissionStatus>>,
+    /// A running checkpointed single-node database's topology migration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    topology_migration: Option<Box<laminar_db::TopologyMigrationReceipt>>,
+}
+
+/// A topology migration that was recorded but whose pipeline did not start.
+#[derive(Debug, Serialize)]
+struct MigrationNotStartedResponse<'a> {
+    error: String,
+    topology_migration: &'a laminar_db::TopologyMigrationReceipt,
 }
 
 /// Epoch, checkpoint and capture time (Unix milliseconds) of a committed read.
@@ -135,6 +145,7 @@ pub(super) async fn execute_sql(
                     cut: None,
                     #[cfg(feature = "cluster")]
                     topology_operation: info.topology_operation,
+                    topology_migration: None,
                 },
                 ExecuteResult::RowsAffected(n) => SqlResponse {
                     result_type: "rows_affected".to_string(),
@@ -145,6 +156,7 @@ pub(super) async fn execute_sql(
                     cut: None,
                     #[cfg(feature = "cluster")]
                     topology_operation: None,
+                    topology_migration: None,
                 },
                 ExecuteResult::Metadata(batch) => {
                     let data = match batches_to_json_raw(&[batch]) {
@@ -166,8 +178,20 @@ pub(super) async fn execute_sql(
                         cut: None,
                         #[cfg(feature = "cluster")]
                         topology_operation: None,
+                        topology_migration: None,
                     }
                 }
+                ExecuteResult::TopologyMigration(receipt) => SqlResponse {
+                    result_type: "TOPOLOGY MIGRATION".to_string(),
+                    object_name: None,
+                    rows_affected: None,
+                    data: None,
+                    truncated: false,
+                    cut: None,
+                    #[cfg(feature = "cluster")]
+                    topology_operation: None,
+                    topology_migration: Some(receipt),
+                },
                 ExecuteResult::Query(mut handle) => {
                     let Ok(rows) = handle.subscribe_raw() else {
                         return error_response(
@@ -195,6 +219,13 @@ pub(super) async fn execute_sql(
             (status, Json(resp)).into_response()
         }
         Err(e) => {
+            if let laminar_db::DbError::TopologyMigrationNotStarted { receipt, .. } = &e {
+                let body = MigrationNotStartedResponse {
+                    error: e.to_string(),
+                    topology_migration: receipt,
+                };
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
+            }
             #[cfg(feature = "cluster")]
             if matches!(
                 &e,
@@ -324,6 +355,7 @@ async fn query_response(
         }),
         #[cfg(feature = "cluster")]
         topology_operation: None,
+        topology_migration: None,
     })
 }
 

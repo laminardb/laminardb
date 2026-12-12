@@ -361,7 +361,7 @@ async fn exec_ddl(
     applied: &mut Vec<ReloadOp>,
     failed: &mut Vec<ReloadFailure>,
 ) {
-    match db.execute(ddl).await {
+    match db.execute_statement_by_statement(ddl).await {
         Ok(_) => {
             info!("{action} {object_type}: {name}");
             applied.push(ReloadOp {

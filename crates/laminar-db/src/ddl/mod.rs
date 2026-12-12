@@ -39,8 +39,10 @@ pub(crate) use stream::{
 
 #[cfg(test)]
 pub(crate) use control::CONTROL_ACK_DEADLINE;
-pub(crate) use local_catalog::{LocalCatalog, Restated};
-pub use local_catalog::{MigratedObject, ObjectChange, TopologyMigrationReceipt};
+pub(crate) use local_catalog::{LiveMigrationControl, LocalCatalog, Restated};
+pub use local_catalog::{
+    MigratedObject, ObjectChange, TopologyMigrationPhase, TopologyMigrationReceipt,
+};
 
 #[cfg(test)]
 mod create_table_shape_tests;

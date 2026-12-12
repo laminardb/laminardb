@@ -238,6 +238,22 @@ impl LaminarDB {
             .await
     }
 
+    /// Stop for a live topology migration, keeping the checkpoint namespace and the
+    /// `ShuttingDown` fence for the migration's own start. A pipeline something else stopped
+    /// first has released the namespace, so the migration must not record over it.
+    pub(crate) async fn stop_pipeline_for_local_topology_migration(&self) -> Result<(), DbError> {
+        self.stop_pipeline_with_lifecycle_authority(
+            PipelineLifecycleAuthority::LocalTopologyMigration,
+        )
+        .await?;
+        if DbState::load(&self.state) != DbState::ShuttingDown {
+            return Err(DbError::InvalidOperation(
+                "the pipeline stopped before the topology migration could stop it".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Reuse terminal observation without releasing the namespace or publishing Created.
     /// Only the exact-root preparation path calls this after authority validation.
     #[cfg(feature = "cluster")]
@@ -255,10 +271,7 @@ impl LaminarDB {
         let first_stop = loop {
             let startup = {
                 let owned = self.startup_attempt.lock();
-                #[cfg(feature = "cluster")]
                 self.ensure_pipeline_lifecycle_authorized(authority, "stop")?;
-                #[cfg(not(feature = "cluster"))]
-                Self::ensure_pipeline_lifecycle_authorized(authority, "stop");
                 if let Some(in_flight) = owned.as_ref().filter(|attempt| !attempt.is_complete()) {
                     Arc::clone(in_flight)
                 } else {
@@ -406,11 +419,11 @@ impl LaminarDB {
         self.reconcile_sink_open_witness_until(deadline).await?;
         self.quiesce_connector_generation_until(deadline).await?;
 
-        #[cfg(feature = "cluster")]
-        if authority == PipelineLifecycleAuthority::TopologyRetirement {
-            // Keep T's identity, exact cut, namespace and ShuttingDown fence until a future
-            // authorized target install or coordinated recovery takes ownership. Cancellation
-            // at any earlier await leaves all unresolved handles in their existing DB registries.
+        if authority.holds_stop() {
+            // Keep the identity, exact cut, namespace and ShuttingDown fence until the authorized
+            // start (target install, coordinated recovery or the local migration's restart) takes
+            // ownership. Cancellation at any earlier await leaves all unresolved handles in their
+            // existing DB registries.
             return Ok(());
         }
         self.release_checkpoint_namespace_until(deadline).await?;
@@ -449,7 +462,8 @@ impl LaminarDB {
         authority: PipelineLifecycleAuthority,
     ) -> Result<std::time::Duration, DbError> {
         let stop_timeout = match authority {
-            PipelineLifecycleAuthority::Public => PUBLIC_PIPELINE_STOP_TIMEOUT,
+            PipelineLifecycleAuthority::Public
+            | PipelineLifecycleAuthority::LocalTopologyMigration => PUBLIC_PIPELINE_STOP_TIMEOUT,
             #[cfg(feature = "cluster")]
             PipelineLifecycleAuthority::CoordinatedRecovery => {
                 self.coordinated_recovery_stop_timeout()

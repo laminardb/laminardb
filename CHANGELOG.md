@@ -22,15 +22,33 @@
   checkpoint was taken with, or the ones the database was first started with, in any order; layout
   and `IF NOT EXISTS` do not matter. One that differs is refused with `LDB-6043` before anything is
   created, and a start missing one fails with `LDB-6041`. Before any checkpoint commits, definitions
-  change freely while the pipeline is stopped, as before; a running checkpointed pipeline refuses
-  topology changes with `LDB-6043`. Older releases ignore the directory; if one changes the
+  change freely while the pipeline is stopped, as before; a running checkpointed pipeline changes
+  them only through a topology migration (below). Older releases ignore the directory; if one changes the
   definitions and commits, delete `catalog/local-topology-v1` before upgrading again and start with
   the definitions that checkpoint was taken with, as any others fail with `LDB-6041`.
-- Embedded: `LaminarDB::migrate_topology` changes the topology of a stopped database that
+- Embedded and single-node: `LaminarDB::migrate_topology` changes the topology of a database that
   checkpoints to the local filesystem and keeps its committed state. It takes `CREATE` and `DROP`
   statements for sources, sinks, streams and materialized views, compiles them against the
-  definitions of the latest committed checkpoint and records them as the next catalog version; the
-  next start continues from that checkpoint. Kept objects keep their state and source positions, an
+  definitions of the latest committed checkpoint and records them as the next catalog version. A
+  stopped pipeline's next start continues from that checkpoint. A running pipeline migrates at once:
+  a script of only such statements sent to `execute` or `POST /api/v1/sql` holds periodic
+  checkpoints, takes one, stops, records the migration and starts again from that checkpoint, and
+  returns a receipt (`ExecuteResult::TopologyMigration`, or `topology_migration` in the HTTP
+  response) with phase `active`. Its sources are not paused: a replayable source resumes from that
+  checkpoint, so rows it delivered after it are processed a second time and sinks may receive them
+  twice, as on any restart, while under best-effort delivery a source that cannot replay loses
+  them. Views and kept state stay exact at the checkpoint. A public start or stop is refused while
+  it runs, and the migration finishes even if the caller disconnects. A failure before the
+  migration is recorded, including a stop that overruns its deadline once it settles, starts the
+  previous pipeline again, unless the database closed or fenced itself (`LDB-6044`); if that start
+  fails too, the error says the pipeline is down. A recorded migration whose pipeline does not
+  start returns
+  `DbError::TopologyMigrationNotStarted` (HTTP 500) with the receipt in phase `committed`, and the
+  next start runs it. A script that changes nothing returns its last statement's result without
+  stopping the pipeline. Hot reload still applies a changed configuration statement by statement
+  (`LaminarDB::execute_statement_by_statement`), so a running checkpointed server keeps refusing
+  its topology changes with `LDB-6043`, and so does a database checkpointing to a shared object
+  store. Kept objects keep their state and source positions, an
   added source starts from its configured start position (its rows older than the kept sources'
   committed watermark are late, as for any source; with no kept source there is no committed
   watermark), added streams, views and sinks start empty at the checkpoint, and removed objects'
@@ -57,8 +75,9 @@
   instead of at the next start.
 - A checkpointed embedded or single-node database refuses to change its sources, streams, views,
   sinks, tables or process functions once a checkpoint has committed, with `LDB-6043` and the
-  recovery steps; a refused statement leaves no schema record behind, and `IF NOT EXISTS` or
-  `IF EXISTS` statements that change nothing still run. A stopped pipeline used to accept the
+  recovery steps, outside a topology migration; a refused statement leaves no schema record behind,
+  and `IF NOT EXISTS` or `IF EXISTS` statements that change nothing still run. A stopped pipeline
+  used to accept the
   change, and the next start then refused the checkpoint (`LDB-6041`). A start that finds a
   checkpoint taken for other definitions, pipeline settings or state format now says so: use the
   ones the checkpoint was taken with, or start over from an empty checkpoint directory.

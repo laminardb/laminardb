@@ -16,14 +16,20 @@ Restored state and source positions belong to the definitions the checkpoint was
 embedded or single-node database checkpointing to the local filesystem keeps its definitions beside
 its checkpoints and, once one has committed, restores them on every restart. The definitions issued
 before a start must be those or the ones the database was first started with; any other is refused
-before connector I/O (`LDB-6043`, or `LDB-6041` at the start). A stopped embedded database with
-at-least-once or best-effort delivery changes them with `LaminarDB::migrate_topology` (exactly-once
-databases are refused): kept objects keep their state and source positions, and their delivery
-guarantee does not change; added sources start from their configured initial position, so they may
-read history from before the checkpoint, and their rows older than the kept sources' committed
-watermark are late (with no kept source there is no committed watermark); added streams, views and
-sinks start empty at the checkpoint. A cluster keeps its catalog in the shared object store and
-changes it through topology migrations.
+before connector I/O (`LDB-6043`, or `LDB-6041` at the start). An embedded or single-node database
+with at-least-once or best-effort delivery changes them with a topology migration (exactly-once
+databases are refused): `LaminarDB::migrate_topology`, or, while the pipeline runs, a script of
+`CREATE` and `DROP` statements sent to `execute` or `POST /api/v1/sql`. Kept objects keep their
+state and source positions, and their delivery guarantee does not change; added sources start from
+their configured initial position, so they may read history from before the checkpoint, and their
+rows older than the kept sources' committed watermark are late (with no kept source there is no
+committed watermark); added streams, views and sinks start empty at the checkpoint. A running
+pipeline takes a checkpoint, stops and starts again from it without pausing its sources: a
+replayable source resumes from that checkpoint, so rows it delivered after it are processed a
+second time and sinks may receive them twice, as on any at-least-once restart, while under
+best-effort delivery a source that cannot replay loses them. Views and kept state stay exact at
+the checkpoint. A cluster keeps its catalog in
+the shared object store and changes it through topology migrations.
 
 ## Admission matrix
 

@@ -785,6 +785,7 @@ fn empty_callback_fixture() -> ConnectorPipelineCallback {
         quorum_timeout: Duration::from_secs(1),
         checkpoint_committable_sinks: false,
         intake_gate: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        periodic_checkpoint_hold: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         #[cfg(feature = "cluster")]
         topology_cut_hold: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         #[cfg(feature = "cluster")]
@@ -4254,6 +4255,7 @@ fn cluster_callback_fixture(
             quorum_timeout: Duration::from_secs(1),
             checkpoint_committable_sinks: false,
             intake_gate: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            periodic_checkpoint_hold: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             topology_cut_hold: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             intake_gate_transition: Arc::new(parking_lot::Mutex::new(())),
         },

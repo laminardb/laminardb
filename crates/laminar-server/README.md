@@ -240,6 +240,8 @@ including remote AI — runs normally.
 
 In cluster mode, DDL sent to `POST /api/v1/sql` becomes a topology migration and returns 202 with its receipt. A script of several DDL statements becomes one atomic migration. A script that mixes DDL with other statements is rejected before any of it runs.
 
+On a single-node server that checkpoints to the local filesystem, a script of only `CREATE` and `DROP` statements for sources, sinks, streams and materialized views sent to `POST /api/v1/sql` while the pipeline runs becomes one topology migration once a checkpoint can be taken. The server holds periodic checkpoints, takes one, stops the pipeline, records the migration in `catalog/local-topology-v1/` and starts the pipeline again from that checkpoint. The response is 200 with `result_type` `TOPOLOGY MIGRATION` and a `topology_migration` receipt: `catalog_version`, `parent_epoch`, `parent_checkpoint_id`, both pipeline identities, `phase` (`active`) and each object's `change` (`kept`, `added` or `removed`). Kept views and state continue from the checkpoint, and added ones start empty at it. Only unchanged objects keep their state: a script cannot drop and create the same object, so changing a definition takes one migration that drops it, which discards its state, and a later one that creates it. Sources are not paused: a replayable source resumes from the checkpoint, so rows it delivered after it are processed a second time and sinks may receive them twice, while under best-effort delivery a source that cannot replay loses them. A change the checkpoint cannot carry is refused before the pipeline is touched. A failure before the migration is recorded starts the previous pipeline again, unless the server is shutting down or fenced (`LDB-6044`); if that start fails, the error says the pipeline is down. If the migration is recorded but the pipeline does not start, the response is 500 with the error and the receipt in phase `committed`; the next start runs the migrated pipeline. A script that mixes these statements with others is refused with `LDB-6043`.
+
 A query reads materialized views at `read_level`: `latest` (the latest completed cycle, which
 recovery may roll back), `committed` (one committed checkpoint for every view in the query) or
 `recent` (a committed checkpoint holding every record written to the views' Kafka sources before
@@ -451,10 +453,13 @@ A committed checkpoint binds the sources, streams, views, sinks and tables it wa
 then on every start restores them, including objects created over HTTP before the commit, and the
 configuration must restate either those definitions or the ones the server was first started with,
 in any order and layout. A definition that differs fails with `LDB-6043` before anything is created,
-and a configuration that leaves one out fails the start with `LDB-6041`. Reload, `POST /api/v1/sql`
-and DDL after a stop are refused with `LDB-6043`. To change the definitions on a single node, start
-over from an empty checkpoint directory, which discards the committed state and starts every source
-from its configured start position. Older releases ignore the directory; if one changes the
+and a configuration that leaves one out fails the start with `LDB-6041`. Reload and DDL after a
+stop are refused with `LDB-6043`. To change the definitions on a single node, send them to
+`POST /api/v1/sql` while the pipeline runs, as one script of `CREATE` and `DROP` statements, which
+migrates the topology and keeps the committed state of unchanged objects ([REST API](#rest-api)),
+or start over from an
+empty checkpoint directory, which discards the committed state and starts every source from its
+configured start position. Older releases ignore the directory; if one changes the
 definitions and commits a checkpoint, delete `catalog/local-topology-v1` before starting a newer
 release on it again, with the definitions that checkpoint was taken with; any others fail with
 `LDB-6041`. Checkpoints on a shared object store keep no local catalog, and cluster mode
