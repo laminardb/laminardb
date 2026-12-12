@@ -865,6 +865,15 @@ enum LiveKillPoint {
     TargetCommitted,
 }
 
+impl LiveKillPoint {
+    fn is_after_recording(self) -> bool {
+        match self {
+            Self::Started | Self::CheckpointTaken => false,
+            Self::Recorded | Self::TargetCommitted => true,
+        }
+    }
+}
+
 /// Runs a live migration in a child process and kills it at `kill_point`; returns whether the
 /// migration's catalog version is on disk.
 async fn kill_live_migrating_child(storage: &Path, kill_point: LiveKillPoint) -> bool {
@@ -892,7 +901,7 @@ async fn kill_live_migrating_child(storage: &Path, kill_point: LiveKillPoint) ->
                     }
                     let commit = decision_head(storage)?["latest_commit"].clone();
                     let first = first_commit.get_or_insert_with(|| commit.clone());
-                    *first != commit || recorded.exists()
+                    *first != commit
                 }
                 LiveKillPoint::Recorded => recorded.exists(),
                 LiveKillPoint::TargetCommitted => {
@@ -922,6 +931,11 @@ async fn a_live_migration_killed_at_any_point_continues_from_what_is_on_disk() {
     ] {
         let storage = tempfile::tempdir().unwrap();
         let is_recorded = kill_live_migrating_child(storage.path(), kill_point).await;
+        assert_eq!(
+            is_recorded,
+            kill_point.is_after_recording(),
+            "the kill missed its window"
+        );
         if !is_recorded {
             // A kill while the version was being written leaves at most a temporary file.
             write_torn_version(storage.path(), 2);

@@ -43,7 +43,8 @@ const KEYED_SOURCE_PRIMARY_KEY: &str =
     "[LDB-5038] keyed-upsert sources require an explicit CREATE SOURCE PRIMARY KEY";
 #[cfg(feature = "cluster")]
 const CLUSTER_COMPUTE_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
-const PUBLIC_PIPELINE_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const PUBLIC_PIPELINE_STOP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
 #[cfg(feature = "cluster")]
 const COORDINATED_RECOVERY_STOP_FINALIZATION_MARGIN: std::time::Duration =
     std::time::Duration::from_secs(30);

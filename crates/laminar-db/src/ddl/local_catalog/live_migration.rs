@@ -21,6 +21,9 @@ use crate::error::DbError;
 use crate::handle::ExecuteResult;
 use crate::recovery_manager::checkpoint_error;
 
+/// Most attempts to finish a migration's stop that did not settle before its deadline.
+const STOP_SETTLEMENT_ATTEMPTS: usize = 3;
+
 /// What a live topology migration needs from the database it migrates.
 #[derive(Default)]
 pub(crate) struct LiveMigrationControl {
@@ -110,7 +113,9 @@ impl LaminarDB {
                 checkpoint.error.as_deref().unwrap_or("no reason recorded")
             )));
         }
-        self.stop_pipeline_for_local_topology_migration().await?;
+        if let Err(error) = self.stop_pipeline_for_local_topology_migration().await {
+            return Err(self.settle_stop_and_restart_parent(error).await);
+        }
         match self.record_live_migration(catalog, compiled).await {
             Ok(mut receipt) => {
                 if let Err(source) = self.start_after_local_topology_migration_stop().await {
@@ -127,12 +132,38 @@ impl LaminarDB {
             {
                 Err(error)
             }
-            Err(error) => match self.start_after_local_topology_migration_stop().await {
-                Ok(()) => Err(error),
-                Err(restart) => Err(DbError::Pipeline(format!(
-                    "{error}; the pipeline did not start again: {restart}"
-                ))),
-            },
+            Err(error) => Err(self.restart_parent(error).await),
+        }
+    }
+
+    /// Finish a stop that failed before it settled, as a retried stop does, then start the
+    /// parent again; the old runtime is gone before a new one starts. A pipeline that something
+    /// else stopped or closed is left as it is.
+    async fn settle_stop_and_restart_parent(self: &Arc<Self>, error: DbError) -> DbError {
+        for _ in 0..STOP_SETTLEMENT_ATTEMPTS {
+            if self.is_closed() || DbState::load(&self.state) != DbState::ShuttingDown {
+                return error;
+            }
+            if self
+                .stop_pipeline_for_local_topology_migration()
+                .await
+                .is_ok()
+            {
+                return self.restart_parent(error).await;
+            }
+        }
+        DbError::Pipeline(format!(
+            "{error}; the pipeline is still stopping: stop it, then start it"
+        ))
+    }
+
+    /// Start the parent pipeline again after a migration that recorded nothing failed.
+    async fn restart_parent(self: &Arc<Self>, error: DbError) -> DbError {
+        match self.start_after_local_topology_migration_stop().await {
+            Ok(()) => error,
+            Err(restart) => DbError::Pipeline(format!(
+                "{error}; the pipeline did not start again: {restart}"
+            )),
         }
     }
 
@@ -173,6 +204,7 @@ impl LaminarDB {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -181,6 +213,7 @@ mod tests {
     use super::LocalCatalog;
     use crate::db::{DbState, LaminarDB};
     use crate::handle::ExecuteResult;
+    use crate::pipeline_lifecycle::PUBLIC_PIPELINE_STOP_TIMEOUT;
 
     const ADDED_VIEW: &str = "CREATE MATERIALIZED VIEW peak AS SELECT MAX(seq) AS highest FROM gen";
     const DEADLINE: Duration = Duration::from_secs(30);
@@ -286,10 +319,7 @@ mod tests {
         release.notify_one();
         tokio::time::timeout(DEADLINE, async {
             while DbState::load(&db.state) != DbState::Running
-                || db
-                    .live_migration
-                    .is_active
-                    .load(std::sync::atomic::Ordering::Acquire)
+                || db.live_migration.is_active.load(Ordering::Acquire)
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -312,6 +342,36 @@ mod tests {
         let error = db.execute(ADDED_VIEW).await.unwrap_err().to_string();
         assert!(error.contains("LDB-6043"), "{error}");
         assert_eq!(DbState::load(&db.state), DbState::Running);
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_that_overruns_its_deadline_settles_and_the_parent_runs_again() {
+        let storage = tempfile::tempdir().unwrap();
+        let db = running_checkpointed(storage.path()).await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let migration = migration_held_after_its_stop(&db, &release).await;
+        let lifecycle = db.lifecycle_lock.lock().await;
+        release.notify_one();
+        tokio::time::sleep(PUBLIC_PIPELINE_STOP_TIMEOUT + Duration::from_secs(1)).await;
+        drop(lifecycle);
+
+        let error = migration
+            .await
+            .unwrap()
+            .expect_err("the first stop overran its deadline");
+        assert!(error.to_string().contains("lifecycle ownership"), "{error}");
+        assert_eq!(DbState::load(&db.state), DbState::Running);
+        assert!(!db.live_migration.is_active.load(Ordering::Acquire));
+        assert!(db.checkpoint().await.unwrap().success);
+        let result = db
+            .execute(ADDED_VIEW)
+            .await
+            .expect("migrate once the stop settles");
+        assert!(
+            matches!(result, ExecuteResult::TopologyMigration(_)),
+            "{result:?}"
+        );
         db.shutdown().await.unwrap();
     }
 }

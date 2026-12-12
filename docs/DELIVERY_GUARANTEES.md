@@ -24,9 +24,11 @@ state and source positions, and their delivery guarantee does not change; added 
 their configured initial position, so they may read history from before the checkpoint, and their
 rows older than the kept sources' committed watermark are late (with no kept source there is no
 committed watermark); added streams, views and sinks start empty at the checkpoint. A running
-pipeline takes a checkpoint, stops and starts again from it without pausing its sources, so rows
-read after that checkpoint are processed again after the restart and sinks may receive them twice,
-as on any at-least-once restart; views and kept state stay exact. A cluster keeps its catalog in
+pipeline takes a checkpoint, stops and starts again from it without pausing its sources: a
+replayable source resumes from that checkpoint, so rows it delivered after it are processed a
+second time and sinks may receive them twice, as on any at-least-once restart, while under
+best-effort delivery a source that cannot replay loses them. Views and kept state stay exact at
+the checkpoint. A cluster keeps its catalog in
 the shared object store and changes it through topology migrations.
 
 ## Admission matrix

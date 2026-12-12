@@ -34,11 +34,15 @@
   a script of only such statements sent to `execute` or `POST /api/v1/sql` holds periodic
   checkpoints, takes one, stops, records the migration and starts again from that checkpoint, and
   returns a receipt (`ExecuteResult::TopologyMigration`, or `topology_migration` in the HTTP
-  response) with phase `active`. Its sources are not paused, so rows read after that checkpoint are
-  processed again after the restart and sinks may receive them twice, as on any restart; views and
-  kept state stay exact. A public start or stop is refused while it runs, and the migration finishes
-  even if the caller disconnects. A failure before the migration is recorded starts the previous
-  pipeline again; a recorded migration whose pipeline does not start returns
+  response) with phase `active`. Its sources are not paused: a replayable source resumes from that
+  checkpoint, so rows it delivered after it are processed a second time and sinks may receive them
+  twice, as on any restart, while under best-effort delivery a source that cannot replay loses
+  them. Views and kept state stay exact at the checkpoint. A public start or stop is refused while
+  it runs, and the migration finishes even if the caller disconnects. A failure before the
+  migration is recorded, including a stop that overruns its deadline once it settles, starts the
+  previous pipeline again, unless the database closed or fenced itself (`LDB-6044`); if that start
+  fails too, the error says the pipeline is down. A recorded migration whose pipeline does not
+  start returns
   `DbError::TopologyMigrationNotStarted` (HTTP 500) with the receipt in phase `committed`, and the
   next start runs it. A script that changes nothing returns its last statement's result without
   stopping the pipeline. Hot reload still applies a changed configuration statement by statement
