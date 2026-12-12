@@ -1,12 +1,27 @@
 //! A view that a topology migration adds over a changelog the migration keeps starts from that
 //! changelog's rows at the migration's cut.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
+use laminar_core::catalog::operator_owner;
+use rustc_hash::FxHashMap;
 
 use super::input_admission::retained_input_bytes;
 use super::{DbError, OperatorGraph};
+
+/// The rows one input port of an added view's operator takes at the restored cut: the changelog
+/// of the kept stream it reads.
+pub(crate) struct ViewSeed {
+    /// The added view.
+    pub(crate) view: String,
+    /// The kept stream the port reads.
+    pub(crate) upstream: Arc<str>,
+    node: usize,
+    port: usize,
+    changelog: Vec<RecordBatch>,
+}
 
 impl OperatorGraph {
     /// Seed every view the migration adds over a changelog it preserves, when restoring the
@@ -48,35 +63,51 @@ impl OperatorGraph {
         Ok(())
     }
 
-    /// Seed each of `views`, which a local topology migration adds at the restored cut, from
-    /// every stream it reads that is not one of `added` and that keeps its changelog's rows: a
-    /// changelog aggregate's emitted rows, or a changelog view's slices. Returns the streams each
-    /// view was seeded from. A migration runs this on its candidate graph, whose managed state is
-    /// empty, to learn which reads the start will seed.
-    pub(crate) fn seed_added_views(
-        &mut self,
+    /// The seeds of `views`, which a local topology migration adds at the restored cut: each input
+    /// port of their operators that reads a stream outside `added` keeping its changelog's rows,
+    /// a changelog aggregate's emitted rows or a changelog view's slices. A migration lists them
+    /// on its candidate graph, whose managed state is empty, to learn which reads the start will
+    /// seed.
+    pub(crate) fn added_view_seeds(
+        &self,
         views: &BTreeSet<String>,
         added: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, BTreeSet<String>>, DbError> {
-        let mut seeded = BTreeMap::new();
+    ) -> Result<Vec<ViewSeed>, DbError> {
+        let mut changelogs = FxHashMap::default();
+        let mut seeds = Vec::new();
         for view in views {
-            let mut upstreams = BTreeSet::new();
             for (node, port, source) in self.view_input_ports(view) {
                 let upstream = &self.nodes[source].name;
-                if added.contains(laminar_core::catalog::operator_owner(upstream)) {
+                if added.contains(operator_owner(upstream)) {
                     continue;
                 }
-                let Some(changelog) = self.changelog_at_cut(source) else {
-                    continue;
+                let changelog = if let Some(changelog) = changelogs.get(&source) {
+                    Option::clone(changelog)
+                } else {
+                    let changelog = self.changelog_at_cut(source).transpose()?;
+                    changelogs.insert(source, changelog.clone());
+                    changelog
                 };
-                upstreams.insert(upstream.to_string());
-                self.queue_seed(view, node, port, changelog?)?;
-            }
-            if !upstreams.is_empty() {
-                seeded.insert(view.clone(), upstreams);
+                if let Some(changelog) = changelog {
+                    seeds.push(ViewSeed {
+                        view: view.clone(),
+                        upstream: Arc::clone(upstream),
+                        node,
+                        port,
+                        changelog,
+                    });
+                }
             }
         }
-        Ok(seeded)
+        Ok(seeds)
+    }
+
+    /// Queue each seed on its port, ahead of any later input.
+    pub(crate) fn queue_view_seeds(&mut self, seeds: Vec<ViewSeed>) -> Result<(), DbError> {
+        for seed in seeds {
+            self.queue_seed(&seed.view, seed.node, seed.port, seed.changelog)?;
+        }
+        Ok(())
     }
 
     /// Queue, on each input port of `view`'s operators that reads one of `upstreams`, the rows
@@ -145,11 +176,11 @@ impl OperatorGraph {
     /// The rows stream node `upstream` holds at the restored cut as a changelog: an aggregate's
     /// emitted rows, or else the slices of the view it materializes; `None` when it keeps none.
     fn changelog_at_cut(&self, upstream: usize) -> Option<Result<Vec<RecordBatch>, DbError>> {
-        let result = laminar_core::mv::view_result_operator(&self.nodes[upstream].name);
         self.nodes[upstream]
             .operator
             .changelog_at_cut()
             .or_else(|| {
+                let result = laminar_core::mv::view_result_operator(&self.nodes[upstream].name);
                 self.find_node(&result)
                     .and_then(|node| self.nodes[node].operator.changelog_at_cut())
             })

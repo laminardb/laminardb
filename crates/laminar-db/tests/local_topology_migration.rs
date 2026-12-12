@@ -1,8 +1,9 @@
 //! A checkpointed local database migrates its topology and keeps its committed state: kept
 //! objects continue, added objects start empty at the checkpoint (an added view over a kept
-//! changelog from that changelog's rows there), removed objects' state is dropped, and the parent's checkpoints retire once the migrated pipeline commits. A stopped
-//! pipeline migrates for its next start; a running one checkpoints, stops and starts again. A
-//! pipeline killed at any point of a migration continues from what is on disk. A declared
+//! changelog from that changelog's rows there), removed objects' state is dropped, and the
+//! parent's checkpoints retire once the migrated pipeline commits. A stopped pipeline migrates
+//! for its next start; a running one checkpoints, stops and starts again. A pipeline killed at
+//! any point of a migration continues from what is on disk. A declared
 //! topology migrates to exactly its definitions, and those definitions restart the database after
 //! later migrations.
 
@@ -551,7 +552,6 @@ async fn a_restart_after_a_migration_refuses_other_definitions() {
     db.shutdown().await.expect("shutdown");
 }
 
-/// Child role: restart the migrated pipeline from the original definitions until killed.
 /// A parent topology, the migration a killed child continues, and the child test that runs the
 /// parent's definitions.
 struct MigratedChild {
@@ -572,12 +572,16 @@ const SEEDED_CHILD: MigratedChild = MigratedChild {
     child_test: "seeded_child_pipeline",
 };
 
+/// Child role: restart the migrated pipeline from the parent's definitions until killed.
 async fn run_child(child: &MigratedChild) {
     let Some(storage) = std::env::var_os(CHILD_STORAGE) else {
         return;
     };
-    let statements = child.parent.iter().map(|statement| (*statement).to_owned());
-    let statements = statements.collect::<Vec<_>>();
+    let statements: Vec<_> = child
+        .parent
+        .iter()
+        .map(|&statement| statement.to_owned())
+        .collect();
     run_until_killed(Path::new(&storage), &statements, DELIVERY, None).await;
 }
 

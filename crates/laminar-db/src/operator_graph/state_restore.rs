@@ -34,7 +34,9 @@ impl OperatorGraph {
             u32::from(recovered.committed.vnode_count),
             &recovered.added_at_cut,
         )?;
-        graph.seed_added_views(&recovered.added_views_at_cut, &recovered.added_at_cut)?;
+        let seeds =
+            graph.added_view_seeds(&recovered.added_views_at_cut, &recovered.added_at_cut)?;
+        graph.queue_view_seeds(seeds)?;
         Ok((graph, restored))
     }
 
