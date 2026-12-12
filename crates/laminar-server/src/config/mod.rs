@@ -134,6 +134,19 @@ pub enum ServerMode {
     Cluster,
 }
 
+/// `[server].config_topology`: what a checkpointed single-node server does at startup when its
+/// configuration defines a topology other than the one its committed checkpoint was taken with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigTopology {
+    /// Refuse to start: the topology changes only through migrations.
+    #[default]
+    Refuse,
+    /// Migrate the topology to the configuration's definitions, keeping the committed state of
+    /// the objects they leave unchanged.
+    Migrate,
+}
+
 /// `[server]` section.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -241,6 +254,10 @@ pub struct ServerSection {
     /// CORS allow-list of console origins; `None` falls back to a permissive policy (dev only).
     #[serde(default)]
     pub console_cors_allowed_origins: Option<Vec<String>>,
+    /// Single-node only: what a start does when the configuration's definitions differ from the
+    /// committed checkpoint's topology.
+    #[serde(default)]
+    pub config_topology: ConfigTopology,
 }
 
 fn default_pgwire_max_connections() -> usize {
@@ -289,6 +306,7 @@ impl Default for ServerSection {
             console_token: None,
             diagnostic_read_token: None,
             console_cors_allowed_origins: None,
+            config_topology: ConfigTopology::default(),
         }
     }
 }

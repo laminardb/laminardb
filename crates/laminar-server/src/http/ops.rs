@@ -7,9 +7,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::Serialize;
-use tracing::{info, warn};
+use tracing::warn;
 
-use crate::reload::{self};
+use crate::reload::{self, ReloadStatus};
 
 use super::error_response;
 use super::state::AppState;
@@ -121,37 +121,20 @@ pub(super) async fn handle_reload(State(state): State<Arc<AppState>>) -> impl In
             applied: vec![],
             failed: vec![],
             warnings: vec!["no changes detected".to_string()],
+            topology_migration: None,
         })
         .into_response();
     }
 
-    // Apply the diff
-    let result = reload::apply_reload(&state.db, &diff).await;
-
-    // Update metrics
+    let reload =
+        reload::apply_config_reload(&state.db, &state.current_config, new_config, &diff).await;
     state.server_metrics.reload_total.inc();
-
-    // Update current config on success
-    if result.success {
-        let mut current = state.current_config.write();
-        reload::commit_reloadable_config(&mut current, new_config);
-        info!(
-            "Configuration reloaded successfully ({} ops)",
-            result.applied.len()
-        );
-    } else {
-        warn!(
-            "Configuration reload partially failed: {} applied, {} failed",
-            result.applied.len(),
-            result.failed.len()
-        );
-    }
-
-    let status = if result.success {
-        StatusCode::OK
-    } else {
-        StatusCode::MULTI_STATUS
+    reload.log("Configuration reload");
+    let status = match reload.status {
+        ReloadStatus::Applied => StatusCode::OK,
+        ReloadStatus::PartiallyApplied => StatusCode::MULTI_STATUS,
+        ReloadStatus::Refused => StatusCode::CONFLICT,
+        ReloadStatus::NotStarted => StatusCode::INTERNAL_SERVER_ERROR,
     };
-
-    (status, Json(result)).into_response()
+    (status, Json(reload.result)).into_response()
 }

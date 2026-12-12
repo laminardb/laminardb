@@ -68,6 +68,7 @@ mode = "single"             # "single" (standalone) or "cluster" (multi-node)
 bind = "0.0.0.0:8080"       # HTTP API bind address
 console_token = "${LAMINAR_CONSOLE_TOKEN}"
 delivery = "at_least_once"  # pipeline-wide; cluster EO is connector-capability gated
+config_topology = "refuse"  # single-node: "migrate" moves a committed checkpoint to a changed config at start
 datafusion_memory_limit_bytes = 268435456 # shared per DB/node; 256 MiB default, must be > 0
 source_queue_max_bytes = 67108864 # shared connector FIFO per DB/node; 64 MiB default
 reference_table_max_rows = 1000000 # independently per local reference table; must be > 0
@@ -436,12 +437,14 @@ Gossip discovery uses separate UDP traffic and is not covered by cluster mTLS. W
 
 ## Hot Reload
 
-Edit the TOML file while the server is running. The file watcher detects changes (500ms debounce), diffs the configuration, and applies incremental DDL:
+Edit the TOML file while the server is running. The file watcher detects changes (500ms debounce) and diffs the configuration; `POST /api/v1/reload` does the same on request. Without a committed checkpoint on the local filesystem, it applies incremental DDL:
 
 1. Removes sinks, pipelines, lookups, sources that were deleted or changed
 2. Recreates sources, lookups, pipelines, sinks that were added or changed
 
-Changes to `[server]` and `[checkpoint]` require a restart. Disable the file watcher with `LAMINAR_DISABLE_FILE_WATCH=1`.
+A failed statement leaves the others applied (HTTP 207), and a changed `sql` field needs a restart. Changes to `[server]` and `[checkpoint]` require a restart. Disable the file watcher with `LAMINAR_DISABLE_FILE_WATCH=1`.
+
+Once a checkpoint on the local filesystem has committed, a reload is one topology migration to the whole new configuration, `sql` included. Objects the file no longer defines are dropped with their state, new ones are created, and the rest keep their committed state. A running pipeline holds periodic checkpoints, takes one, stops and starts again from it, as for DDL sent to `POST /api/v1/sql` ([REST API](#rest-api)), so saving the file can deliver rows to sinks a second time. The response is 200 with the `topology_migration` receipt, and `applied` lists the created and dropped objects. The reload applies completely or not at all: a refusal is 409 and changes nothing, and the configuration is not committed, so the next reload compares against the old one. A recorded migration whose pipeline does not start is 500 with the receipt; the configuration is committed and the next start runs the migration. A reload is refused when it changes an object (remove it, reload, then add it back changed, which starts it empty) or a `[[lookup]]`, and when it would undo a change made over `POST /api/v1/sql` since the configuration was last applied (define such objects in the file as they run, or drop them over SQL first). It is also refused while a migration over SQL has not committed its first checkpoint; reload again once it has. A migrated definition keeps secrets as environment references: write `$${VAR}` in the file, since the server substitutes `${VAR}` when it loads the file and a literal secret is refused. A reload that changes only sections needing a restart applies nothing.
 
 With checkpoints on the local filesystem, the server keeps its definitions in the checkpoint
 directory (`catalog/local-topology-v1/`). Until a checkpoint commits they change freely: an
@@ -452,12 +455,14 @@ first commit starts from the configuration alone.
 A committed checkpoint binds the sources, streams, views, sinks and tables it was taken with. From
 then on every start restores them, including objects created over HTTP before the commit, and the
 configuration must restate either those definitions or the ones the server was first started with,
-in any order and layout. A definition that differs fails with `LDB-6043` before anything is created,
-and a configuration that leaves one out fails the start with `LDB-6041`. Reload and DDL after a
-stop are refused with `LDB-6043`. To change the definitions on a single node, send them to
-`POST /api/v1/sql` while the pipeline runs, as one script of `CREATE` and `DROP` statements, which
-migrates the topology and keeps the committed state of unchanged objects ([REST API](#rest-api)),
-or start over from an
+in any order and layout; after a reload, the reloaded configuration takes the place of the first
+one. A definition that differs fails with `LDB-6043` before anything is created, and a
+configuration that leaves one out fails the start with `LDB-6041`, unless `[server]
+config_topology = "migrate"`: the start then migrates to the configuration as a reload would and
+runs it. DDL after a stop is refused with `LDB-6043`. To change the definitions on a single node,
+reload the configuration, or send them to `POST /api/v1/sql` while the pipeline runs, as one
+script of `CREATE` and `DROP` statements, which migrates the topology and keeps the committed
+state of unchanged objects ([REST API](#rest-api)), or start over from an
 empty checkpoint directory, which discards the committed state and starts every source from its
 configured start position. Older releases ignore the directory; if one changes the
 definitions and commits a checkpoint, delete `catalog/local-topology-v1` before starting a newer
