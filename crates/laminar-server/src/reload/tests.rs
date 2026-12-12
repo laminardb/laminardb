@@ -536,6 +536,31 @@ async fn a_checkpointed_reload_is_one_migration_including_sql() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trailing_line_comment_ends_only_its_definition() {
+    let storage = tempfile::tempdir().unwrap();
+    let original = sql_config(&[GENERATED, TOTALS]);
+    let db = running_checkpointed(storage.path(), &original).await;
+    let current = parking_lot::RwLock::new(original.clone());
+
+    let reloaded = ServerConfig {
+        pipelines: vec![PipelineConfig {
+            name: "doubled".into(),
+            sql: "SELECT seq * 2 AS twice FROM gen -- every row".into(),
+        }],
+        ..original
+    };
+    let AppliedReload { result, status } = reload_to(&db, &current, &reloaded).await;
+    assert_eq!(status, ReloadStatus::Applied, "{:?}", result.failed);
+    let created = result
+        .applied
+        .iter()
+        .map(|op| (op.action.as_str(), op.name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(created, [("create", "doubled")]);
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_reload_applies_and_commits_nothing() {
     let storage = tempfile::tempdir().unwrap();
     let original = sql_config(&[GENERATED, SPARE, TOTALS]);

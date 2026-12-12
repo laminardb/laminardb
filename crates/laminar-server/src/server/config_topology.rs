@@ -56,7 +56,8 @@ pub(crate) fn config_declaration(config: &ServerConfig) -> Result<String, Server
         .into_iter()
         .map(|definition| definition.sql)
         .collect::<Vec<_>>()
-        .join(";\n"))
+        // A trailing line comment must not swallow the separator.
+        .join("\n;\n"))
 }
 
 /// Apply the configuration's definitions before the first start. With `config_topology =

@@ -78,8 +78,9 @@
   over SQL. Before any checkpoint commits, and without local checkpoints,
   a reload applies statements one by one as before and `sql` still needs a restart. With
   `[server] config_topology = "migrate"` (default `"refuse"`) a start whose configuration differs
-  from the committed checkpoint's topology migrates to it instead of failing; cluster mode refuses
-  the setting. Migration receipts name each object's `kind`. A `[[lookup]]` without a
+  from the committed checkpoint's topology migrates to it instead of failing; cluster mode and
+  `[[process_function]]` sections refuse the setting. A storage failure that fences the server
+  during a reload returns 500 and commits nothing; the next start settles the topology. Migration receipts name each object's `kind`. A `[[lookup]]` without a
   `[[lookup.schema]]` column now fails validation when the file loads.
 - MongoDB CDC: `output.mode = 'changelog'` emits each document version with a trailing
   `__weight`: an insert adds the new document, a delete retracts the old one, and an update or

@@ -102,6 +102,9 @@ pub(crate) enum ReloadStatus {
     /// The topology migration was recorded but the pipeline did not start again; the
     /// configuration was committed, and the next start runs the migration.
     NotStarted,
+    /// A terminal fault fenced the database, possibly after the catalog recorded the migration;
+    /// the configuration was not committed, and the next start decides what the topology is.
+    Terminal,
 }
 
 /// A reload's result and how it ended.
@@ -126,6 +129,10 @@ impl AppliedReload {
             ReloadStatus::Refused => warn!("{trigger} refused: {:?}", result.failed),
             ReloadStatus::NotStarted => warn!(
                 "{trigger} migrated the topology but the pipeline did not start: {:?}",
+                result.failed
+            ),
+            ReloadStatus::Terminal => warn!(
+                "{trigger} fenced the database; restart the server: {:?}",
                 result.failed
             ),
         }
@@ -270,9 +277,12 @@ pub(crate) async fn apply_config_reload(
             Some(receipt),
             vec![topology_failure(&source)],
         ),
+        Err(error @ DbError::PipelineTerminal(_)) => {
+            (ReloadStatus::Terminal, None, vec![topology_failure(&error)])
+        }
         Err(error) => (ReloadStatus::Refused, None, vec![topology_failure(&error)]),
     };
-    if status != ReloadStatus::Refused {
+    if matches!(status, ReloadStatus::Applied | ReloadStatus::NotStarted) {
         let mut current = current.write();
         current.sql = new_config.sql.take();
         commit_reloadable_config(&mut current, new_config);

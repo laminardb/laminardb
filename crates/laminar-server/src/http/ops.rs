@@ -134,7 +134,7 @@ pub(super) async fn handle_reload(State(state): State<Arc<AppState>>) -> impl In
         ReloadStatus::Applied => StatusCode::OK,
         ReloadStatus::PartiallyApplied => StatusCode::MULTI_STATUS,
         ReloadStatus::Refused => StatusCode::CONFLICT,
-        ReloadStatus::NotStarted => StatusCode::INTERNAL_SERVER_ERROR,
+        ReloadStatus::NotStarted | ReloadStatus::Terminal => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(reload.result)).into_response()
 }

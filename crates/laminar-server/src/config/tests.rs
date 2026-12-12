@@ -2097,6 +2097,13 @@ function = "handle"
     .unwrap();
     assert_eq!(config.process_functions[0].max_in_flight, 2);
     assert_eq!(config.process_functions[0].timeout, Duration::from_secs(15));
+    config.server.config_topology = ConfigTopology::Migrate;
+    let error = validate_config(&config).unwrap_err().to_string();
+    assert!(
+        error.contains("cannot be combined with [[process_function]]"),
+        "{error}"
+    );
+    config.server.config_topology = ConfigTopology::Refuse;
     if cfg!(feature = "process-remote") {
         assert!(validate_process_functions(&config).is_ok());
     } else {
