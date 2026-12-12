@@ -1568,3 +1568,88 @@ nullable = false
     let properties = validate_properties(&create.with_options).unwrap();
     assert_eq!(properties.cache_ttl, Some(120));
 }
+
+const CONFIGURED_SOURCE: &str = "CREATE SOURCE gen FROM GENERATOR ('rows.per.second' = '1000')";
+const CONFIGURED_TOTALS: &str = "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen";
+const CONFIGURED_PEAK: &str =
+    "CREATE MATERIALIZED VIEW peak AS SELECT MAX(seq) AS highest FROM gen";
+
+fn checkpointed_sql_config(
+    storage: &std::path::Path,
+    definitions: &[&str],
+    config_topology: ConfigTopology,
+) -> ServerConfig {
+    let mut config: ServerConfig = toml::from_str("").unwrap();
+    let path = storage.to_string_lossy().replace('\\', "/");
+    config.checkpoint.url = if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    };
+    config.checkpoint.interval = std::time::Duration::from_secs(3_600);
+    config.server.config_topology = config_topology;
+    config.sql = Some(definitions.join(";\n"));
+    config
+}
+
+/// Builds the database as a single-node start does, applies the configuration's topology and
+/// starts it.
+async fn start_configured(config: &ServerConfig) -> Result<Arc<LaminarDB>, ServerError> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let db = single_database::build(config).await?;
+        match config_topology::apply_config_topology(&db, config).await {
+            Err(error)
+                if error.to_string().contains("LDB-0014")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                drop(db);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err(error) => {
+                db.shutdown().await.ok();
+                return Err(error);
+            }
+            Ok(()) => {
+                db.start()
+                    .await
+                    .map_err(|error| ServerError::Start(error.to_string()))?;
+                return Ok(db);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn config_topology_migrate_moves_a_checkpoint_to_the_configuration() {
+    let storage = tempfile::tempdir().unwrap();
+    let original = checkpointed_sql_config(
+        storage.path(),
+        &[CONFIGURED_SOURCE, CONFIGURED_TOTALS],
+        ConfigTopology::Refuse,
+    );
+    let db = start_configured(&original).await.unwrap();
+    assert!(db.checkpoint().await.unwrap().success);
+    db.shutdown().await.unwrap();
+    drop(db);
+
+    let mut changed = checkpointed_sql_config(
+        storage.path(),
+        &[CONFIGURED_SOURCE, CONFIGURED_TOTALS, CONFIGURED_PEAK],
+        ConfigTopology::Refuse,
+    );
+    let error = start_configured(&changed)
+        .await
+        .expect_err("the default refuses a changed configuration")
+        .to_string();
+    assert!(error.contains("LDB-6043"), "{error}");
+
+    changed.server.config_topology = ConfigTopology::Migrate;
+    for start in ["migrates", "restates the migration"] {
+        let db = start_configured(&changed).await.expect(start);
+        assert!(db.checkpoint().await.unwrap().success, "{start}");
+        db.execute("SELECT highest FROM peak").await.expect(start);
+        db.shutdown().await.unwrap();
+        drop(db);
+    }
+}

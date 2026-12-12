@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use laminar_core::catalog::LocalTopologyCatalog;
+use laminar_core::catalog::{LocalTopologyBootstrap, LocalTopologyCatalog};
 use laminar_sql::parser::parse_streaming_sql;
 
 use super::migration::{migration_statements, CompiledMigration, MigrationCompilation};
@@ -95,6 +95,7 @@ impl LaminarDB {
     pub(super) async fn migrate_running_topology(
         self: &Arc<Self>,
         statements: &[String],
+        bootstrap: LocalTopologyBootstrap,
     ) -> Result<ExecuteResult, DbError> {
         let catalog = self.installed_local_catalog().await?;
         let compiled = match self
@@ -116,7 +117,10 @@ impl LaminarDB {
         if let Err(error) = self.stop_pipeline_for_local_topology_migration().await {
             return Err(self.settle_stop_and_restart_parent(error).await);
         }
-        match self.record_live_migration(catalog, compiled).await {
+        match self
+            .record_live_migration(catalog, compiled, bootstrap)
+            .await
+        {
             Ok(mut receipt) => {
                 if let Err(source) = self.start_after_local_topology_migration_stop().await {
                     return Err(DbError::TopologyMigrationNotStarted {
@@ -194,10 +198,11 @@ impl LaminarDB {
         &self,
         catalog: LocalTopologyCatalog,
         compiled: CompiledMigration,
+        bootstrap: LocalTopologyBootstrap,
     ) -> Result<TopologyMigrationReceipt, DbError> {
         let (cut_ref, cut) = self.settled_committed_cut().await?;
         let (entries, migration) = compiled.continuing(cut_ref, &cut)?;
-        self.record_topology_migration(catalog, entries, migration)
+        self.record_topology_migration(catalog, entries, migration, bootstrap)
             .await
     }
 }

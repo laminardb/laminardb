@@ -2,7 +2,9 @@
 //! objects continue, added objects start empty at the checkpoint, removed objects' state is
 //! dropped, and the parent's checkpoints retire once the migrated pipeline commits. A stopped
 //! pipeline migrates for its next start; a running one checkpoints, stops and starts again. A
-//! pipeline killed at any point of a migration continues from what is on disk.
+//! pipeline killed at any point of a migration continues from what is on disk. A declared
+//! topology migrates to exactly its definitions, and those definitions restart the database after
+//! later migrations.
 
 #[path = "common/checkpointed_db.rs"]
 mod checkpointed_db;
@@ -22,8 +24,8 @@ use checkpointed_db::{checkpoint, open};
 use killed_pipeline::{run_until_killed, ChildPipeline};
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{
-    CommittedRead, ExecuteResult, LaminarDB, ObjectChange, ReadLevel, TopologyMigrationPhase,
-    TopologyMigrationReceipt,
+    CommittedRead, ExecuteResult, LaminarDB, ObjectChange, ReadLevel, TopologyDeclaration,
+    TopologyMigrationPhase, TopologyMigrationReceipt,
 };
 use local_catalog::{await_namespace_released, version, version_count, version_path};
 
@@ -1012,5 +1014,237 @@ async fn a_live_migration_that_records_nothing_starts_the_parent_again() {
     let receipt = migrate_running(&db, SINCE_CUT).await;
     assert_eq!(receipt.phase, TopologyMigrationPhase::Active);
     assert_continues_from_the_migration(&db).await;
+    db.shutdown().await.expect("shutdown");
+}
+
+fn declared(definitions: &[&str]) -> String {
+    definitions.join(";\n")
+}
+
+async fn declare(db: &Arc<LaminarDB>, definitions: &[&str]) -> TopologyDeclaration {
+    db.declare_topology(&declared(definitions))
+        .await
+        .expect("declare the topology")
+}
+
+async fn declare_migrating(db: &Arc<LaminarDB>, definitions: &[&str]) -> TopologyMigrationReceipt {
+    match declare(db, definitions).await {
+        TopologyDeclaration::Migrated(receipt) => *receipt,
+        other => panic!("the declaration did not migrate: {other:?}"),
+    }
+}
+
+async fn assert_declaration_refused(db: &Arc<LaminarDB>, definitions: &[&str], reason: &str) {
+    let error = db
+        .declare_topology(&declared(definitions))
+        .await
+        .expect_err("the declaration must be refused")
+        .to_string();
+    assert!(error.contains(reason), "{definitions:?}: {error}");
+}
+
+fn is_own_bootstrap(storage: &Path, sequence: u64) -> bool {
+    version(storage, sequence)["bootstrap_sequence"] == sequence
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declared_topology_restarts_after_later_migrations() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("start");
+    commit_parent(&db).await;
+
+    let receipt = declare_migrating(&db, &[SOURCE, TOTALS, SINCE_CUT]).await;
+    assert_eq!(receipt.phase, TopologyMigrationPhase::Active);
+    assert_eq!(
+        changes(&receipt),
+        [
+            ("gen", ObjectChange::Kept),
+            ("since_cut", ObjectChange::Added),
+            ("totals", ObjectChange::Kept),
+        ]
+    );
+    assert!(is_own_bootstrap(storage.path(), receipt.catalog_version));
+    assert_continues_from_the_migration(&db).await;
+    migrate_running(&db, DOUBLED).await;
+    checkpoint(&db).await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    await_namespace_released(storage.path()).await;
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS, SINCE_CUT]).await;
+    db.start()
+        .await
+        .expect("the declared definitions restart the migrated topology");
+    checkpoint(&db).await;
+    assert!(
+        db.execute("SELECT * FROM doubled").await.is_ok(),
+        "the later migration stands"
+    );
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declaration_keeps_what_migrations_changed_since_the_last_one() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("start");
+    commit_parent(&db).await;
+    migrate_running(&db, DOUBLED).await;
+    let versions = version_count(storage.path());
+
+    for (definitions, reason) in [
+        (
+            &[SOURCE, TOTALS, SINCE_CUT][..],
+            "would undo what topology migrations changed since the definitions were last \
+             declared, for doubled",
+        ),
+        (
+            &[
+                SOURCE,
+                "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen WHERE seq >= 0",
+                DOUBLED,
+            ][..],
+            "materialized view 'totals' differs from the running definition",
+        ),
+        (
+            &[SOURCE, TOTALS, DOUBLED, DOUBLED][..],
+            "defines 'doubled' twice",
+        ),
+        (
+            &[SOURCE, TOTALS, "DROP STREAM doubled"][..],
+            "not 'DROP STREAM doubled'",
+        ),
+        (
+            &[
+                SOURCE,
+                TOTALS,
+                DOUBLED,
+                "CREATE SOURCE leaked FROM GENERATOR ('max.rows' = '10', 'password' = 'hunter2')",
+            ][..],
+            "cannot contain secret 'password'",
+        ),
+    ] {
+        assert_declaration_refused(&db, definitions, reason).await;
+    }
+    assert_eq!(
+        version_count(storage.path()),
+        versions,
+        "a refusal records nothing"
+    );
+    assert!(matches!(
+        declare(&db, &[SOURCE, TOTALS]).await,
+        TopologyDeclaration::Unchanged
+    ));
+    assert_eq!(
+        version_count(storage.path()),
+        versions,
+        "the last declared definitions change nothing"
+    );
+
+    let receipt = declare_migrating(&db, &[SOURCE, TOTALS, DOUBLED, SINCE_CUT]).await;
+    assert_eq!(receipt.phase, TopologyMigrationPhase::Active);
+    assert!(matches!(
+        declare(&db, &[SOURCE, TOTALS, DOUBLED, SINCE_CUT]).await,
+        TopologyDeclaration::Unchanged
+    ));
+    let receipt = declare_migrating(&db, &[SOURCE, TOTALS, SINCE_CUT]).await;
+    assert!(changes(&receipt).contains(&("doubled", ObjectChange::Removed)));
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declaring_the_running_topology_makes_it_the_bootstrap() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("start");
+    commit_parent(&db).await;
+    migrate_running(&db, DOUBLED).await;
+    let versions = version_count(storage.path());
+    assert_declaration_refused(
+        &db,
+        &[SOURCE, TOTALS, DOUBLED],
+        "has not committed a checkpoint yet",
+    )
+    .await;
+    assert_eq!(version_count(storage.path()), versions);
+    checkpoint(&db).await;
+
+    assert!(matches!(
+        declare(&db, &[SOURCE, TOTALS, DOUBLED]).await,
+        TopologyDeclaration::Unchanged
+    ));
+    let latest = version_count(storage.path()) as u64;
+    assert!(is_own_bootstrap(storage.path(), latest));
+    migrate_running(&db, SINCE_CUT).await;
+    checkpoint(&db).await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    await_namespace_released(storage.path()).await;
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS, DOUBLED]).await;
+    db.start()
+        .await
+        .expect("the declared definitions restart the migrated topology");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_declaration_runs_at_the_next_start_and_can_be_abandoned() {
+    let storage = tempfile::tempdir().unwrap();
+    let uncataloged = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    assert!(matches!(
+        declare(&uncataloged, &[SOURCE, TOTALS, SINCE_CUT]).await,
+        TopologyDeclaration::Uncataloged
+    ));
+    uncataloged.shutdown().await.expect("shutdown");
+    drop(uncataloged);
+    await_namespace_released(storage.path()).await;
+    let parent_count = committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
+
+    let db = open(storage.path(), DELIVERY, &[SOURCE]).await;
+    assert_declaration_refused(
+        &db,
+        &[SOURCE, TOTALS, SINCE_CUT],
+        "before issuing definitions",
+    )
+    .await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    let db = reopen(storage.path()).await;
+    let receipt = declare_migrating(&db, &[SOURCE, TOTALS, SINCE_CUT]).await;
+    assert_eq!(receipt.phase, TopologyMigrationPhase::Committed);
+    db.abandon_topology_migration().await.expect("abandon");
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+    let db = reopen(storage.path()).await;
+    for definition in [SOURCE, TOTALS] {
+        db.execute(definition).await.expect(definition);
+    }
+    let error = db
+        .execute(SINCE_CUT)
+        .await
+        .expect_err("the abandoned declaration does not restate the restored definitions")
+        .to_string();
+    assert!(error.contains("LDB-6043"), "{error}");
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+
+    // A process that exits between recording a declaration and starting it leaves the record;
+    // the same definitions then restate it and the start continues the checkpoint.
+    let db = reopen(storage.path()).await;
+    declare_migrating(&db, &[SOURCE, TOTALS, SINCE_CUT]).await;
+    db.shutdown().await.expect("shutdown");
+    drop(db);
+    let db = reopen(storage.path()).await;
+    assert!(matches!(
+        declare(&db, &[SOURCE, TOTALS, SINCE_CUT]).await,
+        TopologyDeclaration::Unchanged
+    ));
+    for definition in [SOURCE, TOTALS, SINCE_CUT] {
+        db.execute(definition).await.expect(definition);
+    }
+    assert_continues_from(&db, parent_count).await;
     db.shutdown().await.expect("shutdown");
 }

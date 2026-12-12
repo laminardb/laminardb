@@ -19,8 +19,9 @@
   restart restores the definitions it was taken with, including objects created over
   `POST /api/v1/sql` or the embedded API after the first start, so a configuration that lists only
   the original definitions still starts. The definitions issued before a start must be those the
-  checkpoint was taken with, or the ones the database was first started with, in any order; layout
-  and `IF NOT EXISTS` do not matter. One that differs is refused with `LDB-6043` before anything is
+  checkpoint was taken with, or the ones last declared (those the database was first started with,
+  until a reload or `LaminarDB::declare_topology` declares others), in any order; layout and
+  `IF NOT EXISTS` do not matter. One that differs is refused with `LDB-6043` before anything is
   created, and a start missing one fails with `LDB-6041`. Before any checkpoint commits, definitions
   change freely while the pipeline is stopped, as before; a running checkpointed pipeline changes
   them only through a topology migration (below). Older releases ignore the directory; if one changes the
@@ -45,10 +46,9 @@
   start returns
   `DbError::TopologyMigrationNotStarted` (HTTP 500) with the receipt in phase `committed`, and the
   next start runs it. A script that changes nothing returns its last statement's result without
-  stopping the pipeline. Hot reload still applies a changed configuration statement by statement
-  (`LaminarDB::execute_statement_by_statement`), so a running checkpointed server keeps refusing
-  its topology changes with `LDB-6043`, and so does a database checkpointing to a shared object
-  store. Kept objects keep their state and source positions, an
+  stopping the pipeline. `LaminarDB::execute_statement_by_statement` runs a script without
+  migrating, and a database checkpointing to a shared object store keeps refusing topology changes
+  with `LDB-6043`. Kept objects keep their state and source positions, an
   added source starts from its configured start position (its rows older than the kept sources'
   committed watermark are late, as for any source; with no kept source there is no committed
   watermark), added streams, views and sinks start empty at the checkpoint, and removed objects'
@@ -61,6 +61,27 @@
   (a keyed or changelog source, or an `EMIT CHANGES` stream), and a topology left with nothing to
   run. `LaminarDB::abandon_topology_migration` restores the previous definitions until the migrated
   pipeline commits a checkpoint.
+- Single-node: reloading the configuration of a server that checkpoints to the local filesystem
+  and has committed a checkpoint, from the file watcher or `POST /api/v1/reload`, is one topology
+  migration to the whole new configuration, `sql` included (`LaminarDB::declare_topology`).
+  Objects the file no longer defines are dropped and new ones created; the response is 200 with a
+  `topology_migration` receipt, and a running pipeline checkpoints, stops and starts again as in
+  any live migration, so saving the file can deliver rows to sinks a second time. The reload
+  applies completely or not at all: a refusal returns 409, changes nothing and leaves the
+  configuration uncommitted; a recorded migration whose pipeline does not start returns 500 with
+  the receipt and commits the configuration. A reload cannot change an object (remove it, reload,
+  then add it back changed, which starts it empty), and cannot undo what a migration over
+  `POST /api/v1/sql` changed since the configuration was last applied: define such objects as they
+  run, or drop them over SQL first, and is refused while a migration over SQL has not committed
+  its first checkpoint. Migrated definitions keep secrets as environment references (`$${VAR}` in
+  the file). The configuration a reload applied keeps restarting the server after later migrations
+  over SQL. Before any checkpoint commits, and without local checkpoints,
+  a reload applies statements one by one as before and `sql` still needs a restart. With
+  `[server] config_topology = "migrate"` (default `"refuse"`) a start whose configuration differs
+  from the committed checkpoint's topology migrates to it instead of failing; cluster mode and
+  `[[process_function]]` sections refuse the setting. A storage failure that fences the server
+  during a reload returns 500 and commits nothing; the next start settles the topology. Migration receipts name each object's `kind`. A `[[lookup]]` without a
+  `[[lookup.schema]]` column now fails validation when the file loads.
 - MongoDB CDC: `output.mode = 'changelog'` emits each document version with a trailing
   `__weight`: an insert adds the new document, a delete retracts the old one, and an update or
   replace retracts the old version, then adds the new one, both read from MongoDB's pre- and

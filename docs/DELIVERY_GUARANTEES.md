@@ -15,11 +15,13 @@ A composition that is not admitted fails at startup; it is never downgraded sile
 Restored state and source positions belong to the definitions the checkpoint was taken with. An
 embedded or single-node database checkpointing to the local filesystem keeps its definitions beside
 its checkpoints and, once one has committed, restores them on every restart. The definitions issued
-before a start must be those or the ones the database was first started with; any other is refused
-before connector I/O (`LDB-6043`, or `LDB-6041` at the start). An embedded or single-node database
+before a start must be those or the ones last declared (the ones the database was first started
+with, until a reload or `LaminarDB::declare_topology` declares others); any other is refused before
+connector I/O (`LDB-6043`, or `LDB-6041` at the start). An embedded or single-node database
 with at-least-once or best-effort delivery changes them with a topology migration (exactly-once
 databases are refused): `LaminarDB::migrate_topology`, or, while the pipeline runs, a script of
-`CREATE` and `DROP` statements sent to `execute` or `POST /api/v1/sql`. Kept objects keep their
+`CREATE` and `DROP` statements sent to `execute` or `POST /api/v1/sql`; a single-node server's
+reload, and a start with `[server] config_topology = "migrate"`, migrate to the configuration. Kept objects keep their
 state and source positions, and their delivery guarantee does not change; added sources start from
 their configured initial position, so they may read history from before the checkpoint, and their
 rows older than the kept sources' committed watermark are late (with no kept source there is no

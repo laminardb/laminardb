@@ -196,7 +196,10 @@ pub use config::{
 pub use db::committed_read::CommittedQuery;
 pub use db::read_level::{ReadLevel, ReadResult};
 pub use db::LaminarDB;
-pub use ddl::{MigratedObject, ObjectChange, TopologyMigrationPhase, TopologyMigrationReceipt};
+pub use ddl::{
+    MigratedObject, ObjectChange, TopologyDeclaration, TopologyMigrationPhase,
+    TopologyMigrationReceipt,
+};
 pub use engine_metrics::EngineMetrics;
 pub use error::DbError;
 pub use handle::{
