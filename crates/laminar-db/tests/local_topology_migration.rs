@@ -25,8 +25,8 @@ use checkpointed_db::{checkpoint, open};
 use killed_pipeline::{run_until_killed, ChildPipeline};
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{
-    CommittedRead, ExecuteResult, LaminarDB, ObjectChange, ReadLevel, TopologyDeclaration,
-    TopologyMigrationPhase, TopologyMigrationReceipt,
+    BackpressurePolicy, CommittedRead, ExecuteResult, LaminarDB, ObjectChange, ReadLevel,
+    TopologyDeclaration, TopologyMigrationPhase, TopologyMigrationReceipt,
 };
 use local_catalog::{await_namespace_released, version, version_count, version_path};
 
@@ -906,14 +906,27 @@ async fn a_running_pipeline_seeds_the_views_it_adds_by_sql_and_by_declaration() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seeded_view_killed_before_or_after_its_first_commit_counts_each_row_once() {
-    for kill_point in [KillPoint::FirstCheckpoint, KillPoint::FirstCommit] {
-        let storage = tempfile::tempdir().unwrap();
-        let killed = kill_migrated_child(storage.path(), kill_point, &SEEDED_CHILD).await;
-        let db = open(storage.path(), DELIVERY, SEEDED_CHILD.parent).await;
+    let restart_counts_each_row_once = async |storage: &Path, parent_count: i64| {
+        let db = open(storage, DELIVERY, SEEDED_CHILD.parent).await;
         db.start().await.expect("start the migrated pipeline");
-        assert_seeded_totals(&db, STREAM_TOTALS, killed.parent_count).await;
+        assert_seeded_totals(&db, STREAM_TOTALS, parent_count).await;
         db.shutdown().await.expect("shutdown");
+    };
+    let storage = tempfile::tempdir().unwrap();
+    let killed = kill_migrated_child(storage.path(), KillPoint::FirstCommit, &SEEDED_CHILD).await;
+    assert!(killed.has_target_commit);
+    restart_counts_each_row_once(storage.path(), killed.parent_count).await;
+
+    for _ in 0..KILL_ATTEMPTS {
+        let storage = tempfile::tempdir().unwrap();
+        let killed =
+            kill_migrated_child(storage.path(), KillPoint::FirstCheckpoint, &SEEDED_CHILD).await;
+        restart_counts_each_row_once(storage.path(), killed.parent_count).await;
+        if !killed.has_target_commit {
+            return;
+        }
     }
+    panic!("every kill landed after the migrated pipeline's first commit");
 }
 
 const PER_ROW: &str =
@@ -926,15 +939,25 @@ const SEEDED_GROUPS: i64 = 4_000;
 const SEED_INPUT_BOUND: usize = 32 * 1024;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seeding_migration_is_refused_under_the_fail_policy_with_a_byte_limit() {
+    let storage = tempfile::tempdir().unwrap();
+    committed_parent(storage.path(), &[SOURCE, TOTALS, BUCKETS]).await;
+    await_namespace_released(storage.path()).await;
+    let db = checkpointed_db::builder(storage.path(), DELIVERY)
+        .pipeline_backpressure_policy(BackpressurePolicy::Fail)
+        .pipeline_max_input_buf_bytes(SEED_INPUT_BOUND)
+        .build()
+        .await
+        .expect("open database");
+    assert_migration_refused(&db, STREAM_TOTAL, "fail backpressure policy").await;
+    assert_eq!(version_count(storage.path()), 1);
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seed_larger_than_the_input_bound_starts_the_migrated_pipeline() {
     let storage = tempfile::tempdir().unwrap();
-    let db = LaminarDB::builder()
-        .storage_dir(storage.path())
-        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
-            interval_ms: None,
-            ..Default::default()
-        })
-        .delivery_guarantee(DELIVERY)
+    let db = checkpointed_db::builder(storage.path(), DELIVERY)
         .pipeline_max_input_buf_bytes(SEED_INPUT_BOUND)
         .build()
         .await

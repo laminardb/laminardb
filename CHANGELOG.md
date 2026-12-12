@@ -63,7 +63,9 @@
   rows from before the checkpoint (a keyed or changelog source, or an `EMIT CHANGES` stream), an
   added view over such updates that keep no rows to start it from (a changelog source, or a stream
   that only reshapes an aggregate's changes: read the aggregate instead), an added view over a kept
-  append-only view, and a topology left with nothing to run. `LaminarDB::abandon_topology_migration` restores the previous definitions until the migrated
+  append-only view, a seeded view under the `fail` backpressure policy with a byte limit or a
+  one-batch limit (its rows, queued before it first runs, would stop every start), and a topology
+  left with nothing to run. `LaminarDB::abandon_topology_migration` restores the previous definitions until the migrated
   pipeline commits a checkpoint.
 - Single-node: reloading the configuration of a server that checkpoints to the local filesystem
   and has committed a checkpoint, from the file watcher or `POST /api/v1/reload`, is one topology

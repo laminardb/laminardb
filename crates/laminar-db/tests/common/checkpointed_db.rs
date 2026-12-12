@@ -5,9 +5,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use laminar_connectors::connector::DeliveryGuarantee;
-use laminar_db::LaminarDB;
+use laminar_db::{LaminarDB, LaminarDbBuilder};
 
 const OPEN_DEADLINE: Duration = Duration::from_secs(30);
+
+/// A database in `storage` that checkpoints only when asked.
+pub fn builder(storage: &Path, delivery: DeliveryGuarantee) -> LaminarDbBuilder {
+    LaminarDB::builder()
+        .storage_dir(storage)
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
+            interval_ms: None,
+            ..Default::default()
+        })
+        .delivery_guarantee(delivery)
+}
 
 /// Opens the database in `storage` and runs `ddl`, waiting while an earlier instance on the same
 /// storage still holds its lock.
@@ -18,13 +29,7 @@ pub async fn open(
 ) -> Arc<LaminarDB> {
     let deadline = tokio::time::Instant::now() + OPEN_DEADLINE;
     loop {
-        let db = LaminarDB::builder()
-            .storage_dir(storage)
-            .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
-                interval_ms: None,
-                ..Default::default()
-            })
-            .delivery_guarantee(delivery)
+        let db = builder(storage, delivery)
             .build()
             .await
             .expect("open database");
