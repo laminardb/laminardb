@@ -180,7 +180,7 @@ impl LaminarDB {
     /// table changes, interval or temporal joins, added objects whose state cannot start empty, and
     /// added stateful objects that read changes made before the checkpoint, except a materialized
     /// view reading a kept changelog aggregate or changelog view directly, which starts from its
-    /// rows at the checkpoint. A running pipeline whose migration fails before it is
+    /// rows at the checkpoint, and an added materialized view over a kept append-only view. A running pipeline whose migration fails before it is
     /// recorded starts again unchanged and returns the failure. A migration that is recorded but
     /// whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
     /// receipt; the next start runs it. A version a storage failure may have recorded, or
