@@ -29,12 +29,9 @@ use laminar_core::checkpoint::checkpoint_manifest::{PipelineIdentity, PIPELINE_I
 const STATE_ABI_VERSION: u32 = crate::operator_graph::STATE_FRAME_ABI_VERSION;
 const STATE_LAYOUT: &str = "vnode";
 
-#[cfg(feature = "cluster")]
 mod compatibility;
 mod exchange;
-#[cfg(feature = "cluster")]
 pub(crate) use compatibility::digest as compatibility_digest;
-#[cfg(feature = "cluster")]
 pub(crate) use compatibility::{compatibility_identities, PipelineCompatibilityIdentities};
 
 #[derive(Serialize)]

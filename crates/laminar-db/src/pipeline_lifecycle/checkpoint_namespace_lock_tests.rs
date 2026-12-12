@@ -360,3 +360,27 @@ async fn local_exact_builder_rejects_an_injected_cluster_decision_store() {
     };
     assert!(error.to_string().contains("cluster-only stores"), "{error}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_releases_the_namespace_after_its_last_write() {
+    let root = tempfile::tempdir().unwrap();
+    let db = exact_builder(root.path())
+        .delivery_guarantee(DeliveryGuarantee::AtLeastOnce)
+        .build()
+        .await
+        .unwrap();
+    install_generator_pipeline(&db).await;
+    db.start().await.unwrap();
+    let write = db.checkpoint_namespace_lock.lock().clone().unwrap();
+    let finished_write = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(write);
+    });
+
+    db.stop_pipeline().await.unwrap();
+    db.start()
+        .await
+        .expect("the restart owns the namespace the stop released");
+    finished_write.join().unwrap();
+    db.shutdown().await.unwrap();
+}

@@ -32,6 +32,16 @@ pub struct CatalogManifestEntry {
     pub ddl: String,
 }
 
+impl CatalogManifestEntry {
+    /// Whether `other` is the same incarnation of the same object: name, kind and generation.
+    #[must_use]
+    pub fn is_same_object(&self, other: &Self) -> bool {
+        self.canonical_name == other.canonical_name
+            && self.kind == other.kind
+            && self.catalog_generation == other.catalog_generation
+    }
+}
+
 const fn initial_catalog_generation() -> u64 {
     1
 }

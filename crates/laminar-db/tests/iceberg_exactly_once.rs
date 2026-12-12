@@ -76,7 +76,13 @@ async fn exact_child_pipeline() {
         "CREATE SOURCE events (id BIGINT NOT NULL) FROM ICEBERG ({source_options})"
     )];
     statements.extend(forward_ids_to_output(&dir));
-    run_until_killed(&dir.join("storage"), &statements, checkpoint_timeout).await;
+    run_until_killed(
+        &dir.join("storage"),
+        &statements,
+        laminar_db::DeliveryGuarantee::ExactlyOnce,
+        checkpoint_timeout,
+    )
+    .await;
 }
 
 /// The input table on the REST catalog and its S3 warehouse.

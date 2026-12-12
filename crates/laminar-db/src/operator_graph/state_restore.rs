@@ -1,5 +1,7 @@
 //! Strict checkpoint restoration through certified topology mappings.
 
+use std::collections::BTreeSet;
+
 use super::{DbError, FxHashMap, OperatorCheckpoint, OperatorGraph};
 #[cfg(feature = "cluster")]
 use crate::operator::capability::ManagedStateContract;
@@ -7,18 +9,46 @@ use crate::operator::capability::ManagedStateContract;
 impl OperatorGraph {
     /// Restore independently checksummed whole-operator and vnode frames into a newly built graph.
     /// The graph is consumed so a late operator failure drops the partial image.
+    #[cfg(test)]
     pub(crate) fn restore_state_frames(
+        self,
+        whole: &[(String, bytes::Bytes)],
+        vnodes: &[(String, u32, bytes::Bytes)],
+        vnode_count: u32,
+    ) -> Result<(Self, usize), DbError> {
+        self.restore_state_frames_after(whole, vnodes, vnode_count, &BTreeSet::new())
+    }
+
+    /// Restore the frames of a recovered cut. Managed operators of objects a local topology
+    /// migration added after the cut start empty.
+    pub(crate) fn restore_recovered_frames(
+        self,
+        whole: &[(String, bytes::Bytes)],
+        vnodes: &[(String, u32, bytes::Bytes)],
+        recovered: &crate::recovery_manager::RecoveredState,
+    ) -> Result<(Self, usize), DbError> {
+        self.restore_state_frames_after(
+            whole,
+            vnodes,
+            u32::from(recovered.committed.vnode_count),
+            &recovered.added_at_cut,
+        )
+    }
+
+    fn restore_state_frames_after(
         mut self,
         whole: &[(String, bytes::Bytes)],
         vnodes: &[(String, u32, bytes::Bytes)],
         vnode_count: u32,
+        added_at_cut: &BTreeSet<String>,
     ) -> Result<(Self, usize), DbError> {
         #[cfg(feature = "cluster")]
         let owned_vnodes = self.owned_vnodes_for_managed_state()?;
         #[cfg(not(feature = "cluster"))]
         let owned_vnodes = self.local_owned_vnodes_for_managed_state();
-        let unrecorded = self.unrecorded_sql_aggregates(whole, vnodes);
-        let empty_at_cut: Vec<&str> = unrecorded.iter().map(String::as_str).collect();
+        let mut starting_empty = self.unrecorded_sql_aggregates(whole, vnodes);
+        starting_empty.extend(self.managed_operators_of(added_at_cut).map(str::to_owned));
+        let empty_at_cut: Vec<&str> = starting_empty.iter().map(String::as_str).collect();
         self.restore_state_frames_inner(
             whole,
             vnodes,
@@ -26,6 +56,59 @@ impl OperatorGraph {
             owned_vnodes.as_deref().unwrap_or(&[]),
             &empty_at_cut,
         )
+    }
+
+    /// The first operator of `objects` whose state cannot start empty at a cut, with its
+    /// implementation: one that retains state outside the managed SQL aggregate, window and view
+    /// result contracts.
+    pub(crate) fn operator_unable_to_start_empty<'a>(
+        &'a self,
+        objects: &'a BTreeSet<String>,
+    ) -> Option<(&'a str, crate::operator::capability::OperatorImplementation)> {
+        use crate::operator::capability::{ManagedStateContract, OperatorStateClass};
+
+        self.operators_of(objects)
+            .find(|node| {
+                node.capability.state_class != OperatorStateClass::Stateless
+                    && !matches!(
+                        node.capability.managed_state,
+                        Some(
+                            ManagedStateContract::SqlAggregateV1
+                                | ManagedStateContract::CoreWindowV1
+                                | ManagedStateContract::ViewResultV1
+                        )
+                    )
+            })
+            .map(|node| (&*node.name, node.capability.implementation))
+    }
+
+    /// Which of `objects` have an operator that retains state.
+    pub(crate) fn objects_with_state(&self, objects: &BTreeSet<String>) -> BTreeSet<String> {
+        use crate::operator::capability::OperatorStateClass;
+
+        self.operators_of(objects)
+            .filter(|node| node.capability.state_class != OperatorStateClass::Stateless)
+            .map(|node| laminar_core::catalog::operator_owner(&node.name).to_owned())
+            .collect()
+    }
+
+    fn operators_of<'a>(
+        &'a self,
+        objects: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a super::GraphNode> + 'a {
+        self.nodes.iter().filter(move |node| {
+            !node.removed && objects.contains(laminar_core::catalog::operator_owner(&node.name))
+        })
+    }
+
+    /// Managed operators of `objects`, including their internal stages.
+    fn managed_operators_of<'a>(
+        &'a self,
+        objects: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        self.operators_of(objects)
+            .filter(|node| node.capability.managed_state.is_some())
+            .map(|node| &*node.name)
     }
 
     /// Aggregates planned by SQL a cluster rejects that the checkpoint holds no frame of: earlier
@@ -169,7 +252,7 @@ impl OperatorGraph {
                 "topology restore has a foreign checkpoint identity".into(),
             ));
         }
-        let added: Vec<&str> = descriptor
+        let added: BTreeSet<String> = descriptor
             .objects
             .iter()
             .filter(|object| {
@@ -181,22 +264,11 @@ impl OperatorGraph {
                         .binary_search(&object.name)
                         .is_ok()
             })
-            .map(|object| object.name.as_str())
+            .map(|object| object.name.clone())
             .collect();
         Ok(self
-            .nodes
-            .iter()
-            .filter(|node| !node.removed && node.capability.managed_state.is_some())
-            .filter(|node| {
-                let owner = crate::sql_analysis::stage_owner(&node.name)
-                    .or_else(|| {
-                        node.name
-                            .strip_suffix(laminar_core::mv::VIEW_RESULT_OPERATOR_SUFFIX)
-                    })
-                    .unwrap_or(&node.name);
-                added.contains(&owner)
-            })
-            .map(|node| node.name.to_string())
+            .managed_operators_of(&added)
+            .map(str::to_owned)
             .collect())
     }
 

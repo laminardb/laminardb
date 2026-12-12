@@ -313,6 +313,7 @@ pub(crate) use key_writers::{runs_on_one_node, InputPlacement};
 mod sink_admission;
 #[cfg(test)]
 use sink_admission::close_opened_sinks;
+pub(crate) use sink_admission::configured_sink_write_timeout;
 use sink_admission::{admit_sink, open_prepared_sinks};
 mod output_schema;
 #[cfg(all(debug_assertions, feature = "cluster"))]
@@ -349,6 +350,7 @@ mod sink_preparation;
 mod source_contracts;
 mod startup;
 mod startup_preparation;
+pub(crate) use startup_preparation::CompiledLocalTopology;
 #[cfg(feature = "cluster")]
 mod topology_installation;
 #[cfg(feature = "cluster")]

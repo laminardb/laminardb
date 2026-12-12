@@ -578,3 +578,177 @@ fn subscription_certificates_must_bind_the_committed_pipeline_identity() {
     let error = validate_manifests(&index, &manifests, &encoded).unwrap_err();
     assert!(error.contains("pipeline identity differs from the committed index"));
 }
+
+fn identity(digit: char) -> PipelineIdentity {
+    PipelineIdentity {
+        canonical_version: PIPELINE_IDENTITY_VERSION,
+        sha256: digit.to_string().repeat(64),
+    }
+}
+
+/// A parent cut, the target pipeline's first commit after it and the crossing joining them.
+fn crossed_successor() -> (
+    CommittedCheckpointIndex,
+    CommittedCheckpointIndex,
+    PipelineIdentityCrossing,
+) {
+    let mut parent = local_index();
+    parent.pipeline_identity = identity('a');
+    let (_, parent_ref) = parent.encode_and_reference().unwrap();
+    let mut successor = parent.clone();
+    successor.pipeline_identity = identity('b');
+    successor.epoch = 8;
+    successor.checkpoint_id = 8;
+    successor.predecessor = Some(parent_ref.clone());
+    let crossing = PipelineIdentityCrossing {
+        parent_cut: parent_ref,
+        parent_pipeline: identity('a'),
+        target_pipeline: identity('b'),
+        deployment_id: parent.deployment_id.clone(),
+        parent_source_names: parent.source_names.clone(),
+        target_source_names: parent.source_names.clone(),
+    };
+    (parent, successor, crossing)
+}
+
+#[test]
+fn a_crossing_joins_only_its_exact_parent_cut_and_pipelines() {
+    let (parent, successor, crossing) = crossed_successor();
+    assert!(successor
+        .validate_predecessor_index(&parent)
+        .unwrap_err()
+        .contains("breaks recovery continuity"));
+    successor
+        .validate_crossing_predecessor_index(&parent, &crossing)
+        .unwrap();
+
+    let mut other_cut = crossing.clone();
+    other_cut.parent_cut.sha256 = digest(9);
+    let mut other_parent = crossing.clone();
+    other_parent.parent_pipeline = identity('c');
+    let mut other_target = crossing.clone();
+    other_target.target_pipeline = identity('c');
+    let mut other_deployment = crossing.clone();
+    other_deployment.deployment_id = uuid::Uuid::new_v4().to_string();
+    let mut other_sources = crossing.clone();
+    other_sources.target_source_names = vec!["other".into()];
+    for refused in [
+        other_cut,
+        other_parent,
+        other_target,
+        other_deployment,
+        other_sources,
+    ] {
+        assert!(successor
+            .validate_crossing_predecessor_index(&parent, &refused)
+            .unwrap_err()
+            .contains("recorded topology migration"));
+    }
+
+    let mut regressed = successor.clone();
+    regressed.source_watermarks.insert("source".into(), 41);
+    regressed.channel_progress[0].watermark = Some(41);
+    regressed.checkpoint_watermark = Some(41);
+    assert!(regressed
+        .validate_crossing_predecessor_index(&parent, &crossing)
+        .unwrap_err()
+        .contains("regresses"));
+}
+
+#[test]
+fn a_crossing_drops_removed_sources_and_admits_added_ones() {
+    let (parent, mut successor, mut crossing) = crossed_successor();
+    successor.source_names = vec!["added".into()];
+    successor.source_offsets = BTreeMap::from([("added".into(), ConnectorCheckpoint::default())]);
+    successor.channel_progress[0].source_name = "added".into();
+    successor.source_watermarks = BTreeMap::from([("added".into(), 42)]);
+    crossing.target_source_names = vec!["added".into()];
+    successor.validate().unwrap();
+    successor
+        .validate_crossing_predecessor_index(&parent, &crossing)
+        .unwrap();
+}
+
+#[test]
+fn commits_cross_only_the_current_record_and_retention_any_recorded_one() {
+    let (parent, successor, crossing) = crossed_successor();
+    let recorded_only = RecordedIdentityCrossings {
+        current: None,
+        recorded: vec![crossing.clone()],
+    };
+    assert!(recorded_only
+        .validate_commit_predecessor(&successor, &parent)
+        .is_err());
+    recorded_only
+        .validate_recorded_predecessor(&successor, &parent)
+        .unwrap();
+    let current = RecordedIdentityCrossings {
+        current: Some(crossing.clone()),
+        recorded: vec![crossing],
+    };
+    current
+        .validate_commit_predecessor(&successor, &parent)
+        .unwrap();
+    assert!(RecordedIdentityCrossings::default()
+        .validate_recorded_predecessor(&successor, &parent)
+        .unwrap_err()
+        .contains("no recorded topology migration"));
+
+    let (_, parent_ref) = parent.encode_and_reference().unwrap();
+    let mut same_pipeline = parent.clone();
+    same_pipeline.epoch = 8;
+    same_pipeline.checkpoint_id = 8;
+    same_pipeline.predecessor = Some(parent_ref);
+    current
+        .validate_commit_predecessor(&same_pipeline, &parent)
+        .unwrap();
+}
+
+#[test]
+fn retention_admits_a_parent_pipeline_cut_only_up_to_its_crossing() {
+    let (parent, mut protected, crossing) = crossed_successor();
+    protected.epoch = 9;
+    protected.checkpoint_id = 9;
+    let crossings = RecordedIdentityCrossings {
+        current: None,
+        recorded: vec![crossing.clone()],
+    };
+    assert!(crossings.admits_retired_cut(&protected, &parent, &crossing.parent_cut));
+    let mut older = parent.clone();
+    older.epoch = 6;
+    older.checkpoint_id = 6;
+    let (_, older_ref) = older.encode_and_reference().unwrap();
+    assert!(crossings.admits_retired_cut(&protected, &older, &older_ref));
+
+    let mut sibling_ref = crossing.parent_cut.clone();
+    sibling_ref.sha256 = digest(9);
+    assert!(!crossings.admits_retired_cut(&protected, &parent, &sibling_ref));
+    let mut later = parent.clone();
+    later.epoch = 8;
+    later.checkpoint_id = 8;
+    let (_, later_ref) = later.encode_and_reference().unwrap();
+    assert!(!crossings.admits_retired_cut(&protected, &later, &later_ref));
+    let mut other_deployment = parent.clone();
+    other_deployment.deployment_id = uuid::Uuid::new_v4().to_string();
+    assert!(!crossings.admits_retired_cut(&protected, &other_deployment, &crossing.parent_cut));
+    assert!(!RecordedIdentityCrossings::default().admits_retired_cut(
+        &protected,
+        &parent,
+        &crossing.parent_cut
+    ));
+}
+
+#[test]
+fn a_parent_settles_only_its_own_attempts_and_those_of_a_recorded_target() {
+    let (_, _, crossing) = crossed_successor();
+    let crossings = RecordedIdentityCrossings {
+        current: None,
+        recorded: vec![crossing],
+    };
+    let (parent, target) = (identity('a'), identity('b'));
+    assert!(crossings.admits_attempt_of(&parent, &parent));
+    assert!(crossings.admits_attempt_of(&parent, &target));
+    assert!(!crossings.admits_attempt_of(&target, &parent));
+    assert!(!crossings.admits_attempt_of(&parent, &identity('c')));
+    assert!(!RecordedIdentityCrossings::default().admits_attempt_of(&parent, &target));
+}

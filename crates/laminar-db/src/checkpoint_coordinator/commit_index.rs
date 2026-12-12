@@ -3,7 +3,8 @@ use super::{
     Arc, BTreeMap, Bytes, ChannelProgress, CheckpointAttempt, CheckpointCoordinator,
     CheckpointManifest, CheckpointScope, CheckpointStore, CheckpointWatermark,
     CommittedCheckpointIndex, CommittedCheckpointRef, CommittedParticipantRef, ConnectorCheckpoint,
-    DbError, Duration, FuturesUnordered, StreamExt, COMMITTED_CHECKPOINT_INDEX_VERSION,
+    DbError, Duration, FuturesUnordered, PipelineIdentity, StreamExt,
+    COMMITTED_CHECKPOINT_INDEX_VERSION,
 };
 #[cfg(feature = "cluster")]
 use super::{LeaderProof, QuorumPeer};
@@ -447,6 +448,31 @@ impl CheckpointCoordinator {
         manifests: &[(CheckpointManifest, Bytes)],
         quorum_watermark: Option<CheckpointWatermark>,
     ) -> Result<CommittedCheckpointIndex, DbError> {
+        self.build_committed_index_of(
+            self.expected_pipeline_identity()?,
+            attempt,
+            scope,
+            assignment_fence,
+            predecessor,
+            predecessor_frontiers,
+            manifests,
+            quorum_watermark,
+        )
+    }
+
+    /// The committed index of an attempt `pipeline_identity` made: this coordinator's pipeline,
+    /// or the target of a recorded topology migration whose attempt it settles.
+    pub(crate) fn build_committed_index_of(
+        &self,
+        pipeline_identity: PipelineIdentity,
+        attempt: CheckpointAttempt,
+        scope: CheckpointScope,
+        assignment_fence: Option<laminar_core::checkpoint::CheckpointAssignmentFence>,
+        predecessor: Option<CommittedCheckpointRef>,
+        predecessor_frontiers: &CommittedFrontiers,
+        manifests: &[(CheckpointManifest, Bytes)],
+        quorum_watermark: Option<CheckpointWatermark>,
+    ) -> Result<CommittedCheckpointIndex, DbError> {
         let mut participants = Vec::with_capacity(manifests.len());
         let mut source_offsets = BTreeMap::<String, ConnectorCheckpoint>::new();
         let mut channels = BTreeMap::<(u64, String, Vec<u8>), ChannelProgress>::new();
@@ -508,7 +534,7 @@ impl CheckpointCoordinator {
         let index = CommittedCheckpointIndex {
             version: COMMITTED_CHECKPOINT_INDEX_VERSION,
             deployment_id: self.expected_deployment_id()?.to_owned(),
-            pipeline_identity: self.expected_pipeline_identity()?,
+            pipeline_identity,
             epoch: attempt.epoch,
             checkpoint_id: attempt.checkpoint_id,
             scope,

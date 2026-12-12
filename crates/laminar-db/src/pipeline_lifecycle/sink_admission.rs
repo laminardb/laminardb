@@ -100,6 +100,14 @@ pub(super) fn admit_sink(
         )));
     }
 
+    Ok((contract, configured_sink_write_timeout(name, config)?))
+}
+
+/// The sink's `sink.write.timeout.ms` override, which must be a positive number of milliseconds.
+pub(crate) fn configured_sink_write_timeout(
+    name: &str,
+    config: &laminar_connectors::config::ConnectorConfig,
+) -> Result<Option<u64>, DbError> {
     let configured_timeout = config
         .get_parsed::<u64>("sink.write.timeout.ms")
         .map_err(|e| {
@@ -112,8 +120,7 @@ pub(super) fn admit_sink(
             "sink '{name}': sink.write.timeout.ms must be > 0"
         )));
     }
-
-    Ok((contract, configured_timeout))
+    Ok(configured_timeout)
 }
 
 pub(super) async fn close_opened_sinks(

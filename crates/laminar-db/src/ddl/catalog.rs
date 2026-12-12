@@ -228,7 +228,51 @@ impl LaminarDB {
         if_not_exists: bool,
     ) -> Result<Option<CatalogNameReservation<'_>>, DbError> {
         reject_reserved_namespace(name)?;
+        self.reject_view_result_collision(name, kind)?;
         self.reserve_name(name, kind, if_not_exists)
+    }
+
+    /// A materialized view keeps its results in an operator named after the view, so a stream or
+    /// view under that name would share its checkpoint state.
+    fn reject_view_result_collision(
+        &self,
+        name: &str,
+        kind: CatalogObjectKind,
+    ) -> Result<(), DbError> {
+        use laminar_core::mv::{view_result_operator, VIEW_RESULT_OPERATOR_SUFFIX};
+
+        let runs_operator = |kind: Option<&CatalogObjectKind>| {
+            matches!(
+                kind,
+                Some(CatalogObjectKind::Stream | CatalogObjectKind::MaterializedView)
+            )
+        };
+        if !runs_operator(Some(&kind)) {
+            return Ok(());
+        }
+        let namespace = self.catalog_namespace.lock();
+        if let Some(view) = name
+            .strip_suffix(VIEW_RESULT_OPERATOR_SUFFIX)
+            .filter(|view| namespace.get(*view) == Some(&CatalogObjectKind::MaterializedView))
+        {
+            return Err(DbError::InvalidOperation(format!(
+                "cannot create {kind} '{name}': materialized view '{view}' keeps its results \
+                 under that name"
+            )));
+        }
+        if kind != CatalogObjectKind::MaterializedView {
+            return Ok(());
+        }
+        let result_operator = view_result_operator(name);
+        match namespace.get(&result_operator) {
+            Some(existing) if runs_operator(Some(existing)) => {
+                Err(DbError::InvalidOperation(format!(
+                    "cannot create {kind} '{name}': it would keep its results under the name of \
+                     {existing} '{result_operator}'"
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Only the owner's statement creates its stages, under names users cannot reserve.
@@ -585,9 +629,13 @@ impl LaminarDB {
         kind: CatalogObjectKind,
         error: &DbError,
     ) -> DbError {
-        let reason = format!(
+        self.fence_catalog(format!(
             "[LDB-6044] {context} left {kind} '{name}' incompletely cleaned; this LaminarDB instance is permanently fenced: {error}"
-        );
+        ))
+    }
+
+    /// Permanently fence this instance for `reason`: its catalog may differ from the durable one.
+    pub(crate) fn fence_catalog(&self, reason: String) -> DbError {
         let was_fenced = self
             .catalog_cleanup_fenced
             .swap(true, std::sync::atomic::Ordering::AcqRel);

@@ -5,13 +5,16 @@
 
 #[path = "common/checkpointed_db.rs"]
 mod checkpointed_db;
+#[path = "common/local_catalog.rs"]
+mod local_catalog;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use checkpointed_db::{checkpoint, open};
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::LaminarDB;
+use local_catalog::{await_namespace_released, version, version_count, version_path, CATALOG};
 
 const SOURCE: &str = "CREATE SOURCE gen FROM GENERATOR ('max.rows' = '1000000', \
                       'rows.per.second' = '1000', 'batch.max.size' = '64')";
@@ -32,21 +35,6 @@ async fn assert_refused(db: &LaminarDB, sql: &str) {
         .to_string();
     assert!(error.contains("LDB-6043"), "{sql}: {error}");
     assert!(error.contains(STEPS), "{sql}: {error}");
-}
-
-const CATALOG: &str = "catalog/local-topology-v1";
-
-fn version_count(storage: &Path) -> usize {
-    std::fs::read_dir(storage.join(CATALOG)).map_or(0, Iterator::count)
-}
-
-fn version_path(storage: &Path, sequence: u64) -> PathBuf {
-    storage.join(CATALOG).join(format!("v{sequence:020}.json"))
-}
-
-fn version(storage: &Path, sequence: u64) -> serde_json::Value {
-    let bytes = std::fs::read(version_path(storage, sequence)).expect("catalog version");
-    serde_json::from_slice(&bytes).unwrap()
 }
 
 fn names(version: &serde_json::Value) -> Vec<&str> {
@@ -75,6 +63,7 @@ async fn committed(storage: &Path, initial: &[&str], changes: &[&str]) {
 }
 
 async fn reopen(storage: &Path) -> Arc<LaminarDB> {
+    await_namespace_released(storage).await;
     open(storage, DELIVERY, &[] as &[&str]).await
 }
 

@@ -58,6 +58,7 @@ impl CheckpointCoordinator {
             pipeline_identity: None,
             deployment_id: None,
             decision_store: None,
+            topology_migration: None,
             active_sink_witness: None,
             active_sink_artifact_intents: None,
             prepared: HashMap::new(),
@@ -85,6 +86,14 @@ impl CheckpointCoordinator {
             head_follower: None,
             read_pins,
         })
+    }
+
+    /// Bind the local topology migration whose parent cut this pipeline may recover.
+    pub(crate) fn bind_topology_migration(
+        &mut self,
+        migration: Option<laminar_core::catalog::LocalTopologyMigration>,
+    ) {
+        self.topology_migration = migration;
     }
 
     pub fn set_decision_store(

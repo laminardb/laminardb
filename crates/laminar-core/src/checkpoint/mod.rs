@@ -59,7 +59,8 @@ pub use committed_checkpoint::{
     adopted_view_logs, canonical_json_bytes, canonical_json_sha256, check_view_log_adoption,
     fold_view_frontiers, validate_cut_view_logs, validate_departed_view_logs, AdoptedSegment,
     AdoptedViewLog, CheckpointScope, CheckpointWatermark, CommittedCheckpointIndex,
-    CommittedCheckpointRef, CommittedParticipantRef, COMMITTED_CHECKPOINT_INDEX_VERSION,
+    CommittedCheckpointRef, CommittedParticipantRef, PipelineIdentityCrossing,
+    RecordedIdentityCrossings, COMMITTED_CHECKPOINT_INDEX_VERSION,
     MAX_COMMITTED_CHECKPOINT_INDEX_BYTES,
 };
 pub use subscription::{

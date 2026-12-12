@@ -1,5 +1,5 @@
-//! An exactly-once pipeline in a child process, this test binary re-executed, that the parent
-//! kills without warning.
+//! A pipeline in a child process, this test binary re-executed, that the parent kills without
+//! warning.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -13,11 +13,12 @@ pub fn location(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Child role: run `statements` exactly once with checkpoints every 200 ms under `storage`, each
-/// bounded by `checkpoint_timeout` when one is given, until the parent kills this process.
+/// Child role: run `statements` with `delivery` and checkpoints every 200 ms under `storage`,
+/// each bounded by `checkpoint_timeout` when one is given, until the parent kills this process.
 pub async fn run_until_killed(
     storage: &Path,
     statements: &[String],
+    delivery: DeliveryGuarantee,
     checkpoint_timeout: Option<Duration>,
 ) {
     let timeout_ms = checkpoint_timeout
@@ -29,7 +30,7 @@ pub async fn run_until_killed(
             timeout_ms,
             ..Default::default()
         })
-        .delivery_guarantee(DeliveryGuarantee::ExactlyOnce)
+        .delivery_guarantee(delivery)
         .build()
         .await
         .expect("open");

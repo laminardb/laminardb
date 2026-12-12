@@ -2,6 +2,7 @@
 
 #![allow(clippy::disallowed_types)] // cold-path canonical checkpoint metadata
 
+mod crossing;
 mod participant_validation;
 mod view_frontiers;
 mod view_log_references;
@@ -18,6 +19,7 @@ use super::{
 };
 use crate::state::{KeyGroupCount, LOCAL_NODE_ID};
 
+pub use crossing::{PipelineIdentityCrossing, RecordedIdentityCrossings};
 pub use view_frontiers::fold_view_frontiers;
 pub use view_log_references::{
     adopted_view_logs, check_view_log_adoption, validate_cut_view_logs,

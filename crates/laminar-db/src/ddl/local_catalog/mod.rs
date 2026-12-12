@@ -7,10 +7,17 @@
 //! a process issues before its first start restate the catalog, and the topology stays the one
 //! the checkpoint was taken with.
 
+mod migration;
 mod restatement;
 
-use laminar_core::catalog::{LocalTopologyBootstrap, LocalTopologyLog};
+use laminar_core::catalog::{
+    LocalTopologyBootstrap, LocalTopologyCatalog, LocalTopologyLog, LocalTopologyMigration,
+};
+use laminar_core::checkpoint::RecordedIdentityCrossings;
+use laminar_core::checkpoint_decision::{CheckpointDecisionStore, CheckpointOutcome};
 
+pub use migration::{MigratedObject, ObjectChange, TopologyMigrationReceipt};
+pub(crate) use restatement::Restated;
 use restatement::Restatement;
 
 use crate::db::LaminarDB;
@@ -29,8 +36,8 @@ pub(crate) enum LocalCatalog {
     Unbound,
     /// A checkpoint has committed and the pipeline has not started in this process.
     Restating(Restatement),
-    /// A checkpoint has committed and its definitions are installed.
-    Bound,
+    /// A checkpoint has committed and the latest version's definitions are installed.
+    Bound(LocalTopologyCatalog),
     /// Recorded by this process's first start; each later start records its definitions over the
     /// latest version.
     Appending,
@@ -44,19 +51,18 @@ impl LaminarDB {
             return Ok(());
         }
         let state = match self.ensure_local_checkpoint_namespace()? {
-            Some(root) => {
-                let catalog = self
+            Some(root) if latest_committed_outcome(&root).await?.is_some() => {
+                match self
                     .local_topology_log()?
                     .load()
                     .await
-                    .map_err(|error| catalog_error(&error))?;
-                match catalog {
-                    Some(catalog) if local_namespace_has_committed(&root).await? => {
-                        LocalCatalog::Restating(Restatement::new(catalog))
-                    }
-                    _ => LocalCatalog::Unbound,
+                    .map_err(|error| catalog_error(&error))?
+                {
+                    Some(catalog) => LocalCatalog::Restating(Restatement::new(catalog)),
+                    None => LocalCatalog::Unbound,
                 }
             }
+            Some(_) => LocalCatalog::Unbound,
             None => LocalCatalog::OutOfScope,
         };
         *self.local_catalog.lock() = state;
@@ -64,7 +70,23 @@ impl LaminarDB {
     }
 
     pub(crate) fn local_catalog_is_bound(&self) -> bool {
-        matches!(*self.local_catalog.lock(), LocalCatalog::Bound)
+        matches!(*self.local_catalog.lock(), LocalCatalog::Bound(_))
+    }
+
+    /// The identity crossings the bound catalog records, which this start's checkpoints may use.
+    pub(crate) fn local_identity_crossings(&self) -> RecordedIdentityCrossings {
+        match &*self.local_catalog.lock() {
+            LocalCatalog::Bound(catalog) => catalog.crossings.clone(),
+            _ => RecordedIdentityCrossings::default(),
+        }
+    }
+
+    /// The migration that created the bound catalog's latest version, if one did.
+    pub(crate) fn local_topology_migration(&self) -> Option<LocalTopologyMigration> {
+        match &*self.local_catalog.lock() {
+            LocalCatalog::Bound(catalog) => catalog.latest.migration.clone(),
+            _ => None,
+        }
     }
 
     /// Record the definitions a start runs once its recovery has validated the latest checkpoint
@@ -92,7 +114,7 @@ impl LaminarDB {
             return Ok(());
         }
         match self.ensure_local_checkpoint_namespace()? {
-            Some(root) if !local_namespace_has_committed(&root).await? => {
+            Some(root) if latest_committed_outcome(&root).await?.is_none() => {
                 self.seal_local_catalog().await
             }
             _ => Ok(()),
@@ -113,7 +135,7 @@ impl LaminarDB {
         {
             return Ok(());
         }
-        log.append(latest.as_ref(), entries, bootstrap)
+        log.append(latest.as_ref(), entries, bootstrap, None)
             .await
             .map(drop)
             .map_err(|error| catalog_error(&error))
@@ -127,19 +149,22 @@ impl LaminarDB {
     }
 }
 
-async fn local_namespace_has_committed(root: &std::path::Path) -> Result<bool, DbError> {
-    let decisions =
-        laminar_core::checkpoint_decision::CheckpointDecisionStore::local_filesystem(root)
-            .map_err(|error| {
-                DbError::Checkpoint(format!("open the local checkpoint decisions: {error}"))
-            })?;
-    let latest = decisions
+fn open_local_decisions(root: &std::path::Path) -> Result<CheckpointDecisionStore, DbError> {
+    CheckpointDecisionStore::local_filesystem(root)
+        .map_err(|error| decision_error("open the local checkpoint decisions", &error))
+}
+
+async fn latest_committed_outcome(
+    root: &std::path::Path,
+) -> Result<Option<CheckpointOutcome>, DbError> {
+    open_local_decisions(root)?
         .latest_committed_outcome()
         .await
-        .map_err(|error| {
-            DbError::Checkpoint(format!("read the latest committed checkpoint: {error}"))
-        })?;
-    Ok(latest.is_some())
+        .map_err(|error| decision_error("read the latest committed checkpoint", &error))
+}
+
+fn decision_error(operation: &str, error: &impl std::fmt::Display) -> DbError {
+    DbError::Checkpoint(format!("{operation}: {error}"))
 }
 
 fn catalog_error(error: &laminar_core::catalog::LocalTopologyError) -> DbError {

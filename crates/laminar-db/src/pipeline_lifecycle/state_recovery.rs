@@ -177,30 +177,25 @@ impl LaminarDB {
             )?;
             (graph, frames, adopted)
         } else {
-            let (graph, frames) = graph.restore_state_frames(
-                &graph_whole,
-                &graph_vnodes,
-                u32::from(recovered.committed.vnode_count),
-            )?;
+            let (graph, frames) =
+                graph.restore_recovered_frames(&graph_whole, &graph_vnodes, recovered)?;
             (graph, frames, Vec::new())
         };
         #[cfg(not(feature = "cluster"))]
         let (mut graph, restored_graph_frames, adopted_view_logs) = {
-            let (graph, frames) = graph.restore_state_frames(
-                &graph_whole,
-                &graph_vnodes,
-                u32::from(recovered.committed.vnode_count),
-            )?;
+            let (graph, frames) =
+                graph.restore_recovered_frames(&graph_whole, &graph_vnodes, recovered)?;
             (graph, frames, Vec::new())
         };
         let local_manifest = recovered
             .manifests
             .iter()
             .find(|manifest| manifest.participant_id == participant_id);
-        let recovered_mv_store = self.mv_store.read().recovery_image(
+        let recovered_mv_store = self.mv_store.read().recovery_image_restoring(
             graph.take_restored_views(),
             local_manifest,
             &adopted_view_logs,
+            |view| recovered.restores_at_cut(view),
         )?;
         let restored_reference_tables =
             self.restore_reference_table_checkpoint(recovered.epoch(), reference_tables.as_ref())?;
@@ -513,28 +508,7 @@ impl LaminarDB {
                             }
                         }
 
-                        let recovered_attempt =
-                            laminar_core::checkpoint::CheckpointAttempt::canonical(
-                                recovered.epoch(),
-                            );
-                        for src in sources.iter_mut() {
-                            if !src.contract().supports_replay() {
-                                continue;
-                            }
-                            let checkpoint = recovered.source_offsets().get(&src.name).ok_or_else(|| {
-                                DbError::Checkpoint(format!(
-                                    "recovered checkpoint {} has no offset for replayable source '{}'",
-                                    recovered.epoch(), src.name
-                                ))
-                            })?;
-                            src.position = laminar_connectors::connector::SourcePosition::Resume {
-                                attempt: recovered_attempt,
-                                checkpoint:
-                                    crate::checkpoint_coordinator::connector_to_source_checkpoint(
-                                        checkpoint,
-                                    ),
-                            };
-                        }
+                        resume_recovered_sources(sources, &recovered)?;
 
                         let (restored_graph, restored_mvs, restored_tables) =
                             self.restore_recovered_state_frames(graph, &recovered, participant_id)?;
@@ -577,6 +551,32 @@ impl LaminarDB {
             restored_reference_tables,
         })
     }
+}
+
+/// Resume every replayable source from the recovered cut. A source a local topology migration
+/// added after the cut has no offset in it and starts from its initial position.
+fn resume_recovered_sources(
+    sources: &mut [TrackedSourceRegistration],
+    recovered: &crate::recovery_manager::RecoveredState,
+) -> Result<(), DbError> {
+    let attempt = laminar_core::checkpoint::CheckpointAttempt::canonical(recovered.epoch());
+    for src in sources.iter_mut() {
+        if !src.contract().supports_replay() || recovered.added_at_cut.contains(&src.name) {
+            continue;
+        }
+        let checkpoint = recovered.source_offsets().get(&src.name).ok_or_else(|| {
+            DbError::Checkpoint(format!(
+                "recovered checkpoint {} has no offset for replayable source '{}'",
+                recovered.epoch(),
+                src.name
+            ))
+        })?;
+        src.position = laminar_connectors::connector::SourcePosition::Resume {
+            attempt,
+            checkpoint: crate::checkpoint_coordinator::connector_to_source_checkpoint(checkpoint),
+        };
+    }
+    Ok(())
 }
 
 /// Start positions for a process that owns no vnodes and therefore restores no state.

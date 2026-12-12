@@ -282,10 +282,7 @@ impl LaminarDB {
             return Err(TopologyError::Conflict("catalog validation requires a Created or Running database; finish recovery/startup first".into()).into());
         }
         self.ensure_catalog_cleanup_unfenced("topology validation")?;
-        if !self.custom_udfs.is_empty()
-            || !self.custom_udafs.is_empty()
-            || !self.physical_optimizer_rules.is_empty()
-        {
+        if self.has_custom_planning_extensions() {
             return Err(TopologyError::Unsupported(
                 "custom function or optimizer implementation identity is not bound by the migration descriptor"
                     .into(),

@@ -506,8 +506,8 @@ impl CheckpointDecisionStore {
             }
             if let Some(predecessor_ref) = expected_predecessor.as_ref() {
                 let predecessor = self.load_committed_checkpoint(predecessor_ref).await?;
-                index
-                    .validate_predecessor_index(&predecessor)
+                self.identity_crossings
+                    .validate_commit_predecessor(index, &predecessor)
                     .map_err(DecisionError::Conflict)?;
             }
         }

@@ -202,7 +202,7 @@ impl LaminarDB {
         self.reconcile_sink_open_witness_until(deadline).await?;
         self.quiesce_connector_generation_until(deadline).await?;
 
-        *self.checkpoint_namespace_lock.lock() = None;
+        self.release_checkpoint_namespace_until(deadline).await?;
         DbState::Stopped.store(&self.state);
         watcher_error.map_or(Ok(()), Err)
     }
@@ -413,7 +413,7 @@ impl LaminarDB {
             // at any earlier await leaves all unresolved handles in their existing DB registries.
             return Ok(());
         }
-        *self.checkpoint_namespace_lock.lock() = None;
+        self.release_checkpoint_namespace_until(deadline).await?;
         if self.is_closed() {
             // A concurrent shutdown owns the terminal transition. Leaving ShuttingDown in place
             // is intentional if that shutdown was cancelled; a retry must finish its teardown.
