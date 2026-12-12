@@ -307,8 +307,31 @@ impl LaminarDB {
         }
     }
 
-    #[cfg(feature = "cluster")]
+    /// A live topology migration owns the pipeline's lifecycle until it has started the
+    /// pipeline again; only shutdown may interleave with it.
     pub(super) fn ensure_pipeline_lifecycle_authorized(
+        &self,
+        authority: PipelineLifecycleAuthority,
+        operation: &str,
+    ) -> Result<(), DbError> {
+        if authority == PipelineLifecycleAuthority::Public
+            && self
+                .live_migration
+                .is_active
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(DbError::InvalidOperation(format!(
+                "pipeline {operation} is refused while a topology migration restarts the \
+                 pipeline; retry once the migration returns"
+            )));
+        }
+        #[cfg(feature = "cluster")]
+        self.ensure_cluster_lifecycle_authorized(authority, operation)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cluster")]
+    fn ensure_cluster_lifecycle_authorized(
         &self,
         authority: PipelineLifecycleAuthority,
         operation: &str,
@@ -362,14 +385,6 @@ impl LaminarDB {
             )));
         }
         Ok(())
-    }
-
-    #[cfg(not(feature = "cluster"))]
-    pub(super) fn ensure_pipeline_lifecycle_authorized(
-        authority: PipelineLifecycleAuthority,
-        operation: &str,
-    ) {
-        let _ = (authority, operation);
     }
 
     #[cfg(feature = "cluster")]

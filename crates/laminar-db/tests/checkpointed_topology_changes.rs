@@ -1,7 +1,7 @@
 //! A committed checkpoint binds the sources, streams, views and sinks it was taken with. A local
 //! database keeps its definitions beside its checkpoints: before any checkpoint commits they
 //! change freely; once one has, a restart restates the definitions it was taken with, and any
-//! topology change is refused with the recovery steps.
+//! topology change outside a migration is refused with the recovery steps.
 
 #[path = "common/checkpointed_db.rs"]
 mod checkpointed_db;
@@ -68,15 +68,11 @@ async fn reopen(storage: &Path) -> Arc<LaminarDB> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_committed_checkpoint_keeps_the_topology_while_running_and_after_stop() {
+async fn a_committed_checkpoint_keeps_the_topology_after_stop() {
     let storage = tempfile::tempdir().unwrap();
     let db = open(storage.path(), DELIVERY, &[SOURCE, VIEW]).await;
     db.start().await.expect("start");
-    assert_refused(&db, ADDED_VIEW).await;
     checkpoint(&db).await;
-
-    assert_refused(&db, ADDED_VIEW).await;
-    assert_refused(&db, ADDED_SOURCE).await;
 
     db.stop_pipeline().await.expect("stop");
     assert_refused(&db, ADDED_VIEW).await;
@@ -150,7 +146,6 @@ async fn after_a_commit_only_the_committed_definitions_are_accepted() {
     assert_refused(&db, &CHANGED_VIEW.replacen("VIEW", "VIEW IF NOT EXISTS", 1)).await;
     assert_refused(&db, "DROP MATERIALIZED VIEW totals").await;
     db.start().await.expect("the committed definitions resume");
-    assert_refused(&db, ADDED_VIEW).await;
     db.shutdown().await.expect("shutdown");
     assert_eq!(version_count(storage.path()), 1);
 }

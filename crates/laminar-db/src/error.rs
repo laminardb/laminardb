@@ -123,6 +123,15 @@ pub enum DbError {
         source: Box<Self>,
     },
 
+    /// A topology migration was recorded, but the migrated pipeline did not start; the next start
+    /// runs it.
+    TopologyMigrationNotStarted {
+        /// The recorded migration.
+        receipt: Box<crate::TopologyMigrationReceipt>,
+        /// Why the migrated pipeline did not start.
+        source: Box<Self>,
+    },
+
     /// SQL parse error (from streaming parser)
     SqlParse(#[from] laminar_sql::parser::ParseError),
 
@@ -336,6 +345,7 @@ impl DbError {
             Self::Topology(error) => error.code(),
             #[cfg(feature = "cluster")]
             Self::TopologySubmission { source, .. } => source.code(),
+            Self::TopologyMigrationNotStarted { source, .. } => source.code(),
             Self::Shutdown => error_codes::SHUTDOWN,
             Self::Checkpoint(_) | Self::CheckpointStore(_) => error_codes::CHECKPOINT_FAILED,
             Self::UnresolvedConfigVar(_) => error_codes::UNRESOLVED_CONFIG_VAR,
@@ -465,6 +475,12 @@ impl std::fmt::Display for DbError {
             Self::TopologySubmission { operation_id, source } => write!(f,
                 "{source}; topology operation {} may be admitted; query status and retry the same identity",
                 operation_id.get()),
+            Self::TopologyMigrationNotStarted { receipt, source } => write!(
+                f,
+                "{source}; the topology migration is recorded in catalog version {} and the next \
+                 start runs the migrated pipeline",
+                receipt.catalog_version
+            ),
             Self::SqlParse(e) => write!(f, "SQL parse error: {e}"),
             Self::Shutdown => write!(f, "[{}] Database is shut down", self.code()),
             Self::Checkpoint(msg) => {

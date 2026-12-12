@@ -840,7 +840,8 @@ impl LaminarDB {
 pub(super) fn committed_topology_error(operation: &str) -> DbError {
     DbError::Pipeline(format!(
         "[LDB-6043] {operation} is refused once a checkpoint has committed, because the next \
-         start would refuse that checkpoint; keep the definitions it was taken with, or {}",
+         start would refuse that checkpoint; keep the definitions it was taken with, or {}. \
+         {MIGRATION}",
         crate::recovery_manager::START_OVER
     ))
 }
@@ -849,7 +850,12 @@ fn active_checkpointed_topology_error(operation: &str) -> DbError {
     DbError::Pipeline(format!(
         "[LDB-6043] {operation} cannot change a checkpointed topology while its pipeline is \
          active; stop the pipeline first. Once a checkpoint has committed, keep the definitions \
-         it was taken with, or {}",
+         it was taken with, or {}. {MIGRATION}",
         crate::recovery_manager::START_OVER
     ))
 }
+
+const MIGRATION: &str = "CREATE and DROP statements for sources, sinks, streams and materialized \
+                         views can migrate the topology instead: as one script of their own \
+                         while the pipeline runs, or through migrate_topology while it is \
+                         stopped";

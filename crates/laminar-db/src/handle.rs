@@ -24,6 +24,8 @@ pub enum ExecuteResult {
     RowsAffected(u64),
     /// Metadata result (SHOW, DESCRIBE).
     Metadata(RecordBatch),
+    /// A running checkpointed local database migrated its topology for a script of DDL.
+    TopologyMigration(Box<crate::TopologyMigrationReceipt>),
 }
 
 impl ExecuteResult {

@@ -134,10 +134,7 @@ impl LaminarDB {
             return Err(DbError::Shutdown);
         }
         self.ensure_terminal_halt_allows_start(authority)?;
-        #[cfg(feature = "cluster")]
         self.ensure_pipeline_lifecycle_authorized(authority, "start")?;
-        #[cfg(not(feature = "cluster"))]
-        Self::ensure_pipeline_lifecycle_authorized(authority, "start");
         #[cfg(feature = "cluster")]
         if self.is_cluster_runtime() {
             let catalog = self.catalog_manifest_store.lock().clone();
@@ -184,6 +181,19 @@ impl LaminarDB {
         .await
     }
 
+    /// Start the pipeline a live topology migration's stop left `ShuttingDown`, with the catalog
+    /// it has installed.
+    pub(crate) async fn start_after_local_topology_migration_stop(
+        self: &Arc<Self>,
+    ) -> Result<(), DbError> {
+        Box::pin(self.start_with_runtime_image(
+            PipelineLifecycleAuthority::LocalTopologyMigration,
+            #[cfg(feature = "cluster")]
+            None,
+        ))
+        .await
+    }
+
     async fn start_with_runtime_image(
         self: &Arc<Self>,
         authority: PipelineLifecycleAuthority,
@@ -193,14 +203,12 @@ impl LaminarDB {
             return Err(DbError::Shutdown);
         }
         self.connector_registry.freeze();
+        *self.live_migration.database.lock() = Arc::downgrade(self);
         let runtime = self.control_runtime.handle()?;
         let attempt = {
             let mut owned = self.startup_attempt.lock();
             self.ensure_terminal_halt_allows_start(authority)?;
-            #[cfg(feature = "cluster")]
             self.ensure_pipeline_lifecycle_authorized(authority, "start")?;
-            #[cfg(not(feature = "cluster"))]
-            Self::ensure_pipeline_lifecycle_authorized(authority, "start");
             loop {
                 // Cleanup may publish Created/Faulted just before the owner publishes its sticky
                 // result. The registered incomplete attempt remains authoritative through that
@@ -224,18 +232,7 @@ impl LaminarDB {
                                 .into(),
                         ));
                     }
-                    DbState::ShuttingDown
-                        if {
-                            #[cfg(feature = "cluster")]
-                            {
-                                authority != PipelineLifecycleAuthority::TopologyInstallation
-                            }
-                            #[cfg(not(feature = "cluster"))]
-                            {
-                                true
-                            }
-                        } =>
-                    {
+                    DbState::ShuttingDown if !authority.starts_from_held_stop() => {
                         return Err(DbError::InvalidOperation(
                             "cannot start pipeline: shutdown/stop in progress".into(),
                         ));
@@ -245,10 +242,7 @@ impl LaminarDB {
                         // Re-read that fence after observing the state so a public restart cannot
                         // slip through the fence-before-state publication window.
                         self.ensure_terminal_halt_allows_start(authority)?;
-                        #[cfg(feature = "cluster")]
                         self.ensure_pipeline_lifecycle_authorized(authority, "start")?;
-                        #[cfg(not(feature = "cluster"))]
-                        Self::ensure_pipeline_lifecycle_authorized(authority, "start");
                         #[cfg(feature = "cluster")]
                         if authority == PipelineLifecycleAuthority::TopologyInstallation
                             && (topology.is_none()

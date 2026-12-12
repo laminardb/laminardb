@@ -1,7 +1,8 @@
-//! A stopped, checkpointed local database migrates its topology and keeps its committed state:
-//! kept objects continue, added objects start empty at the checkpoint, removed objects' state is
-//! dropped, and the parent's checkpoints retire once the migrated pipeline commits. A migrated
-//! pipeline killed at any point continues the same way.
+//! A checkpointed local database migrates its topology and keeps its committed state: kept
+//! objects continue, added objects start empty at the checkpoint, removed objects' state is
+//! dropped, and the parent's checkpoints retire once the migrated pipeline commits. A stopped
+//! pipeline migrates for its next start; a running one checkpoints, stops and starts again. A
+//! pipeline killed at any point of a migration continues from what is on disk.
 
 #[path = "common/checkpointed_db.rs"]
 mod checkpointed_db;
@@ -20,7 +21,10 @@ use arrow::array::{Array, Int64Array};
 use checkpointed_db::{checkpoint, open};
 use killed_pipeline::{run_until_killed, ChildPipeline};
 use laminar_connectors::connector::DeliveryGuarantee;
-use laminar_db::{CommittedRead, LaminarDB, ObjectChange, ReadLevel, TopologyMigrationReceipt};
+use laminar_db::{
+    CommittedRead, ExecuteResult, LaminarDB, ObjectChange, ReadLevel, TopologyMigrationPhase,
+    TopologyMigrationReceipt,
+};
 use local_catalog::{await_namespace_released, version, version_count, version_path};
 
 const SOURCE: &str = "CREATE SOURCE gen FROM GENERATOR ('max.rows' = '1000000', \
@@ -147,7 +151,53 @@ fn changes(receipt: &TopologyMigrationReceipt) -> Vec<(&str, ObjectChange)> {
         .collect()
 }
 
-async fn assert_migration_refused(db: &LaminarDB, sql: &str, reason: &str) {
+/// Whether this process is kept out of a read-only directory; a superuser writes through it, so
+/// no storage failure can be caused.
+#[cfg(unix)]
+fn are_permissions_enforced() -> bool {
+    let probe = tempfile::tempdir().unwrap();
+    set_directory_mode(probe.path(), 0o555);
+    let is_enforced = std::fs::write(probe.path().join("probe"), b"").is_err();
+    set_directory_mode(probe.path(), 0o755);
+    is_enforced
+}
+
+#[cfg(unix)]
+fn set_directory_mode(directory: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Leaves the temporary file a kill while writing catalog version `sequence` can leave behind.
+fn write_torn_version(storage: &Path, sequence: u64) {
+    let torn = version_path(storage, sequence).with_extension("json#1");
+    std::fs::write(torn, b"{\"format_version\":").unwrap();
+}
+
+/// Runs the DDL script `sql` on the running `db` and returns the migration it made.
+async fn migrate_running(db: &LaminarDB, sql: &str) -> TopologyMigrationReceipt {
+    match db.execute(sql).await.expect(sql) {
+        ExecuteResult::TopologyMigration(receipt) => *receipt,
+        other => panic!("{sql} did not migrate: {other:?}"),
+    }
+}
+
+/// Checks at the latest committed cut that `totals` continued from the migration's checkpoint,
+/// where the kept source resumed and `since_cut` began counting, and returns that checkpoint's
+/// `totals` count.
+async fn assert_continues_from_the_migration(db: &LaminarDB) -> i64 {
+    let since_cut = committed_row_eventually(db, "SELECT n, lowest FROM since_cut").await;
+    let totals = committed_count(db, "SELECT n FROM totals").await;
+    let (counted_since, count_at_migration) = (since_cut[0], since_cut[1]);
+    assert_eq!(
+        totals,
+        count_at_migration + counted_since,
+        "the kept view continues from the migration's checkpoint and the added view counts from it"
+    );
+    count_at_migration
+}
+
+async fn assert_migration_refused(db: &Arc<LaminarDB>, sql: &str, reason: &str) {
     let error = db
         .migrate_topology(sql)
         .await
@@ -160,15 +210,9 @@ async fn assert_migration_refused(db: &LaminarDB, sql: &str, reason: &str) {
 /// `since_cut` counted from the cut.
 async fn assert_continues_from(db: &Arc<LaminarDB>, parent_count: i64) {
     db.start().await.expect("start the migrated pipeline");
-    let since_cut = committed_row_eventually(db, "SELECT n, lowest FROM since_cut").await;
-    let totals = committed_count(db, "SELECT n FROM totals").await;
     assert_eq!(
-        totals,
-        parent_count + since_cut[0],
-        "the kept view continues from the parent cut and the added view counts from it"
-    );
-    assert_eq!(
-        since_cut[1], parent_count,
+        assert_continues_from_the_migration(db).await,
+        parent_count,
         "the kept source resumes at the cut"
     );
 }
@@ -220,7 +264,6 @@ async fn a_process_migrates_the_pipeline_it_started() {
     let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
     db.start().await.expect("start");
     let parent_count = commit_parent(&db).await;
-    assert_migration_refused(&db, SINCE_CUT, "stop the pipeline").await;
     db.stop_pipeline().await.expect("stop");
 
     db.migrate_topology(SINCE_CUT).await.expect("migrate");
@@ -606,8 +649,7 @@ async fn a_migration_killed_before_its_first_commit_can_be_abandoned() {
 async fn a_catalog_version_torn_by_a_kill_does_not_block_a_migration() {
     let storage = tempfile::tempdir().unwrap();
     let parent_count = committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
-    let torn = version_path(storage.path(), 2).with_extension("json#1");
-    std::fs::write(&torn, b"{\"format_version\":").unwrap();
+    write_torn_version(storage.path(), 2);
 
     let db = reopen(storage.path()).await;
     let receipt = db.migrate_topology(SINCE_CUT).await.expect("migrate");
@@ -624,24 +666,16 @@ async fn a_catalog_version_torn_by_a_kill_does_not_block_a_migration() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_storage_failure_that_records_nothing_leaves_the_migration_retryable() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let set_mode = |directory: &Path, mode| {
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    let probe = tempfile::tempdir().unwrap();
-    set_mode(probe.path(), 0o555);
-    if std::fs::write(probe.path().join("probe"), b"").is_ok() {
-        // A superuser writes through the permissions, so no storage failure can be caused.
+    if !are_permissions_enforced() {
         return;
     }
     let storage = tempfile::tempdir().unwrap();
     committed_parent(storage.path(), &[SOURCE, TOTALS]).await;
     let catalog = storage.path().join(local_catalog::CATALOG);
     let db = reopen(storage.path()).await;
-    set_mode(&catalog, 0o555);
+    set_directory_mode(&catalog, 0o555);
     let refused = db.migrate_topology(SINCE_CUT).await;
-    set_mode(&catalog, 0o755);
+    set_directory_mode(&catalog, 0o755);
     let error = refused.expect_err("the catalog is read-only").to_string();
     assert!(!error.contains("fenced"), "{error}");
     assert_eq!(version_count(storage.path()), 1);
@@ -701,5 +735,268 @@ async fn an_append_only_view_starts_at_its_migration_keeps_its_log_and_can_be_dr
     db.execute("SELECT seq FROM recent")
         .await
         .expect_err("the dropped view is gone");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_pipeline_migrates_and_its_kept_state_continues_from_the_checkpoint() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("start");
+    let parent_count = commit_parent(&db).await;
+
+    let receipt = migrate_running(&db, SINCE_CUT).await;
+    assert_eq!(receipt.phase, TopologyMigrationPhase::Active);
+    assert_eq!(receipt.catalog_version, 2);
+    assert_eq!(
+        changes(&receipt),
+        [
+            ("gen", ObjectChange::Kept),
+            ("since_cut", ObjectChange::Added),
+            ("totals", ObjectChange::Kept),
+        ]
+    );
+    let count_at_migration = assert_continues_from_the_migration(&db).await;
+    assert!(
+        count_at_migration >= parent_count,
+        "the migration continues from a checkpoint after the parent's"
+    );
+    assert_parents_retired(storage.path()).await;
+
+    let receipt = db
+        .migrate_topology("DROP MATERIALIZED VIEW since_cut")
+        .await
+        .expect("migrate through the embedded API");
+    assert_eq!(receipt.phase, TopologyMigrationPhase::Active);
+    checkpoint(&db).await;
+    db.execute("SELECT n FROM since_cut")
+        .await
+        .expect_err("the dropped view is gone");
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_or_unchanged_script_leaves_the_running_pipeline_alone() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(
+        storage.path(),
+        DELIVERY,
+        &[SOURCE, TOTALS, DOUBLED, BUCKETS],
+    )
+    .await;
+    db.start().await.expect("start");
+    commit_parent(&db).await;
+    let latest_commit = decision_head(storage.path()).expect("committed")["latest_commit"].clone();
+
+    for (sql, reason) in [
+        ("CREATE TABLE t (id BIGINT)", "creates and drops sources"),
+        (
+            "DROP MATERIALIZED VIEW totals; \
+             CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen",
+            "cannot be replaced in one migration",
+        ),
+        (
+            "CREATE MATERIALIZED VIEW peak AS SELECT MAX(twice) AS highest FROM doubled",
+            "reads a kept stream or view",
+        ),
+        (
+            "CREATE STREAM total AS SELECT SUM(n) AS rows FROM buckets",
+            "changes to rows from before the checkpoint",
+        ),
+        (
+            &format!("SELECT 1; {SINCE_CUT}"),
+            "as one script of their own",
+        ),
+    ] {
+        let error = db.execute(sql).await.expect_err(sql).to_string();
+        assert!(error.contains(reason), "{sql}: {error}");
+    }
+    let unchanged = db
+        .execute("CREATE MATERIALIZED VIEW IF NOT EXISTS totals AS SELECT COUNT(*) AS n FROM gen")
+        .await
+        .expect("an existing view is no change");
+    assert!(matches!(unchanged, ExecuteResult::Ddl(_)), "{unchanged:?}");
+
+    assert_eq!(version_count(storage.path()), 1);
+    assert_eq!(
+        decision_head(storage.path()).expect("committed")["latest_commit"],
+        latest_commit,
+        "a refused migration took no checkpoint"
+    );
+    checkpoint(&db).await;
+    db.shutdown().await.expect("shutdown");
+}
+
+const LIVE_CHILD_STORAGE: &str = "LAMINARDB_LIVE_MIGRATING_CHILD_STORAGE";
+const LIVE_CHILD_MARKER: &str = "LAMINARDB_LIVE_MIGRATING_CHILD_MARKER";
+
+/// Child role: commit a parent, migrate it while it runs, then checkpoint until killed. The
+/// marker file is created just before the migration starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_migrating_child_pipeline() {
+    let (Some(storage), Some(marker)) = (
+        std::env::var_os(LIVE_CHILD_STORAGE),
+        std::env::var_os(LIVE_CHILD_MARKER),
+    ) else {
+        return;
+    };
+    let db = open(Path::new(&storage), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("start");
+    commit_parent(&db).await;
+    std::fs::write(&marker, b"").expect("marker");
+    migrate_running(&db, SINCE_CUT).await;
+    loop {
+        checkpoint(&db).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// When the parent kills the live-migrating child.
+#[derive(Clone, Copy)]
+enum LiveKillPoint {
+    /// As soon as the migration has started: while it compiles.
+    Started,
+    /// Once the migration's checkpoint has committed: while it stops, before its catalog version
+    /// exists.
+    CheckpointTaken,
+    /// Once the migration's catalog version exists.
+    Recorded,
+    /// Once the migrated pipeline has committed a checkpoint.
+    TargetCommitted,
+}
+
+/// Runs a live migration in a child process and kills it at `kill_point`; returns whether the
+/// migration's catalog version is on disk.
+async fn kill_live_migrating_child(storage: &Path, kill_point: LiveKillPoint) -> bool {
+    let markers = tempfile::tempdir().unwrap();
+    let marker = markers.path().join("migrating");
+    let mut child = ChildPipeline::spawn(
+        "live_migrating_child_pipeline",
+        &[
+            (LIVE_CHILD_STORAGE, storage.as_os_str()),
+            (LIVE_CHILD_MARKER, marker.as_os_str()),
+        ],
+    );
+    let recorded = version_path(storage, 2);
+    let mut first_commit = None;
+    wait_for(
+        "the child never reached the kill point",
+        Duration::from_millis(1),
+        async || {
+            child.assert_running();
+            match kill_point {
+                LiveKillPoint::Started => marker.exists(),
+                LiveKillPoint::CheckpointTaken => {
+                    if !marker.exists() {
+                        return None;
+                    }
+                    let commit = decision_head(storage)?["latest_commit"].clone();
+                    let first = first_commit.get_or_insert_with(|| commit.clone());
+                    *first != commit || recorded.exists()
+                }
+                LiveKillPoint::Recorded => recorded.exists(),
+                LiveKillPoint::TargetCommitted => {
+                    if !recorded.exists() {
+                        return None;
+                    }
+                    let commit = decision_head(storage)?["latest_commit"].clone();
+                    let first = first_commit.get_or_insert_with(|| commit.clone());
+                    *first != commit
+                }
+            }
+            .then_some(())
+        },
+    )
+    .await;
+    drop(child);
+    recorded.exists()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_migration_killed_at_any_point_continues_from_what_is_on_disk() {
+    for kill_point in [
+        LiveKillPoint::Started,
+        LiveKillPoint::CheckpointTaken,
+        LiveKillPoint::Recorded,
+        LiveKillPoint::TargetCommitted,
+    ] {
+        let storage = tempfile::tempdir().unwrap();
+        let is_recorded = kill_live_migrating_child(storage.path(), kill_point).await;
+        if !is_recorded {
+            // A kill while the version was being written leaves at most a temporary file.
+            write_torn_version(storage.path(), 2);
+        }
+        let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+        db.start().await.expect("start after the kill");
+        if is_recorded {
+            assert_continues_from_the_migration(&db).await;
+            assert_parents_retired(storage.path()).await;
+        } else {
+            checkpoint(&db).await;
+            assert!(committed_count(&db, "SELECT n FROM totals").await >= PARENT_ROWS);
+            db.execute("SELECT n FROM since_cut")
+                .await
+                .expect_err("a migration killed before it was recorded added nothing");
+        }
+        db.shutdown().await.expect("shutdown");
+    }
+}
+
+/// A migration whose pipeline does not start is recorded and returned with its receipt; the next
+/// start runs it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_migration_whose_pipeline_does_not_start_runs_at_the_next_start() {
+    if !are_permissions_enforced() {
+        return;
+    }
+    let storage = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("start");
+    commit_parent(&db).await;
+
+    set_directory_mode(out.path(), 0o555);
+    let sink = format!(
+        "CREATE SINK rows FROM gen INTO FILES (path = '{}') FORMAT JSON",
+        out.path().join("rows").display()
+    );
+    let error = db.execute(&sink).await.expect_err("the sink cannot open");
+    set_directory_mode(out.path(), 0o755);
+    let laminar_db::DbError::TopologyMigrationNotStarted { receipt, .. } = &error else {
+        panic!("not a recorded migration: {error}");
+    };
+    assert_eq!(receipt.phase, TopologyMigrationPhase::Committed);
+    assert_eq!(receipt.catalog_version, 2);
+
+    db.start().await.expect("the next start runs the migration");
+    checkpoint(&db).await;
+    assert_eq!(version_count(storage.path()), 2);
+    db.shutdown().await.expect("shutdown");
+}
+
+/// A live migration that records nothing starts the parent pipeline again and can be retried.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_migration_that_records_nothing_starts_the_parent_again() {
+    if !are_permissions_enforced() {
+        return;
+    }
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), DELIVERY, &[SOURCE, TOTALS]).await;
+    db.start().await.expect("start");
+    commit_parent(&db).await;
+    let catalog = storage.path().join(local_catalog::CATALOG);
+    set_directory_mode(&catalog, 0o555);
+    let refused = db.execute(SINCE_CUT).await;
+    set_directory_mode(&catalog, 0o755);
+    let error = refused.expect_err("the catalog is read-only").to_string();
+    assert!(!error.contains("fenced"), "{error}");
+    assert_eq!(version_count(storage.path()), 1);
+    checkpoint(&db).await;
+
+    let receipt = migrate_running(&db, SINCE_CUT).await;
+    assert_eq!(receipt.phase, TopologyMigrationPhase::Active);
+    assert_continues_from_the_migration(&db).await;
     db.shutdown().await.expect("shutdown");
 }

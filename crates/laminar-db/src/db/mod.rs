@@ -302,6 +302,7 @@ pub struct LaminarDB {
     pub(crate) catalog_cleanup_deregister_fault: parking_lot::Mutex<Option<String>>,
     /// Self-ref set by `enable_supervision`; empty `Weak` (default) disables auto-restart.
     pub(crate) supervisor_self: Arc<parking_lot::Mutex<std::sync::Weak<LaminarDB>>>,
+    pub(crate) live_migration: crate::ddl::LiveMigrationControl,
     /// Auto-restart timestamps within the sliding window; bounds restart storms.
     pub(crate) restart_history: Arc<parking_lot::Mutex<Vec<Instant>>>,
     /// Serializes start/stop/shutdown ownership across awaits. Runtime-handle `None` means an
@@ -430,7 +431,6 @@ pub struct LaminarDB {
     /// and rebound its shuffle receiver (the restore quorum). Sources re-read + re-shuffle the
     /// replay window on restart; without this gate a node that restarts first shuffles into a
     /// peer whose receiver isn't up yet and the fire-and-forget frames are lost.
-    #[cfg(feature = "cluster")]
     pub(crate) source_gate: Arc<std::sync::atomic::AtomicBool>,
     /// A terminal topology cut is held independently of assignment readiness. Only an
     /// authorized recovery or topology Release may clear it after retirement and readiness.
@@ -590,7 +590,16 @@ fn catalog_bootstrap_active() -> bool {
     CATALOG_BOOTSTRAP.try_with(|()| ()).is_ok()
 }
 
-fn is_topology_ddl(statement: &StreamingStatement) -> bool {
+/// How a script of topology DDL runs on a running checkpointed local pipeline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalTopologyDdl {
+    /// As one topology migration.
+    Migrate,
+    /// Statement by statement, which refuses it.
+    EachStatement,
+}
+
+pub(crate) fn is_topology_ddl(statement: &StreamingStatement) -> bool {
     match statement {
         StreamingStatement::CreateSource(_)
         | StreamingStatement::CreateSink(_)
@@ -1421,6 +1430,7 @@ impl LaminarDB {
             #[cfg(test)]
             catalog_cleanup_deregister_fault: parking_lot::Mutex::new(None),
             supervisor_self: Arc::new(parking_lot::Mutex::new(std::sync::Weak::new())),
+            live_migration: crate::ddl::LiveMigrationControl::default(),
             restart_history: Arc::new(parking_lot::Mutex::new(Vec::new())),
             lifecycle_lock: tokio::sync::Mutex::new(()),
             control_runtime: DbControlRuntime::new(),
@@ -1480,7 +1490,6 @@ impl LaminarDB {
             startup_checkpoint_artifact_audit: parking_lot::Mutex::new(None),
             #[cfg(feature = "cluster")]
             last_recovery_epoch: parking_lot::Mutex::new(None),
-            #[cfg(feature = "cluster")]
             source_gate: Arc::new(std::sync::atomic::AtomicBool::new(
                 runtime_mode.is_cluster(),
             )),
@@ -4174,13 +4183,40 @@ impl LaminarDB {
     /// Execute a SQL statement or a `;`-separated script, returning the last statement's result.
     ///
     /// In a running cluster, a script of DDL statements is admitted as one atomic topology
-    /// migration and returns its single receipt.
+    /// migration and returns its single receipt. In a running checkpointed embedded or
+    /// single-node database, a script of topology DDL that changes the topology is migrated as
+    /// one change ([`Self::migrate_topology`]) and returns
+    /// [`ExecuteResult::TopologyMigration`].
     ///
     /// # Errors
     ///
     /// Returns `DbError` if SQL parsing, planning, or execution fails. A running cluster rejects
     /// a script that mixes DDL with other statements before running any of it.
     pub async fn execute(&self, sql: &str) -> Result<ExecuteResult, DbError> {
+        self.execute_script(sql, LocalTopologyDdl::Migrate).await
+    }
+
+    /// Execute `sql` as [`Self::execute`] does, except that topology DDL on a running
+    /// checkpointed embedded or single-node pipeline runs statement by statement, which refuses
+    /// it with `LDB-6043`, instead of migrating the topology. Hot reload applies a changed
+    /// configuration this way, one statement at a time, so it never migrates in several steps.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::execute`].
+    pub async fn execute_statement_by_statement(
+        &self,
+        sql: &str,
+    ) -> Result<ExecuteResult, DbError> {
+        self.execute_script(sql, LocalTopologyDdl::EachStatement)
+            .await
+    }
+
+    async fn execute_script(
+        &self,
+        sql: &str,
+        local_topology_ddl: LocalTopologyDdl,
+    ) -> Result<ExecuteResult, DbError> {
         if self.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(DbError::Shutdown);
         }
@@ -4199,6 +4235,11 @@ impl LaminarDB {
         #[cfg(feature = "cluster")]
         if let Some(result) = Box::pin(self.submit_cluster_topology_script(&stmts)).await? {
             return Ok(result);
+        }
+        if local_topology_ddl == LocalTopologyDdl::Migrate {
+            if let Some(script) = self.live_migration_script(&stmts)? {
+                return script.database.migrate_detached(script.statements).await;
+            }
         }
 
         let mut last_result = None;

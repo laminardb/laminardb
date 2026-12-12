@@ -1090,6 +1090,8 @@ pub(crate) struct ConnectorPipelineCallback {
     pub(crate) checkpoint_committable_sinks: bool,
     /// Cluster startup/recovery fence. While set, neither source nor shuffle input may be folded.
     pub(crate) intake_gate: Arc<std::sync::atomic::AtomicBool>,
+    /// Set from a live local topology migration's checkpoint until it starts the pipeline again.
+    pub(crate) periodic_checkpoint_hold: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "cluster")]
     pub(crate) topology_cut_hold: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "cluster")]
@@ -5191,11 +5193,17 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
         self.observe_checkpoint_recovery_state(recovering)
     }
 
-    #[cfg(feature = "cluster")]
     fn periodic_checkpoints_held(&self) -> bool {
-        self.cluster_controller
-            .as_ref()
-            .is_some_and(|controller| controller.periodic_checkpoints_held())
+        let held = self
+            .periodic_checkpoint_hold
+            .load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(feature = "cluster")]
+        let held = held
+            || self
+                .cluster_controller
+                .as_ref()
+                .is_some_and(|controller| controller.periodic_checkpoints_held());
+        held
     }
 
     fn fault_on_cycle_error(&self) -> bool {

@@ -118,7 +118,9 @@ pub unsafe extern "C" fn laminar_execute(
                     }
                     LAMINAR_OK
                 }
-                ExecuteResult::Ddl(_) | ExecuteResult::RowsAffected(_) => {
+                ExecuteResult::Ddl(_)
+                | ExecuteResult::RowsAffected(_)
+                | ExecuteResult::TopologyMigration(_) => {
                     if !out.is_null() {
                         unsafe { *out = ptr::null_mut() };
                     }

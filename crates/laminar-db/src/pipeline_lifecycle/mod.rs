@@ -89,12 +89,43 @@ fn coordinated_recovery_stop_ceiling(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PipelineLifecycleAuthority {
     Public,
+    /// A live topology migration of a checkpointed local pipeline: its stop keeps the checkpoint
+    /// namespace and the `ShuttingDown` fence, and its start takes the pipeline from there.
+    LocalTopologyMigration,
     #[cfg(feature = "cluster")]
     CoordinatedRecovery,
     #[cfg(feature = "cluster")]
     TopologyRetirement,
     #[cfg(feature = "cluster")]
     TopologyInstallation,
+}
+
+impl PipelineLifecycleAuthority {
+    /// Whether a stop under this authority keeps the checkpoint namespace and leaves the pipeline
+    /// `ShuttingDown` for a later start to take over.
+    fn holds_stop(self) -> bool {
+        match self {
+            Self::LocalTopologyMigration => true,
+            #[cfg(feature = "cluster")]
+            Self::TopologyRetirement => true,
+            Self::Public => false,
+            #[cfg(feature = "cluster")]
+            Self::CoordinatedRecovery | Self::TopologyInstallation => false,
+        }
+    }
+
+    /// Whether a start under this authority takes over a pipeline a held stop left
+    /// `ShuttingDown`.
+    fn starts_from_held_stop(self) -> bool {
+        match self {
+            Self::LocalTopologyMigration => true,
+            #[cfg(feature = "cluster")]
+            Self::TopologyInstallation => true,
+            Self::Public => false,
+            #[cfg(feature = "cluster")]
+            Self::CoordinatedRecovery | Self::TopologyRetirement => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

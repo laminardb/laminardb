@@ -459,3 +459,34 @@ function = "handle"
         warning.contains("[[process_function]]") && warning.contains("requires restart")
     }));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reload_does_not_migrate_a_running_checkpointed_topology() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = LaminarDB::builder()
+        .storage_dir(storage.path())
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
+            interval_ms: None,
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    for ddl in [
+        "CREATE SOURCE gen FROM GENERATOR ('rows.per.second' = '1000')",
+        "CREATE SOURCE spare FROM GENERATOR ('rows.per.second' = '1000')",
+        "CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen",
+    ] {
+        db.execute(ddl).await.unwrap();
+    }
+    db.start().await.unwrap();
+    assert!(db.checkpoint().await.unwrap().success);
+
+    let mut diff = ConfigDiff::default();
+    diff.sources_removed.push(make_source("spare"));
+    let result = apply_reload(&db, &diff).await;
+    assert!(!result.success);
+    let error = &result.failed[0].error;
+    assert!(error.contains("LDB-6043"), "{error}");
+    db.shutdown().await.unwrap();
+}
