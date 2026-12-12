@@ -45,14 +45,20 @@ const BUCKETS: &str = "CREATE STREAM buckets AS SELECT seq % 4 AS bucket, COUNT(
 const PER_BUCKET: &str = "CREATE MATERIALIZED VIEW per_bucket AS \
                           SELECT seq % 4 AS bucket, COUNT(*) AS n FROM gen GROUP BY seq % 4";
 const POSITIVE: &str = "CREATE STREAM positive AS SELECT bucket, n FROM buckets WHERE n > 0";
+const BUCKET_ROWS: &str = "CREATE MATERIALIZED VIEW bucket_rows AS SELECT bucket, n FROM buckets";
+const RECENT: &str =
+    "CREATE MATERIALIZED VIEW recent AS SELECT seq FROM gen WITH (retention = '100000 rows')";
 const STREAM_TOTAL: &str =
     "CREATE MATERIALIZED VIEW stream_total AS SELECT SUM(n) AS n FROM buckets";
 const VIEW_TOTAL: &str =
     "CREATE MATERIALIZED VIEW view_total AS SELECT SUM(n) AS n FROM per_bucket";
 const STAGED_TOTAL: &str = "CREATE MATERIALIZED VIEW staged_total AS SELECT SUM(s) AS n \
                             FROM (SELECT bucket, SUM(n) AS s FROM buckets GROUP BY bucket) AS b";
-const SEEDED_TOTALS: &str = "SELECT t.n, s.n, v.n, g.n FROM totals t CROSS JOIN stream_total s \
-                             CROSS JOIN view_total v CROSS JOIN staged_total g";
+const ROWS_TOTAL: &str =
+    "CREATE MATERIALIZED VIEW rows_total AS SELECT SUM(n) AS n FROM bucket_rows";
+const SEEDED_TOTALS: &str = "SELECT t.n, s.n, v.n, g.n, r.n FROM totals t \
+                             CROSS JOIN stream_total s CROSS JOIN view_total v \
+                             CROSS JOIN staged_total g CROSS JOIN rows_total r";
 const STREAM_TOTALS: &str = "SELECT t.n, s.n FROM totals t CROSS JOIN stream_total s";
 const DELIVERY: DeliveryGuarantee = DeliveryGuarantee::AtLeastOnce;
 const PARENT_ROWS: i64 = 500;
@@ -355,7 +361,7 @@ async fn refused_migrations_record_nothing() {
     let storage = tempfile::tempdir().unwrap();
     committed_parent(
         storage.path(),
-        &[SOURCE, TOTALS, DOUBLED, BUCKETS, POSITIVE],
+        &[SOURCE, TOTALS, DOUBLED, BUCKETS, POSITIVE, RECENT],
     )
     .await;
 
@@ -401,12 +407,21 @@ async fn refused_migrations_record_nothing() {
             "keeps no rows to seed it from",
         ),
         (
+            "CREATE MATERIALIZED VIEW lowest AS SELECT MIN(seq) AS seq FROM recent",
+            "reads a kept append-only view",
+        ),
+        (
+            "CREATE STREAM recent_seq AS SELECT seq FROM recent; \
+             CREATE MATERIALIZED VIEW lowest AS SELECT MIN(seq) AS seq FROM recent_seq",
+            "reads a kept append-only view",
+        ),
+        (
             "CREATE STREAM \"x::view\" AS SELECT seq FROM gen",
             "ends like an internal operator",
         ),
         (
-            "DROP MATERIALIZED VIEW totals; DROP STREAM doubled; DROP STREAM positive; \
-             DROP STREAM buckets; DROP SOURCE gen",
+            "DROP MATERIALIZED VIEW totals; DROP MATERIALIZED VIEW recent; DROP STREAM doubled; \
+             DROP STREAM positive; DROP STREAM buckets; DROP SOURCE gen",
             "no connector or stream to run",
         ),
         (
@@ -817,12 +832,12 @@ async fn assert_seeded_totals(db: &LaminarDB, query: &str, floor: i64) -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn added_views_over_kept_changelogs_start_from_their_rows_at_the_checkpoint() {
     let storage = tempfile::tempdir().unwrap();
-    let parent = [SOURCE, TOTALS, DOUBLED, BUCKETS, PER_BUCKET];
+    let parent = [SOURCE, TOTALS, DOUBLED, BUCKETS, PER_BUCKET, BUCKET_ROWS];
     let parent_count = committed_parent(storage.path(), &parent).await;
 
     let db = reopen(storage.path()).await;
     let peak = "CREATE MATERIALIZED VIEW peak AS SELECT MIN(twice) AS lowest FROM doubled";
-    let added = [STREAM_TOTAL, VIEW_TOTAL, STAGED_TOTAL, peak];
+    let added = [STREAM_TOTAL, VIEW_TOTAL, STAGED_TOTAL, ROWS_TOTAL, peak];
     let receipt = db
         .migrate_topology(&added.join(";"))
         .await
@@ -830,11 +845,13 @@ async fn added_views_over_kept_changelogs_start_from_their_rows_at_the_checkpoin
     assert_eq!(
         changes(&receipt),
         [
+            ("bucket_rows", ObjectChange::Kept),
             ("buckets", ObjectChange::Kept),
             ("doubled", ObjectChange::Kept),
             ("gen", ObjectChange::Kept),
             ("peak", ObjectChange::Added),
             ("per_bucket", ObjectChange::Kept),
+            ("rows_total", ObjectChange::Added),
             ("staged_total", ObjectChange::Added),
             ("stream_total", ObjectChange::Added),
             ("totals", ObjectChange::Kept),
@@ -897,6 +914,56 @@ async fn a_seeded_view_killed_before_or_after_its_first_commit_counts_each_row_o
         assert_seeded_totals(&db, STREAM_TOTALS, killed.parent_count).await;
         db.shutdown().await.expect("shutdown");
     }
+}
+
+const PER_ROW: &str =
+    "CREATE STREAM per_row AS SELECT seq, COUNT(*) AS n FROM gen GROUP BY seq EMIT CHANGES";
+const ROW_TOTAL: &str = "CREATE MATERIALIZED VIEW row_total AS SELECT SUM(n) AS n FROM per_row";
+/// Rows `per_row` holds, one group each, before `row_total` is added over it.
+const SEEDED_GROUPS: i64 = 4_000;
+/// Bytes an operator input port may hold: more than the pipeline's own batches, less than the
+/// seed of [`SEEDED_GROUPS`] groups.
+const SEED_INPUT_BOUND: usize = 32 * 1024;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seed_larger_than_the_input_bound_starts_the_migrated_pipeline() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = LaminarDB::builder()
+        .storage_dir(storage.path())
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
+            interval_ms: None,
+            ..Default::default()
+        })
+        .delivery_guarantee(DELIVERY)
+        .pipeline_max_input_buf_bytes(SEED_INPUT_BOUND)
+        .build()
+        .await
+        .expect("open database");
+    for statement in [SOURCE, TOTALS, PER_ROW] {
+        db.execute(statement).await.expect(statement);
+    }
+    db.start().await.expect("the parent runs within the bound");
+    let parent_count = wait_for(
+        "the parent never counted enough rows",
+        Duration::from_millis(100),
+        async || {
+            checkpoint(&db).await;
+            committed_row(&db, "SELECT n FROM totals")
+                .await
+                .map(|row| row[0])
+                .filter(|counted| *counted >= SEEDED_GROUPS)
+        },
+    )
+    .await;
+
+    migrate_running(&db, ROW_TOTAL).await;
+    assert_seeded_totals(
+        &db,
+        "SELECT t.n, r.n FROM totals t CROSS JOIN row_total r",
+        parent_count,
+    )
+    .await;
+    db.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

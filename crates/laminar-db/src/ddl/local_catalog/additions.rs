@@ -1,6 +1,8 @@
 //! What a topology migration may add at its cut. An added object starts empty there, except a
 //! materialized view over a kept changelog that keeps its rows, which starts from those rows. An
-//! addition that would apply changes to rows from before the cut without them is refused.
+//! addition that would apply changes to rows from before the cut without them, or a view over a
+//! kept append-only view, whose log holds rows from before the cut that are not seeded, is
+//! refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,8 +20,8 @@ use crate::pipeline_lifecycle::CompiledLocalTopology;
 /// must be able to start empty, and an added stateful object or view must not read changes to
 /// rows from before the cut unless the start seeds it with them. Only a view is seeded, from a
 /// kept stream or view it reads directly whose changelog keeps its rows (see
-/// `OperatorGraph::added_view_seeds`). Both rules hold through other added objects and the
-/// stages split out of them.
+/// `OperatorGraph::added_view_seeds`). An added view must not read a kept append-only view. These
+/// rules hold through other added objects and the stages split out of them.
 pub(super) async fn refuse_unseeded_additions(
     candidate: &LaminarDB,
     target: CompiledLocalTopology,
@@ -52,7 +54,18 @@ pub(super) async fn refuse_unseeded_additions(
         .filter(|stream| added_names.contains(operator_owner(&stream.name)))
         .map(|stream| (stream.name.as_str(), stream.input_names()))
         .collect::<Vec<_>>();
-    let changelog_reads = kept_changelog_reads(candidate, &target, objects, &added_streams)?;
+    let kept_reads = kept_reads(candidate, &target, objects, &added_streams)?;
+    let mut reads_logged_rows = kept_reads.append_views;
+    close_over_added_streams(&added_streams, &mut reads_logged_rows);
+    if let Some(view) = reads_logged_rows
+        .iter()
+        .map(|stream| operator_owner(stream))
+        .find(|object| added_views.contains(*object))
+    {
+        return Err(DbError::Unsupported(format!(
+            "added materialized view '{view}' reads a kept append-only view, whose logged rows              from before the checkpoint a migration does not seed"
+        )));
+    }
 
     let seeds = if added_views.is_empty() {
         Vec::new()
@@ -64,7 +77,7 @@ pub(super) async fn refuse_unseeded_additions(
             .added_view_seeds(&added_views, &added_names)?
     };
     let mut reads_changes = BTreeSet::new();
-    for (stream, input) in changelog_reads {
+    for (stream, input) in kept_reads.changelogs {
         let object = operator_owner(stream);
         if seeds
             .iter()
@@ -95,23 +108,37 @@ pub(super) async fn refuse_unseeded_additions(
     Ok(())
 }
 
-/// Each added stream with the kept input it reads directly that updates or deletes rows it
-/// delivered before the cut.
-fn kept_changelog_reads<'a>(
+/// What the added streams read directly of kept objects whose rows from before the cut they do
+/// not see.
+struct KeptReads<'a> {
+    /// Each added stream with a kept input that updates or deletes rows it delivered before the
+    /// cut.
+    changelogs: Vec<(&'a str, &'a str)>,
+    /// The added streams that read a kept append-only view.
+    append_views: BTreeSet<&'a str>,
+}
+
+fn kept_reads<'a>(
     candidate: &LaminarDB,
     target: &CompiledLocalTopology,
     objects: &[LocalTopologyObject],
     added_streams: &'a [(&'a str, FxHashSet<String>)],
-) -> Result<Vec<(&'a str, &'a str)>, DbError> {
+) -> Result<KeptReads<'a>, DbError> {
     let kept = objects
         .iter()
         .filter(|object| object.transition == LocalTopologyTransition::Keep)
-        .map(|object| object.name.as_str())
-        .collect::<BTreeSet<_>>();
+        .map(|object| (object.name.as_str(), object.kind))
+        .collect::<BTreeMap<_, _>>();
     let mut carries_changes = BTreeMap::new();
-    let mut reads = Vec::new();
+    let mut reads = KeptReads {
+        changelogs: Vec::new(),
+        append_views: BTreeSet::new(),
+    };
     for (stream, inputs) in added_streams {
-        for input in inputs.iter().filter(|input| kept.contains(input.as_str())) {
+        for input in inputs {
+            let Some(kind) = kept.get(input.as_str()) else {
+                continue;
+            };
             let changes = if let Some(changes) = carries_changes.get(input.as_str()) {
                 *changes
             } else {
@@ -120,7 +147,9 @@ fn kept_changelog_reads<'a>(
                 changes
             };
             if changes {
-                reads.push((*stream, input.as_str()));
+                reads.changelogs.push((*stream, input.as_str()));
+            } else if *kind == CatalogObjectKind::MaterializedView {
+                reads.append_views.insert(*stream);
             }
         }
     }
