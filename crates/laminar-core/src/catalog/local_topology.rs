@@ -71,8 +71,8 @@ pub struct LocalTopologyObject {
 pub enum LocalTopologyTransition {
     /// The object, its state and a source's position continue from the parent cut.
     Keep,
-    /// The object starts at the parent cut: a source from its initial position, anything else
-    /// empty.
+    /// The object starts at the parent cut: a source from its initial position, a materialized
+    /// view from the rows there of the kept changelogs it reads, anything else empty.
     Add,
     /// The object and its state end at the parent cut.
     Remove,

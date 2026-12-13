@@ -4,7 +4,8 @@
 //! state could not continue from the latest committed checkpoint, and creates the next catalog
 //! version with a record of the migration. The next start recovers that checkpoint for the new
 //! topology: kept objects continue, added sources start from their initial position, added
-//! streams, views and sinks start empty at the checkpoint, and removed objects' state is dropped.
+//! streams, views and sinks start empty at the checkpoint (an added view over a kept changelog
+//! from that changelog's rows there, see `additions`), and removed objects' state is dropped.
 //! A stopped pipeline migrates here; a running one first checkpoints and stops (see
 //! `live_migration`).
 
@@ -14,7 +15,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 
-use laminar_connectors::connector::{DeliveryGuarantee, SourceInputMode};
+use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_core::catalog::{
     operator_owner, stage_owner, CatalogManifestEntry, CatalogObjectKind, LocalTopologyBootstrap,
     LocalTopologyCatalog, LocalTopologyError, LocalTopologyMigration, LocalTopologyObject,
@@ -26,6 +27,7 @@ use laminar_core::checkpoint::{
 use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 use laminar_sql::translator::JoinOperatorConfig;
 
+use super::additions::refuse_unseeded_additions;
 use super::{
     catalog_error, decision_error, open_local_decisions, LocalCatalog, Restated,
     TopologyMigrationReceipt,
@@ -34,7 +36,6 @@ use crate::db::{canonical_object_name, DbState, LaminarDB, RuntimeMode};
 use crate::error::DbError;
 use crate::handle::ExecuteResult;
 use crate::pipeline_identity::{compatibility_digest, PipelineCompatibilityIdentities};
-use crate::pipeline_lifecycle::CompiledLocalTopology;
 use crate::recovery_manager::checkpoint_error;
 
 /// Most statements one migration applies.
@@ -156,7 +157,10 @@ impl LaminarDB {
     /// views. They are compiled against the definitions the latest committed checkpoint was taken
     /// with and recorded as the next catalog version. Kept objects keep their state and source
     /// positions, added sources start from their initial position, added streams, views and
-    /// sinks start empty at the checkpoint, and removed objects' state is dropped. An added
+    /// sinks start empty at the checkpoint, and removed objects' state is dropped. A view added
+    /// over a kept changelog aggregate or changelog view instead starts from that changelog's rows
+    /// at the checkpoint, so it can apply the changes that follow; one over a kept append-only
+    /// stream starts at the checkpoint, like one over a kept source. An added
     /// source's rows older than the kept sources' committed watermark are late, as for any
     /// source; with no kept source there is no committed watermark. Definitions issued before the
     /// call must restate one catalog version, or be none.
@@ -173,9 +177,10 @@ impl LaminarDB {
     /// stopped nor running, a database without a committed local checkpoint, exactly-once
     /// delivery, process functions, custom functions or optimizer rules, other statements, an
     /// object dropped and created again, a kept object whose definition changes, table and lookup
-    /// table changes, interval or temporal joins, added objects whose state cannot start empty, an
-    /// added materialized view over a kept stream or view, and added stateful objects that read
-    /// changes made before the checkpoint. A running pipeline whose migration fails before it is
+    /// table changes, interval or temporal joins, added objects whose state cannot start empty, and
+    /// added stateful objects that read changes made before the checkpoint, except a materialized
+    /// view reading a kept changelog aggregate or changelog view directly, which starts from its
+    /// rows at the checkpoint, and an added materialized view over a kept append-only view. A running pipeline whose migration fails before it is
     /// recorded starts again unchanged and returns the failure. A migration that is recorded but
     /// whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
     /// receipt; the next start runs it. A version a storage failure may have recorded, or
@@ -493,12 +498,13 @@ impl LaminarDB {
             &target.identities,
         )?;
         refuse_join_state(&target.pipeline.streams)?;
-        refuse_unseeded_additions(&candidate, &target, &objects)?;
+        let target_pipeline = target.identities.pipeline.clone();
+        refuse_unseeded_additions(&candidate, target, &objects).await?;
 
         // The next start installs these entries alone: they must compile to the same target.
         let reopened = self.isolated_local_catalog()?;
         reopened.install_remaining_entries(&entries, 0).await?;
-        if reopened.local_compatibility_identities().await?.pipeline != target.identities.pipeline {
+        if reopened.local_compatibility_identities().await?.pipeline != target_pipeline {
             return Err(DbError::Checkpoint(
                 "the migrated definitions do not install to the pipeline they were compiled to"
                     .into(),
@@ -508,7 +514,7 @@ impl LaminarDB {
             entries,
             objects,
             parent_pipeline: parent_identities.pipeline,
-            target_pipeline: target.identities.pipeline,
+            target_pipeline,
             parent_source_names,
             target_source_names,
         }))
@@ -719,159 +725,6 @@ fn refuse_join_state(
         ))),
         None => Ok(()),
     }
-}
-
-/// An added object starts empty at the cut, so it must not need rows from before it: its
-/// operators must be able to start empty, an added materialized view must not read a kept stream
-/// or view (no rows are seeded), and an added stateful object must not read changes to rows from
-/// before the cut. Both hold through other added objects and the stages split out of them.
-fn refuse_unseeded_additions(
-    candidate: &LaminarDB,
-    target: &CompiledLocalTopology,
-    objects: &[LocalTopologyObject],
-) -> Result<(), DbError> {
-    let added = objects
-        .iter()
-        .filter(|object| object.transition == LocalTopologyTransition::Add)
-        .map(|object| (object.name.as_str(), object.kind))
-        .collect::<BTreeMap<_, _>>();
-    let added_names = added.keys().map(|name| (*name).to_owned()).collect();
-    if let Some((operator, implementation)) =
-        target.graph.operator_unable_to_start_empty(&added_names)
-    {
-        return Err(DbError::Unsupported(format!(
-            "added operator '{operator}' ({implementation:?}) keeps state that cannot start empty \
-             at the checkpoint"
-        )));
-    }
-    let added_streams = target
-        .pipeline
-        .streams
-        .values()
-        .filter(|stream| added.contains_key(object_of(&stream.name)))
-        .map(|stream| (stream.name.as_str(), stream.input_names()))
-        .collect::<Vec<_>>();
-    let KeptInputReaders {
-        mut reads_kept_rows,
-        mut reads_changes,
-    } = kept_input_readers(candidate, target, objects, &added_streams)?;
-    close_over_added_streams(&added_streams, &mut reads_kept_rows);
-    close_over_added_streams(&added_streams, &mut reads_changes);
-    let is_view = |object: &str| added.get(object) == Some(&CatalogObjectKind::MaterializedView);
-    if let Some(view) = reads_kept_rows
-        .iter()
-        .map(|stream| object_of(stream))
-        .find(|object| is_view(object))
-    {
-        return Err(DbError::Unsupported(format!(
-            "added materialized view '{view}' reads a kept stream or view, whose rows from before \
-             the checkpoint a migration does not seed yet"
-        )));
-    }
-    let stateful = target.graph.objects_with_state(&added_names);
-    if let Some(object) = reads_changes
-        .iter()
-        .map(|stream| object_of(stream))
-        .find(|object| stateful.contains(*object) || is_view(object))
-    {
-        return Err(DbError::Unsupported(format!(
-            "added '{object}' keeps state over changes to rows from before the checkpoint; read \
-             them from a new source with its own snapshot instead"
-        )));
-    }
-    Ok(())
-}
-
-/// The catalog object a stream belongs to: itself, or the owner of a stage split out of it.
-fn object_of(stream: &str) -> &str {
-    stage_owner(stream).unwrap_or(stream)
-}
-
-/// The added streams that read a kept object directly.
-struct KeptInputReaders<'a> {
-    /// Those reading a kept stream or view, whose rows from before the cut they never see.
-    reads_kept_rows: BTreeSet<&'a str>,
-    /// Those reading a kept input that updates or deletes rows from before the cut.
-    reads_changes: BTreeSet<&'a str>,
-}
-
-fn kept_input_readers<'a>(
-    candidate: &LaminarDB,
-    target: &CompiledLocalTopology,
-    objects: &[LocalTopologyObject],
-    added_streams: &[(&'a str, rustc_hash::FxHashSet<String>)],
-) -> Result<KeptInputReaders<'a>, DbError> {
-    let kept = objects
-        .iter()
-        .filter(|object| object.transition == LocalTopologyTransition::Keep)
-        .map(|object| (object.name.as_str(), object.kind))
-        .collect::<BTreeMap<_, _>>();
-    let mut carries_changes = BTreeMap::new();
-    let mut readers = KeptInputReaders {
-        reads_kept_rows: BTreeSet::new(),
-        reads_changes: BTreeSet::new(),
-    };
-    for (stream, inputs) in added_streams {
-        for input in inputs {
-            let Some(kind) = kept.get(input.as_str()) else {
-                continue;
-            };
-            if matches!(
-                kind,
-                CatalogObjectKind::Stream | CatalogObjectKind::MaterializedView
-            ) {
-                readers.reads_kept_rows.insert(*stream);
-            }
-            let changes = if let Some(changes) = carries_changes.get(input.as_str()) {
-                *changes
-            } else {
-                let changes = kept_input_carries_changes(candidate, target, input)?;
-                carries_changes.insert(input.as_str(), changes);
-                changes
-            };
-            if changes {
-                readers.reads_changes.insert(*stream);
-            }
-        }
-    }
-    Ok(readers)
-}
-
-/// Mark every added stream that reads a marked one. Each pass marks another stream or ends, so
-/// the loop runs at most once per stream.
-fn close_over_added_streams<'a>(
-    added_streams: &[(&'a str, rustc_hash::FxHashSet<String>)],
-    marked: &mut BTreeSet<&'a str>,
-) {
-    let mut has_marked = true;
-    while has_marked {
-        has_marked = false;
-        for (stream, inputs) in added_streams {
-            if inputs.iter().any(|input| marked.contains(input.as_str())) {
-                has_marked |= marked.insert(stream);
-            }
-        }
-    }
-}
-
-/// Whether a kept input delivers updates and deletes of rows it delivered before the cut.
-fn kept_input_carries_changes(
-    candidate: &LaminarDB,
-    target: &CompiledLocalTopology,
-    name: &str,
-) -> Result<bool, DbError> {
-    if target.pipeline.streams.contains_key(name) {
-        return Ok(target.outputs.changelog_carrying.contains(name));
-    }
-    if let Some((contract, _)) =
-        candidate.resolve_registered_source_contract(name, &target.pipeline.sources)?
-    {
-        return Ok(contract.input_mode != SourceInputMode::AppendOnly);
-    }
-    Ok(candidate
-        .catalog
-        .get_source(name)
-        .is_some_and(|source| !source.primary_key.is_empty()))
 }
 
 fn unrecorded_definitions() -> DbError {

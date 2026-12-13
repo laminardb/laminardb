@@ -52,14 +52,20 @@
   added source starts from its configured start position (its rows older than the kept sources'
   committed watermark are late, as for any source; with no kept source there is no committed
   watermark), added streams, views and sinks start empty at the checkpoint, and removed objects'
-  state is dropped. Once the migrated pipeline commits, retention deletes the checkpoints taken
+  state is dropped. An added materialized view that reads a kept changelog aggregate (`EMIT
+  CHANGES`) or changelog view starts from its rows at the checkpoint and then applies its changes,
+  so it counts every row once; one over a kept append-only stream starts at the checkpoint, like
+  one over a source. Once the migrated pipeline commits, retention deletes the checkpoints taken
   before the migration. A restart with either the original or the migrated definitions runs the
   migrated pipeline. Refused before anything is recorded: exactly-once delivery, process functions,
   custom functions or optimizer rules, interval or temporal joins, table and lookup table changes,
-  an object dropped and created again in one migration, an added materialized view over a kept
-  stream or view, an added stateful stream or view over updates to rows from before the checkpoint
-  (a keyed or changelog source, or an `EMIT CHANGES` stream), and a topology left with nothing to
-  run. `LaminarDB::abandon_topology_migration` restores the previous definitions until the migrated
+  an object dropped and created again in one migration, an added stateful stream over updates to
+  rows from before the checkpoint (a keyed or changelog source, or an `EMIT CHANGES` stream), an
+  added view over such updates that keep no rows to start it from (a changelog source, or a stream
+  that only reshapes an aggregate's changes: read the aggregate instead), an added view over a kept
+  append-only view, a seeded view under the `fail` backpressure policy with a byte limit or a
+  one-batch limit (its rows, queued before it first runs, would stop every start), and a topology
+  left with nothing to run. `LaminarDB::abandon_topology_migration` restores the previous definitions until the migrated
   pipeline commits a checkpoint.
 - Single-node: reloading the configuration of a server that checkpoints to the local filesystem
   and has committed a checkpoint, from the file watcher or `POST /api/v1/reload`, is one topology

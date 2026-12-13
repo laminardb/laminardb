@@ -38,7 +38,6 @@ mod output_column;
 #[cfg(feature = "cluster")]
 mod output_sequence;
 mod pre_aggregate_plan;
-#[cfg(feature = "cluster")]
 mod seeding;
 mod vnode_state;
 pub(crate) use checkpoints::AggStateArchiveRestoreProfile;

@@ -301,7 +301,6 @@ impl RestoredView {
     }
 
     /// The view's rows as a changelog that inserts each of them once.
-    #[cfg(feature = "cluster")]
     pub(crate) fn changelog(&self) -> Result<arrow::array::RecordBatch, DbError> {
         use arrow::array::{Int64Array, RecordBatch};
         use arrow::datatypes::{DataType, Field, Schema};

@@ -167,7 +167,6 @@ impl GraphOperator for ViewResultOperator {
         routing.apply_received(&self.view, &self.store, &batch)
     }
 
-    #[cfg(feature = "cluster")]
     fn changelog_at_cut(&self) -> Option<Result<Vec<RecordBatch>, DbError>> {
         Some(self.restored.as_ref().map_or(Ok(Vec::new()), |restored| {
             restored.changelog().map(|batch| vec![batch])

@@ -1,6 +1,8 @@
 //! Recovering a local topology migration's parent cut for the target pipeline.
 
-use laminar_core::catalog::{operator_owner, LocalTopologyMigration, LocalTopologyTransition};
+use laminar_core::catalog::{
+    operator_owner, CatalogObjectKind, LocalTopologyMigration, LocalTopologyTransition,
+};
 use laminar_core::checkpoint::StateFrameKey;
 
 use super::RecoveredState;
@@ -8,7 +10,7 @@ use super::RecoveredState;
 impl RecoveredState {
     /// Keep what the target pipeline of `migration` continues from its parent cut: the kept
     /// sources' offsets, progress and watermarks, and the state of kept objects. Objects it adds
-    /// start at the cut.
+    /// start at the cut, its views from the kept changelogs' rows there.
     pub(crate) fn continue_topology_migration(&mut self, migration: &LocalTopologyMigration) {
         let kept_sources = migration.crossing.kept_source_names();
         let keeps_source = |name: &str| {
@@ -35,6 +37,11 @@ impl RecoveredState {
                 .collect()
         };
         self.added_at_cut = names(LocalTopologyTransition::Add);
+        self.added_views_at_cut = migration
+            .objects_with(LocalTopologyTransition::Add)
+            .filter(|object| object.kind == CatalogObjectKind::MaterializedView)
+            .map(|object| object.name.clone())
+            .collect();
         self.removed_at_cut = names(LocalTopologyTransition::Remove);
         let removed_at_cut = &self.removed_at_cut;
         self.state_frames.retain(|frame| match &frame.key {

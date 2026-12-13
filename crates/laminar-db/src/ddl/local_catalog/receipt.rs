@@ -48,8 +48,9 @@ pub struct MigratedObject {
 pub enum ObjectChange {
     /// Keeps the object and its committed state.
     Kept,
-    /// Adds the object; a source starts from its initial position, anything else starts empty
-    /// at the parent checkpoint.
+    /// Adds the object; a source starts from its initial position, a view over a kept changelog
+    /// aggregate or changelog view from its rows at the parent checkpoint, and anything else
+    /// starts empty there.
     Added,
     /// Removes the object and drops its committed state.
     Removed,
