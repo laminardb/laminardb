@@ -60,10 +60,12 @@
   CHANGES`) or changelog view starts from its rows at the checkpoint and then applies its changes,
   so it counts every row once; one over a kept append-only stream starts at the checkpoint, like
   one over a source. A kept interval or temporal join keeps the rows and versions it holds, so a row
-  read after the checkpoint still matches rows read before it. A kept table keeps the rows it
-  loaded; an added one loads its connector's snapshot when the migrated pipeline starts, and again
-  at each start until that pipeline commits a checkpoint, and a dropped one is forgotten, so adding
-  it back loads it again. Readers added over kept and added tables start at the checkpoint, whether
+  read after the checkpoint still matches rows read before it. A kept table loaded whole (a
+  reference table or a replicated lookup table) keeps the rows it loaded; an added one loads its
+  connector's snapshot when the migrated pipeline starts, and again at each start until that
+  pipeline commits a checkpoint, and a dropped one is forgotten, so adding it back loads it again.
+  An on-demand lookup table holds no rows at the checkpoint and queries its connector on each cache
+  miss, kept or added. Readers added over kept and added tables start at the checkpoint, whether
   the table is loaded whole or read on demand. Once the migrated pipeline commits, retention deletes the checkpoints taken
   before the migration. A restart with either the original or the migrated definitions runs the
   migrated pipeline. Refused before anything is recorded: a stopped exactly-once pipeline (its

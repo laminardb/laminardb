@@ -159,11 +159,12 @@ impl LaminarDB {
     /// state and source positions, added sources start from their initial position, added
     /// streams, views and sinks start empty at the checkpoint, and removed objects' state is
     /// dropped; kept interval and temporal joins keep the rows and versions they hold, and kept
-    /// tables the rows they loaded. An added table loads its connector's snapshot when the
-    /// migrated pipeline starts, and again at each start until it commits a checkpoint. A view
-    /// added over a kept changelog aggregate or changelog view instead starts from that
-    /// changelog's rows at the checkpoint, so it can apply the changes that follow; one over a
-    /// kept append-only stream starts at the checkpoint, like one over a kept source. An added
+    /// tables loaded whole the rows they loaded. An added table loaded whole loads its connector's
+    /// snapshot when the migrated pipeline starts, and again at each start until it commits a
+    /// checkpoint; an on-demand lookup table, kept or added, queries its connector on each cache
+    /// miss. A view added over a kept changelog aggregate or changelog view instead starts from
+    /// that changelog's rows at the checkpoint, so it can apply the changes that follow; one over
+    /// a kept append-only stream starts at the checkpoint, like one over a kept source. An added
     /// source's rows older than the kept sources' committed watermark are late, as for any
     /// source; with no kept source there is no committed watermark. Definitions issued before the
     /// call must restate one catalog version, or be none.
