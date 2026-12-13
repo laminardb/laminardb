@@ -117,9 +117,16 @@
   change, and the next start then refused the checkpoint (`LDB-6041`). A start that finds a
   checkpoint taken for other definitions, pipeline settings or state format now says so: use the
   ones the checkpoint was taken with, or start over from an empty checkpoint directory.
+- Cluster: `/ready` answers 200 while a planned topology migration restarts the pipeline, so adding
+  or dropping a relation no longer takes every node out of a load balancer. Committed reads and
+  subscriptions are served throughout. It still answers 503 after a fault, during a recovery round
+  and after the process lease is lost, including during a migration.
 
 ### Fixed
 
+- Every mode: committed reads keep answering from the last committed checkpoint while the pipeline
+  restarts. Before, they failed with "[LDB-8003] no checkpoint has committed yet" until the restart
+  had restored a checkpoint, in a cluster during every topology migration and recovery round.
 - Cluster: recovery and topology migrations tolerate a slower checkpoint object store. Each step
   audited the authority log and then appended to it, and lost the append to the leader's 2 s lease
   renewals whenever the audit took longer. With 40 ms per request, adding one relation took over
@@ -134,6 +141,17 @@
   whose first assignment was superseded before it started; and a node without vnodes that a recovery
   round had stopped and the next assignment gave vnodes to, which repeated "[LDB-6053] recovery
   assignment N cold publication requires the exact faulted graph".
+- Cluster: losing a second node before the recovery from the first has finished no longer leaves
+  the cluster restarting in a loop. Two states had no way out: the next assignment refused the
+  checkpoint that the first node left unfinished ("found checkpoint N artifacts for an unrelated
+  assignment"), and a surviving node waited for an assignment that the second node had not adopted
+  ("recovery assignment N waits for a local vnode transition").
+- Cluster: a node that joins or rejoins, as in a rolling restart, takes its vnodes over without a
+  recovery round. Before, every node was not ready while the whole cluster restored, for about 30 s
+  per restarted node. The joining node now restarts its own pipeline at the handoff checkpoint, and
+  only that node is briefly not ready. The other nodes still pause intake for the handoff, as for
+  any vnode move, until the joining node has restarted. If that restart fails, the cluster recovers
+  as before.
 - Cluster: a node that replaces one that had reported a fault accepts the recovery Release covering
   that fault when the round stopped it. It reported a fault of its own, which cost every node a
   second recovery round.

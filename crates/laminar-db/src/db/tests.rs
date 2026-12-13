@@ -458,20 +458,19 @@ fn install_test_process_deadline(
 }
 
 #[cfg(feature = "cluster")]
-async fn install_test_process_and_leader_authority(
+async fn install_test_process_authority(
     controller: &laminar_core::cluster::control::ClusterController,
     store: Arc<dyn object_store::ObjectStore>,
     process_lease_duration: std::time::Duration,
-) -> laminar_core::checkpoint::LeaderProof {
+) -> laminar_core::cluster::control::ProcessLease {
     use laminar_core::cluster::control::{
-        LeaderLeaseOwner, LeaderLeaseStore, LeaseDeadline, LeaseOutcome, ProcessLeaseAuthority,
-        ProcessLeaseOutcome,
+        LeaseDeadline, ProcessLeaseAuthority, ProcessLeaseOutcome,
     };
 
     let node = controller.instance_id();
     let boot = controller.recovery_incarnation();
     let process_authority =
-        Arc::new(ProcessLeaseAuthority::new(Arc::clone(&store), process_lease_duration).unwrap());
+        Arc::new(ProcessLeaseAuthority::new(store, process_lease_duration).unwrap());
     let process_lease = match process_authority
         .store_for(node)
         .try_acquire(boot, 0)
@@ -499,11 +498,26 @@ async fn install_test_process_and_leader_authority(
         .publish_leased_recovery_incarnation(&process_lease)
         .await
         .unwrap();
+    process_lease
+}
 
-    let leader_authority = Arc::new(LeaderLeaseStore::new(Arc::clone(&store), 30_000));
+#[cfg(feature = "cluster")]
+async fn install_test_process_and_leader_authority(
+    controller: &laminar_core::cluster::control::ClusterController,
+    store: Arc<dyn object_store::ObjectStore>,
+    process_lease_duration: std::time::Duration,
+) -> laminar_core::checkpoint::LeaderProof {
+    use laminar_core::cluster::control::{
+        LeaderLeaseOwner, LeaderLeaseStore, LeaseDeadline, LeaseOutcome,
+    };
+
+    let process_lease =
+        install_test_process_authority(controller, Arc::clone(&store), process_lease_duration)
+            .await;
+    let leader_authority = Arc::new(LeaderLeaseStore::new(store, 30_000));
     let leader_owner = LeaderLeaseOwner {
-        node,
-        boot,
+        node: controller.instance_id(),
+        boot: controller.recovery_incarnation(),
         process_term: process_lease.term,
     };
     let LeaseOutcome::Acquired(leader_lease) = leader_authority
@@ -681,7 +695,7 @@ async fn complete_audited_vnode_revocation(final_owner_exit: bool) {
         )
         .await
         .unwrap();
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     let pending = db.pending_vnode_transition.lock().clone().unwrap();
     assert_eq!(
         pending.predecessor(),
@@ -977,14 +991,89 @@ async fn record_two_vnode_acquisition_checkpoint(
     reference
 }
 
+/// Commits a drain of `predecessor`'s two vnodes to `owners`; returns the target and its handoff.
+#[cfg(feature = "cluster")]
+async fn commit_two_vnode_drain(
+    authority: &laminar_core::cluster::control::LeaderLeaseStore,
+    objects: &Arc<dyn object_store::ObjectStore>,
+    assignments: &laminar_core::cluster::control::AssignmentSnapshotStore,
+    leader: &laminar_core::checkpoint::LeaderProof,
+    predecessor: &laminar_core::cluster::control::AssignmentSnapshot,
+    owners: [laminar_core::state::NodeId; 2],
+    participants: Vec<laminar_core::checkpoint::CheckpointParticipant>,
+) -> (
+    laminar_core::cluster::control::AssignmentSnapshot,
+    laminar_core::checkpoint::CommittedCheckpointRef,
+) {
+    use laminar_core::cluster::control::{AssignmentDrainDecision, AssignmentSnapshot};
+
+    let draining = predecessor
+        .next_draining(
+            AssignmentSnapshot::vnodes_from_vec(&owners),
+            participants,
+            leader.clone(),
+        )
+        .unwrap();
+    persist_test_assignment_pair(assignments, predecessor, &draining).await;
+    let handoff = record_two_vnode_acquisition_checkpoint(
+        authority,
+        objects,
+        &predecessor.assignment_fence().unwrap(),
+        leader,
+        &laminar_core::checkpoint::PipelineIdentity::empty(),
+    )
+    .await;
+    let transition = draining.drain_transition.as_ref().unwrap();
+    authority
+        .record_assignment_drain_decision(
+            &transition.leader,
+            AssignmentDrainDecision::commit(transition, leader.clone(), handoff.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let target = draining.committed_target().unwrap();
+    assignments
+        .finalize_drain(&draining, &target)
+        .await
+        .unwrap();
+    (target, handoff)
+}
+
+#[cfg(feature = "cluster")]
+async fn two_vnode_coordinator(
+    objects: &Arc<dyn object_store::ObjectStore>,
+    participant_id: u64,
+    assignment_version: u64,
+) -> crate::checkpoint_coordinator::CheckpointCoordinator {
+    let key_groups = laminar_core::state::KeyGroupCount::try_from(2_u32).unwrap();
+    let mut coordinator = crate::checkpoint_coordinator::CheckpointCoordinator::new(
+        crate::checkpoint_coordinator::CheckpointConfig::default(),
+        Box::new(
+            laminar_core::checkpoint::ObjectStoreCheckpointStore::new(Arc::clone(objects), "")
+                .with_key_group_count(key_groups)
+                .with_participant_id(participant_id),
+        ),
+    )
+    .unwrap();
+    coordinator
+        .bind_durable_decision_store(Arc::new(
+            laminar_core::checkpoint_decision::CheckpointDecisionStore::new(Arc::clone(objects)),
+        ))
+        .await
+        .unwrap();
+    coordinator
+        .bind_pipeline_identity(laminar_core::checkpoint::PipelineIdentity::empty())
+        .unwrap();
+    coordinator.set_assignment_version(assignment_version);
+    coordinator
+}
+
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn assignment_acquisition_stages_committed_vnode_for_graph_publication() {
     use laminar_core::checkpoint::{CheckpointParticipant, ObjectStoreCheckpointStore};
-    use laminar_core::checkpoint_decision::CheckpointDecisionStore;
     use laminar_core::cluster::control::{
-        AssignmentDrainDecision, AssignmentSnapshot, ClusterController, ClusterKv, InMemoryKv,
-        RotateOutcome,
+        AssignmentSnapshot, ClusterController, ClusterKv, InMemoryKv,
     };
     use laminar_core::cluster::discovery::{NodeId as ClusterNodeId, NodeInfo};
     use laminar_core::shuffle::{ShuffleReceiver, ShuffleSender};
@@ -1021,46 +1110,19 @@ async fn assignment_acquisition_stages_committed_vnode_for_graph_publication() {
             vec![local, donor],
         )
         .unwrap();
-    assignments.save_if_absent(&predecessor).await.unwrap();
-    let draining = predecessor
-        .next_draining(
-            AssignmentSnapshot::vnodes_from_vec(&[self_id, self_id]),
-            vec![local],
-            leader.clone(),
-        )
-        .unwrap();
-    assert!(matches!(
-        assignments
-            .save_if_version(&draining, predecessor.version)
-            .await
-            .unwrap(),
-        RotateOutcome::Rotated
-    ));
-
     let identity = laminar_core::checkpoint::PipelineIdentity::empty();
     let predecessor_fence = predecessor.assignment_fence().unwrap();
     let authority = controller.checkpoint_authority().unwrap();
-    let handoff = record_two_vnode_acquisition_checkpoint(
+    let (target, handoff) = commit_two_vnode_drain(
         &authority,
         &objects,
-        &predecessor_fence,
+        &assignments,
         &leader,
-        &identity,
+        &predecessor,
+        [self_id, self_id],
+        vec![local],
     )
     .await;
-    let transition = draining.drain_transition.as_ref().unwrap();
-    authority
-        .record_assignment_drain_decision(
-            &transition.leader,
-            AssignmentDrainDecision::commit(transition, leader, handoff.clone()).unwrap(),
-        )
-        .await
-        .unwrap();
-    let target = draining.committed_target().unwrap();
-    assignments
-        .finalize_drain(&draining, &target)
-        .await
-        .unwrap();
 
     let key_groups = KeyGroupCount::try_from(2_u32).unwrap();
     let registry = Arc::new(VnodeRegistry::new_unassigned(2));
@@ -1074,22 +1136,7 @@ async fn assignment_acquisition_stages_committed_vnode_for_graph_publication() {
         .await
         .unwrap();
     DbState::Running.store(&db.state);
-    let checkpoint_store = ObjectStoreCheckpointStore::new(Arc::clone(&objects), "")
-        .with_key_group_count(key_groups)
-        .with_participant_id(self_id.0);
-    let mut coordinator = crate::checkpoint_coordinator::CheckpointCoordinator::new(
-        crate::checkpoint_coordinator::CheckpointConfig::default(),
-        Box::new(checkpoint_store),
-    )
-    .unwrap();
-    coordinator
-        .bind_durable_decision_store(Arc::new(CheckpointDecisionStore::new(Arc::clone(&objects))))
-        .await
-        .unwrap();
-    coordinator
-        .bind_pipeline_identity(identity.clone())
-        .unwrap();
-    coordinator.set_assignment_version(predecessor.version);
+    let mut coordinator = two_vnode_coordinator(&objects, self_id.0, predecessor.version).await;
     coordinator.set_vnode_set(vec![0]);
     coordinator.set_last_committed_ref_for_test(handoff.clone());
     *db.coordinator.lock().await = Some(coordinator);
@@ -1108,7 +1155,7 @@ async fn assignment_acquisition_stages_committed_vnode_for_graph_publication() {
         )
         .await
         .unwrap();
-    assert!(!exact_adoption.recovery_required);
+    assert_eq!(exact_adoption, SnapshotAdoption::Adopted);
     let pending = db.pending_vnode_transition.lock().clone().unwrap();
     assert_eq!(pending.acquired_vnodes(), &[1]);
     assert_eq!(pending.state_frames().len(), 2);
@@ -1325,8 +1372,7 @@ async fn assignment_acquisition_stages_committed_vnode_for_graph_publication() {
         )
         .await
         .unwrap();
-    assert!(lagging_adoption.adopted);
-    assert!(lagging_adoption.recovery_required);
+    assert_eq!(lagging_adoption, SnapshotAdoption::AdoptedForRecovery);
     assert_eq!(lagging_registry.assignment_version(), target.version);
     assert!(lagging_db.pending_vnode_transition.lock().is_none());
     assert!(lagging_db.installed_vnode_state.lock().is_none());
@@ -1345,6 +1391,167 @@ async fn assignment_acquisition_stages_committed_vnode_for_graph_publication() {
             .load(std::sync::atomic::Ordering::Acquire),
         0
     );
+}
+
+#[cfg(feature = "cluster")]
+struct OwnerlessJoiner {
+    db: Arc<LaminarDB>,
+    registry: Arc<laminar_core::state::VnodeRegistry>,
+    predecessor: laminar_core::cluster::control::AssignmentSnapshot,
+    target: laminar_core::cluster::control::AssignmentSnapshot,
+    handoff: laminar_core::checkpoint::CommittedCheckpointRef,
+}
+
+#[cfg(feature = "cluster")]
+impl OwnerlessJoiner {
+    async fn adopt_target(&self) -> SnapshotAdoption {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        self.db
+            .adopt_assignment_snapshot(self.target.clone(), deadline)
+            .await
+            .unwrap()
+    }
+
+    fn pending_fault(&self) -> u64 {
+        self.db
+            .pending_recovery_fault
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// A running process that owns no vnode and has no checkpoint, after a drain committed one of two
+/// vnodes to it.
+#[cfg(feature = "cluster")]
+async fn ownerless_joiner() -> OwnerlessJoiner {
+    use laminar_core::checkpoint::CheckpointParticipant;
+    use laminar_core::cluster::control::{
+        AssignmentSnapshot, ClusterController, ClusterKv, InMemoryKv,
+    };
+    use laminar_core::cluster::discovery::{NodeId as ClusterNodeId, NodeInfo};
+    use laminar_core::state::{NodeId, VnodeRegistry};
+
+    let (joiner_id, staying_id, donor_id) = (NodeId(3), NodeId(1), NodeId(2));
+    let (objects, assignments) = test_assignment_history();
+    let controller_for = |node_id: NodeId| {
+        let kv: Arc<dyn ClusterKv> = Arc::new(InMemoryKv::new(ClusterNodeId(node_id.0)));
+        let (_members_tx, members_rx) = tokio::sync::watch::channel(Vec::<NodeInfo>::new());
+        Arc::new(ClusterController::new(
+            ClusterNodeId(node_id.0),
+            kv,
+            Some(Arc::clone(&assignments)),
+            members_rx,
+        ))
+    };
+    let lease_duration = std::time::Duration::from_secs(30);
+    let staying_controller = controller_for(staying_id);
+    let leader = install_test_process_and_leader_authority(
+        &staying_controller,
+        Arc::clone(&objects),
+        lease_duration,
+    )
+    .await;
+    let controller = controller_for(joiner_id);
+    install_test_process_authority(&controller, Arc::clone(&objects), lease_duration).await;
+    let authority = staying_controller.checkpoint_authority().unwrap();
+    controller.set_leader_lease_store(Arc::clone(&authority));
+    let participant = |node_id: NodeId, boot| CheckpointParticipant {
+        node_id: node_id.0,
+        boot_incarnation: boot,
+    };
+    let joiner = participant(joiner_id, controller.recovery_incarnation());
+    let staying = participant(staying_id, staying_controller.recovery_incarnation());
+    let donor = participant(donor_id, uuid::Uuid::from_u128(22));
+    let predecessor = AssignmentSnapshot::empty()
+        .next_for_participants(
+            AssignmentSnapshot::vnodes_from_vec(&[staying_id, donor_id]),
+            vec![staying, donor],
+        )
+        .unwrap();
+    let (target, handoff) = commit_two_vnode_drain(
+        &authority,
+        &objects,
+        &assignments,
+        &leader,
+        &predecessor,
+        [staying_id, joiner_id],
+        vec![staying, joiner],
+    )
+    .await;
+
+    let registry = Arc::new(VnodeRegistry::new_unassigned(2));
+    registry.set_assignment_and_version(Arc::from([staying_id, donor_id]), predecessor.version);
+    let db = LaminarDB::builder()
+        .cluster_controller(Arc::clone(&controller))
+        .cluster_checkpoint_object_store(Arc::clone(&objects))
+        .vnode_registry(Arc::clone(&registry))
+        .assignment_snapshot_store(Arc::clone(&assignments))
+        .build()
+        .await
+        .unwrap();
+    DbState::Running.store(&db.state);
+    *db.coordinator.lock().await =
+        Some(two_vnode_coordinator(&objects, joiner_id.0, predecessor.version).await);
+    OwnerlessJoiner {
+        db,
+        registry,
+        predecessor,
+        target,
+        handoff,
+    }
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn an_ownerless_process_restarts_at_the_handoff_before_it_takes_vnodes_over() {
+    let joiner = ownerless_joiner().await;
+    for _ in 0..2 {
+        let adoption = joiner.adopt_target().await;
+        assert_eq!(adoption, SnapshotAdoption::AwaitsHandoffRestart);
+        assert_eq!(
+            joiner.registry.assignment_version(),
+            joiner.predecessor.version
+        );
+    }
+    let restart = joiner.db.pending_handoff_restart().unwrap();
+    assert_eq!(
+        restart.predecessor,
+        joiner.predecessor.assignment_fence().unwrap()
+    );
+    assert_eq!(restart.handoff_epoch, joiner.handoff.epoch);
+    assert!(joiner.db.cluster_intake_fenced());
+    assert!(!joiner.db.coordinated_recovery_in_progress());
+
+    joiner.db.finish_handoff_restart();
+    joiner
+        .db
+        .coordinator
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .set_last_committed_ref_for_test(joiner.handoff.clone());
+    let adoption = joiner.adopt_target().await;
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
+    assert_eq!(joiner.registry.assignment_version(), joiner.target.version);
+    let staged = joiner.db.pending_vnode_transition.lock().clone().unwrap();
+    assert_eq!(staged.acquired_vnodes(), &[1]);
+    assert_eq!(joiner.pending_fault(), 0);
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn a_handoff_restart_that_leaves_another_cut_requires_a_coordinated_recovery() {
+    let joiner = ownerless_joiner().await;
+    assert_eq!(
+        joiner.adopt_target().await,
+        SnapshotAdoption::AwaitsHandoffRestart
+    );
+    joiner.db.finish_handoff_restart();
+
+    let adoption = joiner.adopt_target().await;
+    assert_eq!(adoption, SnapshotAdoption::AdoptedForRecovery);
+    assert!(joiner.db.pending_vnode_transition.lock().is_none());
+    assert_ne!(joiner.pending_fault(), 0);
 }
 
 #[cfg(feature = "cluster")]
@@ -3839,7 +4046,7 @@ async fn assert_replacement_process_publishes_zero_owner_topology(
         .await
         .expect("the replacement process has no predecessor heap state to revoke");
 
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), current.version + 1);
     let pending = db.pending_vnode_transition.lock().clone().unwrap();
     assert!(!pending.requires_predecessor_binding());
@@ -10938,6 +11145,59 @@ async fn topology_status_distinguishes_sealed_baseline_replay_and_runtime_releas
         .unwrap_err();
     assert!(error.to_string().contains("LDB-6043"), "{error}");
     assert!(db.catalog.get_source("still_guarded").is_none());
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn a_topology_cutover_ends_with_its_hold_or_at_the_first_fault() {
+    use std::sync::atomic::Ordering;
+
+    let authority = test_catalog_authority(Arc::new(object_store::memory::InMemory::new())).await;
+    let db = LaminarDB::builder()
+        .cluster_controller(Arc::clone(&authority.controller))
+        .cluster_checkpoint_object_store(Arc::clone(&authority.checkpoint_store))
+        .build()
+        .await
+        .unwrap();
+    for state in [DbState::Created, DbState::Running, DbState::ShuttingDown] {
+        state.store(&db.state);
+        assert!(!db.topology_cutover_in_progress(), "{state:?} with no hold");
+    }
+
+    db.topology_cut_hold.store(true, Ordering::Release);
+    for (state, cutover) in [
+        (DbState::Running, true),
+        (DbState::ShuttingDown, true),
+        (DbState::Created, true),
+        (DbState::Starting, true),
+        (DbState::Faulted, false),
+    ] {
+        state.store(&db.state);
+        assert_eq!(db.topology_cutover_in_progress(), cutover, "{state:?}");
+    }
+
+    DbState::Starting.store(&db.state);
+    let fences: [&std::sync::atomic::AtomicBool; 4] = [
+        &db.terminal_pipeline_halt,
+        &db.durable_terminal_recovery_fence,
+        &db.cluster_authority_revoked,
+        &db.coordinated_recovery_fenced,
+    ];
+    for fence in fences {
+        fence.store(true, Ordering::Release);
+        assert!(!db.topology_cutover_in_progress());
+        fence.store(false, Ordering::Release);
+        assert!(db.topology_cutover_in_progress());
+    }
+    db.pending_recovery_fault.store(1, Ordering::Release);
+    assert!(!db.topology_cutover_in_progress());
+    db.pending_recovery_fault.store(0, Ordering::Release);
+    authority.controller.set_recovering(true);
+    assert!(!db.topology_cutover_in_progress());
+    authority.controller.set_recovering(false);
+    assert!(db.topology_cutover_in_progress());
+    authority.controller.fence_process_lease();
+    assert!(!db.topology_cutover_in_progress());
 }
 
 #[cfg(feature = "cluster")]

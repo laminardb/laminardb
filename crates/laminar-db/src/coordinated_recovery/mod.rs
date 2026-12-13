@@ -81,6 +81,8 @@ fn checked_recovery_deadline(timeout: Duration) -> Option<tokio::time::Instant> 
     tokio::time::Instant::now().checked_add(timeout)
 }
 
+mod handoff_restart;
+pub(crate) use handoff_restart::HandoffRestart;
 mod local_faults;
 mod stop_acknowledgement;
 mod topology;
@@ -279,12 +281,12 @@ impl RecoveryMonitor {
             if local_fault.is_some_and(RecoveryFault::is_terminal) {
                 self.latch_durable_terminal_fault(&db, &controller, Some(controller.instance_id()));
             }
-            let local_pending = local_fault.into_iter().collect::<Vec<_>>();
-            self.hold_for_visible_or_queued_fault(&db, &controller, &local_pending);
+            self.hold_for_visible_or_queued_fault(&db, &controller, local_fault.as_slice());
             topology.pause_if_fenced(&db, &controller);
             Box::pin(self.observe(&db, &controller, local_fault)).await;
-            // Observing a new remote Prepare/Start can install the recovery latch during this
-            // await. Release private preparation immediately before any later driver action.
+            self.run_pending_handoff_restart(&db, &controller).await;
+            // Either await above can install the recovery latch. Release private preparation
+            // immediately before any later driver action.
             topology.pause_if_fenced(&db, &controller);
             let leader = controller.is_leader();
             if leader != std::mem::replace(&mut self.monitor_gates.0, leader) {
