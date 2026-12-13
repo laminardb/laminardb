@@ -32,8 +32,10 @@ impl LeaderLeaseStore {
                 .await?;
             let operation = migration.operation();
             let commit = operation.commit.as_ref().ok_or(TopologyError::Fenced)?;
-            if before.committed_topology_operation() != Some(operation)
-                || Some(before.lease.proof()) != migration.current_leader()
+            if Some(before.lease.proof()) != migration.current_leader()
+                || before
+                    .committed_topology_operation()
+                    .is_none_or(|committed| !committed.same_restore_binding(operation))
             {
                 return Err(TopologyError::Fenced);
             }
@@ -104,14 +106,10 @@ impl LeaderLeaseStore {
                 validate_manifest_budget(&checkpoint)?;
                 Some(Box::new((outcome, checkpoint)))
             };
-            let fresh = self
-                .committed_topology_restore_input(assignments, processes, operation_id, process)
-                .await?;
             let after = self.load_record().await?.ok_or(TopologyError::Fenced)?;
-            if !fresh.same_restore_requirements(&migration)
-                || before.commit_head != after.commit_head
+            if before.commit_head != after.commit_head
                 || before.lease.proof() != after.lease.proof()
-                || after.committed_topology_operation() != Some(operation)
+                || !before.keeps_committed_topology(&after)
             {
                 return Err(TopologyError::Fenced);
             }

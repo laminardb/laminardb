@@ -230,7 +230,7 @@ impl LaminarDB {
             self.ensure_topology_runtime_live(&fresh, None).await?;
             return Ok(fresh.operation().clone());
         }
-        self.validate_topology_installation(&fresh).await?;
+        self.ensure_topology_installation_current(&fresh)?;
         self.ensure_topology_runtime_ready(&fresh).await?;
         let sinks = self.owned_sink_handles.lock().clone();
         for sink in &sinks {
@@ -254,24 +254,21 @@ impl LaminarDB {
             })?;
         self.ensure_topology_runtime_ready(&fresh).await?;
         self.ensure_topology_runtime_held()?;
-        if !matches!(action, ActivationAction::Apply) {
-            controller
-                .certify_topology_installation(&fresh, binding.runtime_id)
-                .await?;
-        }
-        if matches!(action, ActivationAction::Certify) {
-            self.ensure_topology_runtime_ready(&fresh).await?;
-            return Ok(controller
-                .committed_topology_restore_input(operation)
-                .await?
-                .operation()
-                .clone());
-        }
-        let fresh = controller
-            .committed_topology_restore_input(operation)
-            .await?;
-        if matches!(action, ActivationAction::Release) {
-            controller.release_topology_target(&fresh).await?;
+        match action {
+            ActivationAction::Apply => {}
+            ActivationAction::Certify => {
+                let status = controller
+                    .certify_topology_installation(&fresh, binding.runtime_id)
+                    .await?;
+                self.ensure_topology_runtime_ready(&fresh).await?;
+                return Ok(status);
+            }
+            ActivationAction::Release => {
+                controller
+                    .certify_topology_installation(&fresh, binding.runtime_id)
+                    .await?;
+                controller.release_topology_target(&fresh).await?;
+            }
         }
         let released = controller
             .committed_topology_restore_input(operation)
@@ -309,7 +306,7 @@ impl LaminarDB {
         {
             return Err(TopologyError::Fenced.into());
         }
-        self.validate_topology_installation(&after).await?;
+        self.ensure_topology_installation_current(&after)?;
         self.ensure_topology_runtime_ready(&after).await?;
         {
             let _transition = self.cluster_authority_transition.lock();

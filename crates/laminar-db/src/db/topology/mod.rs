@@ -1,8 +1,8 @@
 //! Durable topology status, admission and exact committed runtime lifecycle.
 
 use laminar_core::cluster::control::{
-    TopologyAdmissionStatus, TopologyCatalogState, TopologyJournalUsage, TopologyOperationId,
-    TopologyVersion,
+    ClusterController, TopologyAdmissionStatus, TopologyCatalogState, TopologyJournalUsage,
+    TopologyOperationId, TopologyVersion,
 };
 use std::sync::atomic::Ordering;
 
@@ -187,13 +187,9 @@ impl LaminarDB {
             && release_observed
             && !self.source_gate.load(Ordering::Acquire)
             && !self.topology_cut_hold.load(Ordering::Acquire)
-            && !self.cluster_authority_revoked.load(Ordering::Acquire)
-            && !self.durable_terminal_recovery_fence.load(Ordering::Acquire)
-            && !self.terminal_pipeline_halt.load(Ordering::Acquire)
-            && !self.coordinated_recovery_in_progress()
-            && controller.as_ref().is_some_and(|controller| {
-                controller.process_lease_is_live() && !controller.is_recovering()
-            })
+            && controller
+                .as_ref()
+                .is_some_and(|controller| self.has_live_authority_outside_recovery(controller))
             && replayed_version == committed_version
         {
             replayed_version
@@ -207,6 +203,35 @@ impl LaminarDB {
             live_migration: live.map(|commit| commit.topology_version),
             journal: store.topology_journal_usage().await?,
         })
+    }
+
+    /// Whether this node holds its pipeline only to move it to a topology migration's target.
+    /// Committed reads answer throughout. A fault, a recovery round or a lost process lease ends
+    /// the cutover, even while the migration's cut is still held.
+    #[must_use]
+    pub fn topology_cutover_in_progress(&self) -> bool {
+        self.topology_cut_hold.load(Ordering::Acquire)
+            && DbState::load(&self.state) != DbState::Faulted
+            && !self.is_closed()
+            && self.pending_recovery_fault.load(Ordering::Acquire) == 0
+            && self
+                .cluster_controller
+                .lock()
+                .as_ref()
+                .is_some_and(|controller| self.has_live_authority_outside_recovery(controller))
+    }
+
+    /// Whether no fence, terminal halt, recovery round or lost process lease holds this node.
+    pub(crate) fn has_live_authority_outside_recovery(
+        &self,
+        controller: &ClusterController,
+    ) -> bool {
+        !self.cluster_authority_revoked.load(Ordering::Acquire)
+            && !self.terminal_pipeline_halt.load(Ordering::Acquire)
+            && !self.durable_terminal_recovery_fence.load(Ordering::Acquire)
+            && !self.coordinated_recovery_in_progress()
+            && controller.process_lease_is_live()
+            && !controller.is_recovering()
     }
 }
 

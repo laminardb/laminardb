@@ -219,7 +219,7 @@ including remote AI — runs normally.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/health` | Liveness probe |
-| GET | `/ready` | Readiness probe (pipelines started) |
+| GET | `/ready` | Readiness probe (pipelines started; a planned cluster topology migration keeps it at 200) |
 | GET | `/metrics` | Prometheus text metrics |
 | GET | `/api/v1/sources` | List configured sources |
 | GET | `/api/v1/sinks` | List configured sinks |

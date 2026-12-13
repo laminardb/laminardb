@@ -27,15 +27,10 @@ impl TopologyDriver {
     fn available(db: &LaminarDB, controller: &ClusterController) -> bool {
         !db.is_closed()
             && !db.shutdown.load(Ordering::Acquire)
-            && !db.cluster_authority_revoked.load(Ordering::Acquire)
-            && !db.durable_terminal_recovery_fence.load(Ordering::Acquire)
-            && !db.terminal_pipeline_halt.load(Ordering::Acquire)
             && db.pending_recovery_fault.load(Ordering::Acquire) == 0
             && db.last_fault.lock().is_none()
-            && !db.coordinated_recovery_in_progress()
-            && !controller.is_recovering()
             && !controller.is_draining()
-            && controller.process_lease_is_live()
+            && db.has_live_authority_outside_recovery(controller)
     }
 
     /// Drop private preparation before the recovery owner tries to acquire the compiler slot.

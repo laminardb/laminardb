@@ -34,8 +34,7 @@ impl LaminarDB {
             let status = controller
                 .certify_topology_target_preparation(&image.input)
                 .await?;
-            self.validate_topology_retirement_input(&image.input)
-                .await?;
+            self.ensure_topology_parent_held(&image.input).await?;
             Ok(status)
         })
         .await

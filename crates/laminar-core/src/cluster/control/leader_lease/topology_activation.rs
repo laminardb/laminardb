@@ -3,9 +3,10 @@
 use uuid::Uuid;
 
 use super::topology_admission::{CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS};
+use super::topology_audit::read_roster;
 use super::{
-    read_authority_record, AssignmentSnapshotStore, AuthorityCreateOutcome, LeaderLeaseStore,
-    LeaseError, RecoveryFaultDisposition, TOPOLOGY_INSTALLATION_RECORD_VERSION,
+    read_authority_record, AssignmentSnapshotStore, LeaderLeaseStore, LeaseError,
+    RecoveryFaultDisposition, TOPOLOGY_INSTALLATION_RECORD_VERSION,
 };
 use crate::checkpoint::LeaderProof;
 use crate::cluster::control::{
@@ -78,9 +79,8 @@ impl LeaderLeaseStore {
                     return Ok(false);
                 }
             }
-            for process in &round.processes {
-                self.require_topology_process(processes, *process).await?;
-            }
+            self.require_topology_processes(processes, round.processes.iter().copied())
+                .await?;
             let after = self.load_record().await?.ok_or(TopologyError::Fenced)?;
             Self::require_topology_release_authority(&after, &fresh)?;
             Ok(after.lease.proof() == head.lease.proof()
@@ -106,7 +106,7 @@ impl LeaderLeaseStore {
     ///
     /// # Errors
     /// Rejects stale runtime/process/assignment/leader, mixed capability, competing checkpoint,
-    /// recovery/cleanup or an uncertain 15-second/16-CAS budget. Reread the same operation.
+    /// recovery/cleanup or an uncertain 15-second budget. Reread the same operation.
     pub async fn certify_topology_installation(
         &self,
         assignments: &AssignmentSnapshotStore,
@@ -168,11 +168,7 @@ impl LeaderLeaseStore {
         }
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             for _ in 0..MAX_ADMISSION_ATTEMPTS {
-                let published = self
-                    .load_published_authority_head()
-                    .await?
-                    .ok_or(TopologyError::Fenced)?;
-                let current = &published.record;
+                let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 let fresh = self
                     .committed_topology_restore_input(
                         assignments,
@@ -198,14 +194,14 @@ impl LeaderLeaseStore {
                 }
                 if let Some((round, epoch)) = recovery {
                     self.audit_recovery_topology_from(
-                        current,
+                        &current,
                         round,
                         Some(epoch),
                         Some((assignments, processes)),
                     )
                     .await
                     .map_err(super::topology_admission::topology_checkpoint_error)?;
-                    let inventory = Self::recovery_fault_inventory_from(current);
+                    let inventory = Self::recovery_fault_inventory_from(&current);
                     if round.topology_binding().is_none()
                         || inventory.revision() != round.fault_revision()
                         || inventory.faults() != round.faults
@@ -225,7 +221,7 @@ impl LeaderLeaseStore {
                         return Ok(operation.clone());
                     }
                 } else {
-                    Self::require_topology_installation_authority(current, &fresh)?;
+                    Self::require_topology_installation_authority(&current, &fresh)?;
                 }
                 let same_round = operation.activation.as_ref().filter(|round| {
                     round.leader == current.lease.proof()
@@ -255,61 +251,39 @@ impl LeaderLeaseStore {
                 {
                     return Err(TopologyError::Fenced);
                 }
-                let mut lease = current.lease.clone();
-                lease.seq = lease
-                    .seq
-                    .checked_add(1)
-                    .ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-                let sequence = lease.seq;
-                let mut next = current.preserve_with_lease(lease);
-                next.version = next.version.max(TOPOLOGY_INSTALLATION_RECORD_VERSION);
-                if recovery.is_some() {
-                    next.version = next.version.max(super::TOPOLOGY_RECOVERY_RECORD_VERSION);
-                }
-                let operation = &mut next.topology_operations[index];
-                let mut round = same_round.cloned().unwrap_or_else(|| TopologyActivation {
-                    leader: current.lease.proof(),
-                    recovery_round: recovery.map(|(round, _)| round.id),
-                    assignment: fresh.assignment().clone(),
-                    processes: fresh.processes().to_vec(),
-                    authority_sequence: sequence,
-                    installations: Vec::new(),
-                    release: None,
-                });
-                round.installations.push(TopologyInstallationReceipt {
-                    process: input.process(),
-                    runtime_id,
-                    protocol_version,
-                    authority_sequence: sequence,
-                });
-                round
-                    .installations
-                    .sort_by_key(|receipt| receipt.process.participant.node_id);
-                operation.activation = Some(round);
-                operation.phase = TopologyAdmissionPhase::Activating;
-                operation.status_sequence = sequence;
-                for process in fresh.processes() {
-                    self.require_topology_process(processes, *process).await?;
-                }
-                match self
-                    .create_authority_record(Some(&published), &next)
-                    .await?
-                {
-                    AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                        let after = self
-                            .committed_topology_restore_input(
-                                assignments,
-                                processes,
-                                input.operation().operation_id,
-                                input.process(),
-                            )
-                            .await?;
-                        if !after.same_restore_requirements(input) {
-                            return Err(TopologyError::Fenced);
-                        }
-                        return Ok(after.operation().clone());
-                    }
-                    AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
+                let appended = self
+                    .append_topology_transition(&current, index, |next, sequence| {
+                        next.version = next.version.max(if recovery.is_some() {
+                            super::TOPOLOGY_RECOVERY_RECORD_VERSION
+                        } else {
+                            TOPOLOGY_INSTALLATION_RECORD_VERSION
+                        });
+                        let operation = &mut next.topology_operations[index];
+                        let mut round = same_round.cloned().unwrap_or_else(|| TopologyActivation {
+                            leader: current.lease.proof(),
+                            recovery_round: recovery.map(|(round, _)| round.id),
+                            assignment: fresh.assignment().clone(),
+                            processes: fresh.processes().to_vec(),
+                            authority_sequence: sequence,
+                            installations: Vec::new(),
+                            release: None,
+                        });
+                        round.installations.push(TopologyInstallationReceipt {
+                            process: input.process(),
+                            runtime_id,
+                            protocol_version,
+                            authority_sequence: sequence,
+                        });
+                        round
+                            .installations
+                            .sort_by_key(|receipt| receipt.process.participant.node_id);
+                        operation.activation = Some(round);
+                        operation.phase = TopologyAdmissionPhase::Activating;
+                        Ok(())
+                    })
+                    .await?;
+                if let Some(operation) = appended {
+                    return Ok(operation);
                 }
             }
             Err(TopologyError::Contended)
@@ -334,11 +308,7 @@ impl LeaderLeaseStore {
     ) -> Result<TopologyAdmissionStatus, TopologyError> {
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             for _ in 0..MAX_ADMISSION_ATTEMPTS {
-                let published = self
-                    .load_published_authority_head()
-                    .await?
-                    .ok_or(TopologyError::Fenced)?;
-                let current = &published.record;
+                let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 if !current.lease.matches_proof(proof)
                     || proof.owner.node_id != input.process().participant.node_id
                     || proof.owner.boot_id != input.process().participant.boot_incarnation
@@ -368,7 +338,7 @@ impl LeaderLeaseStore {
                     tokio::task::yield_now().await;
                     continue;
                 }
-                Self::require_topology_release_authority(current, &fresh)?;
+                Self::require_topology_release_authority(&current, &fresh)?;
                 let round = operation.activation.as_ref().ok_or_else(|| {
                     TopologyError::Conflict("target runtime installation has not begun".into())
                 })?;
@@ -383,49 +353,26 @@ impl LeaderLeaseStore {
                 if round.release.is_some() {
                     return Ok(operation.clone());
                 }
-                Self::require_topology_installation_authority(current, &fresh)?;
+                Self::require_topology_installation_authority(&current, &fresh)?;
                 if round.leader != *proof {
                     return Err(TopologyError::Fenced);
                 }
-                for process in &round.processes {
-                    self.require_topology_process(processes, *process).await?;
-                }
-                let mut lease = current.lease.clone();
-                lease.seq = lease
-                    .seq
-                    .checked_add(1)
-                    .ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-                let sequence = lease.seq;
-                let mut next = current.preserve_with_lease(lease);
-                let operation = &mut next.topology_operations[index];
-                operation
-                    .activation
-                    .as_mut()
-                    .ok_or(TopologyError::Fenced)?
-                    .release = Some(TopologyRelease {
-                    authority_sequence: sequence,
-                });
-                operation.phase = TopologyAdmissionPhase::Active;
-                operation.status_sequence = sequence;
-                match self
-                    .create_authority_record(Some(&published), &next)
-                    .await?
-                {
-                    AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                        let after = self
-                            .committed_topology_restore_input(
-                                assignments,
-                                processes,
-                                input.operation().operation_id,
-                                input.process(),
-                            )
-                            .await?;
-                        if !after.same_restore_requirements(input) {
-                            return Err(TopologyError::Fenced);
-                        }
-                        return Ok(after.operation().clone());
-                    }
-                    AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
+                let appended = self
+                    .append_topology_transition(&current, index, |next, sequence| {
+                        let operation = &mut next.topology_operations[index];
+                        operation
+                            .activation
+                            .as_mut()
+                            .ok_or(TopologyError::Fenced)?
+                            .release = Some(TopologyRelease {
+                            authority_sequence: sequence,
+                        });
+                        operation.phase = TopologyAdmissionPhase::Active;
+                        Ok(())
+                    })
+                    .await?;
+                if let Some(operation) = appended {
+                    return Ok(operation);
                 }
             }
             Err(TopologyError::Contended)
@@ -497,7 +444,7 @@ impl LeaderLeaseStore {
                     .iter()
                     .map(|release| release.authority_sequence),
             );
-        for sequence in sequences {
+        read_roster(sequences.map(|sequence| async move {
             let anchor = read_authority_record(self.store.as_ref(), sequence)
                 .await?
                 .ok_or_else(|| {
@@ -548,7 +495,9 @@ impl LeaderLeaseStore {
                     "installation/Release differs from its exact immutable append".into(),
                 ));
             }
-        }
+            Ok(())
+        }))
+        .await?;
         Ok(())
     }
 }

@@ -400,6 +400,10 @@ Other SQL statements and the other HTTP routes, `/ready` included, answer 503 un
 No checkpoint commits during the round, so a recent read issued then waits for it to end or fails
 at its deadline.
 
+A topology migration also stops and restarts every node's pipeline, but `/ready` keeps answering 200
+and the nodes keep serving committed data. If the migration fails and the cluster has to recover,
+`/ready` answers 503 during that round, as above.
+
 A subscription ends when its node stops. To continue it without a gap, reconnect to another node
 with `as_of_epoch` set to the last progress epoch: it restarts with the view's rows at that epoch,
 which equal the rows already folded, then continues with the changes. While that epoch is still

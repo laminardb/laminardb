@@ -641,9 +641,19 @@ async fn predecessor_failure_fixture(
     )
 }
 
+const SURVIVING_PREDECESSOR: CheckpointParticipant = CheckpointParticipant {
+    node_id: 1,
+    boot_incarnation: uuid::Uuid::from_u128(11),
+};
+
 const DEAD_PREDECESSOR: CheckpointParticipant = CheckpointParticipant {
     node_id: 2,
     boot_incarnation: uuid::Uuid::from_u128(22),
+};
+
+const SECOND_FAILURE: CheckpointParticipant = CheckpointParticipant {
+    node_id: 3,
+    boot_incarnation: uuid::Uuid::from_u128(33),
 };
 
 async fn dead_predecessor_fixture() -> (
@@ -1189,7 +1199,7 @@ async fn stopped_recovery_owner_publishes_the_next_committed_drain_topology() {
         )
         .await
         .expect("the exact stopped recovery generation must publish its successor topology");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(registry.owner(0), NodeId(2));
     assert!(db.pending_vnode_transition.lock().is_none());
@@ -1311,7 +1321,7 @@ async fn stopped_recovery_owner_publishes_successor_after_driver_candidacy_loss(
         .await
         .expect("an exact stopped owner must topology-publish its audited recovery successor");
 
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(
         registry.snapshot().as_ref(),
@@ -1428,7 +1438,7 @@ async fn recovery_adoption_execution_budget_starts_after_serialization() {
         .unwrap()
         .expect("serialized recovery adoption must retain its full execution budget");
     assert!(started.elapsed() > operation_timeout);
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), current.version + 1);
 }
 
@@ -1573,7 +1583,7 @@ async fn stopped_recovery_final_owner_publishes_a_committed_drain_topology() {
         )
         .await
         .expect("an exact stopped owner must topology-publish an audited Commit");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(
         registry.snapshot().as_ref(),
@@ -1630,7 +1640,7 @@ async fn stopped_recovery_owner_publishes_an_aborted_drain_rollback_topology() {
         )
         .await
         .expect("an exact stopped owner must topology-publish an audited Abort rollback");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(
         registry.snapshot().as_ref(),
@@ -1669,7 +1679,7 @@ async fn stopped_recovery_evidence_participant_publishes_an_ownerless_abort_topo
         )
         .await
         .expect("an exact stopped evidence participant must publish an ownerless Abort rollback");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(
         registry.snapshot().as_ref(),
@@ -1915,7 +1925,7 @@ async fn faulted_owner_cold_publishes_the_next_committed_drain_topology() {
         )
         .await
         .expect("a faulted owner must cold-publish an exact committed drain target");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(registry.owner(0), NodeId(2));
     assert!(db.pending_vnode_transition.lock().is_none());
@@ -1961,7 +1971,7 @@ async fn already_faulted_recovery_adoption_preserves_terminal_drain_authority() 
         .await
         .expect("an already-cold adoption must retain audited terminal-drain authority");
 
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(registry.owner(0), NodeId(2));
     assert!(db.pending_vnode_transition.lock().is_none());
@@ -1989,7 +1999,7 @@ async fn faulted_owner_cold_publishes_an_aborted_drain_rollback_topology() {
         )
         .await
         .expect("a faulted owner must cold-publish an audited Abort rollback");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     let target_owners = target.to_vnode_vec(1).unwrap();
     assert_eq!(registry.snapshot().as_ref(), target_owners.as_slice());
@@ -2138,10 +2148,11 @@ async fn failure_recovery_retains_a_healthy_predecessor_with_no_rendezvous_share
     assert_eq!(registry.assignment_version(), recovery.version);
 }
 
-/// Node 1 and its active peer, node 2, each own one vnode.
-async fn two_owner_fixture() -> (ClusterController, AssignmentSnapshot) {
+/// Node 1 and its peer, node 2, each own one vnode.
+async fn two_owner_fixture(
+    peer_state: laminar_core::cluster::discovery::NodeState,
+) -> (ClusterController, AssignmentSnapshot) {
     use laminar_core::cluster::control::{ClusterKv, InMemoryKv};
-    use laminar_core::cluster::discovery::NodeState;
 
     let owners = [NodeId(1), NodeId(2)];
     let [local, peer] = owners;
@@ -2151,8 +2162,7 @@ async fn two_owner_fixture() -> (ClusterController, AssignmentSnapshot) {
     kv.seed(peer, "control:recovery-incarnation", peer_boot.to_string());
     let control: Arc<dyn ClusterKv> = kv.clone();
     let recovery: Arc<dyn ClusterKv> = kv;
-    let (_members_tx, members_rx) =
-        tokio::sync::watch::channel(vec![member(peer, NodeState::Active)]);
+    let (_members_tx, members_rx) = tokio::sync::watch::channel(vec![member(peer, peer_state)]);
     let controller = ClusterController::new_with_recovery_incarnation(
         local, control, recovery, None, members_rx, local_boot,
     );
@@ -2163,7 +2173,8 @@ async fn two_owner_fixture() -> (ClusterController, AssignmentSnapshot) {
 
 #[tokio::test]
 async fn recent_quorum_miss_bypasses_stale_active_membership() {
-    let (controller, current) = two_owner_fixture().await;
+    let (controller, current) =
+        two_owner_fixture(laminar_core::cluster::discovery::NodeState::Active).await;
     controller.note_unresponsive(&current.participants[1..]);
 
     let reason = predecessor_cut_unavailability(&controller, &current).await;
@@ -2176,7 +2187,8 @@ async fn recent_quorum_miss_bypasses_stale_active_membership() {
 
 #[tokio::test]
 async fn draining_leader_certifies_its_own_source_cut() {
-    let (controller, current) = two_owner_fixture().await;
+    let (controller, current) =
+        two_owner_fixture(laminar_core::cluster::discovery::NodeState::Active).await;
     controller.begin_drain();
 
     assert_eq!(
@@ -3121,8 +3133,7 @@ async fn recovery_materialization_aborts_the_unresolved_predecessor_checkpoint()
         .expect("recovery must publish a terminal predecessor outcome");
     assert!(outcome_is_exact_abort_for_inventory(
         &settlement,
-        &inventory,
-        inventory.assignment_fence.as_ref().unwrap(),
+        &inventory
     ));
     assert_eq!(
         authority.cluster_checkpoint_artifacts().await.unwrap(),
@@ -3143,6 +3154,256 @@ async fn recovery_materialization_aborts_the_unresolved_predecessor_checkpoint()
         authority.cluster_checkpoint_artifacts().await.unwrap(),
         Some(inventory)
     );
+}
+
+/// `settled_by_first_recovery` selects whether the first recovery aborted the checkpoint before
+/// its own assignment was replaced. No recovery round cleaned the artifacts in either case.
+async fn recover_over_an_older_assignments_checkpoint(settled_by_first_recovery: bool) {
+    let (
+        db,
+        controller,
+        durable,
+        _registry,
+        current,
+        _process_authority,
+        _authority_store,
+        _checkpoint_dir,
+    ) = predecessor_failure_fixture(
+        SURVIVING_PREDECESSOR,
+        DEAD_PREDECESSOR,
+        vec![NodeId(1), NodeId(2)],
+        vec![SECOND_FAILURE],
+    )
+    .await;
+    let authority = controller.checkpoint_authority().unwrap();
+    let committed = authority
+        .highest_cluster_committed_outcome()
+        .await
+        .unwrap()
+        .and_then(|outcome| outcome.committed_checkpoint)
+        .expect("fixture must publish the predecessor checkpoint");
+    let committed = authority
+        .load_committed_checkpoint(&committed)
+        .await
+        .unwrap();
+    let inventory = admit_cluster_checkpoint_artifacts_for_test(
+        &authority,
+        &controller.capture_leader_proof().unwrap(),
+        &laminar_core::checkpoint::CommittedCheckpointIndex {
+            epoch: committed.epoch + 1,
+            checkpoint_id: committed.checkpoint_id + 1,
+            ..committed
+        },
+    )
+    .await;
+
+    controller.note_unresponsive(&[DEAD_PREDECESSOR]);
+    let first = materialize_recovery_successor(
+        &db,
+        &durable,
+        &controller,
+        &current,
+        &[SURVIVING_PREDECESSOR, SECOND_FAILURE],
+    )
+    .await;
+    if settled_by_first_recovery {
+        settle_predecessor_checkpoint(&durable, &controller, &first)
+            .await
+            .unwrap();
+    }
+    controller.note_unresponsive(&[SECOND_FAILURE]);
+    let second = materialize_recovery_successor(
+        &db,
+        &durable,
+        &controller,
+        &first,
+        &[SURVIVING_PREDECESSOR],
+    )
+    .await;
+
+    settle_predecessor_checkpoint(&durable, &controller, &second)
+        .await
+        .expect("an older assignment's checkpoint must not block the recovery");
+    let settlement = authority
+        .cluster_attempt_settlement(inventory.attempt)
+        .await
+        .unwrap()
+        .expect("the recovery must leave the older checkpoint terminal");
+    assert!(outcome_is_exact_abort_for_inventory(
+        &settlement,
+        &inventory
+    ));
+    assert_eq!(
+        authority.cluster_checkpoint_artifacts().await.unwrap(),
+        Some(inventory),
+        "artifact cleanup waits for a stopped quorum"
+    );
+}
+
+async fn materialize_recovery_successor(
+    db: &Arc<LaminarDB>,
+    durable: &Arc<AssignmentSnapshotStore>,
+    controller: &ClusterController,
+    current: &AssignmentSnapshot,
+    participants: &[CheckpointParticipant],
+) -> AssignmentSnapshot {
+    let owners = participants
+        .iter()
+        .map(|participant| NodeId(participant.node_id))
+        .cycle()
+        .take(current.vnodes.len())
+        .collect::<Vec<_>>();
+    let proposal = current
+        .next_for_participants(
+            AssignmentSnapshot::vnodes_from_vec(&owners),
+            participants.to_vec(),
+        )
+        .unwrap();
+    let decision = authorize_recovery_successor(
+        db,
+        durable,
+        controller,
+        current,
+        proposal,
+        Duration::from_secs(5),
+        "process lost during a recovery",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        controller
+            .checkpoint_authority()
+            .unwrap()
+            .materialize_assignment_recovery(decision.target_version())
+            .await
+            .unwrap(),
+        RotateOutcome::Rotated
+    ));
+    durable.load().await.unwrap().unwrap()
+}
+
+async fn settle_predecessor_checkpoint(
+    durable: &AssignmentSnapshotStore,
+    controller: &ClusterController,
+    target: &AssignmentSnapshot,
+) -> Result<(), String> {
+    abort_predecessor_checkpoint_for_recovery(
+        durable,
+        controller,
+        target,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn recovery_aborts_a_checkpoint_two_assignments_old() {
+    recover_over_an_older_assignments_checkpoint(false).await;
+}
+
+#[tokio::test]
+async fn recovery_accepts_the_uncleaned_abort_of_an_older_assignment() {
+    recover_over_an_older_assignments_checkpoint(true).await;
+}
+
+#[tokio::test]
+async fn the_rebalancer_replaces_an_assignment_that_was_never_certified() {
+    recover_over_an_uncertified_assignment(true).await;
+}
+
+#[tokio::test]
+async fn the_snapshot_watcher_replaces_an_assignment_that_was_never_certified() {
+    recover_over_an_uncertified_assignment(false).await;
+}
+
+async fn recover_over_an_uncertified_assignment(by_rebalancer: bool) {
+    let replacement = CheckpointParticipant {
+        node_id: 4,
+        boot_incarnation: uuid::Uuid::from_u128(44),
+    };
+    let (
+        db,
+        controller,
+        durable,
+        registry,
+        _current,
+        _process_authority,
+        _authority_store,
+        _checkpoint_dir,
+    ) = predecessor_failure_fixture(
+        SURVIVING_PREDECESSOR,
+        DEAD_PREDECESSOR,
+        vec![NodeId(1), NodeId(2)],
+        vec![SECOND_FAILURE, replacement],
+    )
+    .await;
+    controller.note_unresponsive(&[DEAD_PREDECESSOR]);
+    try_rebalance(
+        &db,
+        &controller,
+        &durable,
+        &registry,
+        &[NodeId(1), NodeId(3)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .expect("a survivor that gains no vnode keeps its graph");
+    let uncertified = durable.load().await.unwrap().unwrap();
+    assert_eq!(registry.assignment_version(), uncertified.version);
+    assert!(
+        db.has_unapplied_vnode_transition(),
+        "the graph must wait for the certificate of the assignment it moves to"
+    );
+
+    controller.note_unresponsive(&[SECOND_FAILURE]);
+    let successor = materialize_recovery_successor(
+        &db,
+        &durable,
+        &controller,
+        &uncertified,
+        &[SURVIVING_PREDECESSOR, replacement],
+    )
+    .await;
+    assert_eq!(
+        successor.vnodes[&0], uncertified.vnodes[&0],
+        "a survivor that gained a vnode would retire its graph for that reason"
+    );
+    if by_rebalancer {
+        recovery_adoption::adopt_materialized_recovery_head(
+            &db,
+            &durable,
+            &controller,
+            &registry,
+            &successor,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("the uncertified assignment must not block the recovery that replaces it");
+    } else {
+        let shutdown = CancellationToken::new();
+        let watcher = spawn_snapshot_watcher(
+            Arc::clone(&db),
+            Arc::clone(&durable),
+            Arc::clone(&registry),
+            shutdown.clone(),
+            RebalanceConfig::test_defaults(),
+            Some(Arc::clone(&controller)),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while registry.assignment_version() < successor.version {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the uncertified assignment must not block the recovery that replaces it");
+        shutdown.cancel();
+        watcher.await.unwrap();
+    }
+    assert_eq!(registry.assignment_version(), successor.version);
+    assert!(!db.has_unapplied_vnode_transition());
+    assert_eq!(DbState::load(&db.state), DbState::Faulted);
+    assert!(db.cluster_intake_fenced());
 }
 
 #[tokio::test]
@@ -3263,6 +3524,26 @@ async fn recovery_adoption_fault_scope_excludes_an_ownerless_process() {
         local_recovery_assignment_scope(&target, &ownerless_controller).unwrap(),
         LocalRecoveryAssignmentScope::Ownerless
     );
+    let target_fence = target.assignment_fence().unwrap();
+    let owners = [NodeId(owner.node_id)];
+    let staged = crate::vnode_transition_staging::PendingVnodeTransition::assignment_change(
+        target_fence.clone(),
+        &owners,
+        CheckpointAssignmentFence::from_owner_map(
+            target_fence.assignment_version + 1,
+            &[owner.node_id],
+            vec![owner],
+        )
+        .unwrap(),
+        &owners,
+        ownerless_process,
+        laminar_core::checkpoint::PipelineIdentity::empty(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    *ownerless_db.pending_vnode_transition.lock() = Some(Arc::new(staged));
     prepare_recovery_assignment_adoption(
         &ownerless_db,
         &durable,
@@ -3274,6 +3555,10 @@ async fn recovery_adoption_fault_scope_excludes_an_ownerless_process() {
     .await
     .unwrap();
     assert!(ownerless_db.cluster_intake_fenced());
+    assert!(
+        ownerless_db.has_unapplied_vnode_transition(),
+        "a graph without vnodes finishes its transition without a certificate"
+    );
     assert_eq!(
         ownerless_db
             .pending_recovery_fault
@@ -4036,7 +4321,7 @@ async fn recovery_adoption_waits_for_compute_fault_publication_after_authority_a
         .expect("recovery adoption remained blocked after the authority audit resumed")
         .unwrap()
         .expect("the faulted generation must use cold recovery in the same adoption attempt");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), current.version + 1);
     assert!(db.pending_vnode_transition.lock().is_none());
     assert!(db.installed_vnode_state.lock().is_none());
@@ -4108,7 +4393,7 @@ async fn recovery_decision_fault_precedes_graph_execution_drain() {
 }
 
 #[tokio::test]
-async fn cold_recovery_adoption_requires_the_coordinated_lifecycle_fence() {
+async fn cold_recovery_adoption_requires_the_lifecycle_fence_and_a_recovering_owner() {
     let self_id = NodeId(1);
     let (
         db,
@@ -4149,20 +4434,31 @@ async fn cold_recovery_adoption_requires_the_coordinated_lifecycle_fence() {
     db.installed_vnode_state.lock().take();
     crate::db::DbState::Faulted.store(&db.state);
 
-    let error = db
-        .adopt_recovery_assignment_snapshot(successor, Duration::from_secs(1))
+    for (lifecycle_fenced, recovering) in [(false, true), (true, false)] {
+        db.coordinated_recovery_fenced
+            .store(lifecycle_fenced, Ordering::Release);
+        controller.set_recovering(recovering);
+        let error = db
+            .adopt_recovery_assignment_snapshot(successor.clone(), Duration::from_secs(1))
+            .await
+            .expect_err("cold publication requires coordinated recovery lifecycle ownership");
+        assert!(error.to_string().contains("recovery lifecycle fence"));
+        assert_eq!(registry.assignment_version(), current.version);
+        assert!(db.pending_vnode_transition.lock().is_none());
+        assert!(db.installed_vnode_state.lock().is_none());
+    }
+
+    controller.set_recovering(true);
+    db.adopt_recovery_assignment_snapshot(successor.clone(), Duration::from_secs(1))
         .await
-        .expect_err("cold publication requires coordinated recovery lifecycle ownership");
-    assert!(error.to_string().contains("recovery lifecycle fence"));
-    assert_eq!(registry.assignment_version(), current.version);
-    assert!(db.pending_vnode_transition.lock().is_none());
-    assert!(db.installed_vnode_state.lock().is_none());
+        .unwrap();
+    assert_eq!(registry.assignment_version(), successor.version);
 }
 
-/// A migration that cannot install its target leaves the parent graph retired with this node's
-/// vnodes still assigned to it.
-async fn survivor_of_an_uninstalled_migration_adopts_a_replacement_roster(stopped: DbState) {
-    let survivor = NodeId(1);
+/// Node 1 adopts the successor that replaces its failed peer with node 3. `prepare` sets the state
+/// node 1 is in when the successor arrives.
+async fn adopt_a_replacement_roster(prepare: impl AsyncFnOnce(&LaminarDB)) -> Arc<LaminarDB> {
+    let local = NodeId(1);
     let failed = NodeId(2);
     let replacement = CheckpointParticipant {
         node_id: 3,
@@ -4179,41 +4475,145 @@ async fn survivor_of_an_uninstalled_migration_adopts_a_replacement_roster(stoppe
         _checkpoint_dir,
     ) = predecessor_failure_fixture(
         CheckpointParticipant {
-            node_id: survivor.0,
+            node_id: local.0,
             boot_incarnation: uuid::Uuid::from_u128(11),
         },
         CheckpointParticipant {
             node_id: failed.0,
             boot_incarnation: uuid::Uuid::from_u128(22),
         },
-        vec![survivor, failed],
+        vec![local, failed],
         vec![replacement],
     )
     .await;
     controller.note_unresponsive(&current.participants[1..]);
     db.set_source_gate(true);
-    db.topology_cut_hold.store(true, Ordering::Release);
     db.installed_vnode_state.lock().take();
-    *db.startup_attempt.lock() =
-        Some(crate::pipeline_lifecycle::StartupAttempt::completed_success_for_test());
-    db.runtime_shutdown.write().cancel();
-    stopped.store(&db.state);
+    prepare(&db).await;
 
     let version = try_rebalance(
         &db,
         &controller,
         &durable,
         &registry,
-        &[survivor, NodeId(replacement.node_id)],
+        &[local, NodeId(replacement.node_id)],
         RebalanceConfig::test_defaults(),
     )
     .await
-    .expect("a stopped survivor must adopt the recovery successor");
+    .expect("the local process must adopt the recovery successor");
 
     assert_eq!(version, Some(current.version + 1));
     assert_eq!(registry.assignment_version(), current.version + 1);
-    assert_eq!(registry.snapshot()[0], survivor);
+    assert_eq!(registry.snapshot()[0], local);
     assert_eq!(registry.snapshot()[1], NodeId(replacement.node_id));
+    db
+}
+
+#[tokio::test]
+async fn recovery_settles_a_drain_only_while_its_whole_predecessor_roster_is_present() {
+    use laminar_core::cluster::discovery::NodeState;
+
+    for (peer_state, settles) in [
+        (NodeState::Active, true),
+        (NodeState::Draining, true),
+        (NodeState::Suspected, false),
+        (NodeState::Left, false),
+    ] {
+        let (controller, current) = two_owner_fixture(peer_state).await;
+        let controller = Arc::new(controller);
+        let _leader_lease = grant_test_leadership(&controller).await;
+        let draining = current
+            .next_draining(
+                BTreeMap::from([(0, NodeId(1)), (1, NodeId(1))]),
+                current.participants[..1].to_vec(),
+                controller.capture_leader_proof().unwrap(),
+            )
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert!(!recovery_settles_drain(&controller, &draining, deadline)
+            .await
+            .unwrap());
+
+        controller.set_recovering(true);
+        assert_eq!(
+            recovery_settles_drain(&controller, &draining, deadline)
+                .await
+                .unwrap(),
+            settles,
+            "{peer_state:?}"
+        );
+    }
+}
+
+/// Recovery cannot freeze a roster with a process missing, and a killed process keeps its lease
+/// registration until a replacement takes it over.
+#[tokio::test]
+async fn live_finalization_settles_a_drain_whose_owner_died_without_a_replacement() {
+    let survivor = CheckpointParticipant {
+        node_id: 1,
+        boot_incarnation: uuid::Uuid::from_u128(11),
+    };
+    let dead = CheckpointParticipant {
+        node_id: 2,
+        boot_incarnation: uuid::Uuid::from_u128(22),
+    };
+    let (
+        db,
+        controller,
+        durable,
+        registry,
+        current,
+        _process_authority,
+        _authority_store,
+        _checkpoint_dir,
+    ) = predecessor_failure_fixture(survivor, dead, vec![NodeId(1), NodeId(2)], Vec::new()).await;
+    let draining = current
+        .next_draining(
+            BTreeMap::from([(0, NodeId(1)), (1, NodeId(1))]),
+            vec![survivor],
+            controller.capture_leader_proof().unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        durable
+            .save_if_version(&draining, current.version)
+            .await
+            .unwrap(),
+        RotateOutcome::Rotated
+    ));
+    controller.set_recovering(true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    assert!(controller
+        .verify_current_process_incarnation(dead, deadline)
+        .await
+        .unwrap());
+
+    let outcome = try_rebalance(
+        &db,
+        &controller,
+        &durable,
+        &registry,
+        &[NodeId(1)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await;
+
+    let settled = durable.load().await.unwrap().unwrap();
+    assert!(!settled.draining, "{outcome:?}");
+    assert_eq!(settled.vnodes, current.vnodes);
+}
+
+/// A migration that cannot install its target leaves the parent graph retired with this node's
+/// vnodes still assigned to it.
+async fn survivor_of_an_uninstalled_migration_adopts_a_replacement_roster(stopped: DbState) {
+    let db = adopt_a_replacement_roster(async |db| {
+        db.topology_cut_hold.store(true, Ordering::Release);
+        *db.startup_attempt.lock() =
+            Some(crate::pipeline_lifecycle::StartupAttempt::completed_success_for_test());
+        db.runtime_shutdown.write().cancel();
+        stopped.store(&db.state);
+    })
+    .await;
     assert_eq!(DbState::load(&db.state), DbState::Faulted);
     assert!(db.cluster_intake_fenced());
     assert!(db.coordinated_recovery_in_progress());
@@ -4228,6 +4628,132 @@ async fn survivor_of_a_failed_topology_installation_adopts_a_replacement_roster(
 #[tokio::test]
 async fn survivor_with_a_retired_topology_parent_adopts_a_replacement_roster() {
     survivor_of_an_uninstalled_migration_adopts_a_replacement_roster(DbState::ShuttingDown).await;
+}
+
+/// A round stops every process, also one that owns no vnodes. When that round ends with its leader's
+/// term, the next recovery successor can hand vnodes to the stopped process.
+#[tokio::test]
+async fn ownerless_process_stopped_by_an_ended_round_adopts_the_vnodes_it_gains() {
+    let leader = NodeId(1);
+    let stopped = CheckpointParticipant {
+        node_id: 3,
+        boot_incarnation: uuid::Uuid::from_u128(33),
+    };
+    let (
+        leader_db,
+        leader_controller,
+        durable,
+        leader_registry,
+        current,
+        process_authority,
+        authority_store,
+        _leader_checkpoint_dir,
+    ) = predecessor_failure_fixture(
+        CheckpointParticipant {
+            node_id: leader.0,
+            boot_incarnation: uuid::Uuid::from_u128(11),
+        },
+        DEAD_PREDECESSOR,
+        vec![leader, NodeId(DEAD_PREDECESSOR.node_id)],
+        vec![stopped],
+    )
+    .await;
+    leader_controller.note_unresponsive(&[DEAD_PREDECESSOR]);
+    try_rebalance(
+        &leader_db,
+        &leader_controller,
+        &durable,
+        &leader_registry,
+        &[leader, NodeId(stopped.node_id)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .unwrap();
+    let successor = durable.load().await.unwrap().unwrap();
+    assert_eq!(successor.vnodes[&1], NodeId(stopped.node_id));
+    let authority = Arc::new(LeaderLeaseStore::new(Arc::clone(&authority_store), 10_000));
+    let leader_owner = authority.load().await.unwrap().unwrap().owner;
+    assert!(matches!(
+        authority.begin_new_term(&leader_owner, 1).await.unwrap(),
+        laminar_core::cluster::control::LeaseOutcome::Acquired(_)
+    ));
+
+    let controller = test_cluster_controller(
+        NodeId(stopped.node_id),
+        stopped.boot_incarnation,
+        Some(Arc::clone(&durable)),
+    );
+    controller
+        .set_process_lease_authority(Arc::clone(&process_authority))
+        .unwrap();
+    let process_lease = process_authority
+        .store_for(NodeId(stopped.node_id))
+        .load()
+        .await
+        .unwrap()
+        .unwrap();
+    controller
+        .publish_leased_recovery_incarnation(&process_lease)
+        .await
+        .unwrap();
+    controller.set_leader_lease_store(authority);
+    controller.set_active(true);
+    let registry = Arc::new(VnodeRegistry::new_unassigned(2));
+    registry.set_assignment_and_version(current.to_vnode_vec(2).unwrap().into(), current.version);
+    let db = LaminarDB::builder()
+        .cluster_controller(Arc::clone(&controller))
+        .cluster_checkpoint_object_store(test_cluster_checkpoint_store())
+        .vnode_registry(Arc::clone(&registry))
+        .decision_store(Arc::new(
+            laminar_core::checkpoint_decision::CheckpointDecisionStore::new(authority_store),
+        ))
+        .assignment_snapshot_store(Arc::clone(&durable))
+        .build()
+        .await
+        .unwrap();
+    let _checkpoint_dir = install_running_test_vnode_state(&db, &current).await;
+    db.installed_vnode_state.lock().take();
+    *db.startup_attempt.lock() =
+        Some(crate::pipeline_lifecycle::StartupAttempt::completed_success_for_test());
+    db.runtime_shutdown.write().cancel();
+    DbState::Created.store(&db.state);
+    db.set_source_gate(true);
+    db.fence_coordinated_recovery_lifecycle();
+
+    prepare_recovery_assignment_adoption(
+        &db,
+        &durable,
+        &controller,
+        &registry,
+        &successor,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    // The recovery monitor clears this on every poll while the process owns no vnodes.
+    controller.set_recovering(false);
+    db.adopt_recovery_assignment_snapshot(successor.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(registry.assignment_version(), successor.version);
+    assert!(controller.is_recovering());
+    assert!(db.cluster_intake_fenced());
+}
+
+/// A replacement boot waits for its first assignment to be certified. A peer that restarts meanwhile
+/// moves the roster again, and the waiting boot must follow it: it has no graph to fault.
+#[tokio::test]
+async fn unstarted_process_adopts_the_successor_of_an_assignment_it_never_ran() {
+    let db = adopt_a_replacement_roster(async |db| {
+        *db.coordinator.lock().await = None;
+        DbState::Created.store(&db.state);
+    })
+    .await;
+    assert_eq!(DbState::load(&db.state), DbState::Created);
+    assert!(!db.coordinated_recovery_in_progress());
+    assert!(db.pending_vnode_transition.lock().is_none());
+    assert!(db.installed_vnode_state.lock().is_none());
 }
 
 #[tokio::test]
@@ -4987,15 +5513,13 @@ async fn held_recovery_suspension_does_not_rebump_authority_revision() {
     let mut held = None;
     let before = db.assignment_authority_revision.load(Ordering::Acquire);
 
-    let suspended =
-        try_suspend_recovery_assignment_authority(&db, &controller, deadline, &mut held)
-            .await
-            .expect("first recovery suspension must succeed");
-    assert!(suspended);
+    suspend_assignment_authority_for_recovery(&db, &controller, deadline, &mut held)
+        .await
+        .expect("first recovery suspension must succeed");
     assert!(held.is_some_and(|revision| revision > before));
 
     let revision = db.assignment_authority_revision.load(Ordering::Acquire);
-    try_suspend_recovery_assignment_authority(&db, &controller, deadline, &mut held)
+    suspend_assignment_authority_for_recovery(&db, &controller, deadline, &mut held)
         .await
         .expect("held recovery suspension must be retained without reassertion");
     assert_eq!(
@@ -5005,7 +5529,7 @@ async fn held_recovery_suspension_does_not_rebump_authority_revision() {
     );
 
     db.invalidate_shuffle_assignment_fence();
-    try_suspend_recovery_assignment_authority(&db, &controller, deadline, &mut held)
+    suspend_assignment_authority_for_recovery(&db, &controller, deadline, &mut held)
         .await
         .expect("suspension must reassert after an authority change");
     assert!(
@@ -5014,45 +5538,183 @@ async fn held_recovery_suspension_does_not_rebump_authority_revision() {
     );
 }
 
-#[tokio::test]
-async fn draining_retry_yield_to_recovery_preserves_exact_predecessor_reactivation() {
-    use laminar_core::shuffle::{ShuffleReceiver, ShuffleSender};
-    use uuid::Uuid;
+/// Node 1 owns the only vnode, leads, and has published a drain that hands it to node 2.
+struct PublishedDrain {
+    controller: Arc<ClusterController>,
+    durable: Arc<AssignmentSnapshotStore>,
+    committed: AssignmentSnapshot,
+    draining: AssignmentSnapshot,
+    _process_authority: Arc<laminar_core::cluster::control::ProcessLeaseAuthority>,
+    _leader_lease: tokio::sync::watch::Sender<Option<laminar_core::cluster::control::LeaderLease>>,
+}
 
-    let self_id = NodeId(1);
-    let peer_id = NodeId(2);
-    let self_boot = Uuid::from_u128(11);
-    let peer_boot = Uuid::from_u128(22);
-    let participant = CheckpointParticipant {
-        node_id: self_id.0,
-        boot_incarnation: self_boot,
+async fn published_drain() -> PublishedDrain {
+    let local = CheckpointParticipant {
+        node_id: 1,
+        boot_incarnation: uuid::Uuid::from_u128(11),
     };
-    let current = AssignmentSnapshot::empty()
-        .next_for_participants(BTreeMap::from([(0, self_id)]), vec![participant])
-        .unwrap();
     let durable = Arc::new(store());
-    durable.save_if_absent(&current).await.unwrap();
-    let controller = test_cluster_controller(self_id, self_boot, Some(Arc::clone(&durable)));
-    let _process_authority =
-        install_test_process_authority(&controller, &current.participants).await;
-    let _leader_lease = grant_test_leadership(&controller).await;
-    let draining = current
+    let committed = AssignmentSnapshot::empty()
+        .next_for_participants(BTreeMap::from([(0, NodeId(1))]), vec![local])
+        .unwrap();
+    durable.save_if_absent(&committed).await.unwrap();
+    let controller = test_cluster_controller(
+        NodeId(1),
+        local.boot_incarnation,
+        Some(Arc::clone(&durable)),
+    );
+    let process_authority = install_test_process_authority(&controller, &[local]).await;
+    let leader_lease = grant_test_leadership(&controller).await;
+    let draining = committed
         .next_draining(
-            BTreeMap::from([(0, peer_id)]),
+            BTreeMap::from([(0, NodeId(2))]),
             vec![CheckpointParticipant {
-                node_id: peer_id.0,
-                boot_incarnation: peer_boot,
+                node_id: 2,
+                boot_incarnation: uuid::Uuid::from_u128(22),
             }],
             controller.capture_leader_proof().unwrap(),
         )
         .unwrap();
     assert!(matches!(
         durable
-            .save_if_version(&draining, current.version)
+            .save_if_version(&draining, committed.version)
             .await
             .unwrap(),
         RotateOutcome::Rotated
     ));
+    PublishedDrain {
+        controller,
+        durable,
+        committed,
+        draining,
+        _process_authority: process_authority,
+        _leader_lease: leader_lease,
+    }
+}
+
+impl PublishedDrain {
+    async fn watcher(&self) -> SnapshotWatcher {
+        let registry = Arc::new(VnodeRegistry::single_owner(1, NodeId(1)));
+        let db = LaminarDB::builder()
+            .cluster_controller(Arc::clone(&self.controller))
+            .cluster_checkpoint_object_store(test_cluster_checkpoint_store())
+            .vnode_registry(Arc::clone(&registry))
+            .assignment_snapshot_store(Arc::clone(&self.durable))
+            .build()
+            .await
+            .unwrap();
+        SnapshotWatcher::new(
+            db,
+            Arc::clone(&self.durable),
+            registry,
+            CancellationToken::new(),
+            RebalanceConfig {
+                watcher_poll: Duration::from_millis(10),
+                ..RebalanceConfig::test_defaults()
+            },
+            Some(Arc::clone(&self.controller)),
+        )
+    }
+}
+
+#[tokio::test]
+async fn stale_watcher_head_leaves_the_drain_published_after_it() {
+    let published = published_drain().await;
+    let mut watcher = published.watcher().await;
+    let db = Arc::clone(&watcher.db);
+    let PublishedDrain {
+        controller,
+        committed,
+        draining,
+        ..
+    } = &published;
+    let settled = draining.drain_transition.clone().unwrap();
+    let terminal = draining.aborted_target(committed).unwrap();
+    let later = terminal
+        .next_draining(
+            draining.vnodes.clone(),
+            settled.target.participants.clone(),
+            controller.capture_leader_proof().unwrap(),
+        )
+        .unwrap()
+        .drain_transition
+        .unwrap();
+    watcher.active_local_drain = Some(settled);
+    controller.publish_checkpoint_drain_transition(Some(later.clone()));
+    let revision = db.assignment_authority_revision.load(Ordering::Acquire);
+
+    let resolved = watcher
+        .settle_terminal_drain(
+            &terminal,
+            None,
+            Instant::now() + Duration::from_secs(1),
+            &mut revision.clone(),
+        )
+        .await;
+
+    assert!(!resolved);
+    assert_eq!(controller.checkpoint_drain_transition(), Some(later));
+    assert_eq!(
+        db.assignment_authority_revision.load(Ordering::Acquire),
+        revision
+    );
+}
+
+#[tokio::test]
+async fn watcher_suspends_once_for_a_drain_whose_leader_was_superseded() {
+    use laminar_core::cluster::control::LeaseOutcome;
+
+    let published = published_drain().await;
+    let watcher = published.watcher().await;
+    let db = Arc::clone(&watcher.db);
+    let authority = published.controller.checkpoint_authority().unwrap();
+    let owner = authority.load().await.unwrap().unwrap().owner;
+    let LeaseOutcome::Acquired(_) = authority.begin_new_term(&owner, 1).await.unwrap() else {
+        panic!("the current owner must rotate its leader term");
+    };
+
+    let shutdown = watcher.shutdown.clone();
+    let watching = tokio::spawn(watcher.run());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !db.cluster_intake_fenced() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a superseded drain must close intake");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let revision = db.assignment_authority_revision.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(
+        db.assignment_authority_revision.load(Ordering::Acquire),
+        revision,
+        "recovery audits need a suspended revision to hold still"
+    );
+    assert_eq!(published.controller.checkpoint_drain_transition(), None);
+    assert_eq!(
+        published.durable.load().await.unwrap().as_ref(),
+        Some(&published.draining)
+    );
+    shutdown.cancel();
+    watching.await.unwrap();
+}
+
+#[tokio::test]
+async fn draining_retry_yield_to_recovery_preserves_exact_predecessor_reactivation() {
+    use laminar_core::shuffle::{ShuffleReceiver, ShuffleSender};
+
+    let self_id = NodeId(1);
+    let peer_id = NodeId(2);
+    let PublishedDrain {
+        controller,
+        durable,
+        committed: current,
+        draining,
+        _process_authority,
+        _leader_lease,
+    } = published_drain().await;
+    let self_boot = controller.recovery_incarnation();
 
     let process_deadline = controller
         .process_lease_deadline()
@@ -5090,6 +5752,10 @@ async fn draining_retry_yield_to_recovery_preserves_exact_predecessor_reactivati
         .unwrap();
     controller.publish_checkpoint_assignment_fence(Some(predecessor.clone()));
     controller.set_recovering(true);
+    db.suspend_shuffle_assignment_fence();
+    let suspended_revision = db
+        .assignment_authority_revision
+        .load(std::sync::atomic::Ordering::Acquire);
 
     let error = try_rebalance(
         &db,
@@ -5101,10 +5767,7 @@ async fn draining_retry_yield_to_recovery_preserves_exact_predecessor_reactivati
     )
     .await
     .expect_err("live drain retry must yield to active recovery");
-    assert!(
-        error.contains("live source-drain finalization yielded to coordinated recovery authority"),
-        "{error}"
-    );
+    assert!(error.contains(YIELDED_TO_RECOVERY), "{error}");
     assert_eq!(durable.load().await.unwrap(), Some(draining.clone()));
     assert!(controller
         .checkpoint_authority()
@@ -5113,6 +5776,12 @@ async fn draining_retry_yield_to_recovery_preserves_exact_predecessor_reactivati
         .await
         .unwrap()
         .is_none());
+    assert_eq!(
+        db.assignment_authority_revision
+            .load(std::sync::atomic::Ordering::Acquire),
+        suspended_revision,
+        "a retry that yields must not move the revision that recovery audits pin"
+    );
     assert_eq!(sender.assignment_version(), 0);
     assert_eq!(receiver.assignment_version(), 0);
 
@@ -5437,7 +6106,7 @@ async fn successor_adoption_accepts_a_retained_predecessor_after_ancestry_prunin
         )
         .await
         .expect("adoption must not recursively audit pruned predecessor ancestry");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), draining.version);
 }
 
@@ -6609,6 +7278,8 @@ async fn replacement_process_aborts_drain_through_the_same_authority_sequence() 
         .build()
         .await
         .unwrap();
+
+    db.fence_cluster_startup();
 
     let settled = try_rebalance(
         &db,

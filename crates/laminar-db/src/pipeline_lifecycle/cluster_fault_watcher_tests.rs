@@ -17,10 +17,10 @@ use laminar_core::cluster::control::controller::{
     RecoveryAnnouncement, RecoveryFault, RecoveryRound,
 };
 use laminar_core::cluster::control::{
-    AssignmentSnapshot, AssignmentSnapshotStore, CatalogManifest, CatalogManifestEntry,
-    CatalogManifestStore, CatalogObjectKind, CheckpointParticipant, ClusterController, ClusterKv,
-    InMemoryKv, LeaderLeaseOwner, LeaderLeaseStore, LeaseDeadline, LeaseOutcome,
-    ProcessLeaseAuthority, ProcessLeaseOutcome, RecoverPhase,
+    AssignmentDrainDecision, AssignmentSnapshot, AssignmentSnapshotStore, CatalogManifest,
+    CatalogManifestEntry, CatalogManifestStore, CatalogObjectKind, CheckpointParticipant,
+    ClusterController, ClusterKv, InMemoryKv, LeaderLeaseOwner, LeaderLeaseStore, LeaseDeadline,
+    LeaseOutcome, ProcessLeaseAuthority, ProcessLeaseOutcome, RecoverPhase,
 };
 use laminar_core::cluster::discovery::{NodeId, NodeInfo, NodeMetadata, NodeState};
 use laminar_core::state::{NodeId as StateNodeId, VnodeRegistry};
@@ -649,19 +649,12 @@ async fn ownerless_startup_db() -> (
     (db, controller, kv, members_tx, assignment, sender)
 }
 
-#[tokio::test]
-async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
-    let (db, controller, _kv, _members, assignment, sender) = ownerless_startup_db().await;
-    let fence = assignment.assignment_fence().unwrap();
-    let checkpoint_dir = tempfile::tempdir().unwrap();
+async fn install_idle_coordinator(db: &LaminarDB, controller: &ClusterController) {
     let mut coordinator = crate::checkpoint_coordinator::CheckpointCoordinator::new(
         crate::checkpoint_coordinator::CheckpointConfig::default(),
         Box::new(
             laminar_core::checkpoint::ObjectStoreCheckpointStore::new(
-                Arc::new(
-                    object_store::local::LocalFileSystem::new_with_prefix(checkpoint_dir.path())
-                        .unwrap(),
-                ),
+                Arc::new(object_store::memory::InMemory::new()),
                 "",
             )
             .with_key_group_count(laminar_core::state::KeyGroupCount::try_from(1_u16).unwrap())
@@ -673,6 +666,13 @@ async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
         .bind_pipeline_identity(laminar_core::checkpoint::PipelineIdentity::empty())
         .unwrap();
     *db.coordinator.lock().await = Some(coordinator);
+}
+
+#[tokio::test]
+async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
+    let (db, controller, _kv, _members, assignment, sender) = ownerless_startup_db().await;
+    let fence = assignment.assignment_fence().unwrap();
+    install_idle_coordinator(&db, &controller).await;
     assert!(db
         .prepare_graph_ready_vnode_state_binding(
             tokio::time::Instant::now() + Duration::from_secs(1),
@@ -707,6 +707,62 @@ async fn ownerless_worker_ignores_active_owner_artifacts_and_stays_fenced() {
         controller.read_fault_reports().await.unwrap().is_empty(),
         "an ownerless process must not turn active owners' artifacts into a recovery fault"
     );
+}
+
+#[tokio::test]
+async fn an_ownerless_graph_is_ready_after_its_assignments_predecessor_was_pruned() {
+    let (db, controller, _kv, _members, predecessor, _sender) = ownerless_startup_db().await;
+    let store = db.assignment_snapshot_store.lock().clone().unwrap();
+    let local = CheckpointParticipant {
+        node_id: controller.instance_id().0,
+        boot_incarnation: controller.recovery_incarnation(),
+    };
+    let authority = controller.checkpoint_authority().unwrap();
+    let leader = authority.load().await.unwrap().unwrap().proof();
+    let draining = predecessor
+        .next_draining(
+            std::collections::BTreeMap::from([(0, StateNodeId(local.node_id))]),
+            vec![local],
+            leader.clone(),
+        )
+        .unwrap();
+    store
+        .save_if_version(&draining, predecessor.version)
+        .await
+        .unwrap();
+    let transition = draining.drain_transition.as_ref().unwrap();
+    authority
+        .record_assignment_drain_decision(
+            &leader,
+            AssignmentDrainDecision::abort(transition, leader.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let assignment = draining.aborted_target(&predecessor).unwrap();
+    store.finalize_drain(&draining, &assignment).await.unwrap();
+    let audit = || {
+        crate::rebalance::audit_assignment_snapshot_authority(
+            &store,
+            Some(controller.as_ref()),
+            &assignment,
+        )
+    };
+    audit().await.unwrap();
+    store.prune_before(assignment.version).await.unwrap();
+    assert!(audit().await.unwrap_err().contains("lost predecessor"));
+    let registry = db.vnode_registry.lock().clone().unwrap();
+    registry.set_assignment_and_version(
+        assignment.to_vnode_vec(1).unwrap().into(),
+        assignment.version,
+    );
+    install_idle_coordinator(&db, &controller).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let binding = db
+        .prepare_graph_ready_vnode_state_binding(deadline)
+        .await
+        .unwrap();
+    assert!(binding.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

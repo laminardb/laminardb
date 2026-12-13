@@ -62,16 +62,15 @@ impl LeaderLeaseStore {
             return Err(ClusterCheckpointAuthorityError::Fenced);
         }
         for _ in 0..MAX_ADMISSION_ATTEMPTS {
-            let published = self
-                .load_published_authority_head()
+            let current = self
+                .load_record()
                 .await?
                 .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-            let current = &published.record;
             if !current.lease.matches_proof(proof) {
                 return Err(ClusterCheckpointAuthorityError::Fenced);
             }
             current.reject_topology_preparation()?;
-            self.validate_topology_assignment_proposal_from(current, &transition.target)
+            self.validate_topology_assignment_proposal_from(&current, &transition.target)
                 .await?;
             if let Some(reservation) = &current.assignment_drain_reservation {
                 if reservation.proposal != reference || &reservation.transition != transition {
@@ -116,34 +115,26 @@ impl LeaderLeaseStore {
                     DecisionError::Conflict("assignment drain predecessor changed".into()).into(),
                 );
             }
-            self.reject_consumed_checkpoint_assignment(current, &transition.predecessor)
+            self.reject_consumed_checkpoint_assignment(&current, &transition.predecessor)
                 .await?;
             self.stage_admission_blob(&drain_path(&reference), &encoded)
                 .await?;
-            let mut lease = current.lease.clone();
-            lease.seq = lease
-                .seq
-                .checked_add(1)
-                .ok_or_else(|| LeaseError::Invalid("authority sequence exhausted".into()))?;
-            let sequence = lease.seq;
-            let mut next = current.preserve_with_lease(lease);
-            next.version = next.version.max(TOPOLOGY_ADMISSION_RECORD_VERSION);
-            next.assignment_drain_reservation = Some(AssignmentDrainReservation {
-                proposal: reference.clone(),
-                transition: transition.clone(),
-                authority_sequence: sequence,
-            });
-            match self
-                .create_authority_record(Some(&published), &next)
-                .await?
-            {
-                AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                    return assignments
-                        .save_if_version(proposal, transition.predecessor.assignment_version)
-                        .await
-                        .map_err(snapshot_authority_error);
-                }
-                AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
+            let appended = self
+                .append_audited_transition(&current, |next, sequence| {
+                    next.version = next.version.max(TOPOLOGY_ADMISSION_RECORD_VERSION);
+                    next.assignment_drain_reservation = Some(AssignmentDrainReservation {
+                        proposal: reference.clone(),
+                        transition: transition.clone(),
+                        authority_sequence: sequence,
+                    });
+                    Ok::<_, LeaseError>(())
+                })
+                .await?;
+            if appended.is_some() {
+                return assignments
+                    .save_if_version(proposal, transition.predecessor.assignment_version)
+                    .await
+                    .map_err(snapshot_authority_error);
             }
         }
         Err(LeaseError::Io(

@@ -1,9 +1,10 @@
 //! Exact-root target preparation observations use the existing authority append.
 
 use super::topology_admission::{CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS};
+use super::topology_audit::read_roster;
 use super::{
-    read_authority_record, AssignmentSnapshotStore, AuthorityCreateOutcome, LeaderLeaseStore,
-    LeaseError, TOPOLOGY_COMMIT_RECORD_VERSION, TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION,
+    read_authority_record, AssignmentSnapshotStore, LeaderLeaseStore, LeaseError,
+    TOPOLOGY_COMMIT_RECORD_VERSION, TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION,
 };
 use crate::cluster::control::{
     ProcessLeaseAuthority, TopologyAdmissionPhase, TopologyAdmissionStatus, TopologyError,
@@ -19,7 +20,7 @@ impl LeaderLeaseStore {
     ///
     /// # Errors
     /// Rejects missing root/cut, changed requirements, old protocol, stale leader/process/assignment
-    /// or recovery. The budget is 16 CAS attempts within 15 seconds. A cancelled/uncertain write
+    /// or recovery. The budget is 15 seconds. A cancelled/uncertain write
     /// may have appended: read operation status and retry the same input; never invent a new ID.
     pub async fn certify_topology_target_preparation(
         &self,
@@ -38,11 +39,7 @@ impl LeaderLeaseStore {
         }
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             for _ in 0..MAX_ADMISSION_ATTEMPTS {
-                let published = self
-                    .load_published_authority_head()
-                    .await?
-                    .ok_or(TopologyError::Fenced)?;
-                let current = &published.record;
+                let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 let index = current
                     .topology_operations
                     .iter()
@@ -83,54 +80,32 @@ impl LeaderLeaseStore {
                     }
                     return Ok(fresh.operation().clone());
                 }
-                self.require_topology_process(processes, input.process())
+                let appended = self
+                    .append_topology_transition(&current, index, |next, sequence| {
+                        next.version = next.version.max(
+                            if protocol_version == TOPOLOGY_COMMIT_PROTOCOL_VERSION {
+                                TOPOLOGY_COMMIT_RECORD_VERSION
+                            } else {
+                                TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION
+                            },
+                        );
+                        let operation = &mut next.topology_operations[index];
+                        operation
+                            .target_preparations
+                            .push(TopologyTargetPreparationReceipt {
+                                participant: input.process().participant,
+                                process_term: input.process().process_term,
+                                protocol_version,
+                                authority_sequence: sequence,
+                            });
+                        operation
+                            .target_preparations
+                            .sort_by_key(|receipt| receipt.participant.node_id);
+                        Ok(())
+                    })
                     .await?;
-                let mut lease = current.lease.clone();
-                lease.seq = lease
-                    .seq
-                    .checked_add(1)
-                    .ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-                let sequence = lease.seq;
-                let mut next = current.preserve_with_lease(lease);
-                next.version =
-                    next.version
-                        .max(if protocol_version == TOPOLOGY_COMMIT_PROTOCOL_VERSION {
-                            TOPOLOGY_COMMIT_RECORD_VERSION
-                        } else {
-                            TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION
-                        });
-                let operation = &mut next.topology_operations[index];
-                operation.status_sequence = sequence;
-                operation
-                    .target_preparations
-                    .push(TopologyTargetPreparationReceipt {
-                        participant: input.process().participant,
-                        process_term: input.process().process_term,
-                        protocol_version,
-                        authority_sequence: sequence,
-                    });
-                operation
-                    .target_preparations
-                    .sort_by_key(|receipt| receipt.participant.node_id);
-                match self
-                    .create_authority_record(Some(&published), &next)
-                    .await?
-                {
-                    AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                        let after = self
-                            .topology_restore_input(
-                                assignments,
-                                processes,
-                                input.operation().operation_id,
-                                input.process(),
-                            )
-                            .await?;
-                        if !after.same_restore_requirements(input) {
-                            return Err(TopologyError::Fenced);
-                        }
-                        return Ok(after.operation().clone());
-                    }
-                    AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
+                if let Some(operation) = appended {
+                    return Ok(operation);
                 }
             }
             Err(TopologyError::Contended)
@@ -143,37 +118,51 @@ impl LeaderLeaseStore {
         &self,
         operation: &TopologyAdmissionStatus,
     ) -> Result<(), LeaseError> {
-        for receipt in &operation.target_preparations {
-            let record = read_authority_record(self.store.as_ref(), receipt.authority_sequence)
-                .await?
-                .ok_or_else(|| {
-                    LeaseError::Invalid("target preparation authority anchor is missing".into())
-                })?;
-            if record.version < TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION
-                || (receipt.protocol_version == TOPOLOGY_COMMIT_PROTOCOL_VERSION
-                    && record.version < TOPOLOGY_COMMIT_RECORD_VERSION)
-                || record
-                    .topology_operations
-                    .iter()
-                    .find(|entry| entry.operation_id == operation.operation_id)
-                    .is_none_or(|anchored| {
-                        // An abort retains the historical prepared observation under the old term.
-                        anchored.phase != TopologyAdmissionPhase::CutPrepared
-                            || anchored.operation_id != operation.operation_id
-                            || anchored.plan != operation.plan
-                            || anchored.admitted_by != operation.admitted_by
-                            || anchored.admitted_sequence != operation.admitted_sequence
-                            || anchored.cut != operation.cut
-                            || anchored.preparation != operation.preparation
-                            || anchored.migration_root != operation.migration_root
-                            || anchored.status_sequence != receipt.authority_sequence
-                            || !anchored.target_preparations.contains(receipt)
-                    })
-            {
-                return Err(LeaseError::Invalid(
-                    "target preparation differs from its immutable authority append".into(),
-                ));
-            }
+        read_roster(
+            operation
+                .target_preparations
+                .iter()
+                .map(|receipt| self.audit_target_preparation_receipt(operation, receipt)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn audit_target_preparation_receipt(
+        &self,
+        operation: &TopologyAdmissionStatus,
+        receipt: &TopologyTargetPreparationReceipt,
+    ) -> Result<(), LeaseError> {
+        let record = read_authority_record(self.store.as_ref(), receipt.authority_sequence)
+            .await?
+            .ok_or_else(|| {
+                LeaseError::Invalid("target preparation authority anchor is missing".into())
+            })?;
+        let required_version = if receipt.protocol_version == TOPOLOGY_COMMIT_PROTOCOL_VERSION {
+            TOPOLOGY_COMMIT_RECORD_VERSION.max(TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION)
+        } else {
+            TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION
+        };
+        let anchored = record
+            .topology_operations
+            .iter()
+            .find(|entry| entry.operation_id == operation.operation_id);
+        // An abort retains the historical prepared observation under the old term.
+        let valid = anchored.is_some_and(|anchored| {
+            anchored.phase == TopologyAdmissionPhase::CutPrepared
+                && anchored.plan == operation.plan
+                && anchored.admitted_by == operation.admitted_by
+                && anchored.admitted_sequence == operation.admitted_sequence
+                && anchored.cut == operation.cut
+                && anchored.preparation == operation.preparation
+                && anchored.migration_root == operation.migration_root
+                && anchored.status_sequence == receipt.authority_sequence
+                && anchored.target_preparations.contains(receipt)
+        });
+        if record.version < required_version || !valid {
+            return Err(LeaseError::Invalid(
+                "target preparation differs from its immutable authority append".into(),
+            ));
         }
         Ok(())
     }

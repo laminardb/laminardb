@@ -44,8 +44,7 @@ impl LaminarDB {
                     super::restore::prepare_source_positions(&image.candidate, &image.input)
                         .await?,
                 );
-                self.validate_topology_retirement_input(&image.input)
-                    .await?;
+                self.ensure_topology_parent_held(&image.input).await?;
                 controller.commit_topology_target(&image.input).await?;
             }
             self.ensure_topology_restore_available(true)?;

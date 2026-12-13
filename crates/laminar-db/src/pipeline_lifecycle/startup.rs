@@ -126,6 +126,17 @@ impl LaminarDB {
             .await
     }
 
+    /// Start an ownerless pipeline at the handoff checkpoint of the vnodes this process takes over.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn start_at_handoff(self: &Arc<Self>, epoch: u64) -> Result<(), DbError> {
+        self.set_recover_target_epoch(Some(epoch));
+        let result = self
+            .start_with_lifecycle_authority(PipelineLifecycleAuthority::CoordinatedRecovery)
+            .await;
+        self.set_recover_target_epoch(None);
+        result
+    }
+
     pub(super) async fn start_with_lifecycle_authority(
         self: &Arc<Self>,
         authority: PipelineLifecycleAuthority,

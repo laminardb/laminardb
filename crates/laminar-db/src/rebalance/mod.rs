@@ -35,7 +35,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::db::{DbState, LaminarDB};
+use crate::db::{DbState, LaminarDB, SnapshotAdoption};
 
 mod recovery_adoption;
 use recovery_adoption::{
@@ -96,6 +96,9 @@ impl RebalanceConfig {
     }
 }
 
+const YIELDED_TO_RECOVERY: &str =
+    "live source-drain finalization yielded to coordinated recovery authority";
+
 /// Fail closed for a transient durable snapshot read without forcing a new assignment version.
 /// The exact retained certificate can resume after the same durable head is audited again.
 async fn suspend_local_assignment_authority(
@@ -140,21 +143,18 @@ async fn suspend_local_assignment_authority_locked(
     Ok(())
 }
 
-/// Recovery heads must not suspend predecessor assignment authority while the graph still owns a
-/// pending vnode transition. Holding the adoption lock makes the preflight stable against both
-/// assignment adoption and startup staging; the graph may only finish (not create) that work.
-async fn try_suspend_recovery_assignment_authority(
+/// Suspend the assignment that a recovery replaces. A vnode transition that the graph has not
+/// finished cannot complete afterwards, so the caller retires that graph before it adopts the
+/// recovery assignment.
+async fn suspend_assignment_authority_for_recovery(
     db: &Arc<LaminarDB>,
     controller: &ClusterController,
     deadline: tokio::time::Instant,
     held: &mut Option<u64>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let _adoption = tokio::time::timeout_at(deadline, db.assignment_adoption_lock.lock())
         .await
         .map_err(|_| "timed out serializing recovery assignment suspension".to_string())?;
-    if db.has_unapplied_vnode_transition() {
-        return Ok(false);
-    }
     // Re-asserting an already-held suspension bumps the authority revision every watcher
     // tick, which starves the recovery monitor's stability audits. Activation and intake
     // reopening serialize on the adoption lock, so these observables are race-free here.
@@ -165,17 +165,19 @@ async fn try_suspend_recovery_assignment_authority(
         && db.cluster_intake_fenced()
         && controller.checkpoint_assignment_watch().borrow().is_none()
     {
-        return Ok(true);
+        return Ok(());
     }
     suspend_local_assignment_authority_locked(db, Some(controller), deadline).await?;
     *held = Some(
         db.assignment_authority_revision
             .load(std::sync::atomic::Ordering::Acquire),
     );
-    Ok(true)
+    Ok(())
 }
 
-async fn hold_terminal_source_resolution(
+/// Suspend assignment authority for `round` once, however many watcher ticks keep it suspended: each
+/// suspension moves the authority revision that recovery audits expect to stay put.
+async fn hold_drain_suspension(
     db: &Arc<LaminarDB>,
     controller: Option<&ClusterController>,
     round: AssignmentDrainId,
@@ -223,7 +225,7 @@ struct SnapshotWatcher {
     durable_snapshot: Option<AssignmentSnapshot>,
     durable_drain_transition: Option<AssignmentDrainTransition>,
     active_local_drain: Option<AssignmentDrainTransition>,
-    terminal_resolution_hold: Option<(AssignmentDrainId, u64)>,
+    drain_suspension_hold: Option<(AssignmentDrainId, u64)>,
     installed_fence: Option<(u64, [u8; 32])>,
     installed_authority_revision: u64,
     assignment_authority_dirty: bool,
@@ -253,7 +255,7 @@ impl SnapshotWatcher {
             durable_snapshot: None,
             durable_drain_transition: None,
             active_local_drain: None,
-            terminal_resolution_hold: None,
+            drain_suspension_hold: None,
             installed_fence: None,
             installed_authority_revision: 0,
             assignment_authority_dirty: false,
@@ -620,6 +622,20 @@ impl SnapshotWatcher {
             }
         }
     }
+
+    /// Whether this tick's head predates a drain that the leader has published since.
+    ///
+    /// INVARIANT: the leader drains again only after the previous drain is resolved locally, so a
+    /// later installed drain owns the sources that a stale head would resolve the older one on.
+    fn later_drain_is_installed(&self, resolved: &AssignmentDrainTransition) -> bool {
+        self.controller
+            .as_deref()
+            .and_then(ClusterController::checkpoint_drain_transition)
+            .is_some_and(|installed| {
+                installed.predecessor.assignment_version >= resolved.target.assignment_version
+            })
+    }
+
     async fn settle_terminal_drain(
         &mut self,
         snapshot: &AssignmentSnapshot,
@@ -636,7 +652,7 @@ impl SnapshotWatcher {
             })
         });
         let Some(transition) = transition else {
-            self.terminal_resolution_hold = None;
+            self.drain_suspension_hold = None;
             return true;
         };
 
@@ -660,7 +676,7 @@ impl SnapshotWatcher {
         };
         if stopped_terminal_may_defer {
             self.active_local_drain = None;
-            self.terminal_resolution_hold = None;
+            self.drain_suspension_hold = None;
             return true;
         }
         let already_resolved = match audited {
@@ -676,12 +692,12 @@ impl SnapshotWatcher {
                     Ok(resolved) => resolved,
                     Err(error) => {
                         self.assignment_authority_dirty = true;
-                        let _ = hold_terminal_source_resolution(
+                        let _ = hold_drain_suspension(
                             &self.db,
                             self.controller.as_deref(),
                             transition.id(),
                             head_deadline,
-                            &mut self.terminal_resolution_hold,
+                            &mut self.drain_suspension_hold,
                         )
                         .await;
                         warn!(%error, version = snapshot.version, "snapshot watcher: source drain status audit failed; assignment authority suspended");
@@ -693,17 +709,20 @@ impl SnapshotWatcher {
         };
         if already_resolved {
             self.active_local_drain = None;
-            self.terminal_resolution_hold = None;
+            self.drain_suspension_hold = None;
             return true;
+        }
+        if self.later_drain_is_installed(&transition) {
+            return false;
         }
 
         self.assignment_authority_dirty = true;
-        match hold_terminal_source_resolution(
+        match hold_drain_suspension(
             &self.db,
             self.controller.as_deref(),
             transition.id(),
             head_deadline,
-            &mut self.terminal_resolution_hold,
+            &mut self.drain_suspension_hold,
         )
         .await
         {
@@ -728,7 +747,7 @@ impl SnapshotWatcher {
         {
             Ok(true) => {
                 self.active_local_drain = None;
-                self.terminal_resolution_hold = None;
+                self.drain_suspension_hold = None;
                 *authority_revision = self
                     .db
                     .assignment_authority_revision
@@ -832,23 +851,26 @@ impl SnapshotWatcher {
                     // while a drain is already in progress. Retaining a previously cached fence
                     // without this read would trust an object that may no longer be the durable
                     // predecessor of the observed head.
-                    let predecessor = tokio::time::timeout_at(
-                        head_deadline,
-                        audit_drain_predecessor(
-                            &self.store,
-                            &self.registry,
-                            &snap,
-                            self.controller.as_deref(),
-                        ),
-                    )
-                    .await;
+                    let transition = snap
+                        .drain_transition
+                        .clone()
+                        .expect("validated draining snapshot has a transition");
+                    let predecessor = match self.controller.as_deref() {
+                        Some(controller) => tokio::time::timeout_at(
+                            head_deadline,
+                            audit_live_drain_predecessor(
+                                &self.store,
+                                &self.registry,
+                                &snap,
+                                controller,
+                            ),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err("draining predecessor audit timed out".into())),
+                        None => Err("draining assignment requires a cluster controller".into()),
+                    };
                     match predecessor {
-                        Ok(Ok(predecessor)) => {
-                            let transition = snap
-                                .drain_transition
-                                .as_ref()
-                                .expect("validated draining snapshot has a transition")
-                                .clone();
+                        Ok(predecessor) => {
                             let predecessor = match self
                                 .install_checkpoint_drain_transition(
                                     &snap,
@@ -929,29 +951,19 @@ impl SnapshotWatcher {
                                 }
                             }
                         }
-                        Ok(Err(error)) => {
+                        Err(error) => {
                             self.durable_snapshot = None;
                             self.durable_drain_transition = None;
                             self.assignment_authority_dirty = true;
-                            let _ = suspend_local_assignment_authority(
+                            let _ = hold_drain_suspension(
                                 &self.db,
                                 self.controller.as_deref(),
+                                transition.id(),
                                 head_deadline,
+                                &mut self.drain_suspension_hold,
                             )
                             .await;
                             warn!(%error, version = snap.version, "snapshot watcher: draining predecessor audit failed; assignment authority suspended");
-                        }
-                        Err(_) => {
-                            self.durable_snapshot = None;
-                            self.durable_drain_transition = None;
-                            self.assignment_authority_dirty = true;
-                            let _ = suspend_local_assignment_authority(
-                                &self.db,
-                                self.controller.as_deref(),
-                                head_deadline,
-                            )
-                            .await;
-                            warn!(version = snap.version, timeout = ?self.config.checkpoint_timeout, "snapshot watcher: draining predecessor audit timed out; assignment authority suspended");
                         }
                     }
                 }
@@ -985,7 +997,7 @@ impl SnapshotWatcher {
                             }
                         };
                         if recovery_scope == LocalRecoveryAssignmentScope::Participant {
-                            match try_suspend_recovery_assignment_authority(
+                            if let Err(error) = suspend_assignment_authority_for_recovery(
                                 &self.db,
                                 controller,
                                 head_deadline,
@@ -993,43 +1005,12 @@ impl SnapshotWatcher {
                             )
                             .await
                             {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    debug!(
-                                        version = snap.version,
-                                        "snapshot watcher: recovery assignment waits for local vnode transition"
-                                    );
-                                    if let Err(error) = self
-                                        .ensure_current_assignment_authority_cached(
-                                            audited_target.as_ref().expect(
-                                                "stable successor was audited before suspension",
-                                            ),
-                                            Instant::now() + self.config.checkpoint_timeout,
-                                        )
-                                        .await
-                                    {
-                                        warn!(%error, version = snap.version, "snapshot watcher: could not audit predecessor authority for pending vnode transition");
-                                        continue;
-                                    }
-                                    // The transition may have been staged before its predecessor
-                                    // transport certificate became active. Repair that exact audited
-                                    // authority before waiting for the newer durable head.
-                                    self.publish_authority(
-                                        authority_revision,
-                                        self.config.checkpoint_timeout,
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                                Err(error) => {
-                                    self.assignment_authority_dirty = true;
-                                    warn!(%error, version = snap.version, "snapshot watcher: could not suspend recovery assignment");
-                                    continue;
-                                }
+                                self.assignment_authority_dirty = true;
+                                warn!(%error, version = snap.version, "snapshot watcher: could not suspend recovery assignment");
+                                continue;
                             }
-                            // Suspension succeeded with no pending live transition. Do not let the
-                            // watcher recertify the stale local generation while the requested fault
-                            // is still moving the graph to the cold-recovery boundary.
+                            // Do not let the watcher recertify the stale local generation while the
+                            // requested fault is still moving the graph to the cold-recovery boundary.
                             self.durable_snapshot = None;
                             self.durable_drain_transition = None;
                             self.installed_fence = None;
@@ -1071,6 +1052,11 @@ impl SnapshotWatcher {
                                 .await
                         };
                         match adoption {
+                            Ok(SnapshotAdoption::AwaitsHandoffRestart) => {
+                                self.installed_fence = None;
+                                self.assignment_authority_dirty = true;
+                                continue;
+                            }
                             Ok(adoption) => {
                                 self.durable_drain_transition = None;
                                 self.durable_snapshot = Some(snap.clone());
@@ -1078,7 +1064,7 @@ impl SnapshotWatcher {
                                     .db
                                     .assignment_authority_revision
                                     .load(std::sync::atomic::Ordering::Acquire);
-                                if adoption.recovery_required {
+                                if adoption == SnapshotAdoption::AdoptedForRecovery {
                                     let Some(controller) = self.controller.as_deref() else {
                                         self.assignment_authority_dirty = true;
                                         warn!(version = snap.version, "snapshot watcher: exact-handoff recovery has no cluster controller");
@@ -1765,6 +1751,20 @@ async fn audit_materialized_drain_with_authority(
         .map(Some)
 }
 
+/// Whether a recovery from `predecessor` replaces `assignment`: the predecessor itself, or one that
+/// it or an earlier assignment replaced.
+fn is_replaced_by_recovery(
+    assignment: &CheckpointAssignmentFence,
+    predecessor: &CheckpointAssignmentFence,
+) -> bool {
+    assignment.is_canonical()
+        && predecessor.is_canonical()
+        && assignment.vnode_count == predecessor.vnode_count
+        && assignment.partitioning_abi_version == predecessor.partitioning_abi_version
+        && (assignment == predecessor
+            || assignment.assignment_version < predecessor.assignment_version)
+}
+
 fn validate_portable_recovery_cut(
     outcome: &CheckpointOutcome,
     index: &CommittedCheckpointIndex,
@@ -1798,13 +1798,7 @@ fn validate_portable_recovery_cut(
             "{context} does not bind one exact reassignment-portable cluster Commit"
         ));
     }
-    if !origin.is_canonical()
-        || !predecessor.is_canonical()
-        || origin.assignment_version > predecessor.assignment_version
-        || origin.vnode_count != predecessor.vnode_count
-        || origin.partitioning_abi_version != predecessor.partitioning_abi_version
-        || (origin.assignment_version == predecessor.assignment_version && origin != predecessor)
-    {
+    if !is_replaced_by_recovery(origin, predecessor) {
         return Err(format!(
             "{context} origin assignment is newer than or incompatible with the recovery predecessor"
         ));
@@ -1985,13 +1979,12 @@ fn audit_materialized_recovery_with_authority<'a>(
 fn outcome_is_exact_abort_for_inventory(
     outcome: &CheckpointOutcome,
     inventory: &CheckpointArtifactInventory,
-    predecessor: &CheckpointAssignmentFence,
 ) -> bool {
     outcome.scope == CheckpointScope::Cluster
         && outcome.epoch == inventory.attempt.epoch
         && outcome.checkpoint_id == inventory.attempt.checkpoint_id
         && outcome.deployment_id == inventory.deployment_id
-        && outcome.assignment_fence.as_ref() == Some(predecessor)
+        && outcome.assignment_fence == inventory.assignment_fence
         && outcome.verdict == CheckpointVerdict::Abort
         && outcome.committed_checkpoint.is_none()
         && outcome.leader_proof.is_some()
@@ -2098,12 +2091,17 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
         if inventory.assignment_fence.as_ref() == Some(&target) {
             return Ok(());
         }
-        if inventory.assignment_fence.as_ref() != Some(&predecessor) {
-            return Err(format!(
-                "assignment {} recovery found checkpoint {} artifacts for an unrelated assignment",
-                snapshot.version, inventory.attempt.checkpoint_id
-            ));
-        }
+        // Artifacts outlive their Abort until a recovery round stops every participant, so a
+        // predecessor replaced before such a round leaves those of an older assignment.
+        let admitted_under = match &inventory.assignment_fence {
+            Some(fence) if is_replaced_by_recovery(fence, &predecessor) => fence,
+            _ => {
+                return Err(format!(
+                    "assignment {} recovery found checkpoint {} artifacts for an unrelated assignment",
+                    snapshot.version, inventory.attempt.checkpoint_id
+                ));
+            }
+        };
 
         if audited_recovery.was_consumed() {
             return Err(format!(
@@ -2206,7 +2204,7 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
                     &current_proof,
                     inventory.attempt.epoch,
                     inventory.attempt.checkpoint_id,
-                    predecessor.clone(),
+                    admitted_under.clone(),
                     CheckpointVerdict::Abort,
                     None,
                 ),
@@ -2220,7 +2218,7 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
                 | RecordOutcomeResult::Conflict { winner: outcome } => outcome,
             }
         };
-        if !outcome_is_exact_abort_for_inventory(&winner, &inventory, &predecessor) {
+        if !outcome_is_exact_abort_for_inventory(&winner, &inventory) {
             return Err(format!(
                 "checkpoint {} has incompatible terminal authority after assignment {} recovery",
                 inventory.attempt.checkpoint_id, snapshot.version
@@ -2234,7 +2232,7 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
         .map_err(|_| "predecessor checkpoint Abort verification timed out".to_string())?
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "predecessor checkpoint Abort was not durably visible".to_string())?;
-        if !outcome_is_exact_abort_for_inventory(&settled, &inventory, &predecessor) {
+        if !outcome_is_exact_abort_for_inventory(&settled, &inventory) {
             return Err(format!(
                 "checkpoint {} Abort verification observed incompatible terminal authority",
                 inventory.attempt.checkpoint_id
@@ -2257,10 +2255,7 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
             .await
             .map_err(|_| "post-Abort checkpoint artifact inventory read timed out".to_string())?
             .map_err(|error| error.to_string())?;
-        if remaining
-            .as_ref()
-            .is_some_and(|current| current != &inventory)
-        {
+        if remaining.is_some_and(|current| current != inventory) {
             return Err(format!(
                 "checkpoint {} artifact inventory changed while publishing its recovery Abort",
                 inventory.attempt.checkpoint_id
@@ -2268,7 +2263,7 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
         }
         info!(
             checkpoint_id = inventory.attempt.checkpoint_id,
-            predecessor_version = predecessor.assignment_version,
+            admitted_version = admitted_under.assignment_version,
             target_version = snapshot.version,
             "recovery assignment published the predecessor checkpoint Abort"
         );
@@ -2590,7 +2585,7 @@ pub(crate) async fn audit_drain_predecessor(
     store: &AssignmentSnapshotStore,
     registry: &VnodeRegistry,
     draining: &AssignmentSnapshot,
-    controller: Option<&ClusterController>,
+    controller: &ClusterController,
 ) -> Result<AssignmentSnapshot, String> {
     if !draining.draining {
         return Err("drain predecessor audit requires a draining head".into());
@@ -2639,8 +2634,6 @@ pub(crate) async fn audit_drain_predecessor(
             draining.version
         ));
     }
-    let controller = controller
-        .ok_or_else(|| "draining assignment requires a cluster controller".to_string())?;
     if !controller.process_lease_is_live() {
         return Err("local process lease expired while auditing assignment drain".into());
     }
@@ -2655,14 +2648,6 @@ pub(crate) async fn audit_drain_predecessor(
     {
         return Err("assignment drain already has a terminal authority decision".into());
     }
-    let current_leader = authority
-        .load()
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "assignment drain leader authority is missing".to_string())?;
-    if !current_leader.matches_proof(&transition.leader) {
-        return Err("assignment drain leader term was superseded".into());
-    }
     let owners = predecessor
         .to_vnode_vec(registry.vnode_count())
         .map_err(|error| error.to_string())?;
@@ -2671,6 +2656,28 @@ pub(crate) async fn audit_drain_predecessor(
         return Err(format!(
             "committed predecessor {local_version} does not match the local owner map"
         ));
+    }
+    Ok(predecessor)
+}
+
+/// Audit a drain that can still proceed. Recovery settles the drain of a superseded leader, so it
+/// audits the predecessor alone.
+async fn audit_live_drain_predecessor(
+    store: &AssignmentSnapshotStore,
+    registry: &VnodeRegistry,
+    draining: &AssignmentSnapshot,
+    controller: &ClusterController,
+) -> Result<AssignmentSnapshot, String> {
+    let predecessor = audit_drain_predecessor(store, registry, draining, controller).await?;
+    let transition = draining
+        .drain_transition
+        .as_ref()
+        .ok_or_else(|| "draining assignment has no exact transition".to_string())?;
+    if !controller
+        .drain_transition_authority_is_current(transition)
+        .await?
+    {
+        return Err("assignment drain leader term was superseded".into());
     }
     Ok(predecessor)
 }
@@ -2691,7 +2698,7 @@ async fn audit_exact_drain_head(
     }
     tokio::time::timeout_at(
         deadline,
-        audit_drain_predecessor(store, registry, draining, Some(controller)),
+        audit_live_drain_predecessor(store, registry, draining, controller),
     )
     .await
     .map_err(|_| "durable drain predecessor audit timed out".to_string())?
@@ -3639,6 +3646,10 @@ fn try_rebalance_owned(
             prior
                 .to_vnode_vec(registry.vnode_count())
                 .map_err(|error| error.to_string())?;
+            // Suspending on every retry would keep moving the revision that the recovery audits pin.
+            if recovery_settles_drain(&controller, &current, head_deadline).await? {
+                return Err(YIELDED_TO_RECOVERY.into());
+            }
             // The retained predecessor may name an owner process that died during the drain. Close
             // intake before publishing the rollback, but preserve its exact delivery domain: live
             // finalization may yield to coordinated recovery, which must be able to recertify this
@@ -3941,6 +3952,38 @@ async fn leased_processes(
     Ok(leased)
 }
 
+/// Whether coordinated recovery settles this drain. A round freezes the drain's whole predecessor
+/// roster, so once a process of that roster is gone only live finalization can settle it.
+///
+/// INVARIANT: the leader commits no checkpoint while it recovers, and the round that ends recovery
+/// restarts every source from the last commit. So an Abort that live finalization publishes before a
+/// missing process stops loses no input, whatever that process has read past its drain cut.
+async fn recovery_settles_drain(
+    controller: &ClusterController,
+    draining: &AssignmentSnapshot,
+    deadline: tokio::time::Instant,
+) -> Result<bool, String> {
+    if !controller.is_recovering() {
+        return Ok(false);
+    }
+    let predecessor = draining
+        .drain_transition
+        .as_ref()
+        .map(|transition| &transition.predecessor)
+        .ok_or_else(|| "draining assignment has no exact transition".to_string())?;
+    if !crate::coordinated_recovery::recovery_fence_participants_present(controller, predecessor) {
+        return Ok(false);
+    }
+    let participant_ids = predecessor.participant_ids();
+    let booted = tokio::time::timeout_at(
+        deadline,
+        controller.available_recovery_participant_incarnations(&participant_ids),
+    )
+    .await
+    .map_err(|_| "drain predecessor incarnation read timed out".to_string())??;
+    Ok(booted == predecessor.participants)
+}
+
 fn successor_participant_ids(owners: &[NodeId]) -> Vec<u64> {
     owners
         .iter()
@@ -4026,9 +4069,8 @@ pub(crate) async fn admit_cluster_checkpoint_artifacts_for_test(
     authority: &LeaderLeaseStore,
     proof: &laminar_core::checkpoint::LeaderProof,
     index: &laminar_core::checkpoint::CommittedCheckpointIndex,
-) {
+) -> CheckpointArtifactInventory {
     use laminar_core::checkpoint::CheckpointAttempt;
-    use laminar_core::checkpoint_decision::CheckpointArtifactInventory;
 
     let inventory = CheckpointArtifactInventory {
         deployment_id: index.deployment_id.clone(),
@@ -4044,6 +4086,7 @@ pub(crate) async fn admit_cluster_checkpoint_artifacts_for_test(
             .unwrap(),
         inventory
     );
+    inventory
 }
 
 #[cfg(test)]
@@ -4256,10 +4299,10 @@ async fn finalize_drain_snapshot(
                     "source-drain finalization timed out waiting for assignment serialization"
                         .to_string()
                 })?;
-        if controller.is_recovering() {
-            return Err(
-                "live source-drain finalization yielded to coordinated recovery authority".into(),
-            );
+        if (requested_verdict == AssignmentDrainVerdict::Commit && controller.is_recovering())
+            || recovery_settles_drain(controller, draining, finalization_deadline).await?
+        {
+            return Err(YIELDED_TO_RECOVERY.into());
         }
         Some(guard)
     } else {

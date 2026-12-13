@@ -1919,6 +1919,25 @@ async fn recovery_reconstructs_a_suspended_drain_predecessor_fence() {
         PrepareOwnership::Invalid
     );
     assert!(controller.checkpoint_assignment_watch().borrow().is_none());
+
+    controller.publish_checkpoint_drain_transition(None);
+    let authority = controller.checkpoint_authority().unwrap();
+    let owner = authority.load().await.unwrap().unwrap().owner;
+    assert!(matches!(
+        authority.begin_new_term(&owner, 1).await.unwrap(),
+        LeaseOutcome::Acquired(_)
+    ));
+    assert_eq!(
+        current_recovery_assignment_fence(
+            &db,
+            &controller,
+            tokio::time::Instant::now() + DECISION_IO_TIMEOUT,
+        )
+        .await
+        .unwrap(),
+        Some(round.assignment_fence.clone()),
+        "recovery must settle a drain whose leader is gone"
+    );
 }
 
 #[tokio::test]

@@ -49,7 +49,7 @@ pub(super) async fn readiness_check(State(state): State<Arc<AppState>>) -> impl 
         return error_response(StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
     }
     let pipeline_state = state.db.pipeline_state();
-    if pipeline_state == "Running" {
+    if state.pipeline_is_ready() {
         (
             StatusCode::OK,
             Json(HealthResponse {

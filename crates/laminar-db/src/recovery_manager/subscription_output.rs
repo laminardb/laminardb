@@ -1,18 +1,22 @@
 use futures::{StreamExt, TryStreamExt};
 use laminar_core::checkpoint::{
     CheckpointAttempt, CheckpointManifest, CheckpointParticipant, CheckpointStore,
+    MAX_OUTPUT_SEGMENT_BYTES,
 };
+use tokio::sync::Semaphore;
 
 use crate::error::DbError;
 use crate::subscription::cluster::{decode_bound_output_segment, OutputSegmentBinding};
 use crate::subscription::ClusterSubscriptionError;
 
-const PARALLEL_SUBSCRIPTION_SEGMENT_READS: usize = 4;
+const PARALLEL_SUBSCRIPTION_SEGMENT_READS: usize = 16;
+const SUBSCRIPTION_SEGMENT_BYTES_IN_FLIGHT: usize = 4 * MAX_OUTPUT_SEGMENT_BYTES;
 
 pub(super) async fn validate_committed_subscription_segments(
     store: &dyn CheckpointStore,
     manifests: &[CheckpointManifest],
 ) -> Result<(), DbError> {
+    let bytes_in_flight = Semaphore::new(SUBSCRIPTION_SEGMENT_BYTES_IN_FLIGHT);
     let mut reads = Vec::new();
     for manifest in manifests {
         let Some(node) = &manifest.subscription_output else {
@@ -20,7 +24,15 @@ pub(super) async fn validate_committed_subscription_segments(
         };
         for stream in &node.streams {
             for segment in &stream.segments {
+                let bytes_in_flight = &bytes_in_flight;
                 reads.push(async move {
+                    let segment_bytes = segment
+                        .encoded_length
+                        .min(SUBSCRIPTION_SEGMENT_BYTES_IN_FLIGHT as u64);
+                    let _reserved = bytes_in_flight
+                        .acquire_many(u32::try_from(segment_bytes).unwrap_or(u32::MAX))
+                        .await
+                        .map_err(|_| DbError::from(ClusterSubscriptionError::BackendUnavailable))?;
                     let participant = checkpoint_participant(node, manifest.participant_id)
                         .ok_or_else(|| {
                             DbError::from(ClusterSubscriptionError::ManifestCorrupt {

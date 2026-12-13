@@ -292,8 +292,7 @@ impl LaminarDB {
     ) -> Result<(), DbError> {
         let binding = self.installed_recovery_runtime(start)?;
         let recovery = binding.recovery.as_ref().ok_or(TopologyError::Fenced)?;
-        self.validate_topology_recovery_installation(&binding.input, &recovery.selection, start)
-            .await?;
+        self.validate_topology_transport_identity(&binding.input)?;
         self.ensure_topology_runtime_live(&binding.input, Some(&recovery.selection))
             .await?;
         if binding.shutdown.is_cancelled() {
