@@ -104,11 +104,18 @@ impl LaminarDB {
             RuntimeMode::Local,
         )?;
         candidate.connector_registry = std::sync::Arc::clone(&self.connector_registry);
+        candidate.compiles_checkpointed_topology = self.config.checkpoint.is_some();
         candidate
             .vnode_registry
             .lock()
             .clone_from(&self.vnode_registry.lock());
         Ok(candidate)
+    }
+
+    /// Whether the topology this database admits recovers from checkpoints: it checkpoints, or it
+    /// compiles a topology migration for a database that does.
+    pub(crate) fn recovers_from_checkpoints(&self) -> bool {
+        self.config.checkpoint.is_some() || self.compiles_checkpointed_topology
     }
 
     /// Whether the application registered functions or optimizer rules an isolated catalog
