@@ -72,6 +72,7 @@ const PRICED: &str = "CREATE STREAM priced AS SELECT t.seq AS trade, p.seq AS pr
                       FROM trades t LEFT JOIN prices FOR SYSTEM_TIME AS OF t.ts AS p \
                       ON t.id = p.id";
 const PRICED_COUNT: &str = "CREATE MATERIALIZED VIEW priced_count AS SELECT COUNT(*) AS n, \
+                            MAX(trade) AS last_trade, \
                             SUM(CASE WHEN price = trade / 10 THEN 0 ELSE 1 END) AS mispriced \
                             FROM priced";
 const BUCKETS: &str = "CREATE STREAM trade_buckets AS SELECT seq % 4 AS bucket, COUNT(*) AS n \
@@ -83,11 +84,21 @@ const ADDED: [&str; 2] = [
     "CREATE MATERIALIZED VIEW bucket_total AS SELECT SUM(n) AS n FROM trade_buckets",
     "CREATE MATERIALIZED VIEW pairs_since AS SELECT COUNT(*) AS n FROM pairs",
 ];
+/// An interval join over a keyed-upsert input, which admits it in order.
+const MARKED: &str = "CREATE STREAM marked AS SELECT t.seq AS trade, m.seq AS mark FROM trades t \
+                      JOIN marks m ON t.id = m.id \
+                      AND m.ts BETWEEN t.ts AND t.ts + INTERVAL '1' SECOND";
+const MARKED_COUNT: &str = "CREATE MATERIALIZED VIEW marked_count AS SELECT COUNT(*) AS n, \
+                            MAX(mark) AS last_mark FROM marked";
 const INTERVAL_COUNTS: &str = "SELECT t.n, q.n, f.n, p.n, x.n FROM trade_count t \
                                CROSS JOIN quote_count q CROSS JOIN fill_count f \
                                CROSS JOIN pair_count p CROSS JOIN triple_count x";
 const TEMPORAL_COUNTS: &str = "SELECT t.n, p.n, c.n, c.mispriced FROM trade_count t \
                                CROSS JOIN price_count p CROSS JOIN priced_count c";
+
+const KEYED_COUNTS: &str = "SELECT t.n, m.n, m.last_mark, c.n, c.last_trade, c.mispriced \
+                            FROM trade_count t CROSS JOIN marked_count m \
+                            CROSS JOIN priced_count c";
 
 fn count_view(view: &str, source: &str) -> String {
     format!("CREATE MATERIALIZED VIEW {view} AS SELECT COUNT(*) AS n FROM {source}")
@@ -110,6 +121,21 @@ fn parent_ddl() -> Vec<String> {
     ddl
 }
 
+/// Joins over keyed-upsert inputs: a temporal join reading prices as versions, and an interval
+/// join over marks.
+fn keyed_parent_ddl() -> Vec<String> {
+    vec![
+        source("trades", TRADE_RATE, None, Append),
+        source("prices", PRICE_RATE, Some("id"), Upsert),
+        source("marks", TRADE_RATE, Some("id, ts"), Upsert),
+        count_view("trade_count", "trades"),
+        PRICED.to_owned(),
+        PRICED_COUNT.to_owned(),
+        MARKED.to_owned(),
+        MARKED_COUNT.to_owned(),
+    ]
+}
+
 async fn open(storage: &Path, ddl: &[impl AsRef<str>]) -> Arc<LaminarDB> {
     open_built(
         || {
@@ -127,19 +153,26 @@ async fn reopen(storage: &Path) -> Arc<LaminarDB> {
     open(storage, &[] as &[&str]).await
 }
 
-/// Checkpoints until `trade_count` commits at least `trades`, and returns the committed counts.
-async fn commit_until(db: &LaminarDB, trades: i64) -> Vec<i64> {
+/// Checkpoints until `counts`, whose first column is `trade_count`, commits at least `trades`, and
+/// returns the committed counts.
+async fn commit_until(db: &LaminarDB, counts: &str, trades: i64) -> Vec<i64> {
     wait_for(
         &format!("the pipeline never committed {trades} trades"),
         Duration::from_millis(100),
         async || {
             checkpoint(db).await;
-            committed_row(db, INTERVAL_COUNTS)
+            committed_row(db, counts)
                 .await
-                .filter(|counts| counts[0] >= trades)
+                .filter(|committed| committed[0] >= trades)
         },
     )
     .await
+}
+
+/// Checkpoints until `counts` commits another [`TRADES_PER_PHASE`] trades, and returns them.
+async fn commit_another_phase(db: &LaminarDB, counts: &str) -> Vec<i64> {
+    let committed = commit_until(db, counts, 0).await[0];
+    commit_until(db, counts, committed + TRADES_PER_PHASE).await
 }
 
 /// How many of the rows `0..rows` fall in `row..=row + span`.
@@ -185,14 +218,32 @@ async fn assert_temporal_join_exact(db: &LaminarDB) {
 }
 
 async fn assert_joins_exact(db: &LaminarDB, trades: i64) {
-    assert_interval_joins_exact(&commit_until(db, trades).await);
+    assert_interval_joins_exact(&commit_until(db, INTERVAL_COUNTS, trades).await);
     assert_temporal_join_exact(db).await;
 }
 
 /// Checks that the joins stay exact while their inputs commit another [`TRADES_PER_PHASE`] trades.
 async fn assert_joins_exact_for_another_phase(db: &LaminarDB) {
-    let committed = commit_until(db, 0).await[0];
-    assert_joins_exact(db, committed + TRADES_PER_PHASE).await;
+    assert_interval_joins_exact(&commit_another_phase(db, INTERVAL_COUNTS).await);
+    assert_temporal_join_exact(db).await;
+}
+
+/// Checks at the committed cut `counts` read with [`KEYED_COUNTS`] that the joins over keyed
+/// inputs are exact. The interval join counts every match of the committed trades. Marks beyond
+/// the last one it matched match no committed trade, so that mark bounds the marks it can match.
+/// The temporal join priced a prefix of the trades, each with its price.
+fn assert_keyed_joins_exact(counts: &[i64]) {
+    let [trades, marked, last_mark, priced, last_trade, mispriced] = counts[..] else {
+        panic!("keyed counts {counts:?}");
+    };
+    let expected_marked: i64 = (0..trades)
+        .map(|trade| within(trade, last_mark + 1, PAIR_SPAN))
+        .sum();
+    assert_eq!(
+        marked, expected_marked,
+        "{trades} trades, marks to {last_mark}"
+    );
+    assert_eq!((priced, mispriced), (last_trade + 1, 0), "{counts:?}");
 }
 
 /// Checks that the views the migration added work: the seeded view counts every trade, and the
@@ -304,7 +355,7 @@ async fn live_migrating_join_child() {
     };
     let db = open(&storage, &parent_ddl()).await;
     db.start().await.expect("start");
-    commit_until(&db, TRADES_PER_PHASE).await;
+    commit_until(&db, INTERVAL_COUNTS, TRADES_PER_PHASE).await;
     migrate_until_killed(&db, &marker, &added_script()).await;
 }
 
@@ -321,7 +372,7 @@ async fn a_live_migration_killed_at_any_point_keeps_the_joins_exact() {
         assert_eq!(
             is_recorded,
             kill_point.is_after_recording(),
-            "the kill missed its window"
+            "the kill at {kill_point:?} missed its window"
         );
         let db = open(storage.path(), &parent_ddl()).await;
         db.start().await.expect("start after the kill");
@@ -334,19 +385,29 @@ async fn a_live_migration_killed_at_any_point_keeps_the_joins_exact() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_joins_over_keyed_inputs_carry_their_state() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), &keyed_parent_ddl()).await;
+    db.start().await.expect("start");
+    assert_keyed_joins_exact(&commit_until(&db, KEYED_COUNTS, TRADES_PER_PHASE).await);
+    migrate_running(
+        &db,
+        "CREATE MATERIALIZED VIEW priced_since AS SELECT COUNT(*) AS n FROM priced",
+    )
+    .await;
+    assert_keyed_joins_exact(&commit_another_phase(&db, KEYED_COUNTS).await);
+    let priced_since = committed_row(&db, "SELECT n FROM priced_since").await;
+    assert!(
+        priced_since.is_some_and(|row| row[0] > 0),
+        "the view added over the kept temporal join counts trades priced after the cut"
+    );
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn added_joins_and_readers_of_kept_join_inputs_are_refused() {
     let storage = tempfile::tempdir().unwrap();
-    let parent = [
-        source("trades", TRADE_RATE, None, Append),
-        source("prices", PRICE_RATE, Some("id"), Upsert),
-        source("marks", TRADE_RATE, Some("id, ts"), Upsert),
-        PRICED.to_owned(),
-        "CREATE STREAM marked AS SELECT t.seq AS trade, m.seq AS mark FROM trades t \
-         JOIN marks m ON t.id = m.id AND m.ts BETWEEN t.ts AND t.ts + INTERVAL '1' SECOND"
-            .to_owned(),
-        count_view("trade_count", "trades"),
-    ];
-    let db = open(storage.path(), &parent).await;
+    let db = open(storage.path(), &keyed_parent_ddl()).await;
     db.start().await.expect("start");
     committed_row_eventually(&db, "SELECT n FROM trade_count").await;
     db.shutdown().await.expect("shutdown");
@@ -371,7 +432,10 @@ async fn added_joins_and_readers_of_kept_join_inputs_are_refused() {
             "CREATE STREAM price_rows AS SELECT seq FROM prices".to_owned(),
             "non-temporal-right consumer",
         ),
-        ("DROP STREAM priced".to_owned(), "is not exclusive"),
+        (
+            "DROP MATERIALIZED VIEW priced_count; DROP STREAM priced".to_owned(),
+            "is not exclusive",
+        ),
         (
             "CREATE MATERIALIZED VIEW mark_count AS SELECT COUNT(*) AS n FROM marked".to_owned(),
             "keeps no rows to seed it from",
@@ -402,8 +466,7 @@ async fn a_dropped_join_and_its_input_lose_their_state_and_the_rest_continues() 
          DROP MATERIALIZED VIEW price_count; DROP SOURCE prices",
     )
     .await;
-    let migrated = commit_until(&db, 0).await[0];
-    assert_interval_joins_exact(&commit_until(&db, migrated + TRADES_PER_PHASE).await);
+    assert_interval_joins_exact(&commit_another_phase(&db, INTERVAL_COUNTS).await);
     db.execute("SELECT n FROM priced_count")
         .await
         .expect_err("the dropped view is gone");
