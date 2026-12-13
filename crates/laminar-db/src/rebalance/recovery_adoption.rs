@@ -9,7 +9,7 @@ use laminar_core::state::VnodeRegistry;
 
 use super::{
     abort_predecessor_checkpoint_for_recovery, audit_assignment_snapshot_authority_outcome,
-    try_suspend_recovery_assignment_authority,
+    suspend_assignment_authority_for_recovery,
 };
 use crate::db::{recovery_round_stopping_this_process, DbState, LaminarDB};
 
@@ -123,8 +123,12 @@ pub(super) async fn require_recovery_cold_bootstrap(
             DbState::load(&db.state),
             DbState::Created | DbState::Faulted
         ) && db.installed_vnode_state.lock().is_none()
+            && !db.has_unapplied_vnode_transition()
     };
-    if !stopped_outside_recovery && (!acquires_vnodes || is_cold()) {
+    // A graph still moving to the replaced assignment cannot finish: that takes a certificate from
+    // every participant of it, and the recovery removes one.
+    let must_be_cold = acquires_vnodes || db.has_unapplied_vnode_transition();
+    if !stopped_outside_recovery && (!must_be_cold || is_cold()) {
         return Ok(());
     }
     if crate::coordinated_recovery::fault_for_recovery_assignment(db).await && is_cold() {
@@ -232,12 +236,7 @@ pub(super) fn prepare_recovery_assignment_adoption<'a>(
     deadline: tokio::time::Instant,
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
     Box::pin(async move {
-        if !try_suspend_recovery_assignment_authority(db, controller, deadline, &mut None).await? {
-            return Err(format!(
-                "recovery assignment {} waits for a local vnode transition",
-                snapshot.version
-            ));
-        }
+        suspend_assignment_authority_for_recovery(db, controller, deadline, &mut None).await?;
         if local_recovery_assignment_scope(snapshot, controller)?
             == LocalRecoveryAssignmentScope::Ownerless
         {

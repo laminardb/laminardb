@@ -132,6 +132,11 @@
   whose first assignment was superseded before it started; and a node without vnodes that a recovery
   round had stopped and the next assignment gave vnodes to, which repeated "[LDB-6053] recovery
   assignment N cold publication requires the exact faulted graph".
+- Cluster: losing a second node before the recovery from the first has finished no longer leaves
+  the cluster restarting in a loop. Two states had no way out: the next assignment refused the
+  checkpoint that the first node left unfinished ("found checkpoint N artifacts for an unrelated
+  assignment"), and a surviving node waited for an assignment that the second node had not adopted
+  ("recovery assignment N waits for a local vnode transition").
 - Cluster: a node that joins or rejoins, as in a rolling restart, takes its vnodes over without a
   recovery round. Before, every node was not ready while the whole cluster restored, for about 30 s
   per restarted node. The joining node now restarts its own pipeline at the handoff checkpoint, and

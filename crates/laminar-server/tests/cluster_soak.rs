@@ -365,7 +365,7 @@ const RECOVERY_DIAGNOSTIC_SEQUENCE_MAX: usize = 32;
 #[cfg(feature = "kafka")]
 const RECOVERY_DIAGNOSTIC_DRAIN_SAMPLES_MAX: usize = 8;
 #[cfg(feature = "kafka")]
-const RECOVERY_DIAGNOSTIC_MARKERS: [(&str, &str); 112] = [
+const RECOVERY_DIAGNOSTIC_MARKERS: [(&str, &str); 111] = [
     ("checkpoint_failure_metric", CHECKPOINT_FAILURE_METRIC_LOG),
     ("checkpoint_attempt_failed", "checkpoint attempt failed"),
     (
@@ -518,10 +518,6 @@ const RECOVERY_DIAGNOSTIC_MARKERS: [(&str, &str); 112] = [
     (
         "recovery_successor_authorized",
         "authorized successor assignment from the last committed cluster cut",
-    ),
-    (
-        "recovery_transition_still_pending",
-        "waits for a local vnode transition",
     ),
     (
         "recovery_closure_serialization_deadline",
@@ -16959,7 +16955,6 @@ fn recovery_log_diagnostics_count_markers_without_copying_log_values() {
                could not audit recovery Release assignment: credential=secret\n\
                authorized successor assignment from the last committed cluster cut\n\
                coordinated recovery cancelled fenced checkpoint durable tails\n\
-               recovery assignment 2 waits for a local vnode transition\n\
                timed out serializing assignment authority closure\n\
                timed out draining assignment execution after closure\n\
                recovery proposal load exceeded the materialization deadline\n\
@@ -17054,7 +17049,6 @@ fn recovery_log_diagnostics_count_markers_without_copying_log_values() {
     assert_eq!(counts.get("recovery_successor_authorized"), Some(&1));
     assert_eq!(counts.get("recovery_checkpoint_tails_cancelled"), Some(&1));
     for marker in [
-        "recovery_transition_still_pending",
         "recovery_closure_serialization_deadline",
         "recovery_closure_execution_deadline",
         "recovery_proposal_load_deadline",
