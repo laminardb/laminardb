@@ -3974,6 +3974,10 @@ async fn leased_processes(
 
 /// Whether coordinated recovery settles this drain. A round freezes the drain's whole predecessor
 /// roster, so once a process of that roster is gone only live finalization can settle it.
+///
+/// INVARIANT: the leader commits no checkpoint while it recovers, and the round that ends recovery
+/// restarts every source from the last commit. So an Abort that live finalization publishes before a
+/// missing process stops loses no input, whatever that process has read past its drain cut.
 async fn recovery_settles_drain(
     controller: &ClusterController,
     draining: &AssignmentSnapshot,

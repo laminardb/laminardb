@@ -242,13 +242,11 @@ impl LeaderLeaseStore {
         let operation = head
             .committed_topology_operation()
             .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-        let (audited, assignment, ()) = tokio::try_join!(
+        let (audited, assignment) = tokio::try_join!(
             self.audit_topology_operation(operation)
                 .err_into::<ClusterCheckpointAuthorityError>(),
             assignments
                 .load()
-                .map_err(|error| DecisionError::Conflict(error.to_string()).into()),
-            self.require_topology_processes(processes, binding.processes().iter().copied())
                 .map_err(|error| DecisionError::Conflict(error.to_string()).into()),
         )?;
         let AuditedTopologyOperation {
@@ -281,6 +279,9 @@ impl LeaderLeaseStore {
         {
             return Err(DecisionError::Conflict("recovery topology requires the exact current boots and unchanged complete owner map".into()).into());
         }
+        self.require_topology_processes(processes, binding.processes().iter().copied())
+            .await
+            .map_err(|error| DecisionError::Conflict(error.to_string()))?;
         let Some(epoch) = epoch else {
             return Ok(());
         };

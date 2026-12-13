@@ -404,6 +404,43 @@ async fn topology_recovery_round_never_infers_assignment_or_process_namespaces()
 }
 
 #[tokio::test]
+async fn topology_recovery_round_audit_rejects_a_process_replaced_while_it_reads() {
+    let authority = store(30_000);
+    let (fixture, input) = active(&authority).await;
+    let round = recovery_round(&authority, &fixture, &input, 1).await;
+    let processes = topology_preparation::processes(&authority);
+    let lease =
+        crate::cluster::control::ProcessLeaseStore::new(authority.store.clone(), NodeId(2), 1);
+    let observed = lease
+        .observe_rival(&lease.load().await.unwrap().unwrap())
+        .unwrap();
+
+    let assignment_head = OsPath::from(format!(
+        "control/assignment-snapshots/v{:020}.json",
+        round.assignment_fence.assignment_version
+    ));
+    let (gate, _) = blocking_get_once_with_inner(30_000, authority.store.clone(), assignment_head);
+    let assignments = AssignmentSnapshotStore::new(gate.clone());
+    let audit =
+        authority.audit_recovery_topology(&round, Some(1), Some((&assignments, &processes)));
+    let replace = async {
+        // Reads that do not wait for the assignment finish first.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate.entered.acquire().await.unwrap().forget();
+        assert!(matches!(
+            lease
+                .try_takeover(Uuid::from_u128(222), &observed, 30_001)
+                .await
+                .unwrap(),
+            crate::cluster::control::ProcessLeaseOutcome::Acquired(_)
+        ));
+        gate.release.add_permits(1);
+    };
+    let (audited, ()) = tokio::join!(audit, replace);
+    assert!(audited.is_err());
+}
+
+#[tokio::test]
 async fn topology_recovery_round_malformed_binding_cannot_stage_a_terminal() {
     let authority = store(30_000);
     let (fixture, input) = active(&authority).await;

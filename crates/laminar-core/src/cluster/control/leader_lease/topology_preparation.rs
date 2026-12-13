@@ -1,11 +1,9 @@
 //! Candidate binding and exact-process preparation use the existing fenced authority append.
 
-use futures::future::try_join_all;
-
 use super::topology_admission::{
     topology_assignment_error, CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS,
 };
-use super::topology_audit::AuditedTopologyOperation;
+use super::topology_audit::{read_roster, AuditedTopologyOperation};
 use super::{
     read_authority_record, AssignmentSnapshotStore, CatalogManifest, CheckpointAssignmentFence,
     LeaderLeaseStore, LeaseError, NodeId, OsPath,
@@ -129,7 +127,7 @@ impl LeaderLeaseStore {
         processes: &ProcessLeaseAuthority,
         identities: impl IntoIterator<Item = LocalProcessAuthorityIdentity>,
     ) -> Result<(), TopologyError> {
-        try_join_all(
+        read_roster(
             identities
                 .into_iter()
                 .map(|identity| self.require_topology_process(processes, identity)),
@@ -145,7 +143,7 @@ impl LeaderLeaseStore {
         processes: &ProcessLeaseAuthority,
         assignment: &CheckpointAssignmentFence,
     ) -> Result<Vec<LocalProcessAuthorityIdentity>, TopologyError> {
-        try_join_all(
+        read_roster(
             assignment
                 .participants
                 .iter()
@@ -376,7 +374,7 @@ impl LeaderLeaseStore {
                 "preparation does not bind the frozen roster and parent pipeline".into(),
             ));
         }
-        try_join_all(preparation.certificates.iter().map(|certificate| {
+        read_roster(preparation.certificates.iter().map(|certificate| {
             self.audit_preparation_certificate(operation, preparation, certificate)
         }))
         .await?;

@@ -244,8 +244,8 @@ impl ClusterController {
     }
 
     /// Private state selection while an exact topology-bound recovery round owns the held plane.
-    /// The assignment certificate may be suspended during Prepare; its durable adoption, complete
-    /// frozen process terms and current owner map remain mandatory. This never authorizes actors.
+    /// The published assignment certificate, its durable adoption, the complete frozen process terms
+    /// and the current owner map are all mandatory. This never authorizes actors.
     ///
     /// # Errors
     /// Rejects another round/target/cut, obsolete leader/process/adoption or damaged evidence.
@@ -271,7 +271,7 @@ impl ClusterController {
             let authority = self
                 .checkpoint_authority()
                 .map_err(|error| TopologyError::Protocol(error.to_string()))?;
-            let ((), input, evidence) = tokio::try_join!(
+            let ((), input) = tokio::try_join!(
                 self.audit_recovery_topology(round, Some(epoch))
                     .map_err(|error| TopologyError::Conflict(error.to_string())),
                 authority.committed_topology_recovery_input(
@@ -282,25 +282,15 @@ impl ClusterController {
                     binding.commit().operation_id,
                     before,
                 ),
-                self.read_local_process_authority_evidence()
-                    .map_err(|error| TopologyError::Conflict(error.to_string())),
             )?;
+            self.require_topology_restore_adoption(input.migration(), before, true)
+                .await?;
             if input.outcome().epoch != epoch
                 || input.migration().operation().commit.as_ref() != Some(binding.commit())
                 || input.migration().assignment() != &round.assignment_fence
                 || input.migration().processes() != binding.processes()
                 || input.migration().current_leader().as_ref() != Some(&round.leader_proof)
-                || evidence.participant != before.participant
-                || evidence.process_term != before.process_term
-                || !evidence
-                    .adopted_assignment
-                    .matches_fence(&round.assignment_fence)
-                || self
-                    .checkpoint_assignment_fence(round.assignment_fence.assignment_version)
-                    .is_some_and(|fence| fence != round.assignment_fence)
-                || self.try_live_local_process_authority_identity().ok() != Some(before)
                 || !self.is_recovering()
-                || self.is_draining()
             {
                 return Err(TopologyError::Fenced);
             }

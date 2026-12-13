@@ -1,9 +1,9 @@
 //! Current runtime observations and Release share the catalog/checkpoint authority append.
 
-use futures::future::try_join_all;
 use uuid::Uuid;
 
 use super::topology_admission::{CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS};
+use super::topology_audit::read_roster;
 use super::{
     read_authority_record, AssignmentSnapshotStore, LeaderLeaseStore, LeaseError,
     RecoveryFaultDisposition, TOPOLOGY_INSTALLATION_RECORD_VERSION,
@@ -444,7 +444,7 @@ impl LeaderLeaseStore {
                     .iter()
                     .map(|release| release.authority_sequence),
             );
-        try_join_all(sequences.map(|sequence| async move {
+        read_roster(sequences.map(|sequence| async move {
             let anchor = read_authority_record(self.store.as_ref(), sequence)
                 .await?
                 .ok_or_else(|| {

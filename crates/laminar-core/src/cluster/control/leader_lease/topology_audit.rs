@@ -1,12 +1,15 @@
 //! Verify one journaled operation against every immutable record and artifact it references.
 
-use futures::future::try_join_all;
-use futures::{stream, StreamExt, TryFutureExt, TryStreamExt};
+use std::future::Future;
+
+use futures::future::BoxFuture;
+use futures::{stream, FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 
 use super::{
     read_authority_record, CatalogManifest, LeaderLeaseStore, LeaseError,
     TOPOLOGY_SUBMISSION_RECORD_VERSION,
 };
+use crate::cluster::control::controller::CONTROL_ROSTER_IO_CONCURRENCY;
 use crate::cluster::control::topology::{
     ClusterTopologyValidation, TopologyAdmissionPlan, TopologyAdmissionStatus, TopologyError,
     TopologyMigrationRoot, TOPOLOGY_SUBMISSION_PROTOCOL_VERSION,
@@ -35,6 +38,17 @@ fn topology_lease_error(error: TopologyError) -> LeaseError {
         TopologyError::Authority(error) => error,
         error => LeaseError::Invalid(error.to_string()),
     }
+}
+
+/// Run one read per roster member or journal receipt, a bounded number at once, in order.
+pub(super) fn read_roster<'a, T: Send + 'a, E: Send + 'a>(
+    reads: impl IntoIterator<Item = impl Future<Output = Result<T, E>> + Send + 'a>,
+) -> BoxFuture<'a, Result<Vec<T>, E>> {
+    let reads = reads.into_iter().collect::<Vec<_>>();
+    stream::iter(reads)
+        .buffered(CONTROL_ROSTER_IO_CONCURRENCY)
+        .try_collect()
+        .boxed()
 }
 
 impl LeaderLeaseStore {
@@ -71,56 +85,57 @@ impl LeaderLeaseStore {
         })
     }
 
-    pub(super) async fn audit_topology_operation(
-        &self,
-        operation: &TopologyAdmissionStatus,
-    ) -> Result<AuditedTopologyOperation, LeaseError> {
-        let plan = self
-            .load_topology_plan(&operation.plan)
-            .await
-            .map_err(topology_lease_error)?;
-        if plan.operation_id != operation.operation_id
-            || plan
-                .assignment
-                .participant_incarnation(operation.admitted_by.owner.node_id)
-                != Some(operation.admitted_by.owner.boot_id)
-        {
-            return Err(LeaseError::Invalid(
-                "topology request differs from its retained payload".into(),
-            ));
-        }
-        if operation
-            .cut
-            .as_ref()
-            .is_some_and(|cut| cut.inventory.assignment_fence.as_ref() != Some(&plan.assignment))
-        {
-            return Err(LeaseError::Invalid(
-                "topology cut changed its frozen assignment".into(),
-            ));
-        }
-        let catalogs = self
-            .load_topology_catalogs(&plan)
-            .await
-            .map_err(topology_lease_error)?;
-        let descriptor = catalogs.descriptor.as_ref();
-        let (root, (), (), (), (), (), _) = tokio::try_join!(
-            self.audit_topology_migration_root(operation, &plan, descriptor)
-                .map_err(topology_lease_error),
-            self.audit_topology_preparation(operation, &plan, descriptor)
-                .map_err(topology_lease_error),
-            self.audit_topology_cut(operation),
-            self.audit_topology_target_preparations(operation),
-            self.audit_topology_commit(operation, &plan),
-            self.audit_topology_activation(operation),
-            try_join_all(
-                [operation.admitted_sequence, operation.status_sequence]
-                    .map(|sequence| self.audit_topology_anchor(operation, &plan, sequence)),
-            ),
-        )?;
-        Ok(AuditedTopologyOperation {
-            plan,
-            catalogs,
-            root,
+    /// Boxed, since callers join it with other reads and would each hold all of its reads inline.
+    pub(super) fn audit_topology_operation<'a>(
+        &'a self,
+        operation: &'a TopologyAdmissionStatus,
+    ) -> BoxFuture<'a, Result<AuditedTopologyOperation, LeaseError>> {
+        Box::pin(async move {
+            let plan = self
+                .load_topology_plan(&operation.plan)
+                .await
+                .map_err(topology_lease_error)?;
+            if plan.operation_id != operation.operation_id
+                || plan
+                    .assignment
+                    .participant_incarnation(operation.admitted_by.owner.node_id)
+                    != Some(operation.admitted_by.owner.boot_id)
+            {
+                return Err(LeaseError::Invalid(
+                    "topology request differs from its retained payload".into(),
+                ));
+            }
+            if operation.cut.as_ref().is_some_and(|cut| {
+                cut.inventory.assignment_fence.as_ref() != Some(&plan.assignment)
+            }) {
+                return Err(LeaseError::Invalid(
+                    "topology cut changed its frozen assignment".into(),
+                ));
+            }
+            let catalogs = self
+                .load_topology_catalogs(&plan)
+                .await
+                .map_err(topology_lease_error)?;
+            let descriptor = catalogs.descriptor.as_ref();
+            let (root, (), (), (), (), (), _) = tokio::try_join!(
+                self.audit_topology_migration_root(operation, &plan, descriptor)
+                    .map_err(topology_lease_error),
+                self.audit_topology_preparation(operation, &plan, descriptor)
+                    .map_err(topology_lease_error),
+                self.audit_topology_cut(operation),
+                self.audit_topology_target_preparations(operation),
+                self.audit_topology_commit(operation, &plan),
+                self.audit_topology_activation(operation),
+                read_roster(
+                    [operation.admitted_sequence, operation.status_sequence]
+                        .map(|sequence| self.audit_topology_anchor(operation, &plan, sequence)),
+                ),
+            )?;
+            Ok(AuditedTopologyOperation {
+                plan,
+                catalogs,
+                root,
+            })
         })
     }
 

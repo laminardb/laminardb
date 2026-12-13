@@ -1,8 +1,7 @@
 //! Exact-root target preparation observations use the existing authority append.
 
-use futures::future::try_join_all;
-
 use super::topology_admission::{CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS};
+use super::topology_audit::read_roster;
 use super::{
     read_authority_record, AssignmentSnapshotStore, LeaderLeaseStore, LeaseError,
     TOPOLOGY_COMMIT_RECORD_VERSION, TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION,
@@ -119,7 +118,7 @@ impl LeaderLeaseStore {
         &self,
         operation: &TopologyAdmissionStatus,
     ) -> Result<(), LeaseError> {
-        try_join_all(
+        read_roster(
             operation
                 .target_preparations
                 .iter()
