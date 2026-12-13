@@ -261,13 +261,12 @@ impl LaminarDB {
                 ))
                 })?
             };
-            self.start_committed_view_reads(&coord, reader_store, &ds);
             #[cfg(feature = "cluster")]
             {
                 self.start_node_read_pin(&coord).await?;
                 coord.follow_committed_head()?;
             }
-            coord.set_decision_store(ds)?;
+            coord.set_decision_store(Arc::clone(&ds))?;
             coord.bind_deployment_id(deployment_id.clone())?;
 
             let vnode_registry = self.vnode_registry.lock().clone();
@@ -298,6 +297,7 @@ impl LaminarDB {
             if let Some(earlier) = current.as_ref() {
                 coord.inherit_commit_history(earlier);
             }
+            self.start_committed_view_reads(&coord, reader_store, &ds);
             *current = Some(coord);
         }
         Ok(bound_pipeline_identity)
@@ -306,6 +306,9 @@ impl LaminarDB {
     /// Serve committed view reads from `reader_store`, and start the services that follow
     /// each commit: freshness monitoring and append-log compaction. In a cluster, append-log
     /// retention follows each view's committed frontier.
+    ///
+    /// The earlier coordinator serves reads until this call, so `coord` must already hold its
+    /// committed cut and, in a cluster, the durable pin that protects it.
     fn start_committed_view_reads(
         &self,
         coord: &crate::checkpoint_coordinator::CheckpointCoordinator,

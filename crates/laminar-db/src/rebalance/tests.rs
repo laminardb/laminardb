@@ -1189,7 +1189,7 @@ async fn stopped_recovery_owner_publishes_the_next_committed_drain_topology() {
         )
         .await
         .expect("the exact stopped recovery generation must publish its successor topology");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(registry.owner(0), NodeId(2));
     assert!(db.pending_vnode_transition.lock().is_none());
@@ -1311,7 +1311,7 @@ async fn stopped_recovery_owner_publishes_successor_after_driver_candidacy_loss(
         .await
         .expect("an exact stopped owner must topology-publish its audited recovery successor");
 
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(
         registry.snapshot().as_ref(),
@@ -1428,7 +1428,7 @@ async fn recovery_adoption_execution_budget_starts_after_serialization() {
         .unwrap()
         .expect("serialized recovery adoption must retain its full execution budget");
     assert!(started.elapsed() > operation_timeout);
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), current.version + 1);
 }
 
@@ -1573,7 +1573,7 @@ async fn stopped_recovery_final_owner_publishes_a_committed_drain_topology() {
         )
         .await
         .expect("an exact stopped owner must topology-publish an audited Commit");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(
         registry.snapshot().as_ref(),
@@ -1630,7 +1630,7 @@ async fn stopped_recovery_owner_publishes_an_aborted_drain_rollback_topology() {
         )
         .await
         .expect("an exact stopped owner must topology-publish an audited Abort rollback");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(
         registry.snapshot().as_ref(),
@@ -1669,7 +1669,7 @@ async fn stopped_recovery_evidence_participant_publishes_an_ownerless_abort_topo
         )
         .await
         .expect("an exact stopped evidence participant must publish an ownerless Abort rollback");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(
         registry.snapshot().as_ref(),
@@ -1915,7 +1915,7 @@ async fn faulted_owner_cold_publishes_the_next_committed_drain_topology() {
         )
         .await
         .expect("a faulted owner must cold-publish an exact committed drain target");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(registry.owner(0), NodeId(2));
     assert!(db.pending_vnode_transition.lock().is_none());
@@ -1961,7 +1961,7 @@ async fn already_faulted_recovery_adoption_preserves_terminal_drain_authority() 
         .await
         .expect("an already-cold adoption must retain audited terminal-drain authority");
 
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     assert_eq!(registry.owner(0), NodeId(2));
     assert!(db.pending_vnode_transition.lock().is_none());
@@ -1989,7 +1989,7 @@ async fn faulted_owner_cold_publishes_an_aborted_drain_rollback_topology() {
         )
         .await
         .expect("a faulted owner must cold-publish an audited Abort rollback");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), target.version);
     let target_owners = target.to_vnode_vec(1).unwrap();
     assert_eq!(registry.snapshot().as_ref(), target_owners.as_slice());
@@ -4038,7 +4038,7 @@ async fn recovery_adoption_waits_for_compute_fault_publication_after_authority_a
         .expect("recovery adoption remained blocked after the authority audit resumed")
         .unwrap()
         .expect("the faulted generation must use cold recovery in the same adoption attempt");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), current.version + 1);
     assert!(db.pending_vnode_transition.lock().is_none());
     assert!(db.installed_vnode_state.lock().is_none());
@@ -5825,7 +5825,7 @@ async fn successor_adoption_accepts_a_retained_predecessor_after_ancestry_prunin
         )
         .await
         .expect("adoption must not recursively audit pruned predecessor ancestry");
-    assert!(adoption.adopted);
+    assert_eq!(adoption, SnapshotAdoption::Adopted);
     assert_eq!(registry.assignment_version(), draining.version);
 }
 

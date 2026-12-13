@@ -35,7 +35,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::db::{DbState, LaminarDB};
+use crate::db::{DbState, LaminarDB, SnapshotAdoption};
 
 mod recovery_adoption;
 use recovery_adoption::{
@@ -1086,6 +1086,11 @@ impl SnapshotWatcher {
                                 .await
                         };
                         match adoption {
+                            Ok(SnapshotAdoption::AwaitsHandoffRestart) => {
+                                self.installed_fence = None;
+                                self.assignment_authority_dirty = true;
+                                continue;
+                            }
                             Ok(adoption) => {
                                 self.durable_drain_transition = None;
                                 self.durable_snapshot = Some(snap.clone());
@@ -1093,7 +1098,7 @@ impl SnapshotWatcher {
                                     .db
                                     .assignment_authority_revision
                                     .load(std::sync::atomic::Ordering::Acquire);
-                                if adoption.recovery_required {
+                                if adoption == SnapshotAdoption::AdoptedForRecovery {
                                     let Some(controller) = self.controller.as_deref() else {
                                         self.assignment_authority_dirty = true;
                                         warn!(version = snap.version, "snapshot watcher: exact-handoff recovery has no cluster controller");

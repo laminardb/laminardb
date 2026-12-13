@@ -124,22 +124,6 @@ impl LaminarDB {
                     assignment.version()
                 ))
             })?;
-        tokio::time::timeout_at(
-            deadline,
-            crate::rebalance::audit_assignment_snapshot_authority(
-                &store,
-                Some(controller.as_ref()),
-                &durable,
-            ),
-        )
-        .await
-        .map_err(|_| {
-            DbError::Checkpoint(format!(
-                "assignment {} authority audit timed out at graph readiness",
-                assignment.version()
-            ))
-        })?
-        .map_err(DbError::Checkpoint)?;
         let durable_owners = durable
             .to_vnode_vec(registry.vnode_count())
             .map_err(|error| DbError::Checkpoint(error.to_string()))?;
@@ -165,6 +149,22 @@ impl LaminarDB {
             }
             None => return Ok(None),
         }
+        tokio::time::timeout_at(
+            deadline,
+            crate::rebalance::audit_assignment_snapshot_authority(
+                &store,
+                Some(controller.as_ref()),
+                &durable,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            DbError::Checkpoint(format!(
+                "assignment {} authority audit timed out at graph readiness",
+                assignment.version()
+            ))
+        })?
+        .map_err(DbError::Checkpoint)?;
 
         // Revalidate after external I/O even though startup still owns assignment adoption.
         let current = registry.versioned_snapshot();
