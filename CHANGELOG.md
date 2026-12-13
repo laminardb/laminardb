@@ -36,9 +36,12 @@
   checkpoints, takes one, stops, records the migration and starts again from that checkpoint, and
   returns a receipt (`ExecuteResult::TopologyMigration`, or `topology_migration` in the HTTP
   response) with phase `active`. Its sources are not paused: a replayable source resumes from that
-  checkpoint, so rows it delivered after it are processed a second time and sinks may receive them
-  twice, as on any restart, while under best-effort delivery a source that cannot replay loses
-  them. Views and kept state stay exact at the checkpoint. A public start or stop is refused while
+  checkpoint, so rows it delivered after it are processed a second time and at-least-once sinks
+  may receive them twice, as on any restart, while under best-effort delivery a source that cannot
+  replay loses them. Under exactly-once delivery a running pipeline migrates the same way and
+  each exactly-once sink publishes every row once: the stop aborts the sinks' open epoch, a kept
+  sink continues from the checkpoint, an added one publishes from it, and a removed one has
+  published everything up to it. Views and kept state stay exact at the checkpoint. A public start or stop is refused while
   it runs, and the migration finishes even if the caller disconnects. A failure before the
   migration is recorded, including a stop that overruns its deadline once it settles, starts the
   previous pipeline again, unless the database closed or fenced itself (`LDB-6044`); if that start
@@ -57,7 +60,9 @@
   so it counts every row once; one over a kept append-only stream starts at the checkpoint, like
   one over a source. Once the migrated pipeline commits, retention deletes the checkpoints taken
   before the migration. A restart with either the original or the migrated definitions runs the
-  migrated pipeline. Refused before anything is recorded: exactly-once delivery, process functions,
+  migrated pipeline. Refused before anything is recorded: a stopped exactly-once pipeline (its
+  sinks' last epoch stays open until the running pipeline settles it: start it, then migrate),
+  process functions,
   custom functions or optimizer rules, interval or temporal joins, table and lookup table changes,
   an object dropped and created again in one migration, an added stateful stream over updates to
   rows from before the checkpoint (a keyed or changelog source, or an `EMIT CHANGES` stream), an
@@ -66,7 +71,8 @@
   append-only view, a seeded view under the `fail` backpressure policy with a byte limit or a
   one-batch limit (its rows, queued before it first runs, would stop every start), and a topology
   left with nothing to run. `LaminarDB::abandon_topology_migration` restores the previous definitions until the migrated
-  pipeline commits a checkpoint.
+  pipeline commits a checkpoint; files an abandoned exactly-once sink staged stay uncommitted in
+  its table.
 - Single-node: reloading the configuration of a server that checkpoints to the local filesystem
   and has committed a checkpoint, from the file watcher or `POST /api/v1/reload`, is one topology
   migration to the whole new configuration, `sql` included (`LaminarDB::declare_topology`).

@@ -441,6 +441,7 @@ impl CheckpointCoordinator {
             .collect::<Vec<_>>();
         let continuation = self
             .commit_external_sinks_until(
+                &installed.pipeline_identity,
                 attempt,
                 &participant_manifests,
                 fencing_token,

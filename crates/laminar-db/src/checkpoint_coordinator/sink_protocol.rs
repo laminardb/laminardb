@@ -439,10 +439,19 @@ impl CheckpointCoordinator {
         else {
             return Ok(());
         };
-        if witness.pipeline_identity != self.expected_pipeline_identity()?
+        let pipeline = self.expected_pipeline_identity()?;
+        let is_settleable = if witness.pipeline_identity == pipeline {
+            witness.committable_sinks == self.committable_sink_names()?
+        } else {
+            // A migration abandoned after its pipeline began an epoch leaves that pipeline's
+            // witness; recovery has already aborted the attempt and cleaned it in its namespace.
+            store
+                .identity_crossings()
+                .admits_attempt_of(&pipeline, &witness.pipeline_identity)
+        };
+        if !is_settleable
             || witness.deployment_id != self.expected_deployment_id()?
             || witness.participant_id != self.store.participant_id()
-            || witness.committable_sinks != self.committable_sink_names()?
         {
             return Err(DbError::Checkpoint(
                 "sink-open witness does not match the running checkpoint namespace".into(),

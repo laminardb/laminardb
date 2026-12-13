@@ -281,6 +281,7 @@ impl CheckpointCoordinator {
                     .map(|(manifest, _)| manifest)
                     .collect::<Vec<_>>();
                 self.cleanup_aborted_external_sinks_until(
+                    &inventory.pipeline_identity,
                     inventory.attempt,
                     &participant_ids,
                     &manifests,

@@ -128,6 +128,7 @@ async fn an_oversized_abort_settles_without_a_cleaner_or_descriptor_reads() {
 
     coordinator
         .cleanup_aborted_external_sinks_until(
+            &coordinator.expected_pipeline_identity().unwrap(),
             CheckpointAttempt::canonical(1),
             &[1, 2, 3, 4, 5],
             &manifests.iter().collect::<Vec<_>>(),
@@ -200,6 +201,7 @@ async fn artifact_cleanup_fails_closed_without_a_detached_cleaner() {
 
     let error = coordinator
         .cleanup_aborted_external_sinks_until(
+            &coordinator.expected_pipeline_identity().unwrap(),
             CheckpointAttempt::canonical(1),
             &[1],
             &[],
@@ -804,7 +806,14 @@ async fn durable_at_least_once_sink_stays_out_of_coordinated_protocol() {
         .await
         .unwrap();
     coordinator
-        .commit_external_sinks_until(CheckpointAttempt::canonical(1), &[], 0, None, deadline)
+        .commit_external_sinks_until(
+            &PipelineIdentity::empty(),
+            CheckpointAttempt::canonical(1),
+            &[],
+            0,
+            None,
+            deadline,
+        )
         .await
         .unwrap();
 
@@ -869,6 +878,7 @@ async fn external_sink_descriptor_reads_use_a_bounded_window() {
     let references = manifests.iter().collect::<Vec<_>>();
     coordinator
         .commit_external_sinks_until(
+            &coordinator.expected_pipeline_identity().unwrap(),
             CheckpointAttempt::canonical(1),
             &references,
             1,
@@ -954,6 +964,7 @@ async fn committed_external_sinks_publish_concurrently() {
 
     coordinator
         .commit_external_sinks_until(
+            &coordinator.expected_pipeline_identity().unwrap(),
             CheckpointAttempt::canonical(1),
             &[&manifest],
             1,
@@ -1241,6 +1252,49 @@ async fn recovery_skips_cleanup_for_a_participant_that_never_reached_begin() {
         .unwrap()
         .active_artifacts
         .is_none());
+    handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_topology_migration_settles_the_open_sink_epoch_only_once_the_sinks_have_published() {
+    let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let (mut coordinator, decisions) =
+        durable_cleanup_coordinator(objects, "migration-sink-epoch").await;
+    let (handle, _events) =
+        register_cleanup_probe(&mut coordinator, Arc::new(AtomicUsize::new(0)), false);
+    coordinator
+        .begin_checkpoint_artifacts_until(
+            CheckpointAttempt::canonical(1),
+            None,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    let has_open_attempt = async || {
+        decisions
+            .checkpoint_decision_head()
+            .await
+            .unwrap()
+            .unwrap()
+            .active_artifacts
+            .is_some()
+    };
+
+    coordinator.failure_requires_recovery = true;
+    let error = coordinator
+        .settle_sink_epoch_for_topology_migration()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("have not published"), "{error}");
+    assert!(has_open_attempt().await);
+
+    coordinator.failure_requires_recovery = false;
+    coordinator
+        .settle_sink_epoch_for_topology_migration()
+        .await
+        .unwrap();
+    assert!(!has_open_attempt().await);
     handle.close().await.unwrap();
 }
 

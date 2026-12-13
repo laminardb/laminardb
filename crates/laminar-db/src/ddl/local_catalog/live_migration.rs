@@ -2,11 +2,12 @@
 //!
 //! The migration compiles and refuses before it touches the pipeline. It then holds periodic
 //! checkpoints, takes one, and stops the pipeline while keeping the checkpoint namespace and the
-//! `ShuttingDown` fence, so no other start, stop or definition interleaves. It records the
-//! migration over the latest committed checkpoint, the one it took unless a manual checkpoint
-//! committed after it, and starts the migrated pipeline from it. Sources are not paused, so rows
-//! read after that checkpoint are processed again after the restart. A failure before the
-//! migration is recorded starts the parent pipeline again.
+//! `ShuttingDown` fence, so no other start, stop or definition interleaves. An exactly-once
+//! pipeline's coordinator then aborts its sinks' open epoch while it still holds the sinks it may
+//! remove. It records the migration over the latest committed checkpoint, the one it took unless
+//! a manual checkpoint committed after it, and starts the migrated pipeline from it. Sources are
+//! not paused, so rows read after that checkpoint are processed again after the restart. A
+//! failure before the migration is recorded starts the parent pipeline again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -117,6 +118,9 @@ impl LaminarDB {
         if let Err(error) = self.stop_pipeline_for_local_topology_migration().await {
             return Err(self.settle_stop_and_restart_parent(error).await);
         }
+        if let Err(error) = self.settle_parent_sink_epoch().await {
+            return Err(self.restart_parent(error).await);
+        }
         match self
             .record_live_migration(catalog, compiled, bootstrap)
             .await
@@ -161,6 +165,15 @@ impl LaminarDB {
         ))
     }
 
+    /// Settle the stopped parent's open sink epoch while its coordinator still holds the sinks'
+    /// abort cleaners: the migrated pipeline does not have the sinks the migration removes.
+    async fn settle_parent_sink_epoch(&self) -> Result<(), DbError> {
+        match self.coordinator.lock().await.as_mut() {
+            Some(coordinator) => coordinator.settle_sink_epoch_for_topology_migration().await,
+            None => Ok(()),
+        }
+    }
+
     /// Start the parent pipeline again after a migration that recorded nothing failed.
     async fn restart_parent(self: &Arc<Self>, error: DbError) -> DbError {
         match self.start_after_local_topology_migration_stop().await {
@@ -193,7 +206,8 @@ impl LaminarDB {
         ))
     }
 
-    /// Record the migration over the latest committed checkpoint, which the stop left settled.
+    /// Record the migration over the latest committed checkpoint, which the stop and the sink
+    /// epoch's settlement left settled.
     async fn record_live_migration(
         &self,
         catalog: LocalTopologyCatalog,
