@@ -150,7 +150,7 @@ fn byte_preflight_credits_replaced_storage_but_preserves_surviving_allocations()
     // A pinned checkpoint owns its older buffers independently of the live quota.
     let mut recovered = self::store(&original, 3, usize::MAX);
     recovered
-        .restore_checkpoint(&capture.encode(u64::MAX).unwrap().0)
+        .restore_checkpoint(&capture.encode(u64::MAX).unwrap().0, |_| true)
         .unwrap();
     assert_eq!(contents(&recovered, "t")[&1], large);
     let empty = store.prepare_snapshot("t", &[]).unwrap();
@@ -342,7 +342,7 @@ fn restore_row_and_byte_limits_preserve_complete_live_inventory() {
         target.set_ready("t", true);
         let before = [used(&target, "t"), used(&target, "u")];
         assert!(matches!(
-            target.restore_checkpoint(&encoded),
+            target.restore_checkpoint(&encoded, |_| true),
             Err(DbError::ReferenceTableQuotaExceeded { .. })
         ));
         for name in ["t", "u"] {

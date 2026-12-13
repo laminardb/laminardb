@@ -7,31 +7,29 @@ use super::{
 };
 
 impl LaminarDB {
+    /// Restore the reference tables that continue from the recovered cut, and return them. A
+    /// table a local topology migration adds there loads its snapshot instead, and the image of
+    /// one it removes is ignored.
     pub(super) fn restore_reference_table_checkpoint(
         &self,
-        checkpoint_id: u64,
+        recovered: &crate::recovery_manager::RecoveredState,
         checkpoint: Option<&bytes::Bytes>,
-    ) -> Result<bool, DbError> {
-        let has_reference_tables = !self.table_store.read().table_names().is_empty();
-
-        match (has_reference_tables, checkpoint) {
-            (true, Some(state)) => {
-                let restored = self.table_store.write().restore_checkpoint(state)?;
-                if !restored {
-                    return Err(DbError::Checkpoint(
-                        "reference-table checkpoint did not cover the complete catalog".into(),
-                    ));
-                }
-                Ok(true)
+    ) -> Result<Vec<String>, DbError> {
+        let mut store = self.table_store.write();
+        let restores_at_cut = |table: &str| recovered.restores_at_cut(table);
+        match checkpoint {
+            Some(state) => store.restore_checkpoint(state, restores_at_cut),
+            None if store
+                .table_names()
+                .iter()
+                .any(|table| restores_at_cut(table)) =>
+            {
+                Err(DbError::Checkpoint(format!(
+                    "recovered checkpoint {} has no atomic reference-table state",
+                    recovered.epoch()
+                )))
             }
-            (true, None) => Err(DbError::Checkpoint(format!(
-                "recovered checkpoint {checkpoint_id} has no atomic reference-table state"
-            ))),
-            (false, Some(_)) => Err(DbError::Checkpoint(
-                "recovered checkpoint contains reference-table state but the catalog has no tables"
-                    .into(),
-            )),
-            (false, None) => Ok(false),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -40,7 +38,7 @@ impl LaminarDB {
         graph: OperatorGraph,
         recovered: &crate::recovery_manager::RecoveredState,
         participant_id: u64,
-    ) -> Result<(OperatorGraph, crate::mv_store::MvStore, bool), DbError> {
+    ) -> Result<(OperatorGraph, crate::mv_store::MvStore, Vec<String>), DbError> {
         use laminar_core::checkpoint::StateFrameKey;
 
         let mut graph_whole = Vec::new();
@@ -198,7 +196,7 @@ impl LaminarDB {
             |view| recovered.restores_at_cut(view),
         )?;
         let restored_reference_tables =
-            self.restore_reference_table_checkpoint(recovered.epoch(), reference_tables.as_ref())?;
+            self.restore_reference_table_checkpoint(recovered, reference_tables.as_ref())?;
         tracing::info!(
             checkpoint_id = recovered.committed.checkpoint_id,
             graph_frames = restored_graph_frames,
@@ -390,7 +388,7 @@ impl LaminarDB {
         let mut recovered_source_watermarks: FxHashMap<String, i64> = FxHashMap::default();
         let mut recovered_checkpoint_index_version = None;
         let mut recovered_watermark_frontier = None;
-        let mut restored_reference_tables = false;
+        let mut restored_reference_tables = Vec::new();
         {
             let mut guard = self.coordinator.lock().await;
             #[cfg(feature = "cluster")]

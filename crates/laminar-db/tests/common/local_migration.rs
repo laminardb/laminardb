@@ -66,6 +66,26 @@ pub async fn committed_row_eventually(db: &LaminarDB, sql: &str) -> Vec<i64> {
     .await
 }
 
+/// Checkpoints until `sql` commits a row whose first column reaches `at_least`, and returns it with
+/// the cut it was read at.
+pub async fn committed_row_reaching(
+    db: &LaminarDB,
+    sql: &str,
+    at_least: i64,
+) -> (ReadCut, Vec<i64>) {
+    wait_for(
+        &format!("{sql} never committed {at_least}"),
+        Duration::from_millis(100),
+        async || {
+            checkpoint(db).await;
+            committed_row_at(db, sql)
+                .await
+                .filter(|(_, row)| row[0] >= at_least)
+        },
+    )
+    .await
+}
+
 /// Runs the DDL script `sql` on the running `db` and returns the migration it made.
 pub async fn migrate_running(db: &LaminarDB, sql: &str) -> TopologyMigrationReceipt {
     match db.execute(sql).await.expect(sql) {

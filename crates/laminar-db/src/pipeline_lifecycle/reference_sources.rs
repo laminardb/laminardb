@@ -18,16 +18,14 @@ pub(super) async fn create_reference_table_sources(
     connector_registry: &laminar_connectors::registry::ConnectorRegistry,
     table_regs: &HashMap<String, crate::connector_manager::TableRegistration>,
     table_store: &parking_lot::RwLock<crate::table_store::TableStore>,
-    restored_complete_inventory: bool,
+    restored: &[String],
 ) -> Result<Vec<ReferenceTableRuntimeSource>, DbError> {
-    if restored_complete_inventory {
-        return Ok(Vec::new());
-    }
-
     let mut registrations: Vec<_> = table_regs
         .iter()
-        .filter(|(_, registration)| {
-            registration.connector_type.is_some() && !registration.on_demand
+        .filter(|(name, registration)| {
+            registration.connector_type.is_some()
+                && !registration.on_demand
+                && !restored.contains(name)
         })
         .collect();
     registrations.sort_unstable_by_key(|(name, _)| *name);

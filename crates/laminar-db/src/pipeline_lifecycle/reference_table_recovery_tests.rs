@@ -161,9 +161,10 @@ async fn over_limit_snapshot_stops_polling_closes_every_source_and_preserves_liv
 }
 
 #[tokio::test]
-async fn complete_table_restore_skips_source_construction() {
+async fn only_tables_not_restored_construct_sources() {
     let mut table_store = TableStore::new();
     table_store.create_table("t", schema(), "id").unwrap();
+    table_store.create_table("added", schema(), "id").unwrap();
     table_store.upsert("t", &batch(1, "checkpoint")).unwrap();
     table_store.set_ready("t", true);
     let table_store = parking_lot::RwLock::new(table_store);
@@ -196,13 +197,21 @@ async fn complete_table_restore_skips_source_construction() {
             }),
         )
         .unwrap();
-    let registrations = HashMap::from([("t".into(), registration("t"))]);
-    let sources = create_reference_table_sources(&registry, &registrations, &table_store, true)
-        .await
-        .unwrap();
+    let registrations = HashMap::from([
+        ("t".into(), registration("t")),
+        ("added".into(), registration("added")),
+    ]);
+    let sources =
+        create_reference_table_sources(&registry, &registrations, &table_store, &["t".into()])
+            .await
+            .unwrap();
 
-    assert!(sources.is_empty());
-    assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
+    let names = sources
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["added"]);
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
     let restored = table_store.read().to_record_batch("t").unwrap().unwrap();
     assert_eq!(restored.num_rows(), 1);
     assert_eq!(
@@ -262,8 +271,7 @@ async fn later_source_construction_failure_closes_prior_sources() {
         ("a".into(), registration("a")),
     ]);
 
-    let result =
-        create_reference_table_sources(&registry, &registrations, &table_store, false).await;
+    let result = create_reference_table_sources(&registry, &registrations, &table_store, &[]).await;
     let error = match result {
         Ok(_) => panic!("the second table-source factory must fail"),
         Err(error) => error,

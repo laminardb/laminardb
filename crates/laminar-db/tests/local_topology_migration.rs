@@ -38,7 +38,8 @@ use live_migration_kills::{
 };
 use local_catalog::{await_namespace_released, version, version_count, version_path};
 use local_migration::{
-    assert_migration_refused, committed_row, committed_row_eventually, migrate_running, wait_for,
+    assert_migration_refused, committed_row, committed_row_eventually, committed_row_reaching,
+    migrate_running, wait_for,
 };
 
 const SOURCE: &str = "CREATE SOURCE gen FROM GENERATOR ('max.rows' = '1000000', \
@@ -104,18 +105,9 @@ async fn committed_count(db: &LaminarDB, sql: &str) -> i64 {
 /// Checkpoints the running `db` until `totals` counts at least [`PARENT_ROWS`] rows, and returns
 /// the committed count.
 async fn commit_parent(db: &LaminarDB) -> i64 {
-    wait_for(
-        "the parent never counted enough rows",
-        Duration::from_millis(100),
-        async || {
-            checkpoint(db).await;
-            let counted = committed_row(db, "SELECT n FROM totals")
-                .await
-                .map_or(0, |row| row[0]);
-            (counted >= PARENT_ROWS).then_some(counted)
-        },
-    )
-    .await
+    committed_row_reaching(db, "SELECT n FROM totals", PARENT_ROWS)
+        .await
+        .1[0]
 }
 
 /// Runs `ddl` until the parent commits, then stops; returns the committed `totals` count.
@@ -319,7 +311,10 @@ async fn refused_migrations_record_nothing() {
     );
     for (sql, reason) in [
         ("", "no statements"),
-        ("CREATE TABLE t (id BIGINT)", "creates and drops sources"),
+        (
+            "ALTER TABLE t ADD COLUMN extra BIGINT",
+            "creates and drops sources",
+        ),
         (
             "DROP MATERIALIZED VIEW totals; \
              CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen",
@@ -754,11 +749,7 @@ async fn an_append_only_view_starts_at_its_migration_keeps_its_log_and_can_be_dr
 /// of `query`, and checks there that every other column, an added view's total, equals it.
 /// Returns that count.
 async fn assert_seeded_totals(db: &LaminarDB, query: &str, floor: i64) -> i64 {
-    let row = wait_for(query, Duration::from_millis(100), async || {
-        checkpoint(db).await;
-        committed_row(db, query).await.filter(|row| row[0] > floor)
-    })
-    .await;
+    let (_, row) = committed_row_reaching(db, query, floor + 1).await;
     assert!(
         row.iter().all(|total| *total == row[0]),
         "every added view counts the rows before the checkpoint once: {query} = {row:?}"
@@ -977,7 +968,10 @@ async fn a_refused_or_unchanged_script_leaves_the_running_pipeline_alone() {
     let latest_commit = decision_head(storage.path()).expect("committed")["latest_commit"].clone();
 
     for (sql, reason) in [
-        ("CREATE TABLE t (id BIGINT)", "creates and drops sources"),
+        (
+            "ALTER TABLE t ADD COLUMN extra BIGINT",
+            "creates and drops sources",
+        ),
         (
             "DROP MATERIALIZED VIEW totals; \
              CREATE MATERIALIZED VIEW totals AS SELECT COUNT(*) AS n FROM gen",

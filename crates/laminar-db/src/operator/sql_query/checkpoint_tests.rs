@@ -154,6 +154,57 @@ fn sql_capability_classification_is_shape_aware_and_fail_closed() {
 }
 
 #[tokio::test]
+async fn planning_resolves_the_state_of_queries_the_classifier_left_open() {
+    use crate::operator::capability::OperatorStateClass;
+
+    for (sql, planned) in [
+        (
+            "SELECT key FROM (SELECT key FROM events) nested",
+            OperatorStateClass::Stateless,
+        ),
+        (
+            "SELECT DISTINCT key FROM events",
+            OperatorStateClass::Stateless,
+        ),
+        (
+            "SELECT SUM(value) OVER (PARTITION BY key) AS running FROM events",
+            OperatorStateClass::Stateless,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM (SELECT * FROM events) nested",
+            OperatorStateClass::GlobalSingleton,
+        ),
+        // Planning fails, so the classifier's verdict stands until the query plans.
+        (
+            "SELECT mystery(value) FROM events",
+            OperatorStateClass::LocalOnly,
+        ),
+    ] {
+        let (context, _) = context_and_batch();
+        let mut operator = SqlQueryOperator::new_with_key_groups(
+            "query",
+            sql,
+            context,
+            None,
+            false,
+            KeyGroupCount::try_from(8_u16).unwrap(),
+        );
+        assert_eq!(
+            operator.capability.state_class,
+            OperatorStateClass::LocalOnly,
+            "{sql}"
+        );
+        operator.initialize_managed_state().await.unwrap();
+        assert_eq!(operator.capability.state_class, planned, "{sql}");
+        assert_eq!(
+            operator.capability.managed_state.is_some(),
+            planned == OperatorStateClass::GlobalSingleton,
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn managed_aggregate_initializes_before_receiving_input() {
     let (context, batch) = context_and_batch();
     let key_group_count = KeyGroupCount::try_from(8_u16).unwrap();

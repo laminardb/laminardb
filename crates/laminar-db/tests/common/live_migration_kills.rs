@@ -25,6 +25,9 @@ pub enum LiveKillPoint {
     CheckpointTaken,
     /// Once the migration's catalog version exists.
     Recorded,
+    /// Once the migrated pipeline has started, and so loaded the tables it adds, and has committed
+    /// no checkpoint.
+    TargetStarted,
     /// Once the migrated pipeline holds its exactly-once sinks' first epoch open and has committed
     /// no checkpoint. The migration's stop closes the parent's epoch before the version exists.
     TargetAttemptOpen,
@@ -33,10 +36,18 @@ pub enum LiveKillPoint {
 }
 
 impl LiveKillPoint {
+    /// Whether the kill must land before the migrated pipeline's first commit.
+    fn is_before_target_commit(self) -> bool {
+        matches!(self, Self::TargetStarted | Self::TargetAttemptOpen)
+    }
+
     pub fn is_after_recording(self) -> bool {
         match self {
             Self::Started | Self::CheckpointTaken => false,
-            Self::Recorded | Self::TargetAttemptOpen | Self::TargetCommitted => true,
+            Self::Recorded
+            | Self::TargetStarted
+            | Self::TargetAttemptOpen
+            | Self::TargetCommitted => true,
         }
     }
 }
@@ -113,6 +124,7 @@ pub async fn kill_live_migrating_child(
             LiveKillPoint::Started => marker.exists(),
             LiveKillPoint::CheckpointTaken => has_committed_since_marker(storage, &marker),
             LiveKillPoint::Recorded => recorded.exists(),
+            LiveKillPoint::TargetStarted => started_marker(&marker).exists(),
             LiveKillPoint::TargetAttemptOpen => {
                 recorded.exists() && has_open_sink_epoch(storage) && !has_target_committed(storage)
             }
@@ -131,6 +143,11 @@ pub async fn kill_live_migrating_child(
     recorded.exists()
 }
 
+/// The file the child creates once the migrated pipeline has started.
+fn started_marker(marker: &Path) -> PathBuf {
+    marker.with_extension("started")
+}
+
 /// Kills a live-migrating child at `kill_point` in fresh storage, and returns that storage. The
 /// parent polls while the child runs on, so a kill can land past its window; such an attempt is
 /// retried.
@@ -141,7 +158,9 @@ pub async fn kill_live_migration_at(
     for _ in 0..KILL_ATTEMPTS {
         let storage = tempfile::tempdir().unwrap();
         let is_recorded = kill_live_migrating_child(storage.path(), child_test, kill_point).await;
-        if is_recorded == kill_point.is_after_recording() {
+        let is_past_window =
+            kill_point.is_before_target_commit() && has_target_committed(storage.path());
+        if is_recorded == kill_point.is_after_recording() && !is_past_window {
             return storage;
         }
     }
@@ -149,8 +168,9 @@ pub async fn kill_live_migration_at(
 }
 
 /// Child role tail: marks that the live migration of the DDL `script` starts, with the decision
-/// head under `storage` it starts from, runs it on the running `db`, then checkpoints until the
-/// parent kills this process.
+/// head under `storage` it starts from, runs it on the running `db`, marks that the migrated
+/// pipeline has started, then checkpoints until the parent kills this process. Each checkpoint
+/// waits a moment first, so the parent can kill the migrated pipeline before its first commit.
 pub async fn migrate_until_killed(db: &LaminarDB, storage: &Path, marker: &Path, script: &str) {
     let head = decision_head(storage).expect("the parent committed before migrating");
     let pending = marker.with_extension("pending");
@@ -165,8 +185,9 @@ pub async fn migrate_until_killed(db: &LaminarDB, storage: &Path, marker: &Path,
         matches!(migrated, ExecuteResult::TopologyMigration(_)),
         "{script} did not migrate: {migrated:?}"
     );
+    std::fs::write(started_marker(marker), b"").expect("started marker");
     loop {
-        checkpoint(db).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
+        checkpoint(db).await;
     }
 }

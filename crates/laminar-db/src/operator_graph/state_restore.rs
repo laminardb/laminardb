@@ -65,16 +65,20 @@ impl OperatorGraph {
 
     /// The first operator of `objects` whose state cannot start empty at a cut, with its
     /// implementation: one that retains state outside the managed SQL aggregate, window and view
-    /// result contracts.
+    /// result contracts. A lookup enrichment's state is only the input it has received and not
+    /// yet enriched, which an operator added at the cut has none of.
     pub(crate) fn operator_unable_to_start_empty<'a>(
         &'a self,
         objects: &'a BTreeSet<String>,
     ) -> Option<(&'a str, crate::operator::capability::OperatorImplementation)> {
-        use crate::operator::capability::{ManagedStateContract, OperatorStateClass};
+        use crate::operator::capability::{
+            ManagedStateContract, OperatorImplementation, OperatorStateClass,
+        };
 
         self.operators_of(objects)
             .find(|node| {
                 node.capability.state_class != OperatorStateClass::Stateless
+                    && node.capability.implementation != OperatorImplementation::LookupEnrich
                     && !matches!(
                         node.capability.managed_state,
                         Some(

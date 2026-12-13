@@ -28,7 +28,12 @@ rows older than the kept sources' committed watermark are late (with no kept sou
 committed watermark); added streams, views and sinks start empty at the checkpoint, except that
 a view reading a kept changelog aggregate or changelog view starts from its rows there and then
 applies its changes. A kept interval or temporal join keeps the rows and versions it holds; an
-added one is refused, since its state cannot start empty at the checkpoint. A running
+added one is refused, since its state cannot start empty at the checkpoint. A kept table loaded
+whole (a reference table or a replicated lookup table) keeps the rows it loaded, and an added one
+loads its connector's snapshot when the migrated pipeline starts, and again at each start until
+that pipeline commits a checkpoint, so readers of a kept table read the rows the checkpoint holds,
+never a fresh snapshot. An on-demand lookup table holds no rows at the checkpoint: kept or added,
+it queries its connector on each cache miss, as after any restart. A running
 pipeline takes a checkpoint, stops and starts again from it without pausing its sources: a
 replayable source resumes from that checkpoint, so rows it delivered after it are processed a
 second time and at-least-once sinks may receive them twice, as on any at-least-once restart,

@@ -639,64 +639,22 @@ impl TableStore {
         }))
     }
 
-    /// Restore an exact table inventory atomically. Every archive entry is
-    /// decoded into replacement rows before any live table is changed.
-    /// `Ok(true)` means the checkpoint covered the complete non-empty catalog.
-    pub(crate) fn restore_checkpoint(&mut self, encoded: &[u8]) -> Result<bool, DbError> {
-        if encoded.is_empty() || encoded.len() > MAX_REFERENCE_TABLE_CHECKPOINT_BYTES {
-            return Err(DbError::Checkpoint(format!(
-                "reference-table checkpoint length {} is invalid",
-                encoded.len()
-            )));
-        }
-        if self.tables.is_empty() {
-            return Err(DbError::Checkpoint(
-                "reference-table checkpoint exists for an empty table catalog".into(),
-            ));
-        }
-
-        let aligned;
-        let encoded = if encoded
-            .as_ptr()
-            .align_offset(REFERENCE_TABLE_ARCHIVE_ALIGNMENT)
-            == 0
-        {
-            encoded
-        } else {
-            let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(encoded.len());
-            copy.extend_from_slice(encoded);
-            aligned = copy;
-            &aligned
-        };
-        let archived = rkyv::access::<
-            <ReferenceTableCheckpointArchive as rkyv::Archive>::Archived,
-            rkyv::rancor::Error,
-        >(encoded)
-        .map_err(|error| {
-            DbError::Checkpoint(format!(
-                "reference-table checkpoint archive is corrupt: {error}"
-            ))
-        })?;
-        if archived.tables.is_empty() || archived.tables.len() > MAX_REFERENCE_TABLES {
-            return Err(DbError::Checkpoint(format!(
-                "reference-table checkpoint table count {} is outside 1..={MAX_REFERENCE_TABLES}",
-                archived.tables.len()
-            )));
-        }
-        let archive: ReferenceTableCheckpointArchive =
-            rkyv::from_bytes::<ReferenceTableCheckpointArchive, rkyv::rancor::Error>(encoded)
-                .map_err(|error| {
-                    DbError::Checkpoint(format!(
-                        "reference-table checkpoint archive is corrupt: {error}"
-                    ))
-                })?;
-        if archive.version != REFERENCE_TABLE_CHECKPOINT_VERSION {
-            return Err(DbError::Checkpoint(format!(
-                "unsupported reference-table checkpoint version {}; expected {}",
-                archive.version, REFERENCE_TABLE_CHECKPOINT_VERSION
-            )));
-        }
-        let mut expected_names: Vec<_> = self.tables.keys().cloned().collect();
+    /// Restore the tables that continue from the checkpoint, atomically: those for which
+    /// `restores_at_cut` holds. The archive must hold exactly those, plus any tables a topology
+    /// migration removed at the cut, whose images are ignored. Every restored entry is decoded
+    /// into replacement rows before any live table is changed. Returns the restored tables.
+    pub(crate) fn restore_checkpoint(
+        &mut self,
+        encoded: &[u8],
+        restores_at_cut: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, DbError> {
+        let archive = decode_checkpoint_archive(encoded)?;
+        let mut expected_names: Vec<_> = self
+            .tables
+            .keys()
+            .filter(|name| restores_at_cut(name))
+            .cloned()
+            .collect();
         expected_names.sort_unstable();
         let mut archived_names = Vec::with_capacity(archive.tables.len());
         let mut previous_name: Option<&str> = None;
@@ -709,7 +667,10 @@ impl TableStore {
                 ));
             }
             previous_name = Some(&entry.name);
-            archived_names.push(entry.name.clone());
+            // A table neither restored nor in the catalog was removed at the cut.
+            if restores_at_cut(&entry.name) || self.tables.contains_key(&entry.name) {
+                archived_names.push(entry.name.clone());
+            }
         }
         if archived_names != expected_names {
             return Err(DbError::Checkpoint(format!(
@@ -718,8 +679,11 @@ impl TableStore {
         }
 
         let mut payload_bytes = 0usize;
-        let mut replacements = HashMap::with_capacity(archive.tables.len());
+        let mut replacements = HashMap::with_capacity(expected_names.len());
         for entry in archive.tables {
+            if !restores_at_cut(&entry.name) {
+                continue;
+            }
             payload_bytes = payload_bytes.checked_add(entry.ipc.len()).ok_or_else(|| {
                 DbError::Checkpoint("reference-table checkpoint size overflow".into())
             })?;
@@ -752,16 +716,17 @@ impl TableStore {
             replacements.insert(entry.name, (rows, row_count));
         }
 
-        debug_assert_eq!(replacements.len(), self.tables.len());
-        for (name, state) in &mut self.tables {
-            let (rows, row_count) = replacements
-                .remove(name)
+        debug_assert_eq!(replacements.len(), expected_names.len());
+        for (name, (rows, row_count)) in replacements {
+            let state = self
+                .tables
+                .get_mut(&name)
                 .expect("checkpoint inventory was validated before installation");
             state.rows = rows;
             state.row_count = row_count;
             state.ready = true;
         }
-        Ok(true)
+        Ok(expected_names)
     }
 
     /// Upsert rows from a `RecordBatch`, keyed by the primary key column.
@@ -794,6 +759,61 @@ impl TableStore {
         };
         state.rows.to_record_batch(&state.schema)
     }
+}
+
+/// Decode and check a reference-table checkpoint archive: its length, alignment, table count and
+/// version.
+fn decode_checkpoint_archive(encoded: &[u8]) -> Result<ReferenceTableCheckpointArchive, DbError> {
+    if encoded.is_empty() || encoded.len() > MAX_REFERENCE_TABLE_CHECKPOINT_BYTES {
+        return Err(DbError::Checkpoint(format!(
+            "reference-table checkpoint length {} is invalid",
+            encoded.len()
+        )));
+    }
+
+    let aligned;
+    let encoded = if encoded
+        .as_ptr()
+        .align_offset(REFERENCE_TABLE_ARCHIVE_ALIGNMENT)
+        == 0
+    {
+        encoded
+    } else {
+        let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(encoded.len());
+        copy.extend_from_slice(encoded);
+        aligned = copy;
+        &aligned
+    };
+    let archived = rkyv::access::<
+        <ReferenceTableCheckpointArchive as rkyv::Archive>::Archived,
+        rkyv::rancor::Error,
+    >(encoded)
+    .map_err(|error| {
+        DbError::Checkpoint(format!(
+            "reference-table checkpoint archive is corrupt: {error}"
+        ))
+    })?;
+    if archived.tables.is_empty() || archived.tables.len() > MAX_REFERENCE_TABLES {
+        return Err(DbError::Checkpoint(format!(
+            "reference-table checkpoint table count {} is outside 1..={MAX_REFERENCE_TABLES}",
+            archived.tables.len()
+        )));
+    }
+    let archive: ReferenceTableCheckpointArchive =
+        rkyv::from_bytes::<ReferenceTableCheckpointArchive, rkyv::rancor::Error>(encoded).map_err(
+            |error| {
+                DbError::Checkpoint(format!(
+                    "reference-table checkpoint archive is corrupt: {error}"
+                ))
+            },
+        )?;
+    if archive.version != REFERENCE_TABLE_CHECKPOINT_VERSION {
+        return Err(DbError::Checkpoint(format!(
+            "unsupported reference-table checkpoint version {}; expected {}",
+            archive.version, REFERENCE_TABLE_CHECKPOINT_VERSION
+        )));
+    }
+    Ok(archive)
 }
 
 fn restore_rows(

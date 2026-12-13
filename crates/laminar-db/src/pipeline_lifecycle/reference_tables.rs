@@ -12,21 +12,19 @@ impl LaminarDB {
         &self,
         table_regs: &HashMap<String, crate::connector_manager::TableRegistration>,
         stream_regs: &HashMap<String, crate::connector_manager::StreamRegistration>,
-        restored_reference_tables: bool,
+        restored_reference_tables: Vec<String>,
     ) -> Result<(), DbError> {
         use crate::connector_manager::build_table_config;
         let table_sources = create_reference_table_sources(
             &self.connector_registry,
             table_regs,
             &self.table_store,
-            restored_reference_tables,
+            &restored_reference_tables,
         )
         .await?;
-        let mut tables_to_publish = if restored_reference_tables {
-            self.table_store.read().table_names()
-        } else {
-            hydrate_reference_table_sources(table_sources, &self.table_store).await?
-        };
+        let mut tables_to_publish = restored_reference_tables;
+        tables_to_publish
+            .extend(hydrate_reference_table_sources(table_sources, &self.table_store).await?);
 
         #[cfg(feature = "cluster")]
         let defer_initial_sink_epoch =
