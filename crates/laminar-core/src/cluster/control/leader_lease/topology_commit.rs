@@ -2,9 +2,9 @@
 
 use super::topology_admission::{CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS};
 use super::{
-    read_authority_record, AssignmentSnapshotStore, AuthorityCreateOutcome,
-    ClusterCheckpointAuthorityError, LeaderAuthorityRecord, LeaderLeaseStore, LeaseError,
-    RecoveryFaultDisposition, TOPOLOGY_COMMIT_RECORD_VERSION,
+    read_authority_record, AssignmentSnapshotStore, ClusterCheckpointAuthorityError,
+    LeaderAuthorityRecord, LeaderLeaseStore, LeaseError, RecoveryFaultDisposition,
+    TOPOLOGY_COMMIT_RECORD_VERSION,
 };
 use crate::checkpoint::LeaderProof;
 use crate::checkpoint_decision::DecisionError;
@@ -20,6 +20,19 @@ impl LeaderAuthorityRecord {
             .iter()
             .rev()
             .find(|operation| operation.commit.is_some())
+    }
+
+    /// Whether `later` still commits this record's topology. Peers publish receipts and phase
+    /// progress at any time, so a read that spans them has not lost its authority.
+    pub(super) fn keeps_committed_topology(&self, later: &Self) -> bool {
+        match (
+            self.committed_topology_operation(),
+            later.committed_topology_operation(),
+        ) {
+            (Some(operation), Some(current)) => operation.same_restore_binding(current),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// The newest committed migration while it still owns assignment and recovery authority.
@@ -199,7 +212,7 @@ impl LeaderLeaseStore {
     ///
     /// # Errors
     /// Rejects stale leader/process/assignment, incomplete capabilities, changed image/root,
-    /// unresolved checkpoint/recovery/cleanup or 16 CAS attempts within 15 seconds. A cancelled
+    /// unresolved checkpoint/recovery/cleanup or an exhausted 15-second budget. A cancelled
     /// or uncertain write may have committed: query the same operation, never roll back or retry
     /// with a new identity. Explicit committed-root reconstruction remains available afterward.
     pub async fn commit_topology_target(
@@ -211,8 +224,7 @@ impl LeaderLeaseStore {
     ) -> Result<TopologyAdmissionStatus, TopologyError> {
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             for _ in 0..MAX_ADMISSION_ATTEMPTS {
-                let published = self.load_published_authority_head().await?.ok_or(TopologyError::Fenced)?;
-                let current = &published.record;
+                let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 if !proof.is_canonical() || !current.lease.matches_proof(proof)
                     || proof.owner.node_id != input.process().participant.node_id
                     || proof.owner.boot_id != input.process().participant.boot_incarnation {
@@ -244,31 +256,24 @@ impl LeaderLeaseStore {
                 }
                 let fresh = self.topology_restore_input(assignments, processes, operation.operation_id, input.process()).await?;
                 if !fresh.same_restore_requirements(input) { return Err(TopologyError::Fenced); }
-                let mut lease = current.lease.clone();
-                lease.seq = lease.seq.checked_add(1).ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-                lease.catalog_manifest = Some(input.plan().target_manifest.clone());
-                let sequence = lease.seq;
-                let mut next = current.preserve_with_lease(lease);
-                next.version = next.version.max(TOPOLOGY_COMMIT_RECORD_VERSION);
-                let operation = &mut next.topology_operations[index];
-                operation.phase = TopologyAdmissionPhase::Committed;
-                operation.status_sequence = sequence;
-                operation.commit = Some(TopologyCommit {
-                    protocol_version: TOPOLOGY_COMMIT_PROTOCOL_VERSION,
-                    operation_id: operation.operation_id,
-                    parent_version: input.plan().expected_parent,
-                    parent_manifest: input.plan().parent_manifest.clone(),
-                    topology_version: input.descriptor().target_version,
-                    manifest: input.plan().target_manifest.clone(),
-                    authority_sequence: sequence,
-                });
-                match self.create_authority_record(Some(&published), &next).await? {
-                    AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                        let fresh = self.committed_topology_restore_input(assignments, processes, input.operation().operation_id, input.process()).await?;
-                        if !fresh.is_committed_successor_of(input) { return Err(TopologyError::Fenced); }
-                        return Ok(fresh.operation().clone());
-                    }
-                    AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
+                let appended = self.append_topology_transition(&current, index, |next, sequence| {
+                    next.lease.catalog_manifest = Some(input.plan().target_manifest.clone());
+                    next.version = next.version.max(TOPOLOGY_COMMIT_RECORD_VERSION);
+                    let operation = &mut next.topology_operations[index];
+                    operation.phase = TopologyAdmissionPhase::Committed;
+                    operation.commit = Some(TopologyCommit {
+                        protocol_version: TOPOLOGY_COMMIT_PROTOCOL_VERSION,
+                        operation_id: operation.operation_id,
+                        parent_version: input.plan().expected_parent,
+                        parent_manifest: input.plan().parent_manifest.clone(),
+                        topology_version: input.descriptor().target_version,
+                        manifest: input.plan().target_manifest.clone(),
+                        authority_sequence: sequence,
+                    });
+                    Ok(())
+                }).await?;
+                if let Some(operation) = appended {
+                    return Ok(operation);
                 }
             }
             Err(TopologyError::Contended)

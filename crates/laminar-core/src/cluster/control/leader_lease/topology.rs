@@ -169,11 +169,13 @@ impl LeaderLeaseStore {
             let Some(operation) = head.committed_topology_operation() else {
                 return Ok(Vec::new());
             };
-            self.audit_topology_operation(operation).await?;
-            let binding = operation.migration_root.as_ref().ok_or_else(|| {
-                TopologyError::Invalid("committed topology has no migration root".into())
-            })?;
-            let root = self.load_topology_root(&binding.root).await?;
+            let root = self
+                .audit_topology_operation(operation)
+                .await?
+                .root
+                .ok_or_else(|| {
+                    TopologyError::Invalid("committed topology has no migration root".into())
+                })?;
             Ok(root
                 .subscriptions
                 .into_iter()

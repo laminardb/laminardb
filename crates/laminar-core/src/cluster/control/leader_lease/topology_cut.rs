@@ -3,6 +3,7 @@
 use super::topology_admission::{
     topology_assignment_error, topology_checkpoint_error, CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS,
 };
+use super::topology_audit::AuditedTopologyOperation;
 use super::*;
 use crate::checkpoint::{CheckpointAttempt, CheckpointAttemptRelation, CheckpointParticipant};
 use crate::cluster::control::topology::{
@@ -159,9 +160,10 @@ impl LeaderLeaseStore {
             .await
             .map_err(|error| DecisionError::Conflict(error.to_string()))?;
         let descriptor = self
-            .audit_topology_compatibility(&plan)
+            .load_topology_catalogs(&plan)
             .await
             .map_err(|error| DecisionError::Conflict(error.to_string()))?
+            .descriptor
             .ok_or_else(|| {
                 DecisionError::Conflict("committed topology has no state descriptor".into())
             })?;
@@ -198,13 +200,12 @@ impl LeaderLeaseStore {
             else {
                 return Ok(None);
             };
-            let plan = self.load_topology_plan(&operation.plan).await?;
+            let plan = self.audit_topology_operation(operation).await?.plan;
             if plan.assignment != *assignment || operation.admitted_by != *proof {
                 return Err(TopologyError::Conflict(
                     "topology cut assignment or leader changed".into(),
                 ));
             }
-            self.audit_topology_operation(operation).await?;
             Ok(Some(operation.clone()))
         })
         .await
@@ -217,7 +218,7 @@ impl LeaderLeaseStore {
     ///
     /// # Errors
     /// Rejects a stale proof, payload/attempt rebind, changed assignment, unresolved authority,
-    /// or more than 16 append attempts within 15 seconds. Retry the same binding after ambiguity.
+    /// or an exhausted 15-second budget. Retry the same binding after ambiguity.
     pub async fn begin_topology_checkpoint_cut(
         &self,
         proof: &LeaderProof,
@@ -231,8 +232,7 @@ impl LeaderLeaseStore {
         expected_plan.validate()?;
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             for _ in 0..MAX_ADMISSION_ATTEMPTS {
-                let published = self.load_published_authority_head().await?.ok_or(TopologyError::Fenced)?;
-                let current = &published.record;
+                let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 if !proof.is_canonical() || !current.lease.matches_proof(proof) {
                     return Err(TopologyError::Fenced);
                 }
@@ -242,7 +242,7 @@ impl LeaderLeaseStore {
                 if operation.plan != *expected_plan {
                     return Err(TopologyError::Conflict("operation payload differs".into()));
                 }
-                self.audit_topology_operation(operation).await?;
+                let AuditedTopologyOperation { plan, catalogs, .. } = self.audit_topology_operation(operation).await?;
                 if let Some(cut) = &operation.cut {
                     if cut.inventory != inventory {
                         return Err(TopologyError::Conflict("topology operation is already bound to another exact checkpoint inventory".into()));
@@ -252,8 +252,8 @@ impl LeaderLeaseStore {
                 if !matches!(operation.phase, TopologyAdmissionPhase::Planned | TopologyAdmissionPhase::Preparing) || operation.admitted_by != *proof {
                     return Err(TopologyError::Conflict("topology operation cannot start a cut in its current disposition".into()));
                 }
-                let plan = self.load_topology_plan(&operation.plan).await?;
-                let descriptor = self.require_topology_prepared(operation, &plan, processes).await?;
+                self.require_topology_prepared(operation, &plan, processes).await?;
+                let descriptor = catalogs.descriptor.ok_or_else(|| TopologyError::Protocol("a cut requires a durable candidate descriptor".into()))?;
                 if inventory.pipeline_identity != descriptor.parent_pipeline {
                     return Err(TopologyError::Conflict("cut pipeline differs from the certified parent".into()));
                 }
@@ -275,25 +275,21 @@ impl LeaderLeaseStore {
                 if assignment.draining || assignment.assignment_fence().map_err(|error| TopologyError::Invalid(error.to_string()))? != plan.assignment {
                     return Err(TopologyError::Conflict("cut assignment or process roster changed".into()));
                 }
-                self.reject_consumed_checkpoint_assignment(current, &plan.assignment).await.map_err(topology_checkpoint_error)?;
+                self.reject_consumed_checkpoint_assignment(&current, &plan.assignment).await.map_err(topology_checkpoint_error)?;
                 if current.outcome_head.is_some_and(|head| inventory.attempt.relation_to(CheckpointAttempt::new(head.epoch, head.checkpoint_id)) != CheckpointAttemptRelation::Newer) {
                     return Err(TopologyError::Conflict("topology cut does not advance the terminal checkpoint".into()));
                 }
-                let mut lease = current.lease.clone();
-                lease.seq = lease.seq.checked_add(1).ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-                let sequence = lease.seq;
-                let mut next = current.preserve_with_lease(lease);
-                next.version = next.version.max(TOPOLOGY_CUT_RECORD_VERSION);
-                next.active_checkpoint_artifacts = Some(inventory.clone());
-                next.active_checkpoint_artifact_leader_proof = Some(proof.clone());
-                let operation = &mut next.topology_operations[index];
-                operation.phase = TopologyAdmissionPhase::Quiescing;
-                operation.status_sequence = sequence;
-                operation.cut = Some(TopologyCheckpointCut { inventory: inventory.clone(), bound_sequence: sequence, committed: None, completed_participants: Vec::new() });
-                let result = operation.clone();
-                match self.create_authority_record(Some(&published), &next).await? {
-                    AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => return Ok(result),
-                    AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
+                let appended = self.append_topology_transition(&current, index, |next, sequence| {
+                    next.version = next.version.max(TOPOLOGY_CUT_RECORD_VERSION);
+                    next.active_checkpoint_artifacts = Some(inventory.clone());
+                    next.active_checkpoint_artifact_leader_proof = Some(proof.clone());
+                    let operation = &mut next.topology_operations[index];
+                    operation.phase = TopologyAdmissionPhase::Quiescing;
+                    operation.cut = Some(TopologyCheckpointCut { inventory: inventory.clone(), bound_sequence: sequence, committed: None, completed_participants: Vec::new() });
+                    Ok(())
+                }).await?;
+                if let Some(operation) = appended {
+                    return Ok(operation);
                 }
             }
             Err(TopologyError::Contended)
@@ -372,11 +368,7 @@ impl LeaderLeaseStore {
     ) -> Result<TopologyAdmissionStatus, TopologyError> {
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             for _ in 0..MAX_ADMISSION_ATTEMPTS {
-                let published = self
-                    .load_published_authority_head()
-                    .await?
-                    .ok_or(TopologyError::Fenced)?;
-                let current = &published.record;
+                let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 if !proof.is_canonical() || !current.lease.matches_proof(proof) {
                     return Err(TopologyError::Fenced);
                 }
@@ -418,39 +410,28 @@ impl LeaderLeaseStore {
                 if cut.completed_participants.contains(&participant) {
                     return Ok(operation.clone());
                 }
-                let mut lease = current.lease.clone();
-                lease.seq = lease
-                    .seq
-                    .checked_add(1)
-                    .ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-                let sequence = lease.seq;
-                let mut next = current.preserve_with_lease(lease);
-                let operation = &mut next.topology_operations[index];
-                let cut = operation
-                    .cut
-                    .as_mut()
-                    .ok_or_else(|| TopologyError::Invalid("cut binding is missing".into()))?;
-                cut.completed_participants.push(participant);
-                cut.completed_participants
-                    .sort_unstable_by_key(|entry| entry.node_id);
-                if cut
-                    .inventory
-                    .assignment_fence
-                    .as_ref()
-                    .is_some_and(|fence| cut.completed_participants == fence.participants)
-                {
-                    operation.phase = TopologyAdmissionPhase::CutPrepared;
-                }
-                operation.status_sequence = sequence;
-                let result = operation.clone();
-                match self
-                    .create_authority_record(Some(&published), &next)
-                    .await?
-                {
-                    AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                        return Ok(result)
-                    }
-                    AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
+                let appended = self
+                    .append_topology_transition(&current, index, |next, _| {
+                        let operation = &mut next.topology_operations[index];
+                        let cut = operation.cut.as_mut().ok_or_else(|| {
+                            TopologyError::Invalid("cut binding is missing".into())
+                        })?;
+                        cut.completed_participants.push(participant);
+                        cut.completed_participants
+                            .sort_unstable_by_key(|entry| entry.node_id);
+                        if cut
+                            .inventory
+                            .assignment_fence
+                            .as_ref()
+                            .is_some_and(|fence| cut.completed_participants == fence.participants)
+                        {
+                            operation.phase = TopologyAdmissionPhase::CutPrepared;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                if let Some(operation) = appended {
+                    return Ok(operation);
                 }
             }
             Err(TopologyError::Contended)
@@ -466,6 +447,18 @@ impl LeaderLeaseStore {
         let Some(cut) = &operation.cut else {
             return Ok(());
         };
+        tokio::try_join!(
+            self.audit_topology_cut_binding(operation, cut),
+            self.audit_topology_cut_commit(operation, cut),
+        )?;
+        Ok(())
+    }
+
+    async fn audit_topology_cut_binding(
+        &self,
+        operation: &TopologyAdmissionStatus,
+        cut: &TopologyCheckpointCut,
+    ) -> Result<(), LeaseError> {
         let bound = read_authority_record(self.store.as_ref(), cut.bound_sequence)
             .await?
             .ok_or_else(|| {
@@ -497,54 +490,61 @@ impl LeaderLeaseStore {
                 "topology cut differs from its admitted checkpoint inventory".into(),
             ));
         }
-        if let Some(commit) = &cut.committed {
-            let record = read_authority_record(self.store.as_ref(), commit.authority_sequence)
-                .await?
-                .ok_or_else(|| {
-                    LeaseError::Invalid("topology cut Commit anchor is missing".into())
+        Ok(())
+    }
+
+    async fn audit_topology_cut_commit(
+        &self,
+        operation: &TopologyAdmissionStatus,
+        cut: &TopologyCheckpointCut,
+    ) -> Result<(), LeaseError> {
+        let Some(commit) = &cut.committed else {
+            return Ok(());
+        };
+        let record = read_authority_record(self.store.as_ref(), commit.authority_sequence)
+            .await?
+            .ok_or_else(|| LeaseError::Invalid("topology cut Commit anchor is missing".into()))?;
+        let outcome = record.checkpoint_outcome.as_ref().ok_or_else(|| {
+            LeaseError::Invalid("topology cut anchor has no terminal outcome".into())
+        })?;
+        if !outcome.is_commit()
+            || outcome.committed_checkpoint.as_ref() != Some(&commit.checkpoint)
+            || outcome.assignment_fence != cut.inventory.assignment_fence
+            || outcome.deployment_id != cut.inventory.deployment_id
+            || outcome.leader_proof.as_ref() != Some(&operation.admitted_by)
+            || record
+                .topology_operations
+                .iter()
+                .find(|entry| entry.operation_id == operation.operation_id)
+                .is_none_or(|entry| {
+                    entry.phase != TopologyAdmissionPhase::Quiescing
+                        || entry.status_sequence != commit.authority_sequence
+                        || entry.cut.as_ref().is_none_or(|anchored| {
+                            anchored.inventory != cut.inventory
+                                || anchored.committed.as_ref() != Some(commit)
+                                || !anchored.completed_participants.is_empty()
+                        })
+                })
+        {
+            return Err(LeaseError::Invalid(
+                "topology cut does not bind its exact definitive Commit".into(),
+            ));
+        }
+        if operation.blocks_admission() {
+            let index = CheckpointDecisionStore::new(self.store.clone())
+                .load_committed_checkpoint(&commit.checkpoint)
+                .await
+                .map_err(|error| match error {
+                    DecisionError::Io(reason) => LeaseError::Io(reason),
+                    error => LeaseError::Invalid(error.to_string()),
                 })?;
-            let outcome = record.checkpoint_outcome.as_ref().ok_or_else(|| {
-                LeaseError::Invalid("topology cut anchor has no terminal outcome".into())
-            })?;
-            if !outcome.is_commit()
-                || outcome.committed_checkpoint.as_ref() != Some(&commit.checkpoint)
-                || outcome.assignment_fence != cut.inventory.assignment_fence
-                || outcome.deployment_id != cut.inventory.deployment_id
-                || outcome.leader_proof.as_ref() != Some(&operation.admitted_by)
-                || record
-                    .topology_operations
-                    .iter()
-                    .find(|entry| entry.operation_id == operation.operation_id)
-                    .is_none_or(|entry| {
-                        entry.phase != TopologyAdmissionPhase::Quiescing
-                            || entry.status_sequence != commit.authority_sequence
-                            || entry.cut.as_ref().is_none_or(|anchored| {
-                                anchored.inventory != cut.inventory
-                                    || anchored.committed.as_ref() != Some(commit)
-                                    || !anchored.completed_participants.is_empty()
-                            })
-                    })
+            if index.pipeline_identity != cut.inventory.pipeline_identity
+                || index.assignment_fence != cut.inventory.assignment_fence
+                || index.deployment_id != cut.inventory.deployment_id
             {
                 return Err(LeaseError::Invalid(
-                    "topology cut does not bind its exact definitive Commit".into(),
+                    "topology cut index differs from its old pipeline identity".into(),
                 ));
-            }
-            if operation.blocks_admission() {
-                let index = CheckpointDecisionStore::new(self.store.clone())
-                    .load_committed_checkpoint(&commit.checkpoint)
-                    .await
-                    .map_err(|error| match error {
-                        DecisionError::Io(reason) => LeaseError::Io(reason),
-                        error => LeaseError::Invalid(error.to_string()),
-                    })?;
-                if index.pipeline_identity != cut.inventory.pipeline_identity
-                    || index.assignment_fence != cut.inventory.assignment_fence
-                    || index.deployment_id != cut.inventory.deployment_id
-                {
-                    return Err(LeaseError::Invalid(
-                        "topology cut index differs from its old pipeline identity".into(),
-                    ));
-                }
             }
         }
         Ok(())

@@ -2678,20 +2678,8 @@ impl LaminarDB {
             }
             let self_id = laminar_core::state::NodeId(controller.instance_id().0);
             let observed_assignment = registry.versioned_snapshot();
-            let observed_version = observed_assignment.version();
-            if observed_version == 0 {
-                let pristine_boot = observed_assignment
-                    .owners()
-                    .iter()
-                    .all(|owner| *owner == laminar_core::state::NodeId::UNASSIGNED)
-                    && self.pending_vnode_transition.lock().is_none()
-                    && self.installed_vnode_state.lock().is_none();
-                if !pristine_boot {
-                    return Err(DbError::Checkpoint(
-                    "[LDB-6053] assignment-zero bootstrap contains retained vnode lifecycle state"
-                        .into(),
-                ));
-                }
+            let base_version = self.adoption_base_version(&observed_assignment).await?;
+            if base_version == 0 {
                 let durable_head = assignment_snapshot_store
                     .load()
                     .await
@@ -2721,14 +2709,14 @@ impl LaminarDB {
                 }
             } else if (mode == AssignmentAdoptionMode::LiveTransition
                 || faulted_terminal_drain_cold)
-                && snapshot.version != observed_version.saturating_add(1)
+                && snapshot.version != base_version.saturating_add(1)
             {
                 return Err(DbError::Checkpoint(format!(
-                "[LDB-6053] assignment {} is not the exact successor of local assignment {observed_version}; coordinated recovery must install missing generations",
+                "[LDB-6053] assignment {} is not the exact successor of local assignment {base_version}; coordinated recovery must install missing generations",
                 snapshot.version
             )));
             }
-            let predecessor_snapshot = if observed_version == 0
+            let predecessor_snapshot = if base_version == 0
                 && mode == AssignmentAdoptionMode::LiveTransition
             {
                 None
@@ -2745,7 +2733,7 @@ impl LaminarDB {
                         )
                     })?
                 } else {
-                    observed_version
+                    base_version
                 };
                 let predecessor = assignment_snapshot_store
                 .load_version(predecessor_version)
@@ -2775,7 +2763,7 @@ impl LaminarDB {
                     && predecessor_owners.as_slice() != observed_assignment.owners()
                 {
                     return Err(DbError::Checkpoint(format!(
-                    "[LDB-6053] local owner map at assignment {observed_version} does not match durable history"
+                    "[LDB-6053] local owner map at assignment {base_version} does not match durable history"
                 )));
                 }
                 Some(predecessor)
@@ -2865,9 +2853,10 @@ impl LaminarDB {
 
             let prepared_assignment = registry.versioned_snapshot();
             let prepared_from_version = prepared_assignment.version();
-            if prepared_from_version != observed_version {
+            if prepared_from_version != observed_assignment.version() {
                 return Err(DbError::Checkpoint(format!(
-                "[LDB-6053] assignment base advanced from {observed_version} to {prepared_from_version} while preparing target {}",
+                "[LDB-6053] assignment base advanced from {} to {prepared_from_version} while preparing target {}",
+                observed_assignment.version(),
                 snapshot.version
             )));
             }
@@ -2912,7 +2901,7 @@ impl LaminarDB {
                 && self.pending_vnode_transition.lock().is_none()
                 && prepared_installed_state.is_none()
                 && self.recover_target_epoch.lock().is_none()
-                && snapshot.version == observed_version.saturating_add(1);
+                && snapshot.version == base_version.saturating_add(1);
             let stopped_committed_topology_shape = committed_drain_authority
                 && observed_assignment
                     .owners()
@@ -3132,11 +3121,14 @@ impl LaminarDB {
                     snapshot.version
                 )));
             }
+            // The recovery monitor clears the flag on every poll of a process that owns no vnodes.
+            let recovery_is_asserted =
+                || controller.is_recovering() || !observed_assignment.owners().contains(&self_id);
             if mode == AssignmentAdoptionMode::ColdRecovery
                 && (prepared_db_state != DbState::Faulted
                     || !cold_source_gate_was_closed
                     || !self.source_gate.load(std::sync::atomic::Ordering::Acquire)
-                    || !controller.is_recovering()
+                    || !recovery_is_asserted()
                     || !self
                         .coordinated_recovery_fenced
                         .load(std::sync::atomic::Ordering::Acquire)
@@ -3156,7 +3148,7 @@ impl LaminarDB {
             )));
             }
             let predecessor_binding_missing = local_state_lacks_exact_predecessor_binding(
-                observed_version,
+                base_version,
                 predecessor_fence.as_ref(),
                 prepared_pipeline_identity.as_ref(),
                 (prepared_db_state == DbState::Running)
@@ -3492,7 +3484,7 @@ impl LaminarDB {
                 && !handoff_cut_mismatch
                 && (!old_owned.is_empty()
                     || !vnodes_requiring_restore.is_empty()
-                    || (observed_version != 0 && prepared_db_state == DbState::Running));
+                    || (base_version != 0 && prepared_db_state == DbState::Running));
             let pending_transition = if has_local_transition {
                 guard.as_ref().ok_or_else(|| {
                 DbError::Checkpoint(format!(
@@ -3648,7 +3640,7 @@ impl LaminarDB {
             }
             if mode == AssignmentAdoptionMode::ColdRecovery
                 && (!self.source_gate.load(std::sync::atomic::Ordering::Acquire)
-                    || !controller.is_recovering()
+                    || !recovery_is_asserted()
                     || !self
                         .coordinated_recovery_fenced
                         .load(std::sync::atomic::Ordering::Acquire)
@@ -3730,12 +3722,15 @@ impl LaminarDB {
                     } else {
                         target_fence.participant_incarnation(self_id.0) != Some(current_incarnation)
                     }
-                    || snapshot.version != observed_version.saturating_add(1))
+                    || snapshot.version != base_version.saturating_add(1))
             {
                 return Err(DbError::Checkpoint(format!(
                     "[LDB-6053] assignment {} stopped-recovery topology authority changed before registry commit",
                     snapshot.version
                 )));
+            }
+            if mode == AssignmentAdoptionMode::ColdRecovery {
+                controller.set_recovering(true);
             }
             if mode == AssignmentAdoptionMode::StoppedRecoveryTopology || handoff_cut_mismatch {
                 // Readiness remains false for a stopped graph or a live graph whose cut mismatches

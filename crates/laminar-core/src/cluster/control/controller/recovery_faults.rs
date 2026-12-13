@@ -387,8 +387,9 @@ impl ClusterController {
     /// fence. The caller must hold the returned guard through its source-gate transition.
     ///
     /// `Ok(None)` means the terminal is no longer current, a newer active fault exists anywhere,
-    /// or the local active/tombstoned slot does not match it. An exact tombstone is idempotent
-    /// success only while the shared fault inventory remains settled.
+    /// or the local active/tombstoned slot does not match it. An exact tombstone, or a covered
+    /// fault of the process this stopped one replaced, is idempotent success only while the shared
+    /// fault inventory remains settled.
     ///
     /// # Errors
     /// Returns an error for a nonterminal release, malformed state, or failed durable I/O.
@@ -503,7 +504,7 @@ impl ClusterController {
             Ok(())
         } else {
             Err(RecoveryControlError::Superseded(
-                "recovery fault set changed before Release commit".into(),
+                "recovery fault set changed after the round froze it".into(),
             ))
         }
     }

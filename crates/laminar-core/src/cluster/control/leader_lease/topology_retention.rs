@@ -1,6 +1,9 @@
 //! Read exact retained root metadata without reviving ordinary expired checkpoint authority.
 
+use futures::{stream, StreamExt, TryFutureExt, TryStreamExt};
+
 use super::topology_admission::{topology_checkpoint_error, CONTROL_TIMEOUT};
+use super::topology_audit::JOURNAL_AUDIT_CONCURRENCY;
 use super::{read_authority_record, CheckpointDecisionStore, LeaderLeaseStore};
 use crate::checkpoint::{CommittedCheckpointIndex, CommittedCheckpointRef};
 use crate::checkpoint_decision::CheckpointOutcome;
@@ -18,17 +21,23 @@ impl LeaderLeaseStore {
     ) -> Result<Vec<CommittedCheckpointRef>, TopologyError> {
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             let before = self.load_record().await?.ok_or(TopologyError::Fenced)?;
-            let mut roots = Vec::new();
-            for operation in before
+            let retained = before
                 .topology_operations
                 .iter()
                 .filter(|operation| operation.has_target_commit())
-            {
-                Box::pin(self.audit_topology_operation(operation)).await?;
-                let (outcome, _) =
-                    Box::pin(self.load_retained_topology_root_checkpoint(operation)).await?;
-                roots.push(outcome.committed_checkpoint.ok_or(TopologyError::Fenced)?);
-            }
+                .map(|operation| async move {
+                    let (_, (outcome, _)) = tokio::try_join!(
+                        self.audit_topology_operation(operation)
+                            .err_into::<TopologyError>(),
+                        self.load_retained_topology_root_checkpoint(operation),
+                    )?;
+                    outcome.committed_checkpoint.ok_or(TopologyError::Fenced)
+                })
+                .collect::<Vec<_>>();
+            let mut roots = stream::iter(retained)
+                .buffered(JOURNAL_AUDIT_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await?;
             let after = self.load_record().await?.ok_or(TopologyError::Fenced)?;
             if before.lease.proof() != after.lease.proof()
                 || before.topology_operations != after.topology_operations
@@ -43,7 +52,7 @@ impl LeaderLeaseStore {
         .map_err(|_| TopologyError::ReadTimedOut)?
     }
 
-    /// The caller audits the retained operation first. Its immutable cut Commit is the sole
+    /// The caller also audits the retained operation. Its immutable cut Commit is the sole
     /// historical exception to the ordinary artifact floor; GC keeps this exact metadata pinned.
     pub(super) async fn load_retained_topology_root_checkpoint(
         &self,
@@ -92,8 +101,9 @@ impl LeaderLeaseStore {
             self.audit_topology_baseline(baseline).await?;
             retained.insert(baseline.authority_sequence);
         }
+        self.audit_topology_journal(head.topology_operations.iter(), drop)
+            .await?;
         for operation in &head.topology_operations {
-            self.audit_topology_operation(operation).await?;
             retained.insert(operation.admitted_sequence);
             retained.insert(operation.status_sequence);
             retained.extend(

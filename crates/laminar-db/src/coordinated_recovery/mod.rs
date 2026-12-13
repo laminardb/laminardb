@@ -2905,7 +2905,7 @@ pub(crate) async fn current_recovery_assignment_fence(
         }
         tokio::time::timeout_at(
             deadline,
-            crate::rebalance::audit_drain_predecessor(&store, &registry, &head, Some(controller)),
+            crate::rebalance::audit_drain_predecessor(&store, &registry, &head, controller),
         )
         .await
         .map_err(|_| "recovery drain predecessor audit timed out".to_string())??
@@ -2963,7 +2963,7 @@ pub(crate) async fn current_recovery_assignment_fence(
     let confirmed_committed = if head.draining {
         tokio::time::timeout_at(
             deadline,
-            crate::rebalance::audit_drain_predecessor(&store, &registry, &head, Some(controller)),
+            crate::rebalance::audit_drain_predecessor(&store, &registry, &head, controller),
         )
         .await
         .map_err(|_| "recovery drain predecessor recheck timed out".to_string())??
@@ -3012,7 +3012,7 @@ pub(crate) async fn current_recovery_assignment_fence(
     Ok(Some(fence))
 }
 
-fn recovery_fence_participants_present(
+pub(crate) fn recovery_fence_participants_present(
     controller: &ClusterController,
     fence: &laminar_core::checkpoint::CheckpointAssignmentFence,
 ) -> bool {
@@ -3142,12 +3142,7 @@ async fn recovery_round_assignment_is_restorable(
         } else {
             tokio::time::timeout_at(
                 deadline,
-                crate::rebalance::audit_drain_predecessor(
-                    &store,
-                    &registry,
-                    &snapshot,
-                    Some(controller),
-                ),
+                crate::rebalance::audit_drain_predecessor(&store, &registry, &snapshot, controller),
             )
             .await
             .map_err(|_| "recovery drain predecessor admission timed out".to_string())??
@@ -3191,12 +3186,7 @@ async fn recovery_round_assignment_is_restorable(
     if snapshot.draining {
         let confirmed_predecessor = tokio::time::timeout_at(
             deadline,
-            crate::rebalance::audit_drain_predecessor(
-                &store,
-                &registry,
-                &snapshot,
-                Some(controller),
-            ),
+            crate::rebalance::audit_drain_predecessor(&store, &registry, &snapshot, controller),
         )
         .await
         .map_err(|_| "recovery drain predecessor admission recheck timed out".to_string())??;

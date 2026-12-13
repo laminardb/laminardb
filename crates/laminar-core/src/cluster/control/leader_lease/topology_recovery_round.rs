@@ -1,13 +1,16 @@
 //! Bind the existing stopped/restore/Release protocol to the irreversible catalog decision.
 
+use futures::TryFutureExt;
+
 use super::topology_admission::CONTROL_TIMEOUT;
+use super::topology_audit::AuditedTopologyOperation;
 use super::{
     ClusterCheckpointAuthorityError, DecisionError, LeaderAuthorityRecord, LeaderLeaseStore,
 };
 use crate::checkpoint::CheckpointScope;
 use crate::cluster::control::{
-    AssignmentSnapshotStore, CheckpointAssignmentFence, LocalProcessAuthorityIdentity,
-    ProcessLeaseAuthority, RecoveryAnnouncement, RecoveryRound, TopologyRecoveryBinding,
+    AssignmentSnapshotStore, CheckpointAssignmentFence, ProcessLeaseAuthority, RecoveryRound,
+    TopologyRecoveryBinding,
 };
 
 impl LeaderLeaseStore {
@@ -59,11 +62,7 @@ impl LeaderLeaseStore {
         let Some(operation) = current.live_topology_migration() else {
             return Ok(());
         };
-        self.audit_topology_operation(operation).await?;
-        let plan = self
-            .load_topology_plan(&operation.plan)
-            .await
-            .map_err(|error| DecisionError::Conflict(error.to_string()))?;
+        let plan = self.audit_topology_operation(operation).await?.plan;
         if proposal.assignment_version < plan.assignment.assignment_version
             || proposal.assignment_digest != plan.assignment.assignment_digest
             || proposal.vnode_count != plan.assignment.vnode_count
@@ -102,34 +101,24 @@ impl LeaderLeaseStore {
                             .into(),
                     )
                 })?;
-                self.audit_topology_operation(operation).await?;
-                let assignment = assignments
-                    .load()
-                    .await
-                    .map_err(|error| DecisionError::Conflict(error.to_string()))?
-                    .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
+                let (_, assignment, roster) = tokio::try_join!(
+                    self.audit_topology_operation(operation)
+                        .err_into::<ClusterCheckpointAuthorityError>(),
+                    assignments
+                        .load()
+                        .map_err(|error| DecisionError::Conflict(error.to_string()).into()),
+                    self.load_topology_processes(processes, &round.assignment_fence)
+                        .map_err(|error| DecisionError::Conflict(error.to_string()).into()),
+                )?;
+                let assignment = assignment.ok_or(ClusterCheckpointAuthorityError::Fenced)?;
                 if assignment.draining
                     || assignment.assignment_fence().ok().as_ref() != Some(&round.assignment_fence)
                 {
                     return Err(ClusterCheckpointAuthorityError::Fenced);
                 }
-                let mut roster = Vec::with_capacity(round.assignment_fence.participants.len());
-                for participant in &round.assignment_fence.participants {
-                    let lease = processes
-                        .store_for(crate::cluster::discovery::NodeId(participant.node_id))
-                        .load()
-                        .await
-                        .map_err(|error| DecisionError::Conflict(error.to_string()))?
-                        .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-                    let identity = LocalProcessAuthorityIdentity {
-                        participant: *participant,
-                        process_term: lease.term,
-                    };
-                    self.require_topology_process(processes, identity)
-                        .await
-                        .map_err(|error| DecisionError::Conflict(error.to_string()))?;
-                    roster.push(identity);
-                }
+                self.require_topology_processes(processes, roster.iter().copied())
+                    .await
+                    .map_err(|error| DecisionError::Conflict(error.to_string()))?;
                 Some(
                     TopologyRecoveryBinding::new(
                         operation
@@ -208,7 +197,7 @@ impl LeaderLeaseStore {
                 .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
             if !Self::recovery_topology_matches(&after, round)
                 || head.commit_head != after.commit_head
-                || head.committed_topology_operation() != after.committed_topology_operation()
+                || !head.keeps_committed_topology(&after)
                 || (epoch.is_some()
                     && (head.assignment_handoff_pin != after.assignment_handoff_pin
                         || head.active_checkpoint_artifacts != after.active_checkpoint_artifacts
@@ -253,21 +242,24 @@ impl LeaderLeaseStore {
         let operation = head
             .committed_topology_operation()
             .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-        self.audit_topology_operation(operation).await?;
-        let plan = self
-            .load_topology_plan(&operation.plan)
-            .await
-            .map_err(|error| DecisionError::Conflict(error.to_string()))?;
-        let descriptor = self
-            .audit_topology_compatibility(&plan)
-            .await
-            .map_err(|error| DecisionError::Conflict(error.to_string()))?
+        let (audited, assignment, ()) = tokio::try_join!(
+            self.audit_topology_operation(operation)
+                .err_into::<ClusterCheckpointAuthorityError>(),
+            assignments
+                .load()
+                .map_err(|error| DecisionError::Conflict(error.to_string()).into()),
+            self.require_topology_processes(processes, binding.processes().iter().copied())
+                .map_err(|error| DecisionError::Conflict(error.to_string()).into()),
+        )?;
+        let AuditedTopologyOperation {
+            plan,
+            catalogs,
+            root,
+        } = audited;
+        let descriptor = catalogs
+            .descriptor
             .ok_or_else(|| DecisionError::Conflict("recovery topology has no descriptor".into()))?;
-        let assignment = assignments
-            .load()
-            .await
-            .map_err(|error| DecisionError::Conflict(error.to_string()))?
-            .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
+        let assignment = assignment.ok_or(ClusterCheckpointAuthorityError::Fenced)?;
         let fence = assignment
             .assignment_fence()
             .map_err(|error| DecisionError::Conflict(error.to_string()))?;
@@ -289,11 +281,6 @@ impl LeaderLeaseStore {
         {
             return Err(DecisionError::Conflict("recovery topology requires the exact current boots and unchanged complete owner map".into()).into());
         }
-        for process in binding.processes() {
-            self.require_topology_process(processes, *process)
-                .await
-                .map_err(|error| DecisionError::Conflict(error.to_string()))?;
-        }
         let Some(epoch) = epoch else {
             return Ok(());
         };
@@ -303,15 +290,8 @@ impl LeaderLeaseStore {
         {
             return Err(DecisionError::Conflict("topology recovery Start/install/Release requires settled checkpoint, cleanup and assignment authority".into()).into());
         }
-        let root_ref = &operation
-            .migration_root
-            .as_ref()
-            .ok_or_else(|| DecisionError::Conflict("recovery topology has no root".into()))?
-            .root;
-        let root = self
-            .load_topology_root(root_ref)
-            .await
-            .map_err(|error| DecisionError::Conflict(error.to_string()))?;
+        let root =
+            root.ok_or_else(|| DecisionError::Conflict("recovery topology has no root".into()))?;
         let committed_head = head.commit_head.ok_or_else(|| {
             DecisionError::Conflict("recovery topology has no checkpoint Commit".into())
         })?;
@@ -388,16 +368,6 @@ impl LeaderLeaseStore {
             .into());
         }
         Ok(())
-    }
-
-    pub(super) async fn audit_topology_recovery_terminal(
-        &self,
-        head: &LeaderAuthorityRecord,
-        terminal: &RecoveryAnnouncement,
-        context: Option<(&AssignmentSnapshotStore, &ProcessLeaseAuthority)>,
-    ) -> Result<(), ClusterCheckpointAuthorityError> {
-        self.audit_recovery_topology_from(head, &terminal.round, None, context)
-            .await
     }
 
     pub(super) fn release_recovered_topology(

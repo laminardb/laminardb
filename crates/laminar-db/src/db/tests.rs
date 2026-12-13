@@ -3609,6 +3609,8 @@ async fn recovery_authority_cannot_revoke_the_final_local_vnode() {
         .build()
         .await
         .unwrap();
+    *db.startup_attempt.lock() =
+        Some(crate::pipeline_lifecycle::StartupAttempt::completed_success_for_test());
     let intake_was_fenced = db.cluster_intake_fenced();
     let authority_revision = db
         .assignment_authority_revision

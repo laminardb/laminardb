@@ -3,10 +3,12 @@
 mod artifact_admission;
 mod assignment_drain;
 mod attempt_status;
+mod audited_append;
 mod subscription_replay;
 mod topology;
 mod topology_activation;
 mod topology_admission;
+mod topology_audit;
 mod topology_checkpoint;
 mod topology_commit;
 mod topology_committed_restore;
@@ -2252,7 +2254,7 @@ impl LeaderLeaseStore {
             .load_record()
             .await?
             .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-        self.audit_topology_recovery_terminal(&current, terminal, context)
+        self.audit_recovery_topology_from(&current, &terminal.round, None, context)
             .await?;
         if terminal.round.topology_binding().is_some()
             && current
@@ -2286,7 +2288,10 @@ impl LeaderLeaseStore {
             });
         };
         let Ok(index) = slot_index else {
-            return Ok(false);
+            // The commit drops the slot of a publisher the round did not stop. When the round
+            // stopped this process instead, that publisher was the process it replaced.
+            return Ok(terminal.round.stopped_participant_incarnation(reporter)
+                == Some(clearer.participant.boot_incarnation));
         };
         let slot = &current.recovery_fault_slots[index];
         Ok(slot.publisher == clearer && slot.fault_sequence == expected_sequence && !slot.active)
@@ -2414,13 +2419,10 @@ impl LeaderLeaseStore {
         }
 
         loop {
-            let published = self
-                .load_published_authority_head()
+            let current = self
+                .load_record()
                 .await?
                 .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-            let current = &published.record;
-            self.audit_topology_recovery_terminal(current, &terminal, context)
-                .await?;
             if let Some(winner) = current.recovery_release_head.as_ref() {
                 if winner.terminal == reference
                     || winner.terminal.generation() >= reference.generation()
@@ -2445,9 +2447,9 @@ impl LeaderLeaseStore {
                 )
                 .into());
             };
-            self.audit_recovery_topology_from(current, &terminal.round, Some(epoch), context)
+            self.audit_recovery_topology_from(&current, &terminal.round, Some(epoch), context)
                 .await?;
-            let fault_inventory = Self::recovery_fault_inventory_from(current);
+            let fault_inventory = Self::recovery_fault_inventory_from(&current);
             if fault_inventory.revision != terminal.round.fault_revision()
                 || fault_inventory.faults != terminal.round.faults
                 || fault_inventory
@@ -2459,80 +2461,39 @@ impl LeaderLeaseStore {
                 return Ok(RecordRecoveryReleaseCommitResult::FaultsChanged);
             }
 
-            let base_sequence = current.lease.seq;
-            let sequence = base_sequence
-                .checked_add(1)
-                .ok_or_else(|| LeaseError::Invalid("leader authority sequence exhausted".into()))?;
-            let mut candidate = current.preserve_with_lease(LeaderLease {
-                seq: sequence,
-                renewal_sequence: current.lease.renewal_sequence,
-                token: current.lease.token,
-                owner: current.lease.owner.clone(),
-                expires_at_ms: current.lease.expires_at_ms,
-                catalog_manifest: current.lease.catalog_manifest.clone(),
-            });
-            if terminal.round.topology_binding().is_some() {
-                candidate.version = candidate.version.max(TOPOLOGY_RECOVERY_RECORD_VERSION);
-                Self::release_recovered_topology(&mut candidate, &terminal.round, sequence)?;
-            }
-            // Only a process frozen into the stopped roster may consume this terminal. Covered
-            // unavailable publishers remain fenced and conservatively republish if they return.
-            candidate.recovery_fault_slots.retain(|slot| {
-                slot.active
-                    && terminal
-                        .round
-                        .stopped_participant_incarnation(NodeId(slot.publisher.participant.node_id))
-                        == Some(slot.publisher.participant.boot_incarnation)
-            });
-            for slot in &mut candidate.recovery_fault_slots {
-                slot.active = false;
-            }
-            candidate.recovery_fault_revision = sequence;
-            candidate.recovery_release_commit = Some(AuthorityRecoveryReleaseCommit {
-                terminal: reference.clone(),
-                leader_proof: proof.clone(),
-            });
-            candidate.recovery_release_head = Some(RecoveryReleaseLink {
-                sequence,
-                terminal: reference.clone(),
-            });
-            candidate.validate()?;
-
-            match self
-                .create_authority_record(Some(&published), &candidate)
-                .await?
-            {
-                AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                    return Ok(RecordRecoveryReleaseCommitResult::Created(reference));
-                }
-                AuthorityCreateOutcome::Contended(winner_head) => {
-                    if let Some(winner) = winner_head.recovery_release_head.as_ref() {
-                        if winner.terminal == reference
-                            || winner.terminal.generation() >= reference.generation()
-                        {
-                            self.load_recovery_release_terminal(&winner.terminal)
-                                .await?;
-                            return if winner.terminal == reference {
-                                Ok(RecordRecoveryReleaseCommitResult::Unchanged(reference))
-                            } else {
-                                Ok(RecordRecoveryReleaseCommitResult::Conflict {
-                                    winner: winner.terminal.clone(),
-                                })
-                            };
-                        }
+            let appended = self
+                .append_audited_transition(&current, |next, sequence| {
+                    if terminal.round.topology_binding().is_some() {
+                        next.version = next.version.max(TOPOLOGY_RECOVERY_RECORD_VERSION);
+                        Self::release_recovered_topology(next, &terminal.round, sequence)?;
                     }
-                    if !winner_head.lease.matches_proof(proof) {
-                        return Err(ClusterCheckpointAuthorityError::Fenced);
+                    // Only a process frozen into the stopped roster may consume this terminal.
+                    // Covered unavailable publishers remain fenced and conservatively republish
+                    // if they return.
+                    next.recovery_fault_slots.retain(|slot| {
+                        slot.active
+                            && terminal.round.stopped_participant_incarnation(NodeId(
+                                slot.publisher.participant.node_id,
+                            )) == Some(slot.publisher.participant.boot_incarnation)
+                    });
+                    for slot in &mut next.recovery_fault_slots {
+                        slot.active = false;
                     }
-                    if winner_head.lease.seq <= base_sequence {
-                        return Err(LeaseError::Invalid(
-                            "recovery release authority contention did not advance the sequence"
-                                .into(),
-                        )
-                        .into());
-                    }
-                    tokio::task::yield_now().await;
-                }
+                    next.recovery_fault_revision = sequence;
+                    next.recovery_release_commit = Some(AuthorityRecoveryReleaseCommit {
+                        terminal: reference.clone(),
+                        leader_proof: proof.clone(),
+                    });
+                    next.recovery_release_head = Some(RecoveryReleaseLink {
+                        sequence,
+                        terminal: reference.clone(),
+                    });
+                    next.validate()?;
+                    Ok::<_, ClusterCheckpointAuthorityError>(())
+                })
+                .await?;
+            if appended.is_some() {
+                return Ok(RecordRecoveryReleaseCommitResult::Created(reference));
             }
         }
     }
@@ -2607,7 +2568,7 @@ impl LeaderLeaseStore {
                 && rechecked.recovery_release_head == head.recovery_release_head
                 && rechecked.recovery_fault_revision == head.recovery_fault_revision
                 && rechecked.recovery_fault_slots == head.recovery_fault_slots
-                && rechecked.committed_topology_operation() == head.committed_topology_operation()
+                && head.keeps_committed_topology(&rechecked)
             {
                 return Ok(RecoveryAdmissionSnapshot {
                     committed_release: Some(terminal?),
@@ -4874,11 +4835,10 @@ impl LeaderLeaseStore {
         }
 
         loop {
-            let published = self
-                .load_published_authority_head()
+            let current = self
+                .load_record()
                 .await?
                 .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-            let current = &published.record;
             if !current.lease.matches_proof(proof) {
                 return Err(ClusterCheckpointAuthorityError::Fenced);
             }
@@ -4892,7 +4852,7 @@ impl LeaderLeaseStore {
                     .into());
                 }
             }
-            let decisions = self.audited_assignment_decisions_from(current).await?;
+            let decisions = self.audited_assignment_decisions_from(&current).await?;
             if let Some(winner) = decisions
                 .iter()
                 .find(|winner| winner.target_version() == decision.target_version())
@@ -4907,7 +4867,7 @@ impl LeaderLeaseStore {
                     })
                 };
             }
-            self.validate_assignment_topology_settlement(current, &decision, assignments)
+            self.validate_assignment_topology_settlement(&current, &decision, assignments)
                 .await?;
             current.reject_assignment_checkpoint_overtake(&decision)?;
             if let Some(last) = decisions.last() {
@@ -4923,69 +4883,26 @@ impl LeaderLeaseStore {
             if let AuthorityAssignmentDecision::Recovery(recovery) = &decision {
                 self.validate_assignment_recovery_snapshot(recovery).await?;
             }
-            let assignment_handoff_pin =
-                self.next_assignment_handoff_pin(current, &decision).await?;
+            let assignment_handoff_pin = self
+                .next_assignment_handoff_pin(&current, &decision)
+                .await?;
 
-            let base_sequence = current.lease.seq;
-            let sequence = base_sequence
-                .checked_add(1)
-                .ok_or_else(|| LeaseError::Invalid("leader authority sequence exhausted".into()))?;
-            let mut candidate = current.preserve_with_lease(LeaderLease {
-                seq: sequence,
-                renewal_sequence: current.lease.renewal_sequence,
-                token: current.lease.token,
-                owner: current.lease.owner.clone(),
-                expires_at_ms: current.lease.expires_at_ms,
-                catalog_manifest: current.lease.catalog_manifest.clone(),
-            });
-            candidate.assignment_decision = Some(decision.clone());
-            candidate.previous_assignment_decision = current.assignment_decision_head;
-            candidate.assignment_decision_head = Some(AssignmentDecisionLink {
-                sequence,
-                target_version: decision.target_version(),
-            });
-            candidate.assignment_handoff_pin = assignment_handoff_pin;
-            candidate.assignment_drain_reservation = None;
-            candidate.validate()?;
-
-            match self
-                .create_authority_record(Some(&published), &candidate)
-                .await?
-            {
-                AuthorityCreateOutcome::Created => {
-                    return Ok(RecordAuthorityAssignmentDecisionResult::Created(decision));
-                }
-                AuthorityCreateOutcome::ExistingIdentical => {
-                    return Ok(RecordAuthorityAssignmentDecisionResult::Unchanged(decision));
-                }
-                AuthorityCreateOutcome::Contended(winner_head) => {
-                    let winners = self.audited_assignment_decisions_from(&winner_head).await?;
-                    if let Some(winner) = winners
-                        .iter()
-                        .find(|winner| winner.target_version() == decision.target_version())
-                    {
-                        return if winner == &decision {
-                            Ok(RecordAuthorityAssignmentDecisionResult::Unchanged(
-                                winner.clone(),
-                            ))
-                        } else {
-                            Ok(RecordAuthorityAssignmentDecisionResult::Conflict {
-                                winner: winner.clone(),
-                            })
-                        };
-                    }
-                    if !winner_head.lease.matches_proof(proof) {
-                        return Err(ClusterCheckpointAuthorityError::Fenced);
-                    }
-                    if winner_head.lease.seq > base_sequence {
-                        tokio::task::yield_now().await;
-                        continue;
-                    }
-                    return Err(LeaseError::Invalid(
-                        "assignment authority contention did not advance the sequence".into(),
-                    )
-                    .into());
-                }
+            let appended = self
+                .append_audited_transition(&current, |next, sequence| {
+                    next.assignment_decision = Some(decision.clone());
+                    next.previous_assignment_decision = next.assignment_decision_head;
+                    next.assignment_decision_head = Some(AssignmentDecisionLink {
+                        sequence,
+                        target_version: decision.target_version(),
+                    });
+                    next.assignment_handoff_pin
+                        .clone_from(&assignment_handoff_pin);
+                    next.assignment_drain_reservation = None;
+                    next.validate()
+                })
+                .await?;
+            if appended.is_some() {
+                return Ok(RecordAuthorityAssignmentDecisionResult::Created(decision));
             }
         }
     }

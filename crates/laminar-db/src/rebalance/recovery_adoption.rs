@@ -114,8 +114,9 @@ pub(super) async fn require_recovery_cold_bootstrap(
         .iter()
         .zip(current_owners.iter())
         .any(|(target, current)| *target == local && *current != local);
-    let lost_owned_state = current_owners.contains(&local)
-        && graph_stopped_without_fault(db)
+    // Adoption takes a `Created` graph for a cold one only if it never started.
+    let stopped_outside_recovery = (acquires_vnodes || current_owners.contains(&local))
+        && graph_stopped_without_fault(db).await
         && !stopped_by_recovery_round(store, controller, snapshot, deadline).await?;
     let is_cold = || {
         matches!(
@@ -123,7 +124,7 @@ pub(super) async fn require_recovery_cold_bootstrap(
             DbState::Created | DbState::Faulted
         ) && db.installed_vnode_state.lock().is_none()
     };
-    if !lost_owned_state && (!acquires_vnodes || is_cold()) {
+    if !stopped_outside_recovery && (!acquires_vnodes || is_cold()) {
         return Ok(());
     }
     if crate::coordinated_recovery::fault_for_recovery_assignment(db).await && is_cold() {
@@ -136,13 +137,14 @@ pub(super) async fn require_recovery_cold_bootstrap(
     ))
 }
 
-/// Whether the graph's start failed, or a topology migration retired it and did not install the
-/// target.
-fn graph_stopped_without_fault(db: &LaminarDB) -> bool {
+/// Whether the graph stopped and its process did not fault: its start failed, a topology migration
+/// retired it and did not install the target, or a recovery round stopped it.
+async fn graph_stopped_without_fault(db: &LaminarDB) -> bool {
     matches!(
         DbState::load(&db.state),
         DbState::Created | DbState::ShuttingDown
     ) && db.installed_vnode_state.lock().is_none()
+        && !db.has_never_started().await
 }
 
 /// Whether an active recovery round stops this process. It publishes `snapshot` here once this

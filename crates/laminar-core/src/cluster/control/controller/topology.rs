@@ -1,5 +1,7 @@
 //! Participant preparation and old-topology cuts through configured authority and process gates.
 
+use futures::TryFutureExt;
+
 use super::{ClusterController, LeaderProof};
 use crate::checkpoint::CheckpointAttempt;
 use crate::checkpoint_decision::CheckpointArtifactInventory;
@@ -84,12 +86,8 @@ impl ClusterController {
         input: &crate::cluster::control::TopologyRestoreInput,
         runtime_id: uuid::Uuid,
     ) -> Result<TopologyAdmissionStatus, TopologyError> {
-        let before = self
-            .committed_topology_restore_input(input.operation().operation_id)
+        self.require_topology_restore_adoption(input, input.process(), false)
             .await?;
-        if !before.same_restore_requirements(input) || self.is_recovering() || self.is_draining() {
-            return Err(TopologyError::Fenced);
-        }
         self.checkpoint_authority()
             .map_err(|error| TopologyError::Protocol(error.to_string()))?
             .certify_topology_installation(
@@ -156,12 +154,8 @@ impl ClusterController {
         &self,
         input: &crate::cluster::control::TopologyRestoreInput,
     ) -> Result<TopologyAdmissionStatus, TopologyError> {
-        let before = self
-            .topology_restore_input(input.operation().operation_id)
+        self.require_topology_restore_adoption(input, input.process(), false)
             .await?;
-        if !before.same_restore_requirements(input) {
-            return Err(TopologyError::Fenced);
-        }
         let authority = self
             .checkpoint_authority()
             .map_err(|e| TopologyError::Protocol(e.to_string()))?;
@@ -268,9 +262,6 @@ impl ClusterController {
             {
                 return Err(TopologyError::Fenced);
             }
-            self.audit_recovery_topology(round, Some(epoch))
-                .await
-                .map_err(|error| TopologyError::Conflict(error.to_string()))?;
             let before = self
                 .try_live_local_process_authority_identity()
                 .map_err(|_| TopologyError::Fenced)?;
@@ -280,20 +271,20 @@ impl ClusterController {
             let authority = self
                 .checkpoint_authority()
                 .map_err(|error| TopologyError::Protocol(error.to_string()))?;
-            let input = authority
-                .committed_topology_recovery_input(
+            let ((), input, evidence) = tokio::try_join!(
+                self.audit_recovery_topology(round, Some(epoch))
+                    .map_err(|error| TopologyError::Conflict(error.to_string())),
+                authority.committed_topology_recovery_input(
                     self.snapshot.as_deref().ok_or(TopologyError::Fenced)?,
                     self.process_lease_authority
                         .get()
                         .ok_or(TopologyError::Fenced)?,
                     binding.commit().operation_id,
                     before,
-                )
-                .await?;
-            let evidence = self
-                .read_local_process_authority_evidence()
-                .await
-                .map_err(|error| TopologyError::Conflict(error.to_string()))?;
+                ),
+                self.read_local_process_authority_evidence()
+                    .map_err(|error| TopologyError::Conflict(error.to_string())),
+            )?;
             if input.outcome().epoch != epoch
                 || input.migration().operation().commit.as_ref() != Some(binding.commit())
                 || input.migration().assignment() != &round.assignment_fence
@@ -413,13 +404,13 @@ impl ClusterController {
         &self,
         input: &crate::cluster::control::TopologyRestoreInput,
         before: super::LocalProcessAuthorityIdentity,
-        committed: bool,
+        recovery_allowed: bool,
     ) -> Result<(), TopologyError> {
         let evidence = self
             .read_local_process_authority_evidence()
             .await
             .map_err(|e| TopologyError::Conflict(e.to_string()))?;
-        if (!committed && self.is_recovering())
+        if (!recovery_allowed && self.is_recovering())
             || self.is_draining()
             || self.try_live_local_process_authority_identity().ok() != Some(before)
             || evidence.participant != before.participant

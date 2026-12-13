@@ -66,9 +66,10 @@ impl LeaderLeaseStore {
                     .await
                     .map_err(topology_error)?;
                 let descriptor = self
-                    .audit_topology_compatibility(&plan)
+                    .load_topology_catalogs(&plan)
                     .await
                     .map_err(topology_error)?
+                    .descriptor
                     .ok_or_else(|| {
                         certificate_error("released topology has no compatibility descriptor")
                     })?;
@@ -77,15 +78,11 @@ impl LeaderLeaseStore {
                 {
                     continue;
                 }
-                self.audit_topology_operation(operation).await?;
-                let binding = operation
-                    .migration_root
-                    .as_ref()
-                    .ok_or_else(|| certificate_error("released topology has no sealed root"))?;
                 let root = self
-                    .load_topology_root(&binding.root)
-                    .await
-                    .map_err(topology_error)?;
+                    .audit_topology_operation(operation)
+                    .await?
+                    .root
+                    .ok_or_else(|| certificate_error("released topology has no sealed root"))?;
                 if (index.pipeline_identity == descriptor.parent_pipeline
                     && index.epoch > root.cut.checkpoint.epoch)
                     || (index.pipeline_identity == descriptor.target_pipeline

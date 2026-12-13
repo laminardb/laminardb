@@ -5,6 +5,9 @@ use crate::cluster::control::{
     ProcessLeaseAuthority, RecoverPhase, RecoveryAnnouncement, RecoveryRound,
 };
 
+#[path = "audited_append_tests.rs"]
+mod audited_append;
+
 async fn recovery_round(
     authority: &LeaderLeaseStore,
     fixture: &Fixture,

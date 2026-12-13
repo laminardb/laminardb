@@ -111,6 +111,23 @@
 
 ### Fixed
 
+- Cluster: recovery and topology migrations tolerate a slower checkpoint object store. Each step
+  audited the authority log and then appended to it, and lost the append to the leader's 2 s lease
+  renewals whenever the audit took longer. With 40 ms per request, adding one relation took over
+  five minutes or was aborted, and a recovery round could fail at every phase and start again. A
+  step now repeats its append when only lease renewals intervened, and the topology journal is read
+  concurrently, so the same addition takes about a minute. The step budgets are unchanged: at
+  80 ms per request a graceful drain outlasts its 150 s allowance and falls back to recovery, and
+  at 120 ms recovery from a node lost right after a migration commits can still fail to finish.
+- Cluster: nodes no longer restart in a loop with "assignment N was not certified within 60s". The
+  states nothing could leave were: every node stopping while a vnode handover was unsettled; a
+  handover whose leader or predecessor was replaced while the cluster recovered; a starting node
+  whose first assignment was superseded before it started; and a node without vnodes that a recovery
+  round had stopped and the next assignment gave vnodes to, which repeated "[LDB-6053] recovery
+  assignment N cold publication requires the exact faulted graph".
+- Cluster: a node that replaces one that had reported a fault accepts the recovery Release covering
+  that fault when the round stopped it. It reported a fault of its own, which cost every node a
+  second recovery round.
 - Embedded and single-node server: a `start()` right after `stop_pipeline()` could fail with
   `LDB-0014` (checkpoint namespace owned by another live process) while a checkpoint cleanup write
   was still finishing. A stop or shutdown now releases the checkpoint namespace only after its
