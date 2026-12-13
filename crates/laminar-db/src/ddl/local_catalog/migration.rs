@@ -25,7 +25,6 @@ use laminar_core::checkpoint::{
     CommittedCheckpointIndex, CommittedCheckpointRef, PipelineIdentity, PipelineIdentityCrossing,
 };
 use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
-use laminar_sql::translator::JoinOperatorConfig;
 
 use super::additions::refuse_unseeded_additions;
 use super::{
@@ -157,10 +156,11 @@ impl LaminarDB {
     /// views. They are compiled against the definitions the latest committed checkpoint was taken
     /// with and recorded as the next catalog version. Kept objects keep their state and source
     /// positions, added sources start from their initial position, added streams, views and
-    /// sinks start empty at the checkpoint, and removed objects' state is dropped. A view added
-    /// over a kept changelog aggregate or changelog view instead starts from that changelog's rows
-    /// at the checkpoint, so it can apply the changes that follow; one over a kept append-only
-    /// stream starts at the checkpoint, like one over a kept source. An added
+    /// sinks start empty at the checkpoint, and removed objects' state is dropped; kept interval
+    /// and temporal joins keep the rows and versions they hold. A view added over a kept changelog
+    /// aggregate or changelog view instead starts from that changelog's rows at the checkpoint, so
+    /// it can apply the changes that follow; one over a kept append-only stream starts at the
+    /// checkpoint, like one over a kept source. An added
     /// source's rows older than the kept sources' committed watermark are late, as for any
     /// source; with no kept source there is no committed watermark. Definitions issued before the
     /// call must restate one catalog version, or be none.
@@ -178,11 +178,11 @@ impl LaminarDB {
     /// stopped nor running, a database without a committed local checkpoint, a stopped
     /// exactly-once pipeline, process functions, custom functions or optimizer rules, other
     /// statements, an object dropped and created again, a kept object whose definition changes,
-    /// table and lookup table changes, interval or temporal joins, added objects whose state cannot
-    /// start empty, and added stateful objects that read changes made before the checkpoint,
-    /// except a materialized view reading a kept changelog aggregate or changelog view directly,
-    /// which starts from its rows at the checkpoint, and an added materialized view over a kept
-    /// append-only view. A running
+    /// table and lookup table changes, added objects whose state cannot start empty (an interval
+    /// or temporal join among them), and added stateful objects that read changes made before the
+    /// checkpoint, except a materialized view reading a kept changelog aggregate or changelog view
+    /// directly, which starts from its rows at the checkpoint, and an added materialized view over
+    /// a kept append-only view. A running
     /// pipeline whose migration fails before it is recorded starts again unchanged and returns the
     /// failure, as does one whose exactly-once sinks have not published the latest checkpoint. A migration that is recorded but
     /// whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
@@ -465,7 +465,6 @@ impl LaminarDB {
         parent_entries: &[CatalogManifestEntry],
         statements: &[String],
     ) -> Result<MigrationCompilation, DbError> {
-        refuse_join_state(self.connector_manager.lock().streams())?;
         let candidate = self.isolated_local_catalog()?;
         candidate
             .install_remaining_entries(parent_entries, 0)
@@ -506,7 +505,6 @@ impl LaminarDB {
             &entries,
             &target.identities,
         )?;
-        refuse_join_state(&target.pipeline.streams)?;
         let target_pipeline = target.identities.pipeline.clone();
         refuse_unseeded_additions(&candidate, target, &objects).await?;
 
@@ -708,32 +706,6 @@ fn object_digest(
         .filter(|(object, _)| object.as_str() == name || stage_owner(object) == Some(name))
         .collect::<Vec<_>>();
     compatibility_digest(&("laminardb-local-topology-object-v1", parts))
-}
-
-/// Interval and temporal joins keep state no migration can carry yet.
-fn refuse_join_state(
-    streams: &std::collections::HashMap<String, crate::connector_manager::StreamRegistration>,
-) -> Result<(), DbError> {
-    let mut joined = streams
-        .values()
-        .filter(|stream| {
-            stream.join_config.iter().flatten().any(|join| {
-                matches!(
-                    join,
-                    JoinOperatorConfig::StreamStream(_) | JoinOperatorConfig::Temporal(_)
-                )
-            })
-        })
-        .map(|stream| stream.name.as_str())
-        .collect::<Vec<_>>();
-    joined.sort_unstable();
-    match joined.first() {
-        Some(stream) => Err(DbError::Unsupported(format!(
-            "stream '{stream}' keeps interval or temporal join state, which a topology migration \
-             cannot carry yet"
-        ))),
-        None => Ok(()),
-    }
 }
 
 fn unrecorded_definitions() -> DbError {

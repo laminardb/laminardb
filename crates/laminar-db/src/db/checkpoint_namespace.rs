@@ -3,6 +3,7 @@
 use super::{LaminarDB, RuntimeMode};
 use crate::error::DbError;
 use laminar_connectors::storage::StorageProvider;
+use laminar_core::streaming::StreamCheckpointConfig;
 
 impl LaminarDB {
     /// Lock a local runtime's checkpoint namespace on the local filesystem and return its
@@ -105,10 +106,27 @@ impl LaminarDB {
         )?;
         candidate.connector_registry = std::sync::Arc::clone(&self.connector_registry);
         candidate
+            .migrated_database_checkpoint
+            .clone_from(&self.config.checkpoint);
+        candidate
             .vnode_registry
             .lock()
             .clone_from(&self.vnode_registry.lock());
         Ok(candidate)
+    }
+
+    /// The checkpoint configuration the topology this database admits recovers under: its own,
+    /// or that of the database whose topology migration it compiles.
+    pub(crate) fn recovery_checkpoint(&self) -> Option<&StreamCheckpointConfig> {
+        self.config
+            .checkpoint
+            .as_ref()
+            .or(self.migrated_database_checkpoint.as_ref())
+    }
+
+    /// Whether the topology this database admits recovers from checkpoints.
+    pub(crate) fn recovers_from_checkpoints(&self) -> bool {
+        self.recovery_checkpoint().is_some()
     }
 
     /// Whether the application registered functions or optimizer rules an isolated catalog

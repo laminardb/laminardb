@@ -234,7 +234,7 @@ impl LaminarDB {
                         !entry.primary_key.is_empty(),
                         schema_has_reserved_mutation_columns(entry.schema.as_ref()),
                         self.config.delivery_guarantee,
-                        self.config.checkpoint.is_some(),
+                        self.recovers_from_checkpoints(),
                         runtime,
                     )
                     .map_err(|reason| {
@@ -609,7 +609,7 @@ impl LaminarDB {
                 )));
             }
             if self.config.delivery_guarantee != DeliveryGuarantee::BestEffort
-                && self.config.checkpoint.is_none()
+                && !self.recovers_from_checkpoints()
             {
                 return Err(DbError::Config(format!(
                     "interval stream '{}' requires checkpointing for at-least-once/exactly-once state and source-offset recovery",
@@ -757,7 +757,7 @@ impl LaminarDB {
                 admit_source_recovery_contract(
                     contract,
                     self.config.delivery_guarantee,
-                    self.config.checkpoint.is_some(),
+                    self.recovers_from_checkpoints(),
                     runtime,
                 )
                 .map_err(|reason| {

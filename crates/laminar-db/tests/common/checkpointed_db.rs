@@ -27,12 +27,18 @@ pub async fn open(
     delivery: DeliveryGuarantee,
     ddl: &[impl AsRef<str>],
 ) -> Arc<LaminarDB> {
+    open_built(|| builder(storage, delivery), ddl).await
+}
+
+/// Opens the database `build` makes and runs `ddl`, waiting while an earlier instance on the same
+/// storage still holds its lock.
+pub async fn open_built(
+    build: impl Fn() -> LaminarDbBuilder,
+    ddl: &[impl AsRef<str>],
+) -> Arc<LaminarDB> {
     let deadline = tokio::time::Instant::now() + OPEN_DEADLINE;
     loop {
-        let db = builder(storage, delivery)
-            .build()
-            .await
-            .expect("open database");
+        let db = build().build().await.expect("open database");
         let mut failure = None;
         for statement in ddl {
             let statement = statement.as_ref();

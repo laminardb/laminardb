@@ -62,7 +62,7 @@ impl LaminarDB {
         candidate: StreamRegistration,
         schema: &Schema,
     ) -> Result<ViewRetention, DbError> {
-        if self.config.checkpoint.is_none() {
+        if !self.recovers_from_checkpoints() {
             return Err(DbError::MaterializedView(format!(
                 "materialized view '{}' keeps every row in memory without checkpointing; \
                  declare retention as an interval or a row count",
@@ -80,7 +80,7 @@ impl LaminarDB {
     /// limit would fail its first cycle past the limit.
     fn row_retention(&self, name: &str, rows: u64) -> Result<ViewRetention, DbError> {
         let limit = self.config.materialized_view_max_rows;
-        if self.config.checkpoint.is_none()
+        if !self.recovers_from_checkpoints()
             && usize::try_from(rows).map_or(true, |rows| rows >= limit)
         {
             return Err(DbError::MaterializedView(format!(

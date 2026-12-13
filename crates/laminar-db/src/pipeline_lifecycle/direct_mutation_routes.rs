@@ -149,7 +149,7 @@ impl LaminarDB {
             admit_source_recovery_contract(
                 contract,
                 self.config.delivery_guarantee,
-                self.config.checkpoint.is_some(),
+                self.recovers_from_checkpoints(),
                 runtime,
             )
             .map_err(|reason| {
@@ -281,7 +281,7 @@ impl LaminarDB {
             admit_source_recovery_contract(
                 contract,
                 self.config.delivery_guarantee,
-                self.config.checkpoint.is_some(),
+                self.recovers_from_checkpoints(),
                 runtime,
             )
             .map_err(|reason| {

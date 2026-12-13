@@ -58,13 +58,16 @@
   state is dropped. An added materialized view that reads a kept changelog aggregate (`EMIT
   CHANGES`) or changelog view starts from its rows at the checkpoint and then applies its changes,
   so it counts every row once; one over a kept append-only stream starts at the checkpoint, like
-  one over a source. Once the migrated pipeline commits, retention deletes the checkpoints taken
+  one over a source. A kept interval or temporal join keeps the rows and versions it holds, so a row
+  read after the checkpoint still matches rows read before it. Once the migrated pipeline commits, retention deletes the checkpoints taken
   before the migration. A restart with either the original or the migrated definitions runs the
   migrated pipeline. Refused before anything is recorded: a stopped exactly-once pipeline (its
   sinks' last epoch stays open until the running pipeline settles it: start it, then migrate),
   process functions,
-  custom functions or optimizer rules, interval or temporal joins, table and lookup table changes,
-  an object dropped and created again in one migration, an added stateful stream over updates to
+  custom functions or optimizer rules, table and lookup table changes, an added interval or
+  temporal join (its state cannot start empty at the checkpoint), a new reader of a keyed source a
+  temporal join reads as its right side, an object dropped and created again in one migration, an
+  added stateful stream over updates to
   rows from before the checkpoint (a keyed or changelog source, or an `EMIT CHANGES` stream), an
   added view over such updates that keep no rows to start it from (a changelog source, or a stream
   that only reshapes an aggregate's changes: read the aggregate instead), an added view over a kept
