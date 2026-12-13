@@ -447,7 +447,10 @@ fn checkpoint_round_trip_is_deterministic_and_marks_complete_inventory_ready() {
         .upsert("b", &make_batch(&[98], &["stale"], &[98.0]))
         .unwrap();
 
-    assert!(restored.restore_checkpoint(&first).unwrap());
+    assert_eq!(
+        restored.restore_checkpoint(&first, |_| true).unwrap(),
+        ["a", "b"]
+    );
     assert_eq!(restored.table_row_count("a"), 2);
     assert_eq!(restored.table_row_count("b"), 2);
     assert!(restored.is_ready("a"));
@@ -521,7 +524,7 @@ fn checkpoint_capture_is_a_point_in_time_image() {
     assert!(retained_bytes >= encoded.len() as u64);
     let mut restored = TableStore::new();
     restored.create_table("t", test_schema(), "id").unwrap();
-    restored.restore_checkpoint(&encoded).unwrap();
+    restored.restore_checkpoint(&encoded, |_| true).unwrap();
 
     let restored_batch = restored.to_record_batch("t").unwrap().unwrap();
     let restored_names = restored_batch
@@ -569,7 +572,10 @@ fn checkpoint_chunks_large_tables_and_restores_every_row() {
 
     let mut restored = TableStore::new();
     restored.create_table("t", test_schema(), "id").unwrap();
-    assert!(restored.restore_checkpoint(&checkpoint).unwrap());
+    assert_eq!(
+        restored.restore_checkpoint(&checkpoint, |_| true).unwrap(),
+        ["t"]
+    );
     assert_eq!(restored.table_row_count("t"), row_count);
     assert_eq!(checkpoint_bytes(&restored), checkpoint);
 }
@@ -599,7 +605,10 @@ fn restore_accepts_an_unaligned_checkpoint_buffer() {
 
     let mut restored = TableStore::new();
     restored.create_table("a", test_schema(), "id").unwrap();
-    assert!(restored.restore_checkpoint(unaligned).unwrap());
+    assert_eq!(
+        restored.restore_checkpoint(unaligned, |_| true).unwrap(),
+        ["a"]
+    );
     assert_eq!(restored.table_row_count("a"), 1);
 }
 
@@ -630,17 +639,85 @@ fn restore_rejects_corrupt_or_partial_inventory_without_mutation() {
     let partial = rewrite_archive(&valid, |archive| {
         archive.tables.pop();
     });
-    assert!(target.restore_checkpoint(&partial).is_err());
+    assert!(target.restore_checkpoint(&partial, |_| true).is_err());
     assert_eq!(checkpoint_bytes(&target), before);
 
     let wrong_version = rewrite_archive(&valid, |archive| {
         archive.version += 1;
     });
-    assert!(target.restore_checkpoint(&wrong_version).is_err());
+    assert!(target.restore_checkpoint(&wrong_version, |_| true).is_err());
     assert_eq!(checkpoint_bytes(&target), before);
 
-    assert!(target.restore_checkpoint(b"not an rkyv archive").is_err());
+    assert!(target
+        .restore_checkpoint(b"not an rkyv archive", |_| true)
+        .is_err());
     assert_eq!(checkpoint_bytes(&target), before);
+}
+
+/// At a topology migration's cut the parent's image holds the kept and removed tables: the kept
+/// ones restore, the removed ones are ignored, and an added one is left to load its snapshot.
+#[test]
+fn restore_at_a_migration_cut_covers_kept_tables_only() {
+    let mut parent = TableStore::new();
+    for (name, id) in [("kept", 1), ("removed", 2)] {
+        parent.create_table(name, test_schema(), "id").unwrap();
+        parent
+            .upsert(name, &make_batch(&[id], &["parent"], &[1.0]))
+            .unwrap();
+    }
+    let image = checkpoint_bytes(&parent);
+    let target = || {
+        let mut target = TableStore::new();
+        target.create_table("kept", test_schema(), "id").unwrap();
+        target.create_table("added", test_schema(), "id").unwrap();
+        target
+    };
+    let at_cut = |table: &str| table != "added" && table != "removed";
+
+    let mut restored = target();
+    assert_eq!(
+        restored.restore_checkpoint(&image, at_cut).unwrap(),
+        ["kept"]
+    );
+    assert_eq!(restored.table_row_count("kept"), 1);
+    assert!(restored.is_ready("kept"));
+    assert_eq!(restored.table_row_count("added"), 0);
+    assert!(!restored.is_ready("added"));
+
+    let mut everything_kept = target();
+    let error = everything_kept
+        .restore_checkpoint(&image, |_| true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("inventory mismatch"), "{error}");
+
+    let mut kept_missing = target();
+    let error = kept_missing
+        .restore_checkpoint(&image, |table| table != "added" && table != "kept")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("inventory mismatch"), "{error}");
+
+    let mut added_in_image = TableStore::new();
+    added_in_image
+        .create_table("removed", test_schema(), "id")
+        .unwrap();
+    added_in_image
+        .create_table("kept", test_schema(), "id")
+        .unwrap();
+    let error = added_in_image
+        .restore_checkpoint(&image, |table| table != "removed")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("inventory mismatch"), "{error}");
+
+    let mut all_removed = TableStore::new();
+    assert!(all_removed
+        .restore_checkpoint(&image, |_| false)
+        .unwrap()
+        .is_empty());
+    let mut no_tables = TableStore::new();
+    assert!(no_tables.restore_checkpoint(&image, |_| true).is_err());
 }
 
 #[test]
@@ -685,7 +762,7 @@ fn restore_prepares_every_table_before_installing_any() {
         .unwrap();
     let before = checkpoint_bytes(&target);
 
-    let error = target.restore_checkpoint(&invalid).unwrap_err();
+    let error = target.restore_checkpoint(&invalid, |_| true).unwrap_err();
     assert!(error.to_string().contains("schema differs"), "{error}");
     assert_eq!(checkpoint_bytes(&target), before);
 }
@@ -712,7 +789,7 @@ fn restore_rejects_duplicate_primary_keys() {
         .upsert("a", &make_batch(&[10], &["old"], &[10.0]))
         .unwrap();
     let before = checkpoint_bytes(&target);
-    let error = target.restore_checkpoint(&invalid).unwrap_err();
+    let error = target.restore_checkpoint(&invalid, |_| true).unwrap_err();
     assert!(
         error.to_string().contains("duplicate primary keys"),
         "{error}"
@@ -753,7 +830,7 @@ fn restore_rejects_null_in_non_nullable_column_without_mutation() {
         .upsert("a", &make_batch(&[10], &["old"], &[10.0]))
         .unwrap();
     let before = checkpoint_bytes(&target);
-    let error = target.restore_checkpoint(&invalid).unwrap_err();
+    let error = target.restore_checkpoint(&invalid, |_| true).unwrap_err();
     assert!(
         error.to_string().contains("non-nullable") && error.to_string().contains("name"),
         "{error}"

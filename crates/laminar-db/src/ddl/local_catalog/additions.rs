@@ -25,7 +25,7 @@ use crate::pipeline_lifecycle::CompiledLocalTopology;
 /// rules hold through other added objects and the stages split out of them.
 pub(super) async fn refuse_unseeded_additions(
     candidate: &LaminarDB,
-    target: CompiledLocalTopology,
+    mut target: CompiledLocalTopology,
     objects: &[LocalTopologyObject],
 ) -> Result<(), DbError> {
     let added = objects
@@ -39,6 +39,11 @@ pub(super) async fn refuse_unseeded_additions(
         .filter(|object| object.kind == CatalogObjectKind::MaterializedView)
         .map(|object| object.name.clone())
         .collect::<BTreeSet<_>>();
+    if added_names.is_empty() {
+        return Ok(());
+    }
+    // Planning resolves what state each query keeps, which its text alone cannot tell.
+    target.graph = target.graph.initialize_managed_state().await?;
     if let Some((operator, implementation)) =
         target.graph.operator_unable_to_start_empty(&added_names)
     {
@@ -69,15 +74,7 @@ pub(super) async fn refuse_unseeded_additions(
         )));
     }
 
-    let seeds = if added_views.is_empty() {
-        Vec::new()
-    } else {
-        target
-            .graph
-            .initialize_managed_state()
-            .await?
-            .added_view_seeds(&added_views, &added_names)?
-    };
+    let seeds = target.graph.added_view_seeds(&added_views, &added_names)?;
     if seed_can_fail_the_first_cycle(&candidate.config) {
         if let Some(seed) = seeds.first() {
             return Err(DbError::Unsupported(format!(

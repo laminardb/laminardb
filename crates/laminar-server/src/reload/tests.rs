@@ -480,6 +480,7 @@ async fn running_checkpointed(storage: &std::path::Path, config: &ServerConfig) 
             interval_ms: None,
             ..Default::default()
         })
+        .register_connector(register_empty_snapshot)
         .build()
         .await
         .unwrap();
@@ -508,21 +509,13 @@ async fn a_checkpointed_reload_is_one_migration_including_sql() {
     let reloaded = sql_config(&[GENERATED, TOTALS, PEAK]);
     let AppliedReload { result, status } = reload_to(&db, &current, &reloaded).await;
     assert_eq!(status, ReloadStatus::Applied, "{:?}", result.failed);
-    let receipt = result.topology_migration.expect("the reload migrated");
+    let receipt = result
+        .topology_migration
+        .as_ref()
+        .expect("the reload migrated");
     assert_eq!(receipt.phase, laminar_db::TopologyMigrationPhase::Active);
-    let applied = result
-        .applied
-        .iter()
-        .map(|op| {
-            (
-                op.action.as_str(),
-                op.object_type.as_str(),
-                op.name.as_str(),
-            )
-        })
-        .collect::<Vec<_>>();
     assert_eq!(
-        applied,
+        applied(&result),
         [
             ("create", "materialized view", "peak"),
             ("drop", "source", "spare")
@@ -532,6 +525,123 @@ async fn a_checkpointed_reload_is_one_migration_including_sql() {
     assert_eq!(*current.read(), reloaded, "the sql field is committed");
     assert!(db.checkpoint().await.unwrap().success);
     db.execute("SELECT highest FROM peak").await.unwrap();
+    db.shutdown().await.unwrap();
+}
+
+/// A `[[lookup]]` connector whose snapshot loads no rows.
+const EMPTY_SNAPSHOT: &str = "empty-snapshot";
+
+/// A replicated lookup table resolves its fields through a lookup factory and loads through its
+/// table source.
+struct LoadedWhole;
+
+#[async_trait::async_trait]
+impl laminar_connectors::registry::LookupSourceFactory for LoadedWhole {
+    async fn build(
+        &self,
+        _config: laminar_connectors::config::ConnectorConfig,
+        _declared_schema: Option<arrow_schema::SchemaRef>,
+    ) -> Result<
+        std::sync::Arc<dyn laminar_core::lookup::source::LookupSourceDyn>,
+        laminar_connectors::error::ConnectorError,
+    > {
+        Err(
+            laminar_connectors::error::ConnectorError::ConfigurationError(
+                "an empty-snapshot table loads whole".into(),
+            ),
+        )
+    }
+}
+
+fn register_empty_snapshot(
+    registry: &laminar_connectors::registry::ConnectorRegistry,
+) -> Result<(), laminar_connectors::error::ConnectorError> {
+    let info = laminar_connectors::config::ConnectorInfo {
+        schema_capabilities: laminar_connectors::schema::resolution::SchemaCapabilities::declared(
+            false,
+        ),
+        name: EMPTY_SNAPSHOT.into(),
+        display_name: EMPTY_SNAPSHOT.into(),
+        version: "1".into(),
+        is_source: true,
+        is_sink: false,
+        config_keys: Vec::new(),
+    };
+    registry.register_table_source(
+        EMPTY_SNAPSHOT,
+        info.clone(),
+        std::sync::Arc::new(|_, _| {
+            Ok(Box::new(
+                laminar_connectors::reference::MockReferenceTableSource::empty(),
+            ))
+        }),
+    )?;
+    registry.register_lookup_source(EMPTY_SNAPSHOT, info, std::sync::Arc::new(LoadedWhole))
+}
+
+fn lookup_from(name: &str, connector: &str) -> LookupConfig {
+    let column = |name: &str| ColumnDef {
+        name: name.into(),
+        data_type: "BIGINT".into(),
+        nullable: false,
+    };
+    LookupConfig {
+        connector: connector.into(),
+        primary_key: vec!["k".into()],
+        schema: vec![column("k"), column("rate")],
+        ..make_lookup(name)
+    }
+}
+
+fn applied(result: &ReloadResult) -> Vec<(&str, &str, &str)> {
+    result
+        .applied
+        .iter()
+        .map(|op| {
+            (
+                op.action.as_str(),
+                op.object_type.as_str(),
+                op.name.as_str(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpointed_reload_adds_and_drops_lookup_tables() {
+    let storage = tempfile::tempdir().unwrap();
+    let original = sql_config(&[GENERATED, TOTALS]);
+    let db = running_checkpointed(storage.path(), &original).await;
+    let current = parking_lot::RwLock::new(original.clone());
+
+    let with_lookup = ServerConfig {
+        lookups: vec![lookup_from("rates", EMPTY_SNAPSHOT)],
+        ..original.clone()
+    };
+    for (reloaded, change) in [(&with_lookup, "create"), (&original, "drop")] {
+        let AppliedReload { result, status } = reload_to(&db, &current, reloaded).await;
+        assert_eq!(status, ReloadStatus::Applied, "{:?}", result.failed);
+        assert!(result.topology_migration.is_some(), "{result:?}");
+        assert_eq!(applied(&result), [(change, "lookup table", "rates")]);
+        assert_eq!(*current.read(), *reloaded);
+        assert!(db.checkpoint().await.unwrap().success);
+    }
+
+    let with_static = ServerConfig {
+        lookups: vec![lookup_from("fixed", "static")],
+        ..original.clone()
+    };
+    let AppliedReload { result, status } = reload_to(&db, &current, &with_static).await;
+    assert_eq!(status, ReloadStatus::Refused);
+    assert!(
+        result.failed[0]
+            .error
+            .contains("leaves the pipeline unchanged"),
+        "{:?}",
+        result.failed
+    );
+    assert_eq!(*current.read(), original);
+    assert!(db.checkpoint().await.unwrap().success);
     db.shutdown().await.unwrap();
 }
 

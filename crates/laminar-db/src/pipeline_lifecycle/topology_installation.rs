@@ -169,7 +169,7 @@ impl LaminarDB {
             recovered_checkpoint_index_version: Some(metadata.recovered.committed.version),
             recovered_watermark_frontier: channel_progress_frontier(&channels)
                 .map_err(DbError::Checkpoint)?,
-            restored_reference_tables: false,
+            restored_reference_tables: Vec::new(),
         })
     }
 

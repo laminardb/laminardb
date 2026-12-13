@@ -483,7 +483,8 @@ pub(super) struct PipelineRecoveryState {
     /// legacy v3 indices whose empty current inventory cannot reconstruct an erased prior cut.
     pub(super) recovered_checkpoint_index_version: Option<u32>,
     pub(super) recovered_watermark_frontier: Option<i64>,
-    pub(super) restored_reference_tables: bool,
+    /// The reference tables restored from the recovered cut; the others load their snapshots.
+    pub(super) restored_reference_tables: Vec<String>,
 }
 
 pub(super) struct PipelineWatermarks {
