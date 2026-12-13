@@ -21,12 +21,14 @@ impl OperatorGraph {
 
     /// Restore the frames of a recovered cut. Managed operators of objects a local topology
     /// migration added after the cut start empty, its views seeded from the kept changelogs they
-    /// read.
+    /// read; a seed is refused when `seed_can_fail_the_first_cycle`, since it would stop this
+    /// start and every later one until the migrated pipeline commits.
     pub(crate) fn restore_recovered_frames(
         self,
         whole: &[(String, bytes::Bytes)],
         vnodes: &[(String, u32, bytes::Bytes)],
         recovered: &crate::recovery_manager::RecoveredState,
+        seed_can_fail_the_first_cycle: bool,
     ) -> Result<(Self, usize), DbError> {
         let (mut graph, restored) = self.restore_state_frames_after(
             whole,
@@ -36,6 +38,16 @@ impl OperatorGraph {
         )?;
         let seeds =
             graph.added_view_seeds(&recovered.added_views_at_cut, &recovered.added_at_cut)?;
+        if seed_can_fail_the_first_cycle {
+            if let Some(seed) = seeds.first() {
+                return Err(DbError::Config(format!(
+                    "{}; a topology migration added it, so start under the backpressure policy, \
+                     or without a byte limit and with more than one buffered batch, until the \
+                     migrated pipeline commits a checkpoint",
+                    seed.fail_policy_conflict()
+                )));
+            }
+        }
         graph.queue_view_seeds(seeds)?;
         Ok((graph, restored))
     }

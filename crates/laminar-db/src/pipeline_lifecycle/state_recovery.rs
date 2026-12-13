@@ -175,14 +175,22 @@ impl LaminarDB {
             )?;
             (graph, frames, adopted)
         } else {
-            let (graph, frames) =
-                graph.restore_recovered_frames(&graph_whole, &graph_vnodes, recovered)?;
+            let (graph, frames) = graph.restore_recovered_frames(
+                &graph_whole,
+                &graph_vnodes,
+                recovered,
+                self.config.seed_can_fail_the_first_cycle(),
+            )?;
             (graph, frames, Vec::new())
         };
         #[cfg(not(feature = "cluster"))]
         let (mut graph, restored_graph_frames, adopted_view_logs) = {
-            let (graph, frames) =
-                graph.restore_recovered_frames(&graph_whole, &graph_vnodes, recovered)?;
+            let (graph, frames) = graph.restore_recovered_frames(
+                &graph_whole,
+                &graph_vnodes,
+                recovered,
+                self.config.seed_can_fail_the_first_cycle(),
+            )?;
             (graph, frames, Vec::new())
         };
         let local_manifest = recovered

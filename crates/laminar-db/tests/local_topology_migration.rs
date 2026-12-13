@@ -30,8 +30,8 @@ use checkpointed_db::{checkpoint, open, open_built};
 use killed_pipeline::{run_until_killed, ChildPipeline};
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{
-    BackpressurePolicy, ExecuteResult, LaminarDB, ObjectChange, TopologyDeclaration,
-    TopologyMigrationPhase, TopologyMigrationReceipt,
+    BackpressurePolicy, ExecuteResult, LaminarDB, LaminarDbBuilder, ObjectChange,
+    TopologyDeclaration, TopologyMigrationPhase, TopologyMigrationReceipt,
 };
 use live_migration_kills::{
     decision_head, kill_live_migration_at, live_child_paths, migrate_until_killed, LiveKillPoint,
@@ -879,6 +879,70 @@ async fn a_seeding_migration_is_refused_under_the_fail_policy_with_a_byte_limit(
         .expect("open database");
     assert_migration_refused(&db, STREAM_TOTAL, "fail backpressure policy").await;
     assert_eq!(version_count(storage.path()), 1);
+    db.shutdown().await.expect("shutdown");
+}
+
+/// A byte limit large enough for the pipeline and its seed, which the `fail` policy still
+/// refuses a seeded start under, since a seed and one producer's output need not fit.
+const AMPLE_INPUT_BOUND: usize = 64 * 1024 * 1024;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seeded_view_refuses_a_fail_policy_start_until_the_migrated_pipeline_commits() {
+    let storage = tempfile::tempdir().unwrap();
+    let parent = [SOURCE, TOTALS, BUCKETS];
+    let parent_count = committed_parent(storage.path(), &parent).await;
+    let db = reopen(storage.path()).await;
+    db.migrate_topology(STREAM_TOTAL)
+        .await
+        .expect("migrate under the backpressure policy");
+    db.shutdown().await.expect("shutdown");
+    let commits_at_migration = committed_epochs(storage.path());
+    let open_failing = async |limit: fn(LaminarDbBuilder) -> LaminarDbBuilder| {
+        await_namespace_released(storage.path()).await;
+        open_built(
+            || {
+                limit(
+                    checkpointed_db::builder(storage.path(), DELIVERY)
+                        .pipeline_backpressure_policy(BackpressurePolicy::Fail),
+                )
+            },
+            &parent,
+        )
+        .await
+    };
+    let one_batch: fn(LaminarDbBuilder) -> LaminarDbBuilder =
+        |builder| builder.pipeline_max_input_buf_batches(1);
+    let ample_bytes: fn(LaminarDbBuilder) -> LaminarDbBuilder =
+        |builder| builder.pipeline_max_input_buf_bytes(AMPLE_INPUT_BOUND);
+
+    for limit in [one_batch, ample_bytes] {
+        let db = open_failing(limit).await;
+        let refusal = db
+            .start()
+            .await
+            .expect_err("a seed the settings can fail on refuses the start")
+            .to_string();
+        for expected in ["'stream_total'", "'buckets'", "fail backpressure policy"] {
+            assert!(refusal.contains(expected), "{refusal}");
+        }
+        db.shutdown().await.expect("shutdown");
+        assert_eq!(version_count(storage.path()), 2);
+        assert_eq!(committed_epochs(storage.path()), commits_at_migration);
+    }
+
+    await_namespace_released(storage.path()).await;
+    let db = open(storage.path(), DELIVERY, &parent).await;
+    db.start()
+        .await
+        .expect("start under the backpressure policy");
+    let seeded = assert_seeded_totals(&db, STREAM_TOTALS, parent_count).await;
+    db.shutdown().await.expect("shutdown");
+
+    let db = open_failing(ample_bytes).await;
+    db.start()
+        .await
+        .expect("a committed migrated pipeline queues no seed");
+    assert_seeded_totals(&db, STREAM_TOTALS, seeded).await;
     db.shutdown().await.expect("shutdown");
 }
 

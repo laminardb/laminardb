@@ -23,6 +23,18 @@ pub(crate) struct ViewSeed {
     changelog: Vec<RecordBatch>,
 }
 
+impl ViewSeed {
+    /// Why this seed stops every start under a `fail` policy that a seed can fill.
+    pub(crate) fn fail_policy_conflict(&self) -> String {
+        format!(
+            "materialized view '{}' starts from the rows of '{}' at the checkpoint, which can \
+             fill its input before the view first runs and stop every start under the fail \
+             backpressure policy",
+            self.view, self.upstream
+        )
+    }
+}
+
 impl OperatorGraph {
     /// Seed every view the migration adds over a changelog it preserves, when restoring the
     /// parent's checkpoint. A target checkpoint's state already holds the seed.
