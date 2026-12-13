@@ -27,7 +27,8 @@ their configured initial position, so they may read history from before the chec
 rows older than the kept sources' committed watermark are late (with no kept source there is no
 committed watermark); added streams, views and sinks start empty at the checkpoint, except that
 a view reading a kept changelog aggregate or changelog view starts from its rows there and then
-applies its changes. A running
+applies its changes. A kept interval or temporal join keeps the rows and versions it holds; an
+added one is refused, since its state cannot start empty at the checkpoint. A running
 pipeline takes a checkpoint, stops and starts again from it without pausing its sources: a
 replayable source resumes from that checkpoint, so rows it delivered after it are processed a
 second time and at-least-once sinks may receive them twice, as on any at-least-once restart,

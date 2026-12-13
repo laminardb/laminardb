@@ -207,9 +207,7 @@ impl LaminarDB {
     /// them.
     fn admit_view_freshness(&self, view: &str, freshness: Duration) -> Result<(), DbError> {
         let interval = self
-            .config
-            .checkpoint
-            .as_ref()
+            .recovery_checkpoint()
             .and_then(|checkpoint| checkpoint.interval_ms)
             .map(Duration::from_millis);
         let Some(interval) = interval else {

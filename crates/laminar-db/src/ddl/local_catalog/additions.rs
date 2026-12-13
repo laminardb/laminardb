@@ -64,7 +64,8 @@ pub(super) async fn refuse_unseeded_additions(
         .find(|object| added_views.contains(*object))
     {
         return Err(DbError::Unsupported(format!(
-            "added materialized view '{view}' reads a kept append-only view, whose logged rows              from before the checkpoint a migration does not seed"
+            "added materialized view '{view}' reads a kept append-only view, whose logged rows \
+             from before the checkpoint a migration does not seed"
         )));
     }
 
