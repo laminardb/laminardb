@@ -1,6 +1,7 @@
-//! `timed-rows`: a replayable source of rows timed by their sequence number. Row `seq` has key
-//! `id = 1` and event time `seq * step.ms` milliseconds, and the source emits `rows.per.second` of
-//! them each second. With `'mode' = 'upsert'` it delivers them as keyed upserts.
+//! `timed-rows`: a replayable source of rows timed by their sequence number. It emits
+//! `rows.per.second` rows each second, and row `seq` has key `id = 1` and event time
+//! `seq / rows.per.second` seconds, so its event time keeps pace with the wall clock. With
+//! `'mode' = 'upsert'` it delivers them as keyed upserts.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,7 +22,7 @@ const CONNECTOR: &str = "timed-rows";
 
 /// How a `timed-rows` source delivers its rows.
 #[derive(Clone, Copy)]
-pub enum Delivery {
+pub enum InputMode {
     Append,
     Upsert,
 }
@@ -30,19 +31,18 @@ pub enum Delivery {
 pub fn source(
     name: &str,
     rows_per_second: u32,
-    step_ms: u32,
     primary_key: Option<&str>,
-    delivery: Delivery,
+    input_mode: InputMode,
 ) -> String {
     let key = primary_key.map_or(String::new(), |key| format!("PRIMARY KEY ({key}), "));
-    let mode = match delivery {
-        Delivery::Append => "append",
-        Delivery::Upsert => "upsert",
+    let mode = match input_mode {
+        InputMode::Append => "append",
+        InputMode::Upsert => "upsert",
     };
     format!(
         "CREATE SOURCE {name} (seq BIGINT NOT NULL, id BIGINT NOT NULL, ts TIMESTAMP NOT NULL, \
-         {key}WATERMARK FOR ts AS ts) FROM \"{CONNECTOR}\" ('rows.per.second' = \
-         '{rows_per_second}', 'step.ms' = '{step_ms}', 'mode' = '{mode}')"
+         {key}WATERMARK FOR ts AS ts) FROM \"{CONNECTOR}\" \
+         ('rows.per.second' = '{rows_per_second}', 'mode' = '{mode}')"
     )
 }
 
@@ -50,7 +50,11 @@ fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("seq", DataType::Int64, false),
         Field::new("id", DataType::Int64, false),
-        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        ),
     ]))
 }
 
@@ -65,9 +69,8 @@ pub fn register(registry: &ConnectorRegistry) -> Result<(), ConnectorError> {
             is_source: true,
             is_sink: false,
             config_keys: vec![
-                ConfigKeySpec::optional("rows.per.second", "Emission rate", "100"),
-                ConfigKeySpec::optional("step.ms", "Event time between rows", "10"),
-                ConfigKeySpec::optional("mode", "append or upsert", "append"),
+                ConfigKeySpec::required("rows.per.second", "Rows emitted each second"),
+                ConfigKeySpec::required("mode", "append or upsert"),
             ],
         },
         Arc::new(|_| Ok(Box::new(TimedRows::default()))),
@@ -75,7 +78,7 @@ pub fn register(registry: &ConnectorRegistry) -> Result<(), ConnectorError> {
 }
 
 fn input_mode(config: &ConnectorConfig) -> Result<SourceInputMode, ConnectorError> {
-    match config.get("mode").unwrap_or("append") {
+    match config.require("mode")? {
         "append" => Ok(SourceInputMode::AppendOnly),
         "upsert" => Ok(SourceInputMode::KeyedUpsert),
         mode => Err(ConnectorError::ConfigurationError(format!(
@@ -84,36 +87,26 @@ fn input_mode(config: &ConnectorConfig) -> Result<SourceInputMode, ConnectorErro
     }
 }
 
+#[derive(Default)]
 struct TimedRows {
     channel: Vec<u8>,
     rows_per_second: u64,
-    step_ms: i64,
     next_seq: u64,
     paced_from: Option<(Instant, u64)>,
 }
 
-impl Default for TimedRows {
-    fn default() -> Self {
-        Self {
-            channel: CONNECTOR.as_bytes().to_vec(),
-            rows_per_second: 100,
-            step_ms: 10,
-            next_seq: 0,
-            paced_from: None,
-        }
-    }
-}
-
 impl TimedRows {
     fn batch(&self, sequences: &[u64]) -> Result<SourceBatch, ConnectorError> {
-        let seqs: Vec<i64> = sequences.iter().map(|&seq| seq as i64).collect();
-        let micros = seqs.iter().map(|seq| seq * self.step_ms * 1_000);
+        let micros_per_row = 1_000_000 / self.rows_per_second as i64;
+        let seqs = sequences.iter().map(|&seq| seq as i64);
         let records = RecordBatch::try_new(
             schema(),
             vec![
-                Arc::new(Int64Array::from(seqs.clone())),
-                Arc::new(Int64Array::from(vec![1; seqs.len()])),
-                Arc::new(TimestampMicrosecondArray::from_iter_values(micros)),
+                Arc::new(Int64Array::from_iter_values(seqs.clone())),
+                Arc::new(Int64Array::from(vec![1; sequences.len()])),
+                Arc::new(TimestampMicrosecondArray::from_iter_values(
+                    seqs.map(|seq| seq * micros_per_row),
+                )),
             ],
         )
         .map_err(|error| ConnectorError::ReadError(error.to_string()))?;
@@ -136,16 +129,16 @@ impl SourceConnector for TimedRows {
     async fn start(&mut self, request: SourceStart) -> Result<(), ConnectorError> {
         let (config, position, _) = request.into_parts();
         input_mode(&config)?;
-        if config.arrow_schema().is_some_and(|declared| declared != schema()) {
+        if config
+            .arrow_schema()
+            .is_some_and(|declared| declared != schema())
+        {
             return Err(ConnectorError::SchemaMismatch(
                 "timed-rows sources declare seq, id and ts".into(),
             ));
         }
-        if let Some(name) = config.get("laminar.source.name") {
-            self.channel = name.as_bytes().to_vec();
-        }
-        self.rows_per_second = config.get_parsed("rows.per.second")?.unwrap_or(100);
-        self.step_ms = config.get_parsed("step.ms")?.unwrap_or(10);
+        self.channel = config.require("laminar.source.name")?.as_bytes().to_vec();
+        self.rows_per_second = config.require_parsed("rows.per.second")?;
         self.next_seq = match position {
             SourcePosition::Resume { checkpoint, .. } => checkpoint
                 .get_offset("seq")

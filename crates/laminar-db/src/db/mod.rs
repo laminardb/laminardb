@@ -346,10 +346,11 @@ pub struct LaminarDB {
     /// divergent cuts into the same deployment.
     pub(crate) schema_creation_lock: tokio::sync::Mutex<()>,
     pub(crate) checkpoint_namespace_lock: parking_lot::Mutex<Option<Arc<std::fs::File>>>,
-    /// Set on an isolated catalog compiling a checkpointed database's topology migration. It
-    /// opens without checkpoints, so it never touches the namespace, but admits sources as the
-    /// database's checkpointed start will.
-    pub(crate) compiles_checkpointed_topology: bool,
+    /// On an isolated catalog compiling a checkpointed database's topology migration, that
+    /// database's checkpoint configuration. The catalog opens without checkpoints, so it never
+    /// touches the namespace, but admits the topology as the database's checkpointed start will.
+    pub(crate) migrated_database_checkpoint:
+        Option<laminar_core::streaming::StreamCheckpointConfig>,
     /// Every sink actor in the active generation, retained from spawn until terminal observation.
     /// A replacement cannot start while any prior actor can still mutate an external system.
     pub(crate) owned_sink_handles: Arc<parking_lot::Mutex<Vec<crate::sink_task::SinkTaskHandle>>>,
@@ -1457,7 +1458,7 @@ impl LaminarDB {
             runtime_handle: tokio::sync::Mutex::new(None),
             schema_creation_lock: tokio::sync::Mutex::new(()),
             checkpoint_namespace_lock: parking_lot::Mutex::new(None),
-            compiles_checkpointed_topology: false,
+            migrated_database_checkpoint: None,
             owned_sink_handles: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owned_source_tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owned_connector_task_fences: Arc::new(parking_lot::Mutex::new(Vec::new())),

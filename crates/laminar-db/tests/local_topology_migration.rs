@@ -19,23 +19,27 @@ mod killed_pipeline;
 mod live_migration_kills;
 #[path = "common/local_catalog.rs"]
 mod local_catalog;
+#[path = "common/local_migration.rs"]
+mod local_migration;
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{Array, Int64Array};
-use checkpointed_db::{checkpoint, open};
+use checkpointed_db::{checkpoint, open, open_built};
 use killed_pipeline::{run_until_killed, ChildPipeline};
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{
-    BackpressurePolicy, CommittedRead, ExecuteResult, LaminarDB, ObjectChange, ReadLevel,
-    TopologyDeclaration, TopologyMigrationPhase, TopologyMigrationReceipt,
+    BackpressurePolicy, ExecuteResult, LaminarDB, ObjectChange, TopologyDeclaration,
+    TopologyMigrationPhase, TopologyMigrationReceipt,
 };
 use live_migration_kills::{
-    decision_head, kill_live_migrating_child, live_child_paths, LiveKillPoint,
+    decision_head, kill_live_migrating_child, live_child_paths, migrate_until_killed, LiveKillPoint,
 };
 use local_catalog::{await_namespace_released, version, version_count, version_path};
+use local_migration::{
+    assert_migration_refused, committed_row, committed_row_eventually, migrate_running, wait_for,
+};
 
 const SOURCE: &str = "CREATE SOURCE gen FROM GENERATOR ('max.rows' = '1000000', \
                       'rows.per.second' = '2000', 'batch.max.size' = '64')";
@@ -69,29 +73,12 @@ const SEEDED_TOTALS: &str = "SELECT t.n, s.n, v.n, g.n, r.n FROM totals t \
 const STREAM_TOTALS: &str = "SELECT t.n, s.n FROM totals t CROSS JOIN stream_total s";
 const DELIVERY: DeliveryGuarantee = DeliveryGuarantee::AtLeastOnce;
 const PARENT_ROWS: i64 = 500;
-const DEADLINE: Duration = Duration::from_secs(60);
 const CHILD_STORAGE: &str = "LAMINARDB_MIGRATED_CHILD_STORAGE";
 const KILL_ATTEMPTS: usize = 5;
 
 async fn reopen(storage: &Path) -> Arc<LaminarDB> {
     await_namespace_released(storage).await;
     open(storage, DELIVERY, &[] as &[&str]).await
-}
-
-/// Polls `probe` every `interval` until it yields a value; fails with `what` after [`DEADLINE`].
-async fn wait_for<T>(
-    what: &str,
-    interval: Duration,
-    mut probe: impl AsyncFnMut() -> Option<T>,
-) -> T {
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    loop {
-        if let Some(value) = probe().await {
-            return value;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{what}");
-        tokio::time::sleep(interval).await;
-    }
 }
 
 fn committed_epochs(storage: &Path) -> usize {
@@ -106,37 +93,6 @@ async fn assert_parents_retired(storage: &Path) {
         async || (committed_epochs(storage) <= 1).then_some(()),
     )
     .await;
-}
-
-/// The first row's integer columns at the latest committed cut, or `None` without rows or while
-/// an aggregate over no rows is still null.
-async fn committed_row(db: &LaminarDB, sql: &str) -> Option<Vec<i64>> {
-    let result = db
-        .read(sql, ReadLevel::Committed(CommittedRead::Latest))
-        .await
-        .expect(sql);
-    let batches = result.rows.read_all().await.expect(sql);
-    let batch = batches.iter().find(|batch| batch.num_rows() > 0)?;
-    batch
-        .columns()
-        .iter()
-        .map(|column| {
-            let values = column
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("an integer column");
-            values.is_valid(0).then(|| values.value(0))
-        })
-        .collect()
-}
-
-/// Checkpoints until the committed cut holds a row for `sql`, and returns it.
-async fn committed_row_eventually(db: &LaminarDB, sql: &str) -> Vec<i64> {
-    wait_for(sql, Duration::from_millis(100), async || {
-        checkpoint(db).await;
-        committed_row(db, sql).await
-    })
-    .await
 }
 
 async fn committed_count(db: &LaminarDB, sql: &str) -> i64 {
@@ -202,14 +158,6 @@ fn write_torn_version(storage: &Path, sequence: u64) {
     std::fs::write(torn, b"{\"format_version\":").unwrap();
 }
 
-/// Runs the DDL script `sql` on the running `db` and returns the migration it made.
-async fn migrate_running(db: &LaminarDB, sql: &str) -> TopologyMigrationReceipt {
-    match db.execute(sql).await.expect(sql) {
-        ExecuteResult::TopologyMigration(receipt) => *receipt,
-        other => panic!("{sql} did not migrate: {other:?}"),
-    }
-}
-
 /// Checks at the latest committed cut that `totals` continued from the migration's checkpoint,
 /// where the kept source resumed and `since_cut` began counting, and returns that checkpoint's
 /// `totals` count.
@@ -223,15 +171,6 @@ async fn assert_continues_from_the_migration(db: &LaminarDB) -> i64 {
         "the kept view continues from the migration's checkpoint and the added view counts from it"
     );
     count_at_migration
-}
-
-async fn assert_migration_refused(db: &Arc<LaminarDB>, sql: &str, reason: &str) {
-    let error = db
-        .migrate_topology(sql)
-        .await
-        .expect_err("the migration must be refused")
-        .to_string();
-    assert!(error.contains(reason), "{sql}: {error}");
 }
 
 /// Starts the migrated `db` and checks that `totals` continued from the parent while
@@ -1087,12 +1026,7 @@ async fn live_migrating_child_pipeline() {
     let db = open(&storage, DELIVERY, &[SOURCE, TOTALS]).await;
     db.start().await.expect("start");
     commit_parent(&db).await;
-    std::fs::write(&marker, b"").expect("marker");
-    migrate_running(&db, SINCE_CUT).await;
-    loop {
-        checkpoint(&db).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    migrate_until_killed(&db, &marker, SINCE_CUT).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1420,5 +1354,42 @@ async fn a_stopped_declaration_runs_at_the_next_start_and_can_be_abandoned() {
         db.execute(definition).await.expect(definition);
     }
     assert_continues_from(&db, parent_count).await;
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_with_freshness_migrates_under_the_databases_checkpoint_interval() {
+    let storage = tempfile::tempdir().unwrap();
+    let build = || {
+        checkpointed_db::builder(storage.path(), DELIVERY).checkpoint(
+            laminar_core::streaming::StreamCheckpointConfig {
+                // Never due while the test runs, so it still checkpoints only when asked.
+                interval_ms: Some(3_600_000),
+                ..Default::default()
+            },
+        )
+    };
+    let fresh = "CREATE MATERIALIZED VIEW fresh_totals AS SELECT COUNT(*) AS n FROM gen \
+                 WITH (freshness = '2 hours')";
+    let db = open_built(build, &[SOURCE, fresh]).await;
+    db.start().await.expect("start");
+    committed_row_eventually(&db, "SELECT n FROM fresh_totals").await;
+    db.shutdown().await.expect("shutdown");
+
+    await_namespace_released(storage.path()).await;
+    let db = open_built(build, &[] as &[&str]).await;
+    let receipt = db
+        .migrate_topology(TOTALS)
+        .await
+        .expect("the kept view's freshness holds under the checkpoint interval");
+    assert_eq!(
+        changes(&receipt),
+        [
+            ("fresh_totals", ObjectChange::Kept),
+            ("gen", ObjectChange::Kept),
+            ("totals", ObjectChange::Added),
+        ]
+    );
+    db.start().await.expect("start the migrated pipeline");
     db.shutdown().await.expect("shutdown");
 }

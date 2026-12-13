@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use laminar_db::{ExecuteResult, LaminarDB};
+
+use super::checkpointed_db::checkpoint;
 use super::killed_pipeline::ChildPipeline;
 use super::local_catalog::{version, version_path};
 
@@ -123,4 +126,19 @@ pub async fn kill_live_migrating_child(
     }
     drop(child);
     recorded.exists()
+}
+
+/// Child role tail: marks that the live migration of the DDL `script` starts, runs it on the
+/// running `db`, then checkpoints until the parent kills this process.
+pub async fn migrate_until_killed(db: &LaminarDB, marker: &Path, script: &str) {
+    std::fs::write(marker, b"").expect("marker");
+    let migrated = db.execute(script).await.expect(script);
+    assert!(
+        matches!(migrated, ExecuteResult::TopologyMigration(_)),
+        "{script} did not migrate: {migrated:?}"
+    );
+    loop {
+        checkpoint(db).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

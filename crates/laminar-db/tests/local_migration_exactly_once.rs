@@ -32,7 +32,9 @@ use committed_ids::{committed, Committed};
 use killed_pipeline::location;
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{ExecuteResult, LaminarDB, ObjectChange};
-use live_migration_kills::{kill_live_migrating_child, live_child_paths, LiveKillPoint};
+use live_migration_kills::{
+    kill_live_migrating_child, live_child_paths, migrate_until_killed, LiveKillPoint,
+};
 use local_catalog::{await_namespace_released, version_count};
 
 const DELIVERY: DeliveryGuarantee = DeliveryGuarantee::ExactlyOnce;
@@ -193,12 +195,7 @@ async fn live_migrating_exactly_once_child() {
     let db = open(&storage, DELIVERY, &parent(&storage)).await;
     db.start().await.expect("start");
     checkpoint_until_kept_holds(&db, &storage, PARENT_IDS).await;
-    std::fs::write(&marker, b"").expect("marker");
-    db.execute(&migration(&storage)).await.expect("migrate");
-    loop {
-        checkpoint(&db).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    migrate_until_killed(&db, &marker, &migration(&storage)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -22,6 +22,8 @@ mod live_migration_kills;
 #[allow(dead_code)]
 #[path = "common/local_catalog.rs"]
 mod local_catalog;
+#[path = "common/local_migration.rs"]
+mod local_migration;
 #[path = "common/timed_rows.rs"]
 mod timed_rows;
 
@@ -29,34 +31,37 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{Array, Int64Array};
 use checkpointed_db::{checkpoint, open_built};
 use laminar_connectors::connector::DeliveryGuarantee;
-use laminar_db::{
-    CommittedRead, ExecuteResult, LaminarDB, ReadLevel, TopologyDeclaration,
-    TopologyMigrationPhase, TopologyMigrationReceipt,
+use laminar_db::{LaminarDB, TopologyDeclaration, TopologyMigrationPhase};
+use live_migration_kills::{
+    kill_live_migrating_child, live_child_paths, migrate_until_killed, LiveKillPoint,
 };
-use live_migration_kills::{kill_live_migrating_child, live_child_paths, LiveKillPoint};
 use local_catalog::{await_namespace_released, version_count};
+use local_migration::{
+    assert_migration_refused, committed_row, committed_row_eventually, migrate_running, wait_for,
+};
 use timed_rows::source;
-use timed_rows::Delivery::{Append, Upsert};
+use timed_rows::InputMode::{Append, Upsert};
 
 const DELIVERY: DeliveryGuarantee = DeliveryGuarantee::AtLeastOnce;
-const DEADLINE: Duration = Duration::from_secs(90);
 /// Trades the parent commits before it migrates, and the migrated pipeline commits after it.
 const TRADES_PER_PHASE: i64 = 300;
-/// Quotes and fills arrive every 10 ms, as trades do: a quote joins the trades of the second
-/// before it, a fill those of the 100 ms before it.
-const QUOTE_SPAN: i64 = 100;
-const FILL_SPAN: i64 = 10;
-/// A price arrives every 100 ms, so a trade takes the price of its tenth.
-const TRADES_PER_PRICE: i64 = 10;
+/// Rows each second of trades, quotes and fills, and of prices. Event time keeps pace with the
+/// wall clock, so a row's sequence number counts these intervals.
+const TRADE_RATE: u32 = 100;
+const PRICE_RATE: u32 = 10;
+/// Quotes a trade pairs with: those of the second after it.
+const PAIR_SPAN: i64 = TRADE_RATE as i64;
+/// Quotes and fills a trade forms triples with: those of the 100 ms after it.
+const TRIPLE_SPAN: i64 = TRADE_RATE as i64 / 10;
+/// Trades priced by each price, the latest at or before them.
+const TRADES_PER_PRICE: i64 = (TRADE_RATE / PRICE_RATE) as i64;
 const CHILD_TEST: &str = "live_migrating_join_child";
 
 const PAIRS: &str = "CREATE STREAM pairs AS SELECT t.seq AS trade, q.seq AS quote \
                      FROM trades t JOIN quotes q \
                      ON t.id = q.id AND q.ts BETWEEN t.ts AND t.ts + INTERVAL '1' SECOND";
-const PAIR_COUNT: &str = "CREATE MATERIALIZED VIEW pair_count AS SELECT COUNT(*) AS n FROM pairs";
 const TRIPLE_COUNT: &str = "CREATE MATERIALIZED VIEW triple_count AS SELECT COUNT(*) AS n \
                             FROM trades t \
                             JOIN quotes q ON t.id = q.id \
@@ -71,7 +76,8 @@ const PRICED_COUNT: &str = "CREATE MATERIALIZED VIEW priced_count AS SELECT COUN
                             FROM priced";
 const BUCKETS: &str = "CREATE STREAM trade_buckets AS SELECT seq % 4 AS bucket, COUNT(*) AS n \
                        FROM trades GROUP BY seq % 4 EMIT CHANGES";
-const TRADE_LOG: &str = "CREATE MATERIALIZED VIEW trade_log AS SELECT seq, ts FROM trades";
+const TRADE_LOG: &str = "CREATE MATERIALIZED VIEW trade_log AS SELECT seq, ts FROM trades \
+                         WITH (retention = 'unbounded')";
 /// A view seeded from a kept changelog, and one that starts at the cut over a kept join.
 const ADDED: [&str; 2] = [
     "CREATE MATERIALIZED VIEW bucket_total AS SELECT SUM(n) AS n FROM trade_buckets",
@@ -89,27 +95,18 @@ fn count_view(view: &str, source: &str) -> String {
 
 fn parent_ddl() -> Vec<String> {
     let mut ddl = vec![
-        source("trades", 100, 10, None, Append),
-        source("quotes", 100, 10, None, Append),
-        source("fills", 100, 10, None, Append),
-        source("prices", 10, 100, Some("id"), Append),
+        source("trades", TRADE_RATE, None, Append),
+        source("quotes", TRADE_RATE, None, Append),
+        source("fills", TRADE_RATE, None, Append),
+        source("prices", PRICE_RATE, Some("id"), Append),
         count_view("trade_count", "trades"),
         count_view("quote_count", "quotes"),
         count_view("fill_count", "fills"),
         count_view("price_count", "prices"),
+        PAIRS.to_owned(),
+        count_view("pair_count", "pairs"),
     ];
-    ddl.extend(
-        [
-            PAIRS,
-            PAIR_COUNT,
-            TRIPLE_COUNT,
-            PRICED,
-            PRICED_COUNT,
-            BUCKETS,
-            TRADE_LOG,
-        ]
-        .map(String::from),
-    );
+    ddl.extend([TRIPLE_COUNT, PRICED, PRICED_COUNT, BUCKETS, TRADE_LOG].map(String::from));
     ddl
 }
 
@@ -130,44 +127,19 @@ async fn reopen(storage: &Path) -> Arc<LaminarDB> {
     open(storage, &[] as &[&str]).await
 }
 
-/// The first row's integer columns at the latest committed cut, or `None` before every view of
-/// `sql` has committed a row.
-async fn committed_row(db: &LaminarDB, sql: &str) -> Option<Vec<i64>> {
-    let result = db
-        .read(sql, ReadLevel::Committed(CommittedRead::Latest))
-        .await
-        .expect(sql);
-    let batches = result.rows.read_all().await.expect(sql);
-    let batch = batches.iter().find(|batch| batch.num_rows() > 0)?;
-    batch
-        .columns()
-        .iter()
-        .map(|column| {
-            let values = column
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("an integer column");
-            values.is_valid(0).then(|| values.value(0))
-        })
-        .collect()
-}
-
 /// Checkpoints until `trade_count` commits at least `trades`, and returns the committed counts.
 async fn commit_until(db: &LaminarDB, trades: i64) -> Vec<i64> {
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    loop {
-        checkpoint(db).await;
-        if let Some(counts) = committed_row(db, INTERVAL_COUNTS).await {
-            if counts[0] >= trades {
-                return counts;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the pipeline never committed {trades} trades"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_for(
+        &format!("the pipeline never committed {trades} trades"),
+        Duration::from_millis(100),
+        async || {
+            checkpoint(db).await;
+            committed_row(db, INTERVAL_COUNTS)
+                .await
+                .filter(|counts| counts[0] >= trades)
+        },
+    )
+    .await
 }
 
 /// How many of the rows `0..rows` fall in `row..=row + span`.
@@ -182,10 +154,10 @@ fn assert_interval_joins_exact(counts: &[i64]) {
         panic!("interval counts {counts:?}");
     };
     let expected_pairs: i64 = (0..trades)
-        .map(|trade| within(trade, quotes, QUOTE_SPAN))
+        .map(|trade| within(trade, quotes, PAIR_SPAN))
         .sum();
     let expected_triples: i64 = (0..trades)
-        .map(|trade| within(trade, quotes, FILL_SPAN) * within(trade, fills, FILL_SPAN))
+        .map(|trade| within(trade, quotes, TRIPLE_SPAN) * within(trade, fills, TRIPLE_SPAN))
         .sum();
     assert_eq!(
         (pairs, triples),
@@ -215,6 +187,12 @@ async fn assert_temporal_join_exact(db: &LaminarDB) {
 async fn assert_joins_exact(db: &LaminarDB, trades: i64) {
     assert_interval_joins_exact(&commit_until(db, trades).await);
     assert_temporal_join_exact(db).await;
+}
+
+/// Checks that the joins stay exact while their inputs commit another [`TRADES_PER_PHASE`] trades.
+async fn assert_joins_exact_for_another_phase(db: &LaminarDB) {
+    let committed = commit_until(db, 0).await[0];
+    assert_joins_exact(db, committed + TRADES_PER_PHASE).await;
 }
 
 /// Checks that the views the migration added work: the seeded view counts every trade, and the
@@ -247,71 +225,74 @@ fn added_script() -> String {
     ADDED.join(";\n")
 }
 
-/// Runs the DDL script `sql` on the running `db` and returns the migration it made.
-async fn migrate_running(db: &LaminarDB, sql: &str) -> TopologyMigrationReceipt {
-    match db.execute(sql).await.expect(sql) {
-        ExecuteResult::TopologyMigration(receipt) => *receipt,
-        other => panic!("{sql} did not migrate: {other:?}"),
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 enum Migration {
     Offline,
     Live,
     Declared,
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn kept_joins_carry_their_state_offline_live_and_declared() {
-    for migration in [Migration::Offline, Migration::Live, Migration::Declared] {
-        let storage = tempfile::tempdir().unwrap();
-        let db = open(storage.path(), &parent_ddl()).await;
-        db.start().await.expect("start");
-        assert_joins_exact(&db, TRADES_PER_PHASE).await;
-        let db = match migration {
-            Migration::Live => {
-                let receipt = migrate_running(&db, &added_script()).await;
-                assert_eq!(receipt.phase, TopologyMigrationPhase::Active);
-                db
-            }
-            Migration::Offline => {
-                db.shutdown().await.expect("shutdown");
-                let db = reopen(storage.path()).await;
-                let receipt = db.migrate_topology(&added_script()).await.expect("migrate");
-                assert_eq!(receipt.phase, TopologyMigrationPhase::Committed);
-                db.start().await.expect("start the migrated pipeline");
-                db
-            }
-            Migration::Declared => {
-                db.shutdown().await.expect("shutdown");
-                let db = reopen(storage.path()).await;
-                let declared = db
-                    .declare_topology(&migrated_ddl().join(";\n"))
-                    .await
-                    .expect("declare");
-                assert!(
-                    matches!(declared, TopologyDeclaration::Migrated(_)),
-                    "{declared:?}"
-                );
-                db.start().await.expect("start the declared pipeline");
-                db
-            }
-        };
-        let migrated = commit_until(&db, 0).await[0];
-        assert_joins_exact(&db, migrated + TRADES_PER_PHASE).await;
-        assert_added_views_count(&db).await;
-        db.shutdown().await.expect("shutdown");
+/// Commits a parent, migrates it as `migration` says, and checks the joins stay exact after the
+/// migration and after a restart from the migrated pipeline's own checkpoint.
+async fn kept_joins_carry_their_state(migration: Migration) {
+    let storage = tempfile::tempdir().unwrap();
+    let db = open(storage.path(), &parent_ddl()).await;
+    db.start().await.expect("start");
+    assert_joins_exact(&db, TRADES_PER_PHASE).await;
+    let db = match migration {
+        Migration::Live => {
+            let receipt = migrate_running(&db, &added_script()).await;
+            assert_eq!(receipt.phase, TopologyMigrationPhase::Active);
+            db
+        }
+        Migration::Offline => {
+            db.shutdown().await.expect("shutdown");
+            let db = reopen(storage.path()).await;
+            let receipt = db.migrate_topology(&added_script()).await.expect("migrate");
+            assert_eq!(receipt.phase, TopologyMigrationPhase::Committed);
+            db.start().await.expect("start the migrated pipeline");
+            db
+        }
+        Migration::Declared => {
+            db.shutdown().await.expect("shutdown");
+            let db = reopen(storage.path()).await;
+            let declared = db
+                .declare_topology(&migrated_ddl().join(";\n"))
+                .await
+                .expect("declare");
+            assert!(
+                matches!(declared, TopologyDeclaration::Migrated(_)),
+                "{declared:?}"
+            );
+            db.start().await.expect("start the declared pipeline");
+            db
+        }
+    };
+    assert_joins_exact_for_another_phase(&db).await;
+    assert_added_views_count(&db).await;
+    db.shutdown().await.expect("shutdown");
 
-        // The migrated pipeline's own checkpoints carry the joins on.
-        await_namespace_released(storage.path()).await;
-        let db = open(storage.path(), &migrated_ddl()).await;
-        db.start().await.expect("restart");
-        let restarted = commit_until(&db, 0).await[0];
-        assert_joins_exact(&db, restarted + TRADES_PER_PHASE).await;
-        db.shutdown().await.expect("shutdown");
-        eprintln!("{migration:?} migration carried the joins");
-    }
+    // The migrated pipeline's own checkpoints carry the joins on.
+    await_namespace_released(storage.path()).await;
+    let db = open(storage.path(), &migrated_ddl()).await;
+    db.start().await.expect("restart");
+    assert_joins_exact_for_another_phase(&db).await;
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_joins_carry_their_state_offline() {
+    kept_joins_carry_their_state(Migration::Offline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_joins_carry_their_state_live() {
+    kept_joins_carry_their_state(Migration::Live).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_joins_carry_their_state_declared() {
+    kept_joins_carry_their_state(Migration::Declared).await;
 }
 
 /// Child role: commit a parent, migrate it while it runs, then checkpoint until killed. The
@@ -324,12 +305,7 @@ async fn live_migrating_join_child() {
     let db = open(&storage, &parent_ddl()).await;
     db.start().await.expect("start");
     commit_until(&db, TRADES_PER_PHASE).await;
-    std::fs::write(&marker, b"").expect("marker");
-    migrate_running(&db, &added_script()).await;
-    loop {
-        checkpoint(&db).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    migrate_until_killed(&db, &marker, &added_script()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -349,8 +325,7 @@ async fn a_live_migration_killed_at_any_point_keeps_the_joins_exact() {
         );
         let db = open(storage.path(), &parent_ddl()).await;
         db.start().await.expect("start after the kill");
-        let resumed = commit_until(&db, 0).await[0];
-        assert_joins_exact(&db, resumed + TRADES_PER_PHASE).await;
+        assert_joins_exact_for_another_phase(&db).await;
         if is_recorded {
             assert_added_views_count(&db).await;
         }
@@ -362,9 +337,9 @@ async fn a_live_migration_killed_at_any_point_keeps_the_joins_exact() {
 async fn added_joins_and_readers_of_kept_join_inputs_are_refused() {
     let storage = tempfile::tempdir().unwrap();
     let parent = [
-        source("trades", 100, 10, None, Append),
-        source("prices", 10, 100, Some("id"), Upsert),
-        source("marks", 100, 10, Some("id, ts"), Upsert),
+        source("trades", TRADE_RATE, None, Append),
+        source("prices", PRICE_RATE, Some("id"), Upsert),
+        source("marks", TRADE_RATE, Some("id, ts"), Upsert),
         PRICED.to_owned(),
         "CREATE STREAM marked AS SELECT t.seq AS trade, m.seq AS mark FROM trades t \
          JOIN marks m ON t.id = m.id AND m.ts BETWEEN t.ts AND t.ts + INTERVAL '1' SECOND"
@@ -373,19 +348,11 @@ async fn added_joins_and_readers_of_kept_join_inputs_are_refused() {
     ];
     let db = open(storage.path(), &parent).await;
     db.start().await.expect("start");
-    let deadline = tokio::time::Instant::now() + DEADLINE;
-    loop {
-        checkpoint(&db).await;
-        if committed_row(&db, "SELECT n FROM trade_count").await.is_some() {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "no commit");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    committed_row_eventually(&db, "SELECT n FROM trade_count").await;
     db.shutdown().await.expect("shutdown");
 
     let db = reopen(storage.path()).await;
-    let quotes = source("quotes", 100, 10, None, Append);
+    let quotes = source("quotes", TRADE_RATE, None, Append);
     for (sql, reason) in [
         (
             format!(
@@ -414,12 +381,7 @@ async fn added_joins_and_readers_of_kept_join_inputs_are_refused() {
             "changes to rows from before the checkpoint",
         ),
     ] {
-        let error = db
-            .migrate_topology(&sql)
-            .await
-            .expect_err("the migration must be refused")
-            .to_string();
-        assert!(error.contains(reason), "{sql}: {error}");
+        assert_migration_refused(&db, &sql, reason).await;
     }
     assert_eq!(version_count(storage.path()), 1);
     db.start()
