@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use checkpointed_db::{checkpoint, open_built};
+use checkpointed_db::open_built;
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_core::checkpoint::{CheckpointStore, ObjectStoreCheckpointStore};
 use laminar_db::{LaminarDB, ReadCut, TopologyDeclaration, TopologyMigrationPhase};
@@ -40,8 +40,8 @@ use live_migration_kills::{
 };
 use local_catalog::{await_namespace_released, version_count};
 use local_migration::{
-    assert_migration_refused, committed_row, committed_row_at, committed_row_eventually,
-    migrate_running, wait_for,
+    assert_migration_refused, committed_row, committed_row_eventually, committed_row_reaching,
+    migrate_running,
 };
 use object_store::local::LocalFileSystem;
 use timed_rows::source;
@@ -154,27 +154,11 @@ async fn reopen(storage: &Path) -> Arc<LaminarDB> {
     open(storage, &[] as &[&str]).await
 }
 
-/// Checkpoints until `counts`, whose first column is `trade_count`, commits at least `trades`, and
-/// returns the committed counts with the cut they were read at.
-async fn commit_until(db: &LaminarDB, counts: &str, trades: i64) -> (ReadCut, Vec<i64>) {
-    wait_for(
-        &format!("the pipeline never committed {trades} trades"),
-        Duration::from_millis(100),
-        async || {
-            checkpoint(db).await;
-            committed_row_at(db, counts)
-                .await
-                .filter(|(_, committed)| committed[0] >= trades)
-        },
-    )
-    .await
-}
-
 /// Checkpoints until `counts` commits another [`TRADES_PER_PHASE`] trades, and returns them with
 /// their cut.
 async fn commit_another_phase(db: &LaminarDB, counts: &str) -> (ReadCut, Vec<i64>) {
-    let committed = commit_until(db, counts, 0).await.1[0];
-    commit_until(db, counts, committed + TRADES_PER_PHASE).await
+    let committed = committed_row_reaching(db, counts, 0).await.1[0];
+    committed_row_reaching(db, counts, committed + TRADES_PER_PHASE).await
 }
 
 /// How many of the rows `0..rows` fall in `row..=row + span`.
@@ -220,7 +204,7 @@ async fn assert_temporal_join_exact(db: &LaminarDB) {
 }
 
 async fn assert_joins_exact(db: &LaminarDB, trades: i64) {
-    assert_interval_joins_exact(&commit_until(db, INTERVAL_COUNTS, trades).await.1);
+    assert_interval_joins_exact(&committed_row_reaching(db, INTERVAL_COUNTS, trades).await.1);
     assert_temporal_join_exact(db).await;
 }
 
@@ -368,7 +352,7 @@ async fn live_migrating_join_child() {
     };
     let db = open(&storage, &parent_ddl()).await;
     db.start().await.expect("start");
-    commit_until(&db, INTERVAL_COUNTS, TRADES_PER_PHASE).await;
+    committed_row_reaching(&db, INTERVAL_COUNTS, TRADES_PER_PHASE).await;
     migrate_until_killed(&db, &storage, &marker, &added_script()).await;
 }
 
@@ -398,7 +382,7 @@ async fn kept_joins_over_keyed_inputs_carry_their_state() {
     db.start().await.expect("start");
     assert_keyed_joins_exact(
         storage.path(),
-        commit_until(&db, KEYED_COUNTS, TRADES_PER_PHASE).await,
+        committed_row_reaching(&db, KEYED_COUNTS, TRADES_PER_PHASE).await,
     )
     .await;
     migrate_running(

@@ -25,6 +25,7 @@ use laminar_core::checkpoint::{
     CommittedCheckpointIndex, CommittedCheckpointRef, PipelineIdentity, PipelineIdentityCrossing,
 };
 use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
+use sqlparser::ast::{ObjectType, Statement};
 
 use super::additions::refuse_unseeded_additions;
 use super::{
@@ -100,7 +101,7 @@ struct MigrationParent {
 
 /// What a migration's statements compile to.
 pub(super) enum MigrationCompilation {
-    /// They leave the topology unchanged; the last statement's result.
+    /// They leave the catalog unchanged; the last statement's result.
     Unchanged(ExecuteResult),
     /// They change it.
     Changed(CompiledMigration),
@@ -152,15 +153,17 @@ impl LaminarDB {
     /// Change the topology of a checkpointed embedded or single-node database and keep its
     /// committed state.
     ///
-    /// `sql` holds `CREATE` and `DROP` statements for sources, sinks, streams and materialized
-    /// views. They are compiled against the definitions the latest committed checkpoint was taken
-    /// with and recorded as the next catalog version. Kept objects keep their state and source
-    /// positions, added sources start from their initial position, added streams, views and
-    /// sinks start empty at the checkpoint, and removed objects' state is dropped; kept interval
-    /// and temporal joins keep the rows and versions they hold. A view added over a kept changelog
-    /// aggregate or changelog view instead starts from that changelog's rows at the checkpoint, so
-    /// it can apply the changes that follow; one over a kept append-only stream starts at the
-    /// checkpoint, like one over a kept source. An added
+    /// `sql` holds `CREATE` and `DROP` statements for sources, sinks, streams, materialized views,
+    /// tables and lookup tables. They are compiled against the definitions the latest committed
+    /// checkpoint was taken with and recorded as the next catalog version. Kept objects keep their
+    /// state and source positions, added sources start from their initial position, added
+    /// streams, views and sinks start empty at the checkpoint, and removed objects' state is
+    /// dropped; kept interval and temporal joins keep the rows and versions they hold, and kept
+    /// tables the rows they loaded. An added table loads its connector's snapshot when the
+    /// migrated pipeline starts, and again at each start until it commits a checkpoint. A view
+    /// added over a kept changelog aggregate or changelog view instead starts from that
+    /// changelog's rows at the checkpoint, so it can apply the changes that follow; one over a
+    /// kept append-only stream starts at the checkpoint, like one over a kept source. An added
     /// source's rows older than the kept sources' committed watermark are late, as for any
     /// source; with no kept source there is no committed watermark. Definitions issued before the
     /// call must restate one catalog version, or be none.
@@ -178,11 +181,12 @@ impl LaminarDB {
     /// stopped nor running, a database without a committed local checkpoint, a stopped
     /// exactly-once pipeline, process functions, custom functions or optimizer rules, other
     /// statements, an object dropped and created again, a kept object whose definition changes,
-    /// table and lookup table changes, added objects whose state cannot start empty (an interval
-    /// or temporal join among them), and added stateful objects that read changes made before the
-    /// checkpoint, except a materialized view reading a kept changelog aggregate or changelog view
-    /// directly, which starts from its rows at the checkpoint, and an added materialized view over
-    /// a kept append-only view. A running
+    /// adding or dropping only tables nothing loads (without a connector, or `static` lookup
+    /// tables), which are not part of the pipeline, added objects whose state cannot start empty
+    /// (an interval or temporal join among them), and added stateful objects that read changes
+    /// made before the checkpoint, except a materialized view reading a kept changelog aggregate
+    /// or changelog view directly, which starts from its rows at the checkpoint, and an added
+    /// materialized view over a kept append-only view. A running
     /// pipeline whose migration fails before it is recorded starts again unchanged and returns the
     /// failure, as does one whose exactly-once sinks have not published the latest checkpoint. A migration that is recorded but
     /// whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
@@ -479,6 +483,7 @@ impl LaminarDB {
         let entries = candidate.catalog_ddl_inventory()?;
         let target = candidate.compile_local_topology().await?;
         if target.identities.pipeline == parent_identities.pipeline {
+            refuse_catalog_only_changes(parent_entries, &entries)?;
             return last.map(MigrationCompilation::Unchanged).ok_or_else(|| {
                 DbError::InvalidOperation("the migration has no statements".into())
             });
@@ -571,8 +576,8 @@ impl LaminarDB {
     }
 }
 
-/// Refuse a migration script's statements unless they create and remove sources, sinks, streams
-/// and materialized views, without dropping and creating one object again.
+/// Refuse a migration script's statements unless they create and remove sources, sinks, streams,
+/// materialized views, tables and lookup tables, without dropping and creating one object again.
 pub(super) fn migration_statements(statements: &[&str]) -> Result<Vec<String>, DbError> {
     if statements.is_empty() {
         return Err(DbError::InvalidOperation(
@@ -597,37 +602,78 @@ pub(super) fn migration_statements(statements: &[&str]) -> Result<Vec<String>, D
                 "a migrated definition cannot contain secret '{key}'; use an environment reference"
             )));
         }
+        if let Some((name, kind, _)) = crate::db::catalog_create_identity(parsed)? {
+            if dropped.contains(&name) {
+                return Err(DbError::Unsupported(format!(
+                    "{kind} '{name}' cannot be replaced in one migration; drop it in one migration \
+                     and create it in a later one"
+                )));
+            }
+            continue;
+        }
         match parsed {
             StreamingStatement::DropSource { name, .. }
             | StreamingStatement::DropSink { name, .. }
             | StreamingStatement::DropStream { name, .. }
-            | StreamingStatement::DropMaterializedView { name, .. } => {
+            | StreamingStatement::DropMaterializedView { name, .. }
+            | StreamingStatement::DropLookupTable { name, .. } => {
                 dropped.insert(canonical_object_name(name)?);
             }
-            StreamingStatement::CreateSource(_)
-            | StreamingStatement::CreateSink(_)
-            | StreamingStatement::CreateStream { .. }
-            | StreamingStatement::CreateMaterializedView { .. } => {
-                let created = crate::db::catalog_create_identity(parsed)?;
-                if let Some((name, kind, _)) = created.filter(|(name, ..)| dropped.contains(name)) {
-                    return Err(DbError::Unsupported(format!(
-                        "{kind} '{name}' cannot be replaced in one migration; drop it in one \
-                         migration and create it in a later one"
-                    )));
+            StreamingStatement::Standard(standard) => {
+                let Statement::Drop {
+                    object_type: ObjectType::Table,
+                    names,
+                    ..
+                } = standard.as_ref()
+                else {
+                    return Err(unmigratable_statement(statement));
+                };
+                for name in names {
+                    dropped.insert(canonical_object_name(name)?);
                 }
             }
-            _ => {
-                return Err(DbError::Unsupported(format!(
-                    "a topology migration creates and drops sources, sinks, streams and \
-                     materialized views only, not '{statement}'"
-                )));
-            }
+            _ => return Err(unmigratable_statement(statement)),
         }
     }
     Ok(statements
         .iter()
         .map(|statement| (*statement).to_owned())
         .collect())
+}
+
+/// Refuse definitions that change while the pipeline does not: a table nothing loads (without a
+/// connector, or a `static` lookup table) is not part of the pipeline, and a migration that leaves
+/// the pipeline unchanged has no checkpoint of its own to complete it.
+fn refuse_catalog_only_changes(
+    parent: &[CatalogManifestEntry],
+    target: &[CatalogManifestEntry],
+) -> Result<(), DbError> {
+    let (before, after) = (by_name(parent), by_name(target));
+    let changed = before
+        .keys()
+        .chain(after.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|name| before.get(*name) != after.get(*name))
+        .filter_map(|name| before.get(*name).or_else(|| after.get(*name)))
+        .map(|entry| format!("{} '{}'", entry.kind, entry.canonical_name))
+        .collect::<Vec<_>>();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(DbError::Unsupported(format!(
+        "adding or dropping {} alone leaves the pipeline unchanged, since a table nothing loads \
+         (without a connector, or a static lookup table) is not part of it, so a migration could \
+         not complete",
+        changed.join(", ")
+    )))
+}
+
+fn unmigratable_statement(statement: &str) -> DbError {
+    DbError::Unsupported(format!(
+        "a topology migration creates and drops sources, sinks, streams, materialized views, \
+         tables and lookup tables only, not '{statement}'"
+    ))
 }
 
 /// Each object of the parent or the target and what the migration does with it. A kept object
@@ -666,17 +712,6 @@ fn classify_objects(
             (None, Some(entry)) => (entry, LocalTopologyTransition::Add),
             (None, None) => continue,
         };
-        if transition != LocalTopologyTransition::Keep
-            && matches!(
-                entry.kind,
-                CatalogObjectKind::Table | CatalogObjectKind::LookupTable
-            )
-        {
-            return Err(DbError::Unsupported(format!(
-                "a topology migration cannot add or remove {} '{name}'",
-                entry.kind
-            )));
-        }
         objects.push(LocalTopologyObject {
             name: (*name).to_owned(),
             kind: entry.kind,

@@ -17,6 +17,8 @@ mod committed_ids;
 #[allow(dead_code)]
 #[path = "common/killed_pipeline.rs"]
 mod killed_pipeline;
+// Its kill point at the migrated pipeline's start serves table tests only.
+#[allow(dead_code)]
 #[path = "common/live_migration_kills.rs"]
 mod live_migration_kills;
 // Its version reader serves other tests.

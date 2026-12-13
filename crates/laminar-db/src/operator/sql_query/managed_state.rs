@@ -7,11 +7,14 @@ use crate::operator::capability::{ManagedStateContract, OperatorCapability, Oper
 
 impl SqlQueryOperator {
     /// Plan the query and adopt the managed state its plan has. Only a planned incremental
-    /// aggregate owns managed state. The classifier reads only the SQL text: it can declare state
-    /// that the plan lacks, and it leaves unclassified some queries that plan an aggregate, such
-    /// as an aggregate over a subquery. A query it declared no state for plans only an aggregate
-    /// here; any other plans on its first cycle, where the graph isolates a planning error.
+    /// aggregate owns managed state; any other query runs over each cycle's input alone and keeps
+    /// nothing from one cycle to the next. The classifier reads only the SQL text: it can declare
+    /// state that the plan lacks, and it leaves unclassified some queries that plan an aggregate,
+    /// such as an aggregate over a subquery. A query it declared no state for plans only an
+    /// aggregate here; any other plans on its first cycle, where the graph isolates a planning
+    /// error.
     pub(super) async fn plan_managed_state(&mut self) -> Result<(), DbError> {
+        let mut is_planned = true;
         if matches!(self.state, QueryState::Uninit) {
             if self.capability.managed_state.is_some() {
                 self.lazy_init().await?;
@@ -19,6 +22,7 @@ impl SqlQueryOperator {
                 if error.requires_pipeline_halt() {
                     return Err(error);
                 }
+                is_planned = false;
             }
         }
         match &mut self.state {
@@ -32,7 +36,12 @@ impl SqlQueryOperator {
                 };
             }
             QueryState::Agg(_) => {}
-            _ => self.capability.managed_state = None,
+            // A query whose planning failed keeps the classifier's verdict until it plans.
+            _ if !is_planned => {}
+            _ => {
+                self.capability.managed_state = None;
+                self.capability.state_class = OperatorStateClass::Stateless;
+            }
         }
         Ok(())
     }

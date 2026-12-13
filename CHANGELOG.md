@@ -29,7 +29,8 @@
   the definitions that checkpoint was taken with, as any others fail with `LDB-6041`.
 - Embedded and single-node: `LaminarDB::migrate_topology` changes the topology of a database that
   checkpoints to the local filesystem and keeps its committed state. It takes `CREATE` and `DROP`
-  statements for sources, sinks, streams and materialized views, compiles them against the
+  statements for sources, sinks, streams, materialized views, tables and lookup tables, compiles
+  them against the
   definitions of the latest committed checkpoint and records them as the next catalog version. A
   stopped pipeline's next start continues from that checkpoint. A running pipeline migrates at once:
   a script of only such statements sent to `execute` or `POST /api/v1/sql` holds periodic
@@ -59,12 +60,18 @@
   CHANGES`) or changelog view starts from its rows at the checkpoint and then applies its changes,
   so it counts every row once; one over a kept append-only stream starts at the checkpoint, like
   one over a source. A kept interval or temporal join keeps the rows and versions it holds, so a row
-  read after the checkpoint still matches rows read before it. Once the migrated pipeline commits, retention deletes the checkpoints taken
+  read after the checkpoint still matches rows read before it. A kept table keeps the rows it
+  loaded; an added one loads its connector's snapshot when the migrated pipeline starts, and again
+  at each start until that pipeline commits a checkpoint, and a dropped one is forgotten, so adding
+  it back loads it again. Readers added over kept and added tables start at the checkpoint, whether
+  the table is loaded whole or read on demand. Once the migrated pipeline commits, retention deletes the checkpoints taken
   before the migration. A restart with either the original or the migrated definitions runs the
   migrated pipeline. Refused before anything is recorded: a stopped exactly-once pipeline (its
   sinks' last epoch stays open until the running pipeline settles it: start it, then migrate),
   process functions,
-  custom functions or optimizer rules, table and lookup table changes, an added interval or
+  custom functions or optimizer rules, adding or dropping only tables nothing loads (without a
+  connector, or `static` lookup tables: a checkpointed database never fills them, and they are not
+  part of the pipeline), an added interval or
   temporal join (its state cannot start empty at the checkpoint), a new reader of a keyed source a
   temporal join reads as its right side, an object dropped and created again in one migration, an
   added stateful stream over updates to
@@ -84,7 +91,8 @@
   any live migration, so saving the file can deliver rows to sinks a second time. The reload
   applies completely or not at all: a refusal returns 409, changes nothing and leaves the
   configuration uncommitted; a recorded migration whose pipeline does not start returns 500 with
-  the receipt and commits the configuration. A reload cannot change an object (remove it, reload,
+  the receipt and commits the configuration. A reload adds and drops `[[lookup]]` tables loaded from
+  a connector; one whose only change is a `static` lookup is refused. A reload cannot change an object (remove it, reload,
   then add it back changed, which starts it empty), and cannot undo what a migration over
   `POST /api/v1/sql` changed since the configuration was last applied: define such objects as they
   run, or drop them over SQL first, and is refused while a migration over SQL has not committed
