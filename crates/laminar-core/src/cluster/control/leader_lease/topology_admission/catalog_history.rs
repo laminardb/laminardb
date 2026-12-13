@@ -111,21 +111,19 @@ impl LeaderLeaseStore {
         &self,
         operations: &[TopologyAdmissionStatus],
     ) -> Result<BTreeMap<String, u64>, TopologyError> {
+        let descriptors = self
+            .audit_topology_journal(
+                operations
+                    .iter()
+                    .filter(|operation| operation.commit.is_some()),
+                |audited| audited.catalogs.descriptor,
+            )
+            .await?;
         let mut generations = BTreeMap::<String, u64>::new();
-        for operation in operations
-            .iter()
-            .filter(|operation| operation.commit.is_some())
-        {
-            self.audit_topology_operation(operation).await?;
-            let plan = self.load_topology_plan(&operation.plan).await?;
-            let descriptor = self
-                .audit_topology_compatibility(&plan)
-                .await?
-                .ok_or_else(|| {
-                    TopologyError::Protocol(
-                        "committed topology has no compatibility mapping".into(),
-                    )
-                })?;
+        for descriptor in descriptors {
+            let descriptor = descriptor.ok_or_else(|| {
+                TopologyError::Protocol("committed topology has no compatibility mapping".into())
+            })?;
             for object in descriptor
                 .objects
                 .into_iter()

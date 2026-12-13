@@ -485,6 +485,10 @@ pub struct LaminarDB {
     /// Exact assignment and state ABI installed in the current graph generation.
     #[cfg(feature = "cluster")]
     pub(crate) installed_vnode_state: crate::vnode_transition_staging::InstalledVnodeStateHandle,
+    /// The last restart that adoption requested so that this ownerless process can take over vnodes.
+    #[cfg(feature = "cluster")]
+    pub(crate) handoff_restart:
+        parking_lot::Mutex<Option<crate::coordinated_recovery::HandoffRestart>>,
     /// Serializes successor preparation with assignment-certificate and checkpoint admission.
     /// A checkpoint retains an owned claim until its exact Prepare and source barriers are
     /// installed, so a source drain cannot become durable in the admission-to-Prepare gap.
@@ -1076,17 +1080,20 @@ pub(crate) fn filter_late_rows(
 
 pub(crate) use laminar_core::time::parse_duration_str;
 
-/// Summary of a single [`LaminarDB::adopt_assignment_snapshot`] call.
+/// Outcome of a single [`LaminarDB::adopt_assignment_snapshot`] call.
 #[cfg(feature = "cluster")]
-#[derive(Debug, Default)]
-pub struct SnapshotAdoption {
-    /// `false` when the snapshot was stale or no registry was installed.
-    pub adopted: bool,
-    /// The snapshot version considered.
-    pub version: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotAdoption {
+    /// The snapshot was stale or no registry was installed.
+    Unchanged,
+    /// The snapshot is now this process's assignment.
+    Adopted,
     /// The target topology was published only to admit a coordinated restore of its exact handoff
     /// checkpoint. No live vnode transition was staged and source intake remains closed.
-    pub recovery_required: bool,
+    AdoptedForRecovery,
+    /// This process keeps its assignment while its ownerless pipeline restarts at the handoff
+    /// checkpoint. Adoption of the target succeeds after that restart.
+    AwaitsHandoffRestart,
 }
 
 #[cfg(feature = "cluster")]
@@ -1417,9 +1424,7 @@ impl LaminarDB {
             config_vars: Arc::new(config_vars),
             shutdown: std::sync::atomic::AtomicBool::new(false),
             coordinator: Arc::new(tokio::sync::Mutex::new(None)),
-            connector_manager: parking_lot::Mutex::new(
-                crate::connector_manager::ConnectorManager::new(),
-            ),
+            connector_manager: parking_lot::Mutex::default(),
             connector_registry,
             mv_registry: parking_lot::Mutex::new(laminar_core::mv::MvRegistry::new()),
             table_store: Arc::new(parking_lot::RwLock::new(
@@ -1535,6 +1540,8 @@ impl LaminarDB {
             pending_vnode_transition: Arc::new(parking_lot::Mutex::new(None)),
             #[cfg(feature = "cluster")]
             installed_vnode_state: Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(feature = "cluster")]
+            handoff_restart: parking_lot::Mutex::default(),
             #[cfg(feature = "cluster")]
             assignment_adoption_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(feature = "cluster")]
@@ -2482,7 +2489,7 @@ impl LaminarDB {
                 )));
             }
             let Some(registry) = self.vnode_registry.lock().clone() else {
-                return Ok(SnapshotAdoption::default());
+                return Ok(SnapshotAdoption::Unchanged);
             };
             let vnode_count = registry.vnode_count();
             let new_assignment: Arc<[laminar_core::state::NodeId]> = snapshot
@@ -2490,11 +2497,10 @@ impl LaminarDB {
                 .map_err(|error| DbError::Checkpoint(error.to_string()))?
                 .into();
             if snapshot.version <= registry.assignment_version() {
-                return Ok(SnapshotAdoption {
-                    adopted: false,
-                    version: snapshot.version,
-                    recovery_required: false,
-                });
+                return Ok(SnapshotAdoption::Unchanged);
+            }
+            if self.pending_handoff_restart().is_some() {
+                return Ok(SnapshotAdoption::AwaitsHandoffRestart);
             }
             // A successor cannot reinterpret transition bytes staged for the current assignment.
             // Reject this local condition before any durable-authority I/O; publication checks it
@@ -2684,20 +2690,8 @@ impl LaminarDB {
             }
             let self_id = laminar_core::state::NodeId(controller.instance_id().0);
             let observed_assignment = registry.versioned_snapshot();
-            let observed_version = observed_assignment.version();
-            if observed_version == 0 {
-                let pristine_boot = observed_assignment
-                    .owners()
-                    .iter()
-                    .all(|owner| *owner == laminar_core::state::NodeId::UNASSIGNED)
-                    && self.pending_vnode_transition.lock().is_none()
-                    && self.installed_vnode_state.lock().is_none();
-                if !pristine_boot {
-                    return Err(DbError::Checkpoint(
-                    "[LDB-6053] assignment-zero bootstrap contains retained vnode lifecycle state"
-                        .into(),
-                ));
-                }
+            let base_version = self.adoption_base_version(&observed_assignment).await?;
+            if base_version == 0 {
                 let durable_head = assignment_snapshot_store
                     .load()
                     .await
@@ -2727,14 +2721,14 @@ impl LaminarDB {
                 }
             } else if (mode == AssignmentAdoptionMode::LiveTransition
                 || faulted_terminal_drain_cold)
-                && snapshot.version != observed_version.saturating_add(1)
+                && snapshot.version != base_version.saturating_add(1)
             {
                 return Err(DbError::Checkpoint(format!(
-                "[LDB-6053] assignment {} is not the exact successor of local assignment {observed_version}; coordinated recovery must install missing generations",
+                "[LDB-6053] assignment {} is not the exact successor of local assignment {base_version}; coordinated recovery must install missing generations",
                 snapshot.version
             )));
             }
-            let predecessor_snapshot = if observed_version == 0
+            let predecessor_snapshot = if base_version == 0
                 && mode == AssignmentAdoptionMode::LiveTransition
             {
                 None
@@ -2751,7 +2745,7 @@ impl LaminarDB {
                         )
                     })?
                 } else {
-                    observed_version
+                    base_version
                 };
                 let predecessor = assignment_snapshot_store
                 .load_version(predecessor_version)
@@ -2781,7 +2775,7 @@ impl LaminarDB {
                     && predecessor_owners.as_slice() != observed_assignment.owners()
                 {
                     return Err(DbError::Checkpoint(format!(
-                    "[LDB-6053] local owner map at assignment {observed_version} does not match durable history"
+                    "[LDB-6053] local owner map at assignment {base_version} does not match durable history"
                 )));
                 }
                 Some(predecessor)
@@ -2862,18 +2856,15 @@ impl LaminarDB {
             // Re-check under the lock: a concurrent adopt may have advanced the version,
             // which we must not regress.
             if snapshot.version <= registry.assignment_version() {
-                return Ok(SnapshotAdoption {
-                    adopted: false,
-                    version: snapshot.version,
-                    recovery_required: false,
-                });
+                return Ok(SnapshotAdoption::Unchanged);
             }
 
             let prepared_assignment = registry.versioned_snapshot();
             let prepared_from_version = prepared_assignment.version();
-            if prepared_from_version != observed_version {
+            if prepared_from_version != observed_assignment.version() {
                 return Err(DbError::Checkpoint(format!(
-                "[LDB-6053] assignment base advanced from {observed_version} to {prepared_from_version} while preparing target {}",
+                "[LDB-6053] assignment base advanced from {} to {prepared_from_version} while preparing target {}",
+                observed_assignment.version(),
                 snapshot.version
             )));
             }
@@ -2918,8 +2909,8 @@ impl LaminarDB {
                 && self.pending_vnode_transition.lock().is_none()
                 && prepared_installed_state.is_none()
                 && self.recover_target_epoch.lock().is_none()
-                && snapshot.version == observed_version.saturating_add(1);
-            let stopped_committed_topology_shape = committed_drain_authority
+                && snapshot.version == base_version.saturating_add(1);
+            let ownerless_acquisition_shape = committed_drain_authority
                 && observed_assignment
                     .owners()
                     .iter()
@@ -2998,7 +2989,7 @@ impl LaminarDB {
                 && committed_handoff_checkpoint.is_some()
                 && predecessor_fence.is_some();
             let prepared_recovery_fault_is_active = if stopped_recovery_topology_common
-                && stopped_committed_topology_shape
+                && ownerless_acquisition_shape
                 && prepared_recovery_fault != 0
             {
                 let request = controller
@@ -3086,7 +3077,7 @@ impl LaminarDB {
                     false
                 };
             let stopped_recovery_topology = stopped_recovery_topology_common
-                && ((stopped_committed_topology_shape && prepared_recovery_fault_is_active)
+                && ((ownerless_acquisition_shape && prepared_recovery_fault_is_active)
                     || (stopped_aborted_topology_shape && stopped_abort_round.is_some())
                     || (stopped_committed_owner_topology_shape
                         && stopped_commit_owner_round.is_some()
@@ -3138,11 +3129,14 @@ impl LaminarDB {
                     snapshot.version
                 )));
             }
+            // The recovery monitor clears the flag on every poll of a process that owns no vnodes.
+            let recovery_is_asserted =
+                || controller.is_recovering() || !observed_assignment.owners().contains(&self_id);
             if mode == AssignmentAdoptionMode::ColdRecovery
                 && (prepared_db_state != DbState::Faulted
                     || !cold_source_gate_was_closed
                     || !self.source_gate.load(std::sync::atomic::Ordering::Acquire)
-                    || !controller.is_recovering()
+                    || !recovery_is_asserted()
                     || !self
                         .coordinated_recovery_fenced
                         .load(std::sync::atomic::Ordering::Acquire)
@@ -3162,7 +3156,7 @@ impl LaminarDB {
             )));
             }
             let predecessor_binding_missing = local_state_lacks_exact_predecessor_binding(
-                observed_version,
+                base_version,
                 predecessor_fence.as_ref(),
                 prepared_pipeline_identity.as_ref(),
                 (prepared_db_state == DbState::Running)
@@ -3239,6 +3233,18 @@ impl LaminarDB {
             } else {
                 false
             };
+            if prepared_handoff_cut_mismatch
+                && ownerless_acquisition_shape
+                && predecessor_fence
+                    .as_ref()
+                    .zip(committed_handoff_checkpoint.as_ref())
+                    .is_some_and(|(predecessor, handoff)| {
+                        self.request_handoff_restart(predecessor, &target_fence, handoff.epoch)
+                    })
+            {
+                controller.publish_checkpoint_drain_transition(None);
+                return Ok(SnapshotAdoption::AwaitsHandoffRestart);
+            }
             let state_frames = if mode == AssignmentAdoptionMode::LiveTransition
                 && !vnodes_requiring_restore.is_empty()
                 && !startup_restore_deferred
@@ -3331,7 +3337,7 @@ impl LaminarDB {
             }
             let durable_recovery_fault_is_active = if mode
                 == AssignmentAdoptionMode::StoppedRecoveryTopology
-                && stopped_committed_topology_shape
+                && ownerless_acquisition_shape
             {
                 let request = controller
                     .recovery_fault_request(prepared_recovery_fault)
@@ -3474,11 +3480,7 @@ impl LaminarDB {
             }
             let current_version = registry.assignment_version();
             if snapshot.version <= current_version {
-                return Ok(SnapshotAdoption {
-                    adopted: false,
-                    version: snapshot.version,
-                    recovery_required: false,
-                });
+                return Ok(SnapshotAdoption::Unchanged);
             }
             if current_version != prepared_from_version {
                 return Err(DbError::Checkpoint(format!(
@@ -3486,10 +3488,10 @@ impl LaminarDB {
                 snapshot.version
             )));
             }
-            let adoption = SnapshotAdoption {
-                adopted: true,
-                version: snapshot.version,
-                recovery_required: handoff_cut_mismatch,
+            let adoption = if handoff_cut_mismatch {
+                SnapshotAdoption::AdoptedForRecovery
+            } else {
+                SnapshotAdoption::Adopted
             };
             // A resident graph advances every adjacent topology generation, including zero-owner
             // generations, so a later acquisition is based on the exact predecessor assignment.
@@ -3498,7 +3500,7 @@ impl LaminarDB {
                 && !handoff_cut_mismatch
                 && (!old_owned.is_empty()
                     || !vnodes_requiring_restore.is_empty()
-                    || (observed_version != 0 && prepared_db_state == DbState::Running));
+                    || (base_version != 0 && prepared_db_state == DbState::Running));
             let pending_transition = if has_local_transition {
                 guard.as_ref().ok_or_else(|| {
                 DbError::Checkpoint(format!(
@@ -3654,7 +3656,7 @@ impl LaminarDB {
             }
             if mode == AssignmentAdoptionMode::ColdRecovery
                 && (!self.source_gate.load(std::sync::atomic::Ordering::Acquire)
-                    || !controller.is_recovering()
+                    || !recovery_is_asserted()
                     || !self
                         .coordinated_recovery_fenced
                         .load(std::sync::atomic::Ordering::Acquire)
@@ -3687,7 +3689,7 @@ impl LaminarDB {
                 };
                 Arc::ptr_eq(current, prepared) && current.is_complete()
             });
-            let stopped_topology_shape_is_same = (stopped_committed_topology_shape
+            let stopped_topology_shape_is_same = (ownerless_acquisition_shape
                 && prepared_recovery_fault != 0
                 && self
                     .pending_recovery_fault
@@ -3736,12 +3738,15 @@ impl LaminarDB {
                     } else {
                         target_fence.participant_incarnation(self_id.0) != Some(current_incarnation)
                     }
-                    || snapshot.version != observed_version.saturating_add(1))
+                    || snapshot.version != base_version.saturating_add(1))
             {
                 return Err(DbError::Checkpoint(format!(
                     "[LDB-6053] assignment {} stopped-recovery topology authority changed before registry commit",
                     snapshot.version
                 )));
+            }
+            if mode == AssignmentAdoptionMode::ColdRecovery {
+                controller.set_recovering(true);
             }
             if mode == AssignmentAdoptionMode::StoppedRecoveryTopology || handoff_cut_mismatch {
                 // Readiness remains false for a stopped graph or a live graph whose cut mismatches

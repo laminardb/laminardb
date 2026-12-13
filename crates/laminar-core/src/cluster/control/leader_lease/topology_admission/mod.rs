@@ -314,103 +314,6 @@ impl LeaderLeaseStore {
         Ok(plan)
     }
 
-    pub(super) async fn audit_topology_operation(
-        &self,
-        operation: &TopologyAdmissionStatus,
-    ) -> Result<(), LeaseError> {
-        let plan = self
-            .load_topology_plan(&operation.plan)
-            .await
-            .map_err(topology_lease_error)?;
-        if plan.operation_id != operation.operation_id
-            || plan
-                .assignment
-                .participant_incarnation(operation.admitted_by.owner.node_id)
-                != Some(operation.admitted_by.owner.boot_id)
-        {
-            return Err(LeaseError::Invalid(
-                "topology request differs from its retained payload".into(),
-            ));
-        }
-        for reference in [&plan.parent_manifest, &plan.target_manifest] {
-            self.load_catalog_manifest(reference)
-                .await
-                .map_err(TopologyError::from)
-                .map_err(topology_lease_error)?;
-        }
-        if operation
-            .cut
-            .as_ref()
-            .is_some_and(|cut| cut.inventory.assignment_fence.as_ref() != Some(&plan.assignment))
-        {
-            return Err(LeaseError::Invalid(
-                "topology cut changed its frozen assignment".into(),
-            ));
-        }
-        for sequence in [operation.admitted_sequence, operation.status_sequence] {
-            let record = read_authority_record(self.store.as_ref(), sequence)
-                .await?
-                .ok_or_else(|| {
-                    LeaseError::Invalid("topology operation authority anchor is missing".into())
-                })?;
-            if plan.protocol_version == super::super::topology::TOPOLOGY_SUBMISSION_PROTOCOL_VERSION
-                && record.version < TOPOLOGY_SUBMISSION_RECORD_VERSION
-            {
-                return Err(LeaseError::Invalid(
-                    "public topology plan is missing its authority format 23 gate".into(),
-                ));
-            }
-            let anchored = record
-                .topology_operations
-                .iter()
-                .find(|entry| entry.operation_id == operation.operation_id)
-                .ok_or_else(|| {
-                    LeaseError::Invalid(
-                        "topology operation is absent from its authority anchor".into(),
-                    )
-                })?;
-            let valid = if sequence == operation.admitted_sequence {
-                anchored.is_planned()
-                    && anchored.admitted_sequence == sequence
-                    && anchored.plan == operation.plan
-                    && anchored.admitted_by == operation.admitted_by
-                    && anchored
-                        .preparation
-                        .as_ref()
-                        .map(|preparation| &preparation.compatibility)
-                        == operation
-                            .preparation
-                            .as_ref()
-                            .map(|preparation| &preparation.compatibility)
-                    && record.topology_baseline.as_ref().is_some_and(|baseline| {
-                        record.committed_topology_identity()
-                            == Some((plan.expected_parent, &plan.parent_manifest))
-                            && operation.cut.as_ref().is_none_or(|cut| {
-                                cut.inventory.deployment_id == baseline.deployment_id
-                            })
-                    })
-            } else {
-                anchored == operation
-            };
-            if !valid {
-                return Err(LeaseError::Invalid(
-                    "topology operation differs from its retained authority anchor".into(),
-                ));
-            }
-        }
-        let descriptor = self
-            .audit_topology_preparation(operation, &plan)
-            .await
-            .map_err(topology_lease_error)?;
-        self.audit_topology_cut(operation).await?;
-        self.audit_topology_migration_root(operation, &plan, descriptor.as_ref())
-            .await
-            .map_err(topology_lease_error)?;
-        self.audit_topology_target_preparations(operation).await?;
-        self.audit_topology_commit(operation, &plan).await?;
-        self.audit_topology_activation(operation).await
-    }
-
     /// Read the latest request identity and its durable progress sequence for an idle worker.
     ///
     /// This bounded head observation is only a polling hint. It does not audit referenced blobs
@@ -522,11 +425,7 @@ impl LeaderLeaseStore {
             return Err(TopologyError::Fenced);
         }
         for _ in 0..MAX_ADMISSION_ATTEMPTS {
-            let published = self
-                .load_published_authority_head()
-                .await?
-                .ok_or(TopologyError::Fenced)?;
-            let current = &published.record;
+            let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
             if !current.lease.matches_proof(proof) {
                 return Err(TopologyError::Fenced);
             }
@@ -606,63 +505,54 @@ impl LeaderLeaseStore {
                     "required assignment/boot roster changed".into(),
                 ));
             }
-            self.reject_consumed_checkpoint_assignment(current, &plan.assignment)
+            self.reject_consumed_checkpoint_assignment(&current, &plan.assignment)
                 .await
                 .map_err(topology_checkpoint_error)?;
             let parent = self.load_catalog_manifest(&plan.parent_manifest).await?;
-            self.validate_topology_inventory_proposal(current, plan, &parent, target)
+            self.validate_topology_inventory_proposal(&current, plan, &parent, target)
                 .await?;
             self.ensure_catalog_manifest_blob(&target_bytes, &target_ref)
                 .await?;
             self.stage_admission_blob(&plan_path(&reference), &encoded)
                 .await?;
-            let mut lease = current.lease.clone();
-            lease.seq = lease
-                .seq
-                .checked_add(1)
-                .ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-            let sequence = lease.seq;
-            let mut next = current.preserve_with_lease(lease);
-            next.version = next.version.max(
-                if plan.protocol_version
-                    == super::super::topology::TOPOLOGY_SUBMISSION_PROTOCOL_VERSION
-                {
-                    TOPOLOGY_SUBMISSION_RECORD_VERSION
-                } else if plan.compatibility.is_some() {
-                    TOPOLOGY_PREPARATION_RECORD_VERSION
-                } else {
-                    TOPOLOGY_ADMISSION_RECORD_VERSION
-                },
-            );
-            let operation = TopologyAdmissionStatus {
-                operation_id: plan.operation_id,
-                plan: reference.clone(),
-                admitted_by: proof.clone(),
-                admitted_sequence: sequence,
-                status_sequence: sequence,
-                phase: TopologyAdmissionPhase::Planned,
-                cut: None,
-                migration_root: None,
-                target_preparations: Vec::new(),
-                commit: None,
-                activation: None,
-                preparation: plan.compatibility.clone().map(|compatibility| {
-                    crate::cluster::control::topology::TopologyPreparation {
-                        compatibility,
-                        certificates: Vec::new(),
-                        complete_sequence: None,
-                    }
-                }),
-            };
-            next.topology_operations.push(operation.clone());
-            match self
-                .create_authority_record(Some(&published), &next)
-                .await?
-            {
-                AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                    return Ok(operation)
-                }
-                AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
+            let appended = self
+                .append_audited_transition(&current, |next, sequence| {
+                    next.version = next.version.max(
+                        if plan.protocol_version
+                            == super::super::topology::TOPOLOGY_SUBMISSION_PROTOCOL_VERSION
+                        {
+                            TOPOLOGY_SUBMISSION_RECORD_VERSION
+                        } else if plan.compatibility.is_some() {
+                            TOPOLOGY_PREPARATION_RECORD_VERSION
+                        } else {
+                            TOPOLOGY_ADMISSION_RECORD_VERSION
+                        },
+                    );
+                    next.topology_operations.push(TopologyAdmissionStatus {
+                        operation_id: plan.operation_id,
+                        plan: reference.clone(),
+                        admitted_by: proof.clone(),
+                        admitted_sequence: sequence,
+                        status_sequence: sequence,
+                        phase: TopologyAdmissionPhase::Planned,
+                        cut: None,
+                        migration_root: None,
+                        target_preparations: Vec::new(),
+                        commit: None,
+                        activation: None,
+                        preparation: plan.compatibility.clone().map(|compatibility| {
+                            crate::cluster::control::topology::TopologyPreparation {
+                                compatibility,
+                                certificates: Vec::new(),
+                                complete_sequence: None,
+                            }
+                        }),
+                    });
+                    Ok::<_, TopologyError>(())
+                })
+                .await?;
+            if let Some(admitted) = appended.and_then(|mut next| next.topology_operations.pop()) {
+                return Ok(admitted);
             }
         }
         Err(TopologyError::Contended)
@@ -714,11 +604,7 @@ impl LeaderLeaseStore {
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             expected_plan.validate()?;
             for _ in 0..MAX_ADMISSION_ATTEMPTS {
-                let published = self
-                    .load_published_authority_head()
-                    .await?
-                    .ok_or(TopologyError::Fenced)?;
-                let current = &published.record;
+                let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 if !current.lease.matches_proof(proof) {
                     return Err(TopologyError::Fenced);
                 }
@@ -741,22 +627,14 @@ impl LeaderLeaseStore {
                 if operation.phase == TopologyAdmissionPhase::Quiescing {
                     return Err(TopologyError::Conflict("cut sink settlement is unresolved; coordinated recovery must reconcile it before resuming the parent".into()));
                 }
-                let mut lease = current.lease.clone();
-                lease.seq = lease
-                    .seq
-                    .checked_add(1)
-                    .ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-                let mut next = current.preserve_with_lease(lease);
-                next.abort_topology_preparation(TopologyAbortReason::Requested);
-                let result = next.topology_operations[index].clone();
-                match self
-                    .create_authority_record(Some(&published), &next)
-                    .await?
-                {
-                    AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                        return Ok(result)
-                    }
-                    AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
+                let appended = self
+                    .append_topology_transition(&current, index, |next, _| {
+                        next.abort_topology_preparation(TopologyAbortReason::Requested);
+                        Ok(())
+                    })
+                    .await?;
+                if let Some(operation) = appended {
+                    return Ok(operation);
                 }
             }
             Err(TopologyError::Contended)
@@ -781,13 +659,6 @@ pub(super) fn topology_assignment_error(error: SnapshotError) -> TopologyError {
     match error {
         SnapshotError::Io(reason) => TopologyError::Authority(LeaseError::Io(reason)),
         error => TopologyError::Invalid(error.to_string()),
-    }
-}
-
-fn topology_lease_error(error: TopologyError) -> LeaseError {
-    match error {
-        TopologyError::Authority(error) => error,
-        error => LeaseError::Invalid(error.to_string()),
     }
 }
 

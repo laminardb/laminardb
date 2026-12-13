@@ -204,6 +204,17 @@ impl AppState {
         None
     }
 
+    /// Whether the pipeline runs, or is down only while a planned topology migration moves it to
+    /// its target.
+    pub(super) fn pipeline_is_ready(&self) -> bool {
+        // Checked first: the migration releases its hold only after the pipeline runs again.
+        #[cfg(feature = "cluster")]
+        if self.db.topology_cutover_in_progress() {
+            return true;
+        }
+        self.db.pipeline_state() == "Running"
+    }
+
     pub(super) async fn wait_for_serving_fence(&self) {
         #[cfg(feature = "cluster")]
         if let Some(cluster) = self.cluster.as_ref() {

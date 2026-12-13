@@ -1,18 +1,12 @@
 //! Durable authorization for the first target checkpoint's historical parent predecessor.
 
 use super::topology_admission::CONTROL_TIMEOUT;
+use super::topology_audit::AuditedTopologyOperation;
 use super::{
     ClusterCheckpointAuthorityError, DecisionError, LeaderAuthorityRecord, LeaderLeaseStore,
 };
 use crate::checkpoint::CommittedCheckpointIndex;
-use crate::cluster::control::{TopologyAdmissionPhase, TopologyError, TopologyMigrationRoot};
-
-fn transition_error(error: TopologyError) -> ClusterCheckpointAuthorityError {
-    match error {
-        TopologyError::Authority(error) => error.into(),
-        error => DecisionError::Conflict(error.to_string()).into(),
-    }
-}
+use crate::cluster::control::{TopologyAdmissionPhase, TopologyMigrationRoot};
 
 impl LeaderLeaseStore {
     /// Validate an exact checkpoint chain edge. A pipeline transition requires the retained,
@@ -80,25 +74,17 @@ impl LeaderLeaseStore {
                     "checkpoint identity transition has no exact released topology root".into(),
                 )
             })?;
-        self.audit_topology_operation(operation).await?;
-        let plan = self
-            .load_topology_plan(&operation.plan)
-            .await
-            .map_err(transition_error)?;
-        let descriptor = self
-            .audit_topology_compatibility(&plan)
-            .await
-            .map_err(transition_error)?
-            .ok_or_else(|| {
-                DecisionError::Conflict("topology checkpoint transition has no descriptor".into())
-            })?;
-        let binding = operation.migration_root.as_ref().ok_or_else(|| {
+        let AuditedTopologyOperation {
+            plan,
+            catalogs,
+            root,
+        } = self.audit_topology_operation(operation).await?;
+        let descriptor = catalogs.descriptor.ok_or_else(|| {
+            DecisionError::Conflict("topology checkpoint transition has no descriptor".into())
+        })?;
+        let root = root.ok_or_else(|| {
             DecisionError::Conflict("topology checkpoint transition has no root".into())
         })?;
-        let root = self
-            .load_topology_root(&binding.root)
-            .await
-            .map_err(transition_error)?;
         if parent.assignment_fence.as_ref() != Some(&plan.assignment) {
             return Err(DecisionError::Conflict(
                 "topology checkpoint predecessor differs from its frozen assignment".into(),

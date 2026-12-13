@@ -109,17 +109,19 @@ impl CheckpointCoordinator {
             .cluster_controller
             .clone()
             .ok_or_else(|| DbError::Checkpoint("target recovery has no controller".into()))?;
-        let fresh = controller
-            .topology_recovery_input(round, selection.outcome().epoch)
-            .await?;
-        if !fresh.same_restore_requirements(selection)
-            || &recovered.outcome != selection.outcome()
+        if &recovered.outcome != selection.outcome()
             || &recovered.committed != selection.checkpoint()
         {
             return Err(laminar_core::cluster::control::TopologyError::Fenced.into());
         }
         if selection.cut() == laminar_core::cluster::control::TopologyRecoveryCut::MigrationRoot {
             return self.install_topology_root_metadata(input, recovered);
+        }
+        let fresh = controller
+            .topology_recovery_input(round, selection.outcome().epoch)
+            .await?;
+        if !fresh.same_restore_requirements(selection) {
+            return Err(laminar_core::cluster::control::TopologyError::Fenced.into());
         }
         if self.phase != CheckpointPhase::Idle
             || !self.prepared.is_empty()

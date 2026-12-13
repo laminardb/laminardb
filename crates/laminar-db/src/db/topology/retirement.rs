@@ -70,6 +70,18 @@ impl LaminarDB {
         {
             return Err(TopologyError::Fenced.into());
         }
+        self.ensure_topology_parent_held(input).await
+    }
+
+    /// Check that this process still holds the exact parent `input` was authorized for. This reads
+    /// no durable authority: the caller audits that itself.
+    pub(super) async fn ensure_topology_parent_held(
+        &self,
+        input: &TopologyRestoreInput,
+    ) -> Result<(), DbError> {
+        let controller = self.cluster_controller.lock().clone().ok_or_else(|| {
+            TopologyError::Protocol("retirement requires the configured controller".into())
+        })?;
         self.validate_bound_parent_pipeline(&input.descriptor().parent_pipeline)
             .await?;
         if self.catalog_manifest_inventory()? != input.parent().entries

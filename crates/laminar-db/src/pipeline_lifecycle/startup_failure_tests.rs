@@ -56,6 +56,55 @@ async fn failed_start_cleanup_cancels_the_prepared_runtime_generation() {
     db.shutdown().await.unwrap();
 }
 
+/// The part of a start that replaces the coordinator, before recovery selects a checkpoint.
+async fn replace_coordinator(db: &LaminarDB) {
+    db.initialize_checkpointing(
+        crate::pipeline_identity::PipelineRegistrations::new(
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty(),
+        ),
+        &crate::exchange_plan::ExchangePlan::default(),
+        RuntimeMode::Local,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_restarting_pipeline_keeps_serving_its_committed_cut() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = LaminarDB::builder()
+        .storage_dir(storage.path())
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
+            interval_ms: None,
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    db.execute("CREATE SOURCE gen FROM GENERATOR ('max.rows' = '1')")
+        .await
+        .unwrap();
+    db.execute("CREATE MATERIALIZED VIEW ids AS SELECT seq, COUNT(*) AS n FROM gen GROUP BY seq")
+        .await
+        .unwrap();
+    db.start().await.unwrap();
+    assert!(db.checkpoint().await.unwrap().success);
+    let read = || db.query_committed("SELECT n FROM ids", crate::CommittedRead::Latest);
+    let served = read().await.unwrap();
+    db.stop_pipeline().await.unwrap();
+    assert_eq!(read().await.unwrap().epoch, served.epoch);
+
+    replace_coordinator(&db).await;
+
+    assert_eq!(read().await.unwrap().epoch, served.epoch);
+    db.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_start_that_fails_before_recovery_keeps_the_committed_topology() {
     let storage = tempfile::tempdir().unwrap();
@@ -76,20 +125,7 @@ async fn a_start_that_fails_before_recovery_keeps_the_committed_topology() {
     db.stop_pipeline().await.unwrap();
 
     // A failed start leaves the coordinator it installed, before recovery found the checkpoint.
-    db.initialize_checkpointing(
-        crate::pipeline_identity::PipelineRegistrations::new(
-            std::iter::empty(),
-            std::iter::empty(),
-            std::iter::empty(),
-            std::iter::empty(),
-        ),
-        &crate::exchange_plan::ExchangePlan::default(),
-        RuntimeMode::Local,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    replace_coordinator(&db).await;
     assert!(db
         .coordinator
         .lock()

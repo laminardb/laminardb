@@ -54,7 +54,11 @@ impl ClusterController {
         self.members_rx.clone()
     }
 
-    pub(super) async fn drain_transition_authority_is_current(
+    /// Whether the leader term that published `transition` still holds the authority.
+    ///
+    /// # Errors
+    /// Fails when no authority is installed or its durable head cannot be read.
+    pub async fn drain_transition_authority_is_current(
         &self,
         transition: &AssignmentDrainTransition,
     ) -> Result<bool, String> {

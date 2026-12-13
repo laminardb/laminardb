@@ -81,6 +81,8 @@ fn checked_recovery_deadline(timeout: Duration) -> Option<tokio::time::Instant> 
     tokio::time::Instant::now().checked_add(timeout)
 }
 
+mod handoff_restart;
+pub(crate) use handoff_restart::HandoffRestart;
 mod local_faults;
 mod stop_acknowledgement;
 mod topology;
@@ -279,12 +281,12 @@ impl RecoveryMonitor {
             if local_fault.is_some_and(RecoveryFault::is_terminal) {
                 self.latch_durable_terminal_fault(&db, &controller, Some(controller.instance_id()));
             }
-            let local_pending = local_fault.into_iter().collect::<Vec<_>>();
-            self.hold_for_visible_or_queued_fault(&db, &controller, &local_pending);
+            self.hold_for_visible_or_queued_fault(&db, &controller, local_fault.as_slice());
             topology.pause_if_fenced(&db, &controller);
             Box::pin(self.observe(&db, &controller, local_fault)).await;
-            // Observing a new remote Prepare/Start can install the recovery latch during this
-            // await. Release private preparation immediately before any later driver action.
+            self.run_pending_handoff_restart(&db, &controller).await;
+            // Either await above can install the recovery latch. Release private preparation
+            // immediately before any later driver action.
             topology.pause_if_fenced(&db, &controller);
             let leader = controller.is_leader();
             if leader != std::mem::replace(&mut self.monitor_gates.0, leader) {
@@ -2905,7 +2907,7 @@ pub(crate) async fn current_recovery_assignment_fence(
         }
         tokio::time::timeout_at(
             deadline,
-            crate::rebalance::audit_drain_predecessor(&store, &registry, &head, Some(controller)),
+            crate::rebalance::audit_drain_predecessor(&store, &registry, &head, controller),
         )
         .await
         .map_err(|_| "recovery drain predecessor audit timed out".to_string())??
@@ -2963,7 +2965,7 @@ pub(crate) async fn current_recovery_assignment_fence(
     let confirmed_committed = if head.draining {
         tokio::time::timeout_at(
             deadline,
-            crate::rebalance::audit_drain_predecessor(&store, &registry, &head, Some(controller)),
+            crate::rebalance::audit_drain_predecessor(&store, &registry, &head, controller),
         )
         .await
         .map_err(|_| "recovery drain predecessor recheck timed out".to_string())??
@@ -3012,7 +3014,7 @@ pub(crate) async fn current_recovery_assignment_fence(
     Ok(Some(fence))
 }
 
-fn recovery_fence_participants_present(
+pub(crate) fn recovery_fence_participants_present(
     controller: &ClusterController,
     fence: &laminar_core::checkpoint::CheckpointAssignmentFence,
 ) -> bool {
@@ -3142,12 +3144,7 @@ async fn recovery_round_assignment_is_restorable(
         } else {
             tokio::time::timeout_at(
                 deadline,
-                crate::rebalance::audit_drain_predecessor(
-                    &store,
-                    &registry,
-                    &snapshot,
-                    Some(controller),
-                ),
+                crate::rebalance::audit_drain_predecessor(&store, &registry, &snapshot, controller),
             )
             .await
             .map_err(|_| "recovery drain predecessor admission timed out".to_string())??
@@ -3191,12 +3188,7 @@ async fn recovery_round_assignment_is_restorable(
     if snapshot.draining {
         let confirmed_predecessor = tokio::time::timeout_at(
             deadline,
-            crate::rebalance::audit_drain_predecessor(
-                &store,
-                &registry,
-                &snapshot,
-                Some(controller),
-            ),
+            crate::rebalance::audit_drain_predecessor(&store, &registry, &snapshot, controller),
         )
         .await
         .map_err(|_| "recovery drain predecessor admission recheck timed out".to_string())??;

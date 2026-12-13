@@ -7,6 +7,7 @@ use laminar_core::checkpoint::{
 use laminar_core::cluster::control::{
     ClusterController, RecoverPhase, RecoveryAnnouncement, RecoveryControlError, RecoveryRound,
 };
+use laminar_core::state::{NodeId, VnodeAssignmentSnapshot};
 
 impl AssignmentAdoptionMode {
     pub(super) async fn after_authority_audit(
@@ -70,17 +71,60 @@ impl AssignmentAdoptionMode {
     }
 }
 
+impl LaminarDB {
+    /// Whether no graph has started in this process, so it holds no state of the assignment its
+    /// registry names.
+    pub(crate) async fn has_never_started(&self) -> bool {
+        DbState::load(&self.state) == DbState::Created
+            && self.startup_attempt.lock().is_none()
+            && self.pending_vnode_transition.lock().is_none()
+            && self.installed_vnode_state.lock().is_none()
+            && self.coordinator.lock().await.is_none()
+    }
+
+    /// The assignment whose vnode state a successor takes over from this process: zero until a
+    /// graph starts, however many assignments the process adopted while it waited to start.
+    pub(super) async fn adoption_base_version(
+        &self,
+        observed: &VnodeAssignmentSnapshot,
+    ) -> Result<u64, DbError> {
+        if observed.version() != 0 {
+            return Ok(if self.has_never_started().await {
+                0
+            } else {
+                observed.version()
+            });
+        }
+        let pristine = observed
+            .owners()
+            .iter()
+            .all(|owner| *owner == NodeId::UNASSIGNED)
+            && self.pending_vnode_transition.lock().is_none()
+            && self.installed_vnode_state.lock().is_none();
+        if !pristine {
+            return Err(DbError::Checkpoint(
+                "[LDB-6053] assignment-zero bootstrap contains retained vnode lifecycle state"
+                    .into(),
+            ));
+        }
+        Ok(0)
+    }
+}
+
 async fn observe_stopped_round(
     controller: &ClusterController,
     durable_proof: Option<&LeaderProof>,
 ) -> Result<Option<RecoveryAnnouncement>, RecoveryControlError> {
-    match durable_proof {
-        Some(proof) => {
-            controller
-                .observe_recover_control_for_durable_proof(proof)
-                .await
-        }
-        None => controller.observe_recover_control().await,
+    let Some(proof) = durable_proof else {
+        return controller.observe_recover_control().await;
+    };
+    match controller
+        .observe_recover_control_for_durable_proof(proof)
+        .await
+    {
+        // The round ended with its leader's term and no longer stops this process.
+        Err(RecoveryControlError::Superseded(_)) => Ok(None),
+        observed => observed,
     }
 }
 

@@ -851,6 +851,54 @@ async fn recovery_release_retains_only_exact_stopped_fault_publishers() {
 }
 
 #[tokio::test]
+async fn release_covering_a_replaced_process_settles_only_the_replacement_the_round_stopped() {
+    let store = store(1_000);
+    let incumbent = owner(1, 1, 1);
+    let LeaseOutcome::Acquired(lease) = store.begin_new_term(&incumbent, 0).await.unwrap() else {
+        panic!("empty authority must be acquired");
+    };
+    let replaced = recovery_fault_publisher(2, 2, 1);
+    let replacement = recovery_fault_publisher(2, 3, 2);
+    let later_replacement = recovery_fault_publisher(2, 4, 3);
+    store.record_recovery_fault(replaced, 1).await.unwrap();
+    let inventory = store.recovery_fault_inventory().await.unwrap();
+    let round = RecoveryRound::new(
+        1,
+        lease.proof(),
+        assignment_fence(&incumbent),
+        vec![replacement.participant],
+        inventory.revision(),
+        inventory.faults().to_vec(),
+    )
+    .unwrap();
+    let terminal = RecoveryAnnouncement {
+        round,
+        phase: RecoverPhase::ReleaseCommitted { epoch: 0 },
+    };
+    commit_recovery_release(&store, &lease, &terminal).await;
+
+    for (publisher, settles) in [
+        (replaced, false),
+        (replacement, true),
+        (later_replacement, false),
+    ] {
+        assert_eq!(
+            store
+                .authorize_recovery_release(publisher, &terminal)
+                .await
+                .unwrap(),
+            settles,
+            "{publisher:?}"
+        );
+    }
+    store.record_recovery_fault(replacement, 1).await.unwrap();
+    assert!(!store
+        .authorize_recovery_release(replacement, &terminal)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
 async fn older_same_boot_recovery_fault_is_covered_by_the_newer_request() {
     let store = store(1_000);
     let incumbent = owner(1, 1, 1);
@@ -3822,8 +3870,8 @@ async fn recovery_decision_admission_audits_existing_assignment_history_once() {
     ));
     assert_eq!(
         raw.get_count(&lease_path(prior_decision.sequence)),
-        2,
-        "recovery admission must read the published decision head and audit its link only once"
+        3,
+        "recovery admission must audit the decision link once between its two reads of the head"
     );
 }
 

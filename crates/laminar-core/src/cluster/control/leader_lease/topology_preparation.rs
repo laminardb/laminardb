@@ -3,9 +3,10 @@
 use super::topology_admission::{
     topology_assignment_error, CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS,
 };
+use super::topology_audit::{read_roster, AuditedTopologyOperation};
 use super::{
-    read_authority_record, AssignmentSnapshotStore, AuthorityCreateOutcome, CatalogManifest,
-    LeaderLeaseStore, LeaseError, OsPath,
+    read_authority_record, AssignmentSnapshotStore, CatalogManifest, CheckpointAssignmentFence,
+    LeaderLeaseStore, LeaseError, NodeId, OsPath,
 };
 use crate::cluster::control::topology::{
     ClusterTopologyValidation, TopologyAdmissionPhase, TopologyAdmissionPlan,
@@ -60,28 +61,6 @@ impl LeaderLeaseStore {
         Ok(descriptor)
     }
 
-    pub(super) async fn audit_topology_compatibility(
-        &self,
-        plan: &TopologyAdmissionPlan,
-    ) -> Result<Option<ClusterTopologyValidation>, TopologyError> {
-        let Some(reference) = &plan.compatibility else {
-            return Ok(None);
-        };
-        let descriptor = self.load_topology_compatibility(reference).await?;
-        if descriptor.parent_version != plan.expected_parent
-            || descriptor.parent_manifest != plan.parent_manifest
-            || descriptor.target_manifest != plan.target_manifest
-        {
-            return Err(TopologyError::Invalid(
-                "descriptor is not bound to the admitted catalog parent/target".into(),
-            ));
-        }
-        let parent = self.load_catalog_manifest(&plan.parent_manifest).await?;
-        let target = self.load_catalog_manifest(&plan.target_manifest).await?;
-        descriptor.validate_catalogs(&parent, &target)?;
-        Ok(Some(descriptor))
-    }
-
     /// Read a complete immutable preparation input; participants independently compile its target.
     ///
     /// # Errors
@@ -105,18 +84,14 @@ impl LeaderLeaseStore {
                 .iter()
                 .find(|entry| entry.operation_id == operation_id)
                 .ok_or_else(|| TopologyError::Conflict("unknown topology operation".into()))?;
-            self.audit_topology_operation(operation).await?;
-            let plan = self.load_topology_plan(&operation.plan).await?;
-            let descriptor = self
-                .audit_topology_compatibility(&plan)
-                .await?
-                .ok_or_else(|| {
-                    TopologyError::Protocol(
-                        "legacy plan has no participant compatibility binding".into(),
-                    )
-                })?;
-            let target = self.load_catalog_manifest(&plan.target_manifest).await?;
-            Ok((operation.clone(), plan, target, descriptor))
+            let AuditedTopologyOperation { plan, catalogs, .. } =
+                self.audit_topology_operation(operation).await?;
+            let descriptor = catalogs.descriptor.ok_or_else(|| {
+                TopologyError::Protocol(
+                    "legacy plan has no participant compatibility binding".into(),
+                )
+            })?;
+            Ok((operation.clone(), plan, catalogs.target, descriptor))
         })
         .await
         .map_err(|_| TopologyError::ReadTimedOut)?
@@ -146,21 +121,54 @@ impl LeaderLeaseStore {
         Ok(())
     }
 
+    /// Verify concurrently that every process still owns its exact term.
+    pub(super) async fn require_topology_processes(
+        &self,
+        processes: &ProcessLeaseAuthority,
+        identities: impl IntoIterator<Item = LocalProcessAuthorityIdentity>,
+    ) -> Result<(), TopologyError> {
+        read_roster(
+            identities
+                .into_iter()
+                .map(|identity| self.require_topology_process(processes, identity)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Read the process term every participant in `assignment` now holds. The caller still has to
+    /// verify those terms once it has finished reading what it binds to them.
+    pub(super) async fn load_topology_processes(
+        &self,
+        processes: &ProcessLeaseAuthority,
+        assignment: &CheckpointAssignmentFence,
+    ) -> Result<Vec<LocalProcessAuthorityIdentity>, TopologyError> {
+        read_roster(
+            assignment
+                .participants
+                .iter()
+                .map(|participant| async move {
+                    let lease = processes
+                        .store_for(NodeId(participant.node_id))
+                        .load()
+                        .await
+                        .map_err(|error| LeaseError::Io(error.to_string()))?
+                        .ok_or(TopologyError::Fenced)?;
+                    Ok(LocalProcessAuthorityIdentity {
+                        participant: *participant,
+                        process_term: lease.term,
+                    })
+                }),
+        )
+        .await
+    }
+
     pub(super) async fn require_topology_prepared(
         &self,
         operation: &TopologyAdmissionStatus,
         plan: &TopologyAdmissionPlan,
         processes: &ProcessLeaseAuthority,
-    ) -> Result<ClusterTopologyValidation, TopologyError> {
-        let descriptor = self
-            .audit_topology_compatibility(plan)
-            .await?
-            .ok_or_else(|| {
-                TopologyError::Protocol(
-                    "new cuts require preparation protocol two and a durable candidate descriptor"
-                        .into(),
-                )
-            })?;
+    ) -> Result<(), TopologyError> {
         let preparation = operation.preparation.as_ref().ok_or_else(|| {
             TopologyError::Protocol("operation has no durable preparation".into())
         })?;
@@ -177,17 +185,17 @@ impl LeaderLeaseStore {
                     .into(),
             ));
         }
-        for certificate in &preparation.certificates {
-            self.require_topology_process(
-                processes,
-                LocalProcessAuthorityIdentity {
+        self.require_topology_processes(
+            processes,
+            preparation
+                .certificates
+                .iter()
+                .map(|certificate| LocalProcessAuthorityIdentity {
                     participant: certificate.participant,
                     process_term: certificate.process_term,
-                },
-            )
-            .await?;
-        }
-        Ok(descriptor)
+                }),
+        )
+        .await
     }
 
     /// Persist one participant's independently compiled descriptor using the operation's leader
@@ -196,7 +204,7 @@ impl LeaderLeaseStore {
     ///
     /// # Errors
     /// Rejects divergence, missing capability, stale process/assignment/leader, changed payload,
-    /// aborted requests, or 16 CAS attempts within 15 seconds. Retry identical evidence on ambiguity.
+    /// aborted requests, or an exhausted 15-second budget. Retry identical evidence on ambiguity.
     #[allow(clippy::too_many_arguments)] // Explicit independent control authorities and exact request evidence.
     pub async fn certify_topology_participant(
         &self,
@@ -220,11 +228,7 @@ impl LeaderLeaseStore {
         expected_plan.validate()?;
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             for _ in 0..MAX_ADMISSION_ATTEMPTS {
-                let published = self
-                    .load_published_authority_head()
-                    .await?
-                    .ok_or(TopologyError::Fenced)?;
-                let current = &published.record;
+                let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 let index = current
                     .topology_operations
                     .iter()
@@ -240,7 +244,7 @@ impl LeaderLeaseStore {
                 {
                     return Err(TopologyError::Fenced);
                 }
-                let plan = self.load_topology_plan(expected_plan).await?;
+                let plan = self.audit_topology_operation(operation).await?.plan;
                 if plan.compatibility.as_ref() != Some(&compiled_ref)
                     || plan.protocol_version != protocol_version
                 {
@@ -255,7 +259,6 @@ impl LeaderLeaseStore {
                 {
                     return Err(TopologyError::Fenced);
                 }
-                self.audit_topology_operation(operation).await?;
                 self.require_topology_process(processes, identity).await?;
                 let assignment = assignments
                     .load()
@@ -272,7 +275,7 @@ impl LeaderLeaseStore {
                         "participant assignment or frozen roster changed".into(),
                     ));
                 }
-                self.reject_consumed_checkpoint_assignment(current, &plan.assignment)
+                self.reject_consumed_checkpoint_assignment(&current, &plan.assignment)
                     .await
                     .map_err(super::topology_admission::topology_checkpoint_error)?;
                 let preparation = operation.preparation.as_ref().ok_or_else(|| {
@@ -299,45 +302,35 @@ impl LeaderLeaseStore {
                         "cut cannot acquire new preparation certificates".into(),
                     ));
                 }
-                let mut lease = current.lease.clone();
-                lease.seq = lease
-                    .seq
-                    .checked_add(1)
-                    .ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-                let sequence = lease.seq;
-                let mut next = current.preserve_with_lease(lease);
-                let operation = &mut next.topology_operations[index];
-                operation.phase = TopologyAdmissionPhase::Preparing;
-                operation.status_sequence = sequence;
-                let preparation = operation
-                    .preparation
-                    .as_mut()
-                    .ok_or_else(|| TopologyError::Invalid("preparation binding lost".into()))?;
-                preparation
-                    .certificates
-                    .push(TopologyParticipantCertificate {
-                        participant: identity.participant,
-                        process_term: identity.process_term,
-                        protocol_version,
-                        authority_sequence: sequence,
-                    });
-                preparation
-                    .certificates
-                    .sort_by_key(|cert| cert.participant.node_id);
-                if preparation.certificates.len() == plan.assignment.participants.len() {
-                    preparation.complete_sequence = Some(sequence);
-                }
-                let result = operation.clone();
-                match self
-                    .create_authority_record(Some(&published), &next)
+                let Some(appended) = self
+                    .append_topology_transition(&current, index, |next, sequence| {
+                        let operation = &mut next.topology_operations[index];
+                        operation.phase = TopologyAdmissionPhase::Preparing;
+                        let preparation = operation.preparation.as_mut().ok_or_else(|| {
+                            TopologyError::Invalid("preparation binding lost".into())
+                        })?;
+                        preparation
+                            .certificates
+                            .push(TopologyParticipantCertificate {
+                                participant: identity.participant,
+                                process_term: identity.process_term,
+                                protocol_version,
+                                authority_sequence: sequence,
+                            });
+                        preparation
+                            .certificates
+                            .sort_by_key(|cert| cert.participant.node_id);
+                        if preparation.certificates.len() == plan.assignment.participants.len() {
+                            preparation.complete_sequence = Some(sequence);
+                        }
+                        Ok(())
+                    })
                     .await?
-                {
-                    AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                        self.require_topology_process(processes, identity).await?;
-                        return Ok(result);
-                    }
-                    AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
-                }
+                else {
+                    continue;
+                };
+                self.require_topology_process(processes, identity).await?;
+                return Ok(appended);
             }
             Err(TopologyError::Contended)
         })
@@ -349,24 +342,21 @@ impl LeaderLeaseStore {
         &self,
         operation: &TopologyAdmissionStatus,
         plan: &TopologyAdmissionPlan,
-    ) -> Result<Option<ClusterTopologyValidation>, TopologyError> {
-        match (&plan.compatibility, &operation.preparation) {
-            (None, None) => return Ok(None),
-            (Some(reference), Some(preparation)) if reference == &preparation.compatibility => {}
+        descriptor: Option<&ClusterTopologyValidation>,
+    ) -> Result<(), TopologyError> {
+        let (descriptor, preparation) = match (descriptor, &operation.preparation) {
+            (None, None) => return Ok(()),
+            (Some(descriptor), Some(preparation))
+                if plan.compatibility.as_ref() == Some(&preparation.compatibility) =>
+            {
+                (descriptor, preparation)
+            }
             _ => {
                 return Err(TopologyError::Invalid(
                     "operation changed its admitted descriptor binding".into(),
                 ))
             }
-        }
-        let descriptor = self
-            .audit_topology_compatibility(plan)
-            .await?
-            .ok_or_else(|| TopologyError::Invalid("missing descriptor".into()))?;
-        let preparation = operation
-            .preparation
-            .as_ref()
-            .ok_or_else(|| TopologyError::Invalid("missing preparation".into()))?;
+        };
         if preparation.certificates.iter().any(|cert| {
             cert.protocol_version != plan.protocol_version
                 || plan
@@ -384,33 +374,44 @@ impl LeaderLeaseStore {
                 "preparation does not bind the frozen roster and parent pipeline".into(),
             ));
         }
-        for certificate in &preparation.certificates {
-            let record = read_authority_record(self.store.as_ref(), certificate.authority_sequence)
-                .await?
-                .ok_or_else(|| {
-                    TopologyError::Invalid("preparation authority anchor is missing".into())
-                })?;
-            if record
-                .topology_operations
-                .iter()
-                .find(|entry| entry.operation_id == operation.operation_id)
-                .is_none_or(|anchored| {
-                    anchored.plan != operation.plan
-                        || anchored.admitted_by != operation.admitted_by
-                        || anchored.admitted_sequence != operation.admitted_sequence
-                        || anchored.status_sequence != certificate.authority_sequence
-                        || anchored.phase != TopologyAdmissionPhase::Preparing
-                        || anchored.preparation.as_ref().is_none_or(|prepared| {
-                            prepared.compatibility != preparation.compatibility
-                                || !prepared.certificates.contains(certificate)
-                        })
-                })
-            {
-                return Err(TopologyError::Invalid(
-                    "certificate differs from its immutable authority append".into(),
-                ));
-            }
+        read_roster(preparation.certificates.iter().map(|certificate| {
+            self.audit_preparation_certificate(operation, preparation, certificate)
+        }))
+        .await?;
+        Ok(())
+    }
+
+    async fn audit_preparation_certificate(
+        &self,
+        operation: &TopologyAdmissionStatus,
+        preparation: &crate::cluster::control::topology::TopologyPreparation,
+        certificate: &TopologyParticipantCertificate,
+    ) -> Result<(), TopologyError> {
+        let record = read_authority_record(self.store.as_ref(), certificate.authority_sequence)
+            .await?
+            .ok_or_else(|| {
+                TopologyError::Invalid("preparation authority anchor is missing".into())
+            })?;
+        let valid = record
+            .topology_operations
+            .iter()
+            .find(|entry| entry.operation_id == operation.operation_id)
+            .is_some_and(|anchored| {
+                anchored.plan == operation.plan
+                    && anchored.admitted_by == operation.admitted_by
+                    && anchored.admitted_sequence == operation.admitted_sequence
+                    && anchored.status_sequence == certificate.authority_sequence
+                    && anchored.phase == TopologyAdmissionPhase::Preparing
+                    && anchored.preparation.as_ref().is_some_and(|prepared| {
+                        prepared.compatibility == preparation.compatibility
+                            && prepared.certificates.contains(certificate)
+                    })
+            });
+        if !valid {
+            return Err(TopologyError::Invalid(
+                "certificate differs from its immutable authority append".into(),
+            ));
         }
-        Ok(Some(descriptor))
+        Ok(())
     }
 }

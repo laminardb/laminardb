@@ -387,9 +387,13 @@ impl CheckpointCoordinator {
             || self.failure_requires_recovery
     }
 
-    /// Carries over whether `earlier`, the coordinator this one replaces, may have committed.
+    /// Carries over from `earlier`, the coordinator this one replaces, whether it may have
+    /// committed and the cut committed reads answer from until recovery selects one.
     pub(crate) fn inherit_commit_history(&mut self, earlier: &Self) {
         self.committed_in_earlier_run = earlier.may_have_committed_in_process();
+        if let Some(cut) = earlier.committed_cut.borrow().clone() {
+            super::committed_reads::publish_unless_older(&self.committed_cut, cut);
+        }
     }
 
     pub(crate) fn committed_manifest_needs_vnode_rebase(&self, attempt: CheckpointAttempt) -> bool {

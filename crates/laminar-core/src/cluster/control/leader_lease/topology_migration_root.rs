@@ -3,9 +3,10 @@
 use super::topology_admission::{
     topology_assignment_error, topology_checkpoint_error, CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS,
 };
+use super::topology_audit::AuditedTopologyOperation;
 use super::{
-    read_authority_record, AssignmentSnapshotStore, AuthorityCreateOutcome, LeaderLeaseStore,
-    OsPath, TOPOLOGY_MIGRATION_ROOT_RECORD_VERSION, TOPOLOGY_SOURCE_ROOT_RECORD_VERSION,
+    read_authority_record, AssignmentSnapshotStore, LeaderLeaseStore, OsPath,
+    TOPOLOGY_MIGRATION_ROOT_RECORD_VERSION, TOPOLOGY_SOURCE_ROOT_RECORD_VERSION,
 };
 use crate::checkpoint::{CheckpointStore, CommittedCheckpointIndex, LeaderProof};
 use crate::checkpoint_decision::CheckpointDecisionStore;
@@ -97,7 +98,7 @@ impl LeaderLeaseStore {
     /// # Errors
     /// Requires the full certified/current roster, unchanged assignment, current admitting leader
     /// and `CutPrepared`. Rejects unresolved new sources, damaged metadata, aggregate manifests over
-    /// 16 MiB, roots over 1 MiB or 16 CAS attempts within 15 seconds. Cancellation can leave a
+    /// 16 MiB, roots over 1 MiB or an exhausted 15-second budget. Cancellation can leave a
     /// successful immutable append; query status or retry the same request identity.
     #[allow(clippy::too_many_arguments)] // Existing independently configured authority domains.
     pub async fn stage_topology_migration_root(
@@ -157,11 +158,7 @@ impl LeaderLeaseStore {
             let mut staged = None;
             let mut initialize = Some(initialize);
             for _ in 0..MAX_ADMISSION_ATTEMPTS {
-                let published = self
-                    .load_published_authority_head()
-                    .await?
-                    .ok_or(TopologyError::Fenced)?;
-                let current = &published.record;
+                let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 let index = current
                     .topology_operations
                     .iter()
@@ -178,10 +175,12 @@ impl LeaderLeaseStore {
                         "root staging requires the exact prepared request payload".into(),
                     ));
                 }
-                self.audit_topology_operation(operation).await?;
-                let plan = self.load_topology_plan(expected_plan).await?;
-                let descriptor = self
-                    .require_topology_prepared(operation, &plan, processes)
+                let AuditedTopologyOperation { plan, catalogs, .. } =
+                    self.audit_topology_operation(operation).await?;
+                let descriptor = catalogs.descriptor.ok_or_else(|| {
+                    TopologyError::Protocol("root staging requires a candidate descriptor".into())
+                })?;
+                self.require_topology_prepared(operation, &plan, processes)
                     .await?;
                 let assignment = assignments
                     .load()
@@ -196,7 +195,7 @@ impl LeaderLeaseStore {
                 {
                     return Err(TopologyError::Fenced);
                 }
-                self.reject_consumed_checkpoint_assignment(current, &plan.assignment)
+                self.reject_consumed_checkpoint_assignment(&current, &plan.assignment)
                     .await
                     .map_err(topology_checkpoint_error)?;
                 if operation.migration_root.is_some() {
@@ -213,11 +212,9 @@ impl LeaderLeaseStore {
                     let sources = if let Some(root) = &sealed {
                         root.source_initializations.clone()
                     } else if has_sources {
-                        let target = self.load_catalog_manifest(&plan.target_manifest).await
-                            .map_err(TopologyError::from)?;
                         initialize.take().ok_or_else(|| TopologyError::Invalid(
                             "source initialization callback was already consumed".into(),
-                        ))?(target, descriptor.clone()).await?
+                        ))?(catalogs.target, descriptor.clone()).await?
                     } else { Vec::new() };
                     let root = self.build_topology_root(checkpoint_store, operation, &descriptor, sources).await?;
                     root.validate_binding(operation, &plan, &descriptor)?;
@@ -237,39 +234,26 @@ impl LeaderLeaseStore {
                     } else { TOPOLOGY_MIGRATION_ROOT_RECORD_VERSION };
                     staged = Some((reference, record_version));
                 }
-                let mut lease = current.lease.clone();
-                lease.seq = lease
-                    .seq
-                    .checked_add(1)
-                    .ok_or_else(|| TopologyError::Invalid("authority sequence exhausted".into()))?;
-                let sequence = lease.seq;
-                let mut next = current.preserve_with_lease(lease);
-                next.version = next.version.max(staged.as_ref().ok_or_else(|| {
+                let (root, record_version) = staged.as_ref().ok_or_else(|| {
                     TopologyError::Invalid("root staging lost its content reference".into())
-                })?.1);
-                let operation = &mut next.topology_operations[index];
-                operation.status_sequence = sequence;
-                operation.migration_root = Some(TopologyMigrationRootBinding {
-                    root: staged
-                        .as_ref()
-                        .ok_or_else(|| {
-                            TopologyError::Invalid("root staging lost its content reference".into())
-                        })?
-                        .0.clone(),
-                    authority_sequence: sequence,
-                });
-                let result = operation.clone();
-                match self
-                    .create_authority_record(Some(&published), &next)
+                })?;
+                let Some(appended) = self
+                    .append_topology_transition(&current, index, |next, sequence| {
+                        next.version = next.version.max(*record_version);
+                        let operation = &mut next.topology_operations[index];
+                        operation.migration_root = Some(TopologyMigrationRootBinding {
+                            root: root.clone(),
+                            authority_sequence: sequence,
+                        });
+                        Ok(())
+                    })
                     .await?
-                {
-                    AuthorityCreateOutcome::Created | AuthorityCreateOutcome::ExistingIdentical => {
-                        self.require_topology_prepared(&result, &plan, processes)
-                            .await?;
-                        return Ok(result);
-                    }
-                    AuthorityCreateOutcome::Contended(_) => tokio::task::yield_now().await,
-                }
+                else {
+                    continue;
+                };
+                self.require_topology_prepared(&appended, &plan, processes)
+                    .await?;
+                return Ok(appended);
             }
             Err(TopologyError::Contended)
         })
@@ -361,7 +345,7 @@ impl LeaderLeaseStore {
         Ok(winner)
     }
 
-    pub(super) async fn load_topology_root(
+    async fn load_topology_root(
         &self,
         reference: &TopologyMigrationRootRef,
     ) -> Result<TopologyMigrationRoot, TopologyError> {
@@ -385,19 +369,20 @@ impl LeaderLeaseStore {
         operation: &TopologyAdmissionStatus,
         plan: &crate::cluster::control::TopologyAdmissionPlan,
         descriptor: Option<&crate::cluster::control::ClusterTopologyValidation>,
-    ) -> Result<(), TopologyError> {
+    ) -> Result<Option<TopologyMigrationRoot>, TopologyError> {
         let Some(binding) = &operation.migration_root else {
-            return Ok(());
+            return Ok(None);
         };
-        let root = self.load_topology_root(&binding.root).await?;
         let descriptor =
             descriptor.ok_or_else(|| TopologyError::Protocol("root has no descriptor".into()))?;
+        let (root, record) = tokio::try_join!(self.load_topology_root(&binding.root), async {
+            read_authority_record(self.store.as_ref(), binding.authority_sequence)
+                .await?
+                .ok_or_else(|| {
+                    TopologyError::Invalid("migration root authority anchor is missing".into())
+                })
+        })?;
         root.validate_binding(operation, plan, descriptor)?;
-        let record = read_authority_record(self.store.as_ref(), binding.authority_sequence)
-            .await?
-            .ok_or_else(|| {
-                TopologyError::Invalid("migration root authority anchor is missing".into())
-            })?;
         if root.format_version == 2 && record.version < TOPOLOGY_SOURCE_ROOT_RECORD_VERSION {
             return Err(TopologyError::Protocol(
                 "source initialization roots require authority format 18".into(),
@@ -422,7 +407,7 @@ impl LeaderLeaseStore {
                 "migration root differs from its first immutable authority append".into(),
             ));
         }
-        Ok(())
+        Ok(Some(root))
     }
 
     /// Read immutable staged requirements for inspection. They grant no restore/output authority.
@@ -444,11 +429,7 @@ impl LeaderLeaseStore {
             else {
                 return Ok(None);
             };
-            self.audit_topology_operation(operation).await?;
-            match &operation.migration_root {
-                Some(binding) => self.load_topology_root(&binding.root).await.map(Some),
-                None => Ok(None),
-            }
+            Ok(self.audit_topology_operation(operation).await?.root)
         })
         .await
         .map_err(|_| TopologyError::ReadTimedOut)?

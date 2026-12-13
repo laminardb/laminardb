@@ -25,11 +25,11 @@ impl LaminarDB {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
         tokio::time::timeout_at(
             deadline,
-            self.prepare_cluster_topology_transport(&mut image),
+            Box::pin(self.prepare_cluster_topology_transport(&mut image)),
         )
         .await
         .map_err(|_| TopologyError::Contended)??;
-        self.start_with_topology_image(image, deadline).await
+        Box::pin(self.start_with_topology_image(image, deadline)).await
     }
 
     pub(crate) async fn validate_topology_installation(
@@ -52,7 +52,21 @@ impl LaminarDB {
         } {
             return Err(TopologyError::Fenced.into());
         }
-        if controller.is_recovering() {
+        self.ensure_topology_installation_current(input)
+    }
+
+    /// Check that this process still holds the exact installation `input` was authorized for. This
+    /// reads no durable authority: the caller audits that itself.
+    pub(super) fn ensure_topology_installation_current(
+        &self,
+        input: &TopologyRestoreInput,
+    ) -> Result<(), DbError> {
+        if self
+            .cluster_controller
+            .lock()
+            .as_ref()
+            .is_none_or(|controller| controller.is_recovering())
+        {
             return Err(TopologyError::Fenced.into());
         }
         self.validate_topology_transport_identity(input)?;
