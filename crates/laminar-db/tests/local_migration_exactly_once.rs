@@ -33,7 +33,8 @@ use killed_pipeline::location;
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{ExecuteResult, LaminarDB, ObjectChange};
 use live_migration_kills::{
-    kill_live_migrating_child, live_child_paths, migrate_until_killed, LiveKillPoint,
+    kill_live_migrating_child, kill_live_migration_at, live_child_paths, migrate_until_killed,
+    LiveKillPoint,
 };
 use local_catalog::{await_namespace_released, version_count};
 
@@ -195,7 +196,7 @@ async fn live_migrating_exactly_once_child() {
     let db = open(&storage, DELIVERY, &parent(&storage)).await;
     db.start().await.expect("start");
     checkpoint_until_kept_holds(&db, &storage, PARENT_IDS).await;
-    migrate_until_killed(&db, &marker, &migration(&storage)).await;
+    migrate_until_killed(&db, &storage, &marker, &migration(&storage)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -207,13 +208,7 @@ async fn a_live_migration_killed_at_any_point_commits_every_id_once() {
         LiveKillPoint::TargetAttemptOpen,
         LiveKillPoint::TargetCommitted,
     ] {
-        let storage = tempfile::tempdir().unwrap();
-        let is_recorded = kill_live_migrating_child(storage.path(), CHILD_TEST, kill_point).await;
-        assert_eq!(
-            is_recorded,
-            kill_point.is_after_recording(),
-            "the kill at {kill_point:?} missed its window"
-        );
+        let storage = kill_live_migration_at(CHILD_TEST, kill_point).await;
         let db = reopen(storage.path(), &parent(storage.path())).await;
         db.start().await.expect("start after the kill");
         assert_every_id_committed_once(&db, storage.path()).await;

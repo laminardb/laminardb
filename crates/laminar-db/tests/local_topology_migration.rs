@@ -34,7 +34,7 @@ use laminar_db::{
     TopologyMigrationPhase, TopologyMigrationReceipt,
 };
 use live_migration_kills::{
-    decision_head, kill_live_migrating_child, live_child_paths, migrate_until_killed, LiveKillPoint,
+    decision_head, kill_live_migration_at, live_child_paths, migrate_until_killed, LiveKillPoint,
 };
 use local_catalog::{await_namespace_released, version, version_count, version_path};
 use local_migration::{
@@ -1026,7 +1026,7 @@ async fn live_migrating_child_pipeline() {
     let db = open(&storage, DELIVERY, &[SOURCE, TOTALS]).await;
     db.start().await.expect("start");
     commit_parent(&db).await;
-    migrate_until_killed(&db, &marker, SINCE_CUT).await;
+    migrate_until_killed(&db, &storage, &marker, SINCE_CUT).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1037,15 +1037,8 @@ async fn a_live_migration_killed_at_any_point_continues_from_what_is_on_disk() {
         LiveKillPoint::Recorded,
         LiveKillPoint::TargetCommitted,
     ] {
-        let storage = tempfile::tempdir().unwrap();
-        let is_recorded =
-            kill_live_migrating_child(storage.path(), "live_migrating_child_pipeline", kill_point)
-                .await;
-        assert_eq!(
-            is_recorded,
-            kill_point.is_after_recording(),
-            "the kill missed its window"
-        );
+        let storage = kill_live_migration_at("live_migrating_child_pipeline", kill_point).await;
+        let is_recorded = kill_point.is_after_recording();
         if !is_recorded {
             // A kill while the version was being written leaves at most a temporary file.
             write_torn_version(storage.path(), 2);

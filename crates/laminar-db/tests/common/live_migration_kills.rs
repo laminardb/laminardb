@@ -13,6 +13,7 @@ use super::local_catalog::{version, version_path};
 const CHILD_STORAGE: &str = "LAMINARDB_LIVE_MIGRATING_CHILD_STORAGE";
 const CHILD_MARKER: &str = "LAMINARDB_LIVE_MIGRATING_CHILD_MARKER";
 const KILL_DEADLINE: Duration = Duration::from_secs(60);
+const KILL_ATTEMPTS: usize = 5;
 
 /// When the parent kills the live-migrating child.
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +68,16 @@ fn has_target_committed(storage: &Path) -> bool {
     })
 }
 
+/// Whether the decision head under `storage` has committed past the one the child recorded in
+/// `marker` as the migration started.
+fn has_committed_since_marker(storage: &Path, marker: &Path) -> bool {
+    let Ok(recorded) = std::fs::read(marker) else {
+        return false;
+    };
+    let at_marker: serde_json::Value = serde_json::from_slice(&recorded).expect("marker head");
+    decision_head(storage).is_some_and(|head| head["latest_commit"] != at_marker)
+}
+
 /// Child role: the storage directory to migrate in, and the marker file to create just before
 /// the migration starts; `None` outside a child.
 pub fn live_child_paths() -> Option<(PathBuf, PathBuf)> {
@@ -93,11 +104,6 @@ pub async fn kill_live_migrating_child(
         ],
     );
     let recorded = version_path(storage, 2);
-    let mut first_commit = None;
-    let mut has_committed_since = |head: &serde_json::Value| {
-        let commit = head["latest_commit"].clone();
-        *first_commit.get_or_insert_with(|| commit.clone()) != commit
-    };
     let deadline = tokio::time::Instant::now() + KILL_DEADLINE;
     loop {
         child.assert_running();
@@ -105,10 +111,7 @@ pub async fn kill_live_migrating_child(
         // windows are short.
         let is_reached = match kill_point {
             LiveKillPoint::Started => marker.exists(),
-            LiveKillPoint::CheckpointTaken => {
-                marker.exists()
-                    && decision_head(storage).is_some_and(|head| has_committed_since(&head))
-            }
+            LiveKillPoint::CheckpointTaken => has_committed_since_marker(storage, &marker),
             LiveKillPoint::Recorded => recorded.exists(),
             LiveKillPoint::TargetAttemptOpen => {
                 recorded.exists() && has_open_sink_epoch(storage) && !has_target_committed(storage)
@@ -128,10 +131,35 @@ pub async fn kill_live_migrating_child(
     recorded.exists()
 }
 
-/// Child role tail: marks that the live migration of the DDL `script` starts, runs it on the
-/// running `db`, then checkpoints until the parent kills this process.
-pub async fn migrate_until_killed(db: &LaminarDB, marker: &Path, script: &str) {
-    std::fs::write(marker, b"").expect("marker");
+/// Kills a live-migrating child at `kill_point` in fresh storage, and returns that storage. The
+/// parent polls while the child runs on, so a kill can land past its window; such an attempt is
+/// retried.
+pub async fn kill_live_migration_at(
+    child_test: &str,
+    kill_point: LiveKillPoint,
+) -> tempfile::TempDir {
+    for _ in 0..KILL_ATTEMPTS {
+        let storage = tempfile::tempdir().unwrap();
+        let is_recorded = kill_live_migrating_child(storage.path(), child_test, kill_point).await;
+        if is_recorded == kill_point.is_after_recording() {
+            return storage;
+        }
+    }
+    panic!("every kill at {kill_point:?} missed its window");
+}
+
+/// Child role tail: marks that the live migration of the DDL `script` starts, with the decision
+/// head under `storage` it starts from, runs it on the running `db`, then checkpoints until the
+/// parent kills this process.
+pub async fn migrate_until_killed(db: &LaminarDB, storage: &Path, marker: &Path, script: &str) {
+    let head = decision_head(storage).expect("the parent committed before migrating");
+    let pending = marker.with_extension("pending");
+    std::fs::write(
+        &pending,
+        serde_json::to_vec(&head["latest_commit"]).unwrap(),
+    )
+    .expect("marker");
+    std::fs::rename(&pending, marker).expect("marker");
     let migrated = db.execute(script).await.expect(script);
     assert!(
         matches!(migrated, ExecuteResult::TopologyMigration(_)),

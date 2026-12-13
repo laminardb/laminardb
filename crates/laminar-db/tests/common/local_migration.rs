@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{Array, Int64Array};
-use laminar_db::{CommittedRead, ExecuteResult, LaminarDB, ReadLevel, TopologyMigrationReceipt};
+use laminar_db::{
+    CommittedRead, ExecuteResult, LaminarDB, ReadCut, ReadLevel, TopologyMigrationReceipt,
+};
 
 use super::checkpointed_db::checkpoint;
 
@@ -29,13 +31,19 @@ pub async fn wait_for<T>(
 /// The first row's integer columns at the latest committed cut, or `None` without rows or while
 /// an aggregate over no rows is still null.
 pub async fn committed_row(db: &LaminarDB, sql: &str) -> Option<Vec<i64>> {
+    committed_row_at(db, sql).await.map(|(_, row)| row)
+}
+
+/// [`committed_row`], with the cut it was read at.
+pub async fn committed_row_at(db: &LaminarDB, sql: &str) -> Option<(ReadCut, Vec<i64>)> {
     let result = db
         .read(sql, ReadLevel::Committed(CommittedRead::Latest))
         .await
         .expect(sql);
+    let cut = result.cut.expect("a committed read reports its cut");
     let batches = result.rows.read_all().await.expect(sql);
     let batch = batches.iter().find(|batch| batch.num_rows() > 0)?;
-    batch
+    let row = batch
         .columns()
         .iter()
         .map(|column| {
@@ -45,7 +53,8 @@ pub async fn committed_row(db: &LaminarDB, sql: &str) -> Option<Vec<i64>> {
                 .expect("an integer column");
             values.is_valid(0).then(|| values.value(0))
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    Some((cut, row))
 }
 
 /// Checkpoints until the committed cut holds a row for `sql`, and returns it.

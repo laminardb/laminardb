@@ -33,14 +33,17 @@ use std::time::Duration;
 
 use checkpointed_db::{checkpoint, open_built};
 use laminar_connectors::connector::DeliveryGuarantee;
-use laminar_db::{LaminarDB, TopologyDeclaration, TopologyMigrationPhase};
+use laminar_core::checkpoint::{CheckpointStore, ObjectStoreCheckpointStore};
+use laminar_db::{LaminarDB, ReadCut, TopologyDeclaration, TopologyMigrationPhase};
 use live_migration_kills::{
-    kill_live_migrating_child, live_child_paths, migrate_until_killed, LiveKillPoint,
+    kill_live_migration_at, live_child_paths, migrate_until_killed, LiveKillPoint,
 };
 use local_catalog::{await_namespace_released, version_count};
 use local_migration::{
-    assert_migration_refused, committed_row, committed_row_eventually, migrate_running, wait_for,
+    assert_migration_refused, committed_row, committed_row_at, committed_row_eventually,
+    migrate_running, wait_for,
 };
+use object_store::local::LocalFileSystem;
 use timed_rows::source;
 use timed_rows::InputMode::{Append, Upsert};
 
@@ -88,15 +91,13 @@ const ADDED: [&str; 2] = [
 const MARKED: &str = "CREATE STREAM marked AS SELECT t.seq AS trade, m.seq AS mark FROM trades t \
                       JOIN marks m ON t.id = m.id \
                       AND m.ts BETWEEN t.ts AND t.ts + INTERVAL '1' SECOND";
-const MARKED_COUNT: &str = "CREATE MATERIALIZED VIEW marked_count AS SELECT COUNT(*) AS n, \
-                            MAX(mark) AS last_mark FROM marked";
 const INTERVAL_COUNTS: &str = "SELECT t.n, q.n, f.n, p.n, x.n FROM trade_count t \
                                CROSS JOIN quote_count q CROSS JOIN fill_count f \
                                CROSS JOIN pair_count p CROSS JOIN triple_count x";
 const TEMPORAL_COUNTS: &str = "SELECT t.n, p.n, c.n, c.mispriced FROM trade_count t \
                                CROSS JOIN price_count p CROSS JOIN priced_count c";
 
-const KEYED_COUNTS: &str = "SELECT t.n, m.n, m.last_mark, c.n, c.last_trade, c.mispriced \
+const KEYED_COUNTS: &str = "SELECT t.n, m.n, c.n, c.last_trade, c.mispriced \
                             FROM trade_count t CROSS JOIN marked_count m \
                             CROSS JOIN priced_count c";
 
@@ -132,7 +133,7 @@ fn keyed_parent_ddl() -> Vec<String> {
         PRICED.to_owned(),
         PRICED_COUNT.to_owned(),
         MARKED.to_owned(),
-        MARKED_COUNT.to_owned(),
+        count_view("marked_count", "marked"),
     ]
 }
 
@@ -154,24 +155,25 @@ async fn reopen(storage: &Path) -> Arc<LaminarDB> {
 }
 
 /// Checkpoints until `counts`, whose first column is `trade_count`, commits at least `trades`, and
-/// returns the committed counts.
-async fn commit_until(db: &LaminarDB, counts: &str, trades: i64) -> Vec<i64> {
+/// returns the committed counts with the cut they were read at.
+async fn commit_until(db: &LaminarDB, counts: &str, trades: i64) -> (ReadCut, Vec<i64>) {
     wait_for(
         &format!("the pipeline never committed {trades} trades"),
         Duration::from_millis(100),
         async || {
             checkpoint(db).await;
-            committed_row(db, counts)
+            committed_row_at(db, counts)
                 .await
-                .filter(|committed| committed[0] >= trades)
+                .filter(|(_, committed)| committed[0] >= trades)
         },
     )
     .await
 }
 
-/// Checkpoints until `counts` commits another [`TRADES_PER_PHASE`] trades, and returns them.
-async fn commit_another_phase(db: &LaminarDB, counts: &str) -> Vec<i64> {
-    let committed = commit_until(db, counts, 0).await[0];
+/// Checkpoints until `counts` commits another [`TRADES_PER_PHASE`] trades, and returns them with
+/// their cut.
+async fn commit_another_phase(db: &LaminarDB, counts: &str) -> (ReadCut, Vec<i64>) {
+    let committed = commit_until(db, counts, 0).await.1[0];
     commit_until(db, counts, committed + TRADES_PER_PHASE).await
 }
 
@@ -218,31 +220,42 @@ async fn assert_temporal_join_exact(db: &LaminarDB) {
 }
 
 async fn assert_joins_exact(db: &LaminarDB, trades: i64) {
-    assert_interval_joins_exact(&commit_until(db, INTERVAL_COUNTS, trades).await);
+    assert_interval_joins_exact(&commit_until(db, INTERVAL_COUNTS, trades).await.1);
     assert_temporal_join_exact(db).await;
 }
 
 /// Checks that the joins stay exact while their inputs commit another [`TRADES_PER_PHASE`] trades.
 async fn assert_joins_exact_for_another_phase(db: &LaminarDB) {
-    assert_interval_joins_exact(&commit_another_phase(db, INTERVAL_COUNTS).await);
+    assert_interval_joins_exact(&commit_another_phase(db, INTERVAL_COUNTS).await.1);
     assert_temporal_join_exact(db).await;
 }
 
-/// Checks at the committed cut `counts` read with [`KEYED_COUNTS`] that the joins over keyed
-/// inputs are exact. The interval join counts every match of the committed trades. Marks beyond
-/// the last one it matched match no committed trade, so that mark bounds the marks it can match.
-/// The temporal join priced a prefix of the trades, each with its price.
-fn assert_keyed_joins_exact(counts: &[i64]) {
-    let [trades, marked, last_mark, priced, last_trade, mispriced] = counts[..] else {
+/// The marks committed at `cut`: the next sequence number the source's checkpoint resumes from.
+/// No view may read the keyed marks beside the join over them, so the cut's manifest tells.
+async fn committed_marks(storage: &Path, cut: &ReadCut) -> i64 {
+    let files = LocalFileSystem::new_with_prefix(storage).expect("storage");
+    let manifest = ObjectStoreCheckpointStore::new(Arc::new(files), "")
+        .load_manifest(cut.checkpoint_id)
+        .await
+        .expect("read the cut's manifest")
+        .expect("the cut's manifest");
+    manifest.source_offsets["marks"].offsets["seq"]
+        .parse()
+        .expect("a sequence number")
+}
+
+/// Checks at the committed cut of `counts`, read with [`KEYED_COUNTS`], that the joins over keyed
+/// inputs are exact: the interval join counts every match of the committed trades and marks, and
+/// the temporal join priced a prefix of the trades, each with its price.
+async fn assert_keyed_joins_exact(storage: &Path, (cut, counts): (ReadCut, Vec<i64>)) {
+    let [trades, marked, priced, last_trade, mispriced] = counts[..] else {
         panic!("keyed counts {counts:?}");
     };
+    let marks = committed_marks(storage, &cut).await;
     let expected_marked: i64 = (0..trades)
-        .map(|trade| within(trade, last_mark + 1, PAIR_SPAN))
+        .map(|trade| within(trade, marks, PAIR_SPAN))
         .sum();
-    assert_eq!(
-        marked, expected_marked,
-        "{trades} trades, marks to {last_mark}"
-    );
+    assert_eq!(marked, expected_marked, "{trades} trades and {marks} marks");
     assert_eq!((priced, mispriced), (last_trade + 1, 0), "{counts:?}");
 }
 
@@ -356,7 +369,7 @@ async fn live_migrating_join_child() {
     let db = open(&storage, &parent_ddl()).await;
     db.start().await.expect("start");
     commit_until(&db, INTERVAL_COUNTS, TRADES_PER_PHASE).await;
-    migrate_until_killed(&db, &marker, &added_script()).await;
+    migrate_until_killed(&db, &storage, &marker, &added_script()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -367,17 +380,11 @@ async fn a_live_migration_killed_at_any_point_keeps_the_joins_exact() {
         LiveKillPoint::Recorded,
         LiveKillPoint::TargetCommitted,
     ] {
-        let storage = tempfile::tempdir().unwrap();
-        let is_recorded = kill_live_migrating_child(storage.path(), CHILD_TEST, kill_point).await;
-        assert_eq!(
-            is_recorded,
-            kill_point.is_after_recording(),
-            "the kill at {kill_point:?} missed its window"
-        );
+        let storage = kill_live_migration_at(CHILD_TEST, kill_point).await;
         let db = open(storage.path(), &parent_ddl()).await;
         db.start().await.expect("start after the kill");
         assert_joins_exact_for_another_phase(&db).await;
-        if is_recorded {
+        if kill_point.is_after_recording() {
             assert_added_views_count(&db).await;
         }
         db.shutdown().await.expect("shutdown");
@@ -389,13 +396,21 @@ async fn kept_joins_over_keyed_inputs_carry_their_state() {
     let storage = tempfile::tempdir().unwrap();
     let db = open(storage.path(), &keyed_parent_ddl()).await;
     db.start().await.expect("start");
-    assert_keyed_joins_exact(&commit_until(&db, KEYED_COUNTS, TRADES_PER_PHASE).await);
+    assert_keyed_joins_exact(
+        storage.path(),
+        commit_until(&db, KEYED_COUNTS, TRADES_PER_PHASE).await,
+    )
+    .await;
     migrate_running(
         &db,
         "CREATE MATERIALIZED VIEW priced_since AS SELECT COUNT(*) AS n FROM priced",
     )
     .await;
-    assert_keyed_joins_exact(&commit_another_phase(&db, KEYED_COUNTS).await);
+    assert_keyed_joins_exact(
+        storage.path(),
+        commit_another_phase(&db, KEYED_COUNTS).await,
+    )
+    .await;
     let priced_since = committed_row(&db, "SELECT n FROM priced_since").await;
     assert!(
         priced_since.is_some_and(|row| row[0] > 0),
@@ -466,7 +481,7 @@ async fn a_dropped_join_and_its_input_lose_their_state_and_the_rest_continues() 
          DROP MATERIALIZED VIEW price_count; DROP SOURCE prices",
     )
     .await;
-    assert_interval_joins_exact(&commit_another_phase(&db, INTERVAL_COUNTS).await);
+    assert_interval_joins_exact(&commit_another_phase(&db, INTERVAL_COUNTS).await.1);
     db.execute("SELECT n FROM priced_count")
         .await
         .expect_err("the dropped view is gone");
