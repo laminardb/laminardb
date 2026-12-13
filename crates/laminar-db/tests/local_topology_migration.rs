@@ -13,6 +13,10 @@ mod checkpointed_db;
 #[allow(dead_code)]
 #[path = "common/killed_pipeline.rs"]
 mod killed_pipeline;
+// Its kill point at the migrated pipeline's open sink epoch serves exactly-once tests only.
+#[allow(dead_code)]
+#[path = "common/live_migration_kills.rs"]
+mod live_migration_kills;
 #[path = "common/local_catalog.rs"]
 mod local_catalog;
 
@@ -27,6 +31,9 @@ use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::{
     BackpressurePolicy, CommittedRead, ExecuteResult, LaminarDB, ObjectChange, ReadLevel,
     TopologyDeclaration, TopologyMigrationPhase, TopologyMigrationReceipt,
+};
+use live_migration_kills::{
+    decision_head, kill_live_migrating_child, live_child_paths, LiveKillPoint,
 };
 use local_catalog::{await_namespace_released, version, version_count, version_path};
 
@@ -610,15 +617,6 @@ async fn seeded_child_pipeline() {
     run_child(&SEEDED_CHILD).await;
 }
 
-fn decision_head(storage: &Path) -> Option<serde_json::Value> {
-    let deployment = std::fs::read_dir(storage.join("checkpoint-decisions"))
-        .ok()?
-        .next()?
-        .ok()?
-        .path();
-    serde_json::from_slice(&std::fs::read(deployment.join("head")).ok()?).ok()
-}
-
 /// When the parent kills the migrated child pipeline.
 #[derive(Clone, Copy)]
 enum KillPoint {
@@ -1079,20 +1077,14 @@ async fn a_refused_or_unchanged_script_leaves_the_running_pipeline_alone() {
     db.shutdown().await.expect("shutdown");
 }
 
-const LIVE_CHILD_STORAGE: &str = "LAMINARDB_LIVE_MIGRATING_CHILD_STORAGE";
-const LIVE_CHILD_MARKER: &str = "LAMINARDB_LIVE_MIGRATING_CHILD_MARKER";
-
 /// Child role: commit a parent, migrate it while it runs, then checkpoint until killed. The
 /// marker file is created just before the migration starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_migrating_child_pipeline() {
-    let (Some(storage), Some(marker)) = (
-        std::env::var_os(LIVE_CHILD_STORAGE),
-        std::env::var_os(LIVE_CHILD_MARKER),
-    ) else {
+    let Some((storage, marker)) = live_child_paths() else {
         return;
     };
-    let db = open(Path::new(&storage), DELIVERY, &[SOURCE, TOTALS]).await;
+    let db = open(&storage, DELIVERY, &[SOURCE, TOTALS]).await;
     db.start().await.expect("start");
     commit_parent(&db).await;
     std::fs::write(&marker, b"").expect("marker");
@@ -1101,76 +1093,6 @@ async fn live_migrating_child_pipeline() {
         checkpoint(&db).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-}
-
-/// When the parent kills the live-migrating child.
-#[derive(Clone, Copy)]
-enum LiveKillPoint {
-    /// As soon as the migration has started: while it compiles.
-    Started,
-    /// Once the migration's checkpoint has committed: while it stops, before its catalog version
-    /// exists.
-    CheckpointTaken,
-    /// Once the migration's catalog version exists.
-    Recorded,
-    /// Once the migrated pipeline has committed a checkpoint.
-    TargetCommitted,
-}
-
-impl LiveKillPoint {
-    fn is_after_recording(self) -> bool {
-        match self {
-            Self::Started | Self::CheckpointTaken => false,
-            Self::Recorded | Self::TargetCommitted => true,
-        }
-    }
-}
-
-/// Runs a live migration in a child process and kills it at `kill_point`; returns whether the
-/// migration's catalog version is on disk.
-async fn kill_live_migrating_child(storage: &Path, kill_point: LiveKillPoint) -> bool {
-    let markers = tempfile::tempdir().unwrap();
-    let marker = markers.path().join("migrating");
-    let mut child = ChildPipeline::spawn(
-        "live_migrating_child_pipeline",
-        &[
-            (LIVE_CHILD_STORAGE, storage.as_os_str()),
-            (LIVE_CHILD_MARKER, marker.as_os_str()),
-        ],
-    );
-    let recorded = version_path(storage, 2);
-    let mut first_commit = None;
-    wait_for(
-        "the child never reached the kill point",
-        Duration::from_millis(1),
-        async || {
-            child.assert_running();
-            match kill_point {
-                LiveKillPoint::Started => marker.exists(),
-                LiveKillPoint::CheckpointTaken => {
-                    if !marker.exists() {
-                        return None;
-                    }
-                    let commit = decision_head(storage)?["latest_commit"].clone();
-                    let first = first_commit.get_or_insert_with(|| commit.clone());
-                    *first != commit
-                }
-                LiveKillPoint::Recorded => recorded.exists(),
-                LiveKillPoint::TargetCommitted => {
-                    if !recorded.exists() {
-                        return None;
-                    }
-                    let commit = decision_head(storage)?["latest_commit"].clone();
-                    let first = first_commit.get_or_insert_with(|| commit.clone());
-                    *first != commit
-                }
-            }
-            .then_some(())
-        },
-    )
-    .await;
-    drop(child);
-    recorded.exists()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1182,7 +1104,9 @@ async fn a_live_migration_killed_at_any_point_continues_from_what_is_on_disk() {
         LiveKillPoint::TargetCommitted,
     ] {
         let storage = tempfile::tempdir().unwrap();
-        let is_recorded = kill_live_migrating_child(storage.path(), kill_point).await;
+        let is_recorded =
+            kill_live_migrating_child(storage.path(), "live_migrating_child_pipeline", kill_point)
+                .await;
         assert_eq!(
             is_recorded,
             kill_point.is_after_recording(),

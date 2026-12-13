@@ -315,6 +315,7 @@ impl CheckpointCoordinator {
         if let Some(fencing_token) = continuation_fencing_token {
             let manifests = recovered.manifests.iter().collect::<Vec<_>>();
             self.commit_external_sinks_until(
+                &committed.pipeline_identity,
                 CheckpointAttempt::canonical(committed.checkpoint_id),
                 &manifests,
                 fencing_token,
@@ -539,10 +540,11 @@ impl CheckpointCoordinator {
         .await
     }
 
-    async fn recover_local_until(
+    /// The local decision head with any attempt left open aborted and its artifacts cleaned.
+    async fn settled_local_head_until(
         &mut self,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<RecoveredState>, DbError> {
+    ) -> Result<(Arc<CheckpointDecisionStore>, Option<CheckpointDecisionHead>), DbError> {
         let store = Arc::clone(self.decision_store.as_ref().ok_or_else(|| {
             DbError::Checkpoint("checkpoint recovery requires a decision store".into())
         })?);
@@ -554,6 +556,33 @@ impl CheckpointCoordinator {
                 head = load_local_recovery_head_until(store.as_ref(), deadline).await?;
             }
         }
+        Ok((store, head))
+    }
+
+    /// Settle the sink epoch a local topology migration's stop leaves open, with this pipeline's
+    /// own sinks, so the migration records over a settled checkpoint. Sinks that failed to
+    /// publish a committed checkpoint must recover first: one the migration removes would never
+    /// publish it.
+    pub(crate) async fn settle_sink_epoch_for_topology_migration(&mut self) -> Result<(), DbError> {
+        if !self.has_checkpoint_committable_sinks() {
+            return Ok(());
+        }
+        if self.failure_requires_recovery {
+            return Err(DbError::Checkpoint(
+                "the exactly-once sinks have not published the latest checkpoint: migrate again \
+                 once the restarted pipeline has published it"
+                    .into(),
+            ));
+        }
+        let deadline = tokio::time::Instant::now() + self.config.cleanup_timeout;
+        self.settled_local_head_until(deadline).await.map(drop)
+    }
+
+    async fn recover_local_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<RecoveredState>, DbError> {
+        let (store, head) = self.settled_local_head_until(deadline).await?;
         let Some(outcome) = head.and_then(|head| head.latest_commit) else {
             return Ok(None);
         };

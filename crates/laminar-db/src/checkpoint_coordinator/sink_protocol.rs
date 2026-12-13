@@ -439,10 +439,19 @@ impl CheckpointCoordinator {
         else {
             return Ok(());
         };
-        if witness.pipeline_identity != self.expected_pipeline_identity()?
+        let pipeline = self.expected_pipeline_identity()?;
+        let is_settleable = if witness.pipeline_identity == pipeline {
+            witness.committable_sinks == self.committable_sink_names()?
+        } else {
+            // A migration abandoned after its pipeline began an epoch leaves that pipeline's
+            // witness; recovery has already aborted the attempt and cleaned it in its namespace.
+            store
+                .identity_crossings()
+                .admits_attempt_of(&pipeline, &witness.pipeline_identity)
+        };
+        if !is_settleable
             || witness.deployment_id != self.expected_deployment_id()?
             || witness.participant_id != self.store.participant_id()
-            || witness.committable_sinks != self.committable_sink_names()?
         {
             return Err(DbError::Checkpoint(
                 "sink-open witness does not match the running checkpoint namespace".into(),
@@ -452,7 +461,7 @@ impl CheckpointCoordinator {
             .await
             .map_err(|_| DbError::Checkpoint("sink-open outcome read timed out".into()))?
             .map_err(|error| DbError::Checkpoint(format!("sink-open outcome read: {error}")))?;
-        match head.and_then(|head| head.latest_terminal) {
+        let is_committed = match head.and_then(|head| head.latest_terminal) {
             Some(outcome) if outcome.epoch > witness.attempt.epoch => {
                 return Err(DbError::Checkpoint(
                     "sink-open witness remained open past a newer terminal outcome".into(),
@@ -464,15 +473,13 @@ impl CheckpointCoordinator {
                         "sink-open witness conflicts with its terminal outcome".into(),
                     ));
                 }
-                if !outcome.is_commit() {
-                    self.rollback_sinks_until(witness.attempt.epoch, deadline)
-                        .await?;
-                }
+                outcome.is_commit()
             }
-            Some(_) | None => {
-                self.rollback_sinks_until(witness.attempt.epoch, deadline)
-                    .await?;
-            }
+            Some(_) | None => false,
+        };
+        if !is_committed {
+            self.rollback_sinks_until(witness.attempt.epoch, deadline)
+                .await?;
         }
         self.clear_sink_artifact_intents(witness.attempt);
         tokio::time::timeout_at(deadline, store.clear_sink_open_witness(&witness))
@@ -483,7 +490,11 @@ impl CheckpointCoordinator {
             witness.attempt.epoch,
             "reconciling sink-open ownership",
         )?);
-        self.failure_requires_recovery = false;
+        // A committed epoch still open never finished publishing: a failure recorded for it
+        // stands until a start publishes the checkpoint.
+        if !is_committed {
+            self.failure_requires_recovery = false;
+        }
         Ok(())
     }
 

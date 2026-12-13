@@ -5,15 +5,17 @@ use std::time::Duration;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use laminar_connectors::connector::{
-    ConnectorCancellationPolicy, CoordinatedCommitBatch, CoordinatedCommitContext,
-    CoordinatedCommitCursor, CoordinatedCommitNamespace, CoordinatedCommitter, SinkConnector,
-    SinkConsistency, SinkContract, SinkInputMode, SinkTopology, WriteResult,
+    ConnectorCancellationPolicy, CoordinatedAbortBatch, CoordinatedAbortCleaner,
+    CoordinatedCommitBatch, CoordinatedCommitContext, CoordinatedCommitCursor,
+    CoordinatedCommitNamespace, CoordinatedCommitter, SinkConnector, SinkConsistency, SinkContract,
+    SinkInputMode, SinkTopology, WriteResult,
 };
 use laminar_connectors::error::ConnectorError;
 use laminar_core::checkpoint::{
-    checkpoint_descriptor_sha256, CheckpointAttempt, CheckpointManifest, CommittedCheckpointRef,
-    ObjectStoreCheckpointStore, PipelineIdentity, PreparedSinkDescriptor,
-    PIPELINE_IDENTITY_VERSION, PREPARED_SINK_DESCRIPTOR_VERSION,
+    checkpoint_descriptor_sha256, CheckpointAttempt, CheckpointManifest,
+    CheckpointSinkArtifactIntent, CommittedCheckpointRef, ObjectStoreCheckpointStore,
+    PipelineIdentity, PreparedSinkDescriptor, PIPELINE_IDENTITY_VERSION,
+    PREPARED_SINK_DESCRIPTOR_VERSION,
 };
 use laminar_core::checkpoint_decision::CheckpointDecisionStore;
 use laminar_core::state::KeyGroupCount;
@@ -28,11 +30,15 @@ struct Cursors(Arc<Mutex<HashMap<PipelineIdentity, CoordinatedCommitCursor>>>);
 
 impl Cursors {
     fn set(&self, identity: &PipelineIdentity, checkpoint_id: u64) {
+        self.set_fenced(identity, checkpoint_id, 1);
+    }
+
+    fn set_fenced(&self, identity: &PipelineIdentity, checkpoint_id: u64, fencing_token: u64) {
         self.0.lock().insert(
             identity.clone(),
             CoordinatedCommitCursor {
                 checkpoint_id,
-                fencing_token: 1,
+                fencing_token,
             },
         );
     }
@@ -63,6 +69,10 @@ impl SinkConnector for NamespacedSink {
 
     async fn write_batch(&mut self, _batch: &RecordBatch) -> Result<WriteResult, ConnectorError> {
         Ok(WriteResult::new(0, 0))
+    }
+
+    async fn pre_commit(&mut self, _epoch: u64) -> Result<Option<Vec<u8>>, ConnectorError> {
+        Ok(None)
     }
 
     async fn close(&mut self) -> Result<(), ConnectorError> {
@@ -108,6 +118,21 @@ impl CoordinatedCommitter for NamespacedSink {
     }
 }
 
+/// Records the namespace of every aborted attempt it cleans up.
+struct NamespaceRecordingCleaner(Arc<Mutex<Vec<PipelineIdentity>>>);
+
+#[async_trait::async_trait]
+impl CoordinatedAbortCleaner for NamespaceRecordingCleaner {
+    async fn cleanup_aborted(
+        &self,
+        batch: CoordinatedAbortBatch,
+        _context: CoordinatedCommitContext,
+    ) -> Result<(), ConnectorError> {
+        self.0.lock().push(batch.namespace.pipeline_identity);
+        Ok(())
+    }
+}
+
 fn identity(digit: char) -> PipelineIdentity {
     PipelineIdentity {
         canonical_version: PIPELINE_IDENTITY_VERSION,
@@ -120,6 +145,7 @@ struct Migrated {
     handle: crate::sink_task::SinkTaskHandle,
     cursors: Cursors,
     published: Arc<Mutex<Vec<CoordinatedCommitBatch>>>,
+    cleaned: Arc<Mutex<Vec<PipelineIdentity>>>,
     decisions: Arc<CheckpointDecisionStore>,
     objects: Arc<dyn object_store::ObjectStore>,
 }
@@ -188,12 +214,18 @@ async fn migrated() -> Migrated {
         #[cfg(feature = "cluster")]
         process_authority: None,
     });
-    target.register_sink("sink", handle.clone());
+    let cleaned = Arc::new(Mutex::new(Vec::new()));
+    target.register_sink_with_abort_cleaner(
+        "sink",
+        handle.clone(),
+        Some(Arc::new(NamespaceRecordingCleaner(Arc::clone(&cleaned)))),
+    );
     Migrated {
         target,
         handle,
         cursors,
         published,
+        cleaned,
         decisions,
         objects,
     }
@@ -242,25 +274,150 @@ impl Migrated {
             .unwrap()
     }
 
-    /// Publish checkpoint 4, whose one participant staged no rows.
+    /// Publish the target's checkpoint 4, whose one participant staged no rows.
     async fn publish(&self, predecessor: &CommittedCheckpointRef) -> Result<(), DbError> {
+        self.publish_cut(identity('b'), 4, &["sink"], Some(predecessor))
+            .await
+    }
+
+    /// Publish the parent's cut 3 as the target's recovery does.
+    async fn publish_parent_cut(
+        &self,
+        prepared: &[&str],
+        predecessor: Option<&CommittedCheckpointRef>,
+    ) -> Result<(), DbError> {
+        self.publish_cut(identity('a'), 3, prepared, predecessor)
+            .await
+    }
+
+    /// Publish checkpoint `checkpoint_id` of `pipeline`, whose one participant prepared a
+    /// descriptor with no rows for each of `prepared`.
+    async fn publish_cut(
+        &self,
+        pipeline: PipelineIdentity,
+        checkpoint_id: u64,
+        prepared: &[&str],
+        predecessor: Option<&CommittedCheckpointRef>,
+    ) -> Result<(), DbError> {
         let mut manifest = CheckpointManifest::new_with_key_group_count(
-            4,
-            4,
+            checkpoint_id,
+            checkpoint_id,
             KeyGroupCount::try_from(1_u16).unwrap(),
         );
         manifest.bind_participant(1);
-        manifest.prepared_sinks = vec![no_rows_staged_for("sink")];
+        manifest.prepared_sinks = prepared
+            .iter()
+            .map(|&sink| no_rows_staged_for(sink))
+            .collect();
         self.target
             .commit_external_sinks_until(
-                CheckpointAttempt::canonical(4),
+                &pipeline,
+                CheckpointAttempt::canonical(checkpoint_id),
                 &[&manifest],
                 1,
-                Some(predecessor),
+                predecessor,
                 tokio::time::Instant::now() + Duration::from_secs(5),
             )
             .await
     }
+
+    /// Clean up the aborted open attempt 5 of `pipeline`, whose one participant recorded an
+    /// artifact intent for `recorded`.
+    async fn clean_open_attempt(
+        &self,
+        pipeline: &PipelineIdentity,
+        recorded: &str,
+    ) -> Result<(), DbError> {
+        let intent = CheckpointSinkArtifactIntent::try_new(recorded.into(), Some(vec![1])).unwrap();
+        self.target
+            .cleanup_aborted_external_sinks_until(
+                pipeline,
+                CheckpointAttempt::canonical(5),
+                &[1],
+                &[],
+                &std::collections::BTreeMap::from([(1, Some(vec![intent]))]),
+                1,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_target_recovering_its_parent_cut_publishes_it_once_in_the_parent_namespace() {
+    let migrated = migrated().await;
+    let predecessor = migrated.committed(identity('a'), 2, &["sink"]).await;
+    migrated.cursors.set(&identity('a'), 2);
+
+    migrated
+        .publish_parent_cut(&["sink"], Some(&predecessor))
+        .await
+        .unwrap();
+    migrated
+        .publish_parent_cut(&["sink"], Some(&predecessor))
+        .await
+        .unwrap();
+
+    let published = std::mem::take(&mut *migrated.published.lock());
+    assert_eq!(published.len(), 1, "a recovered cut publishes once");
+    assert_eq!(published[0].namespace.pipeline_identity, identity('a'));
+    assert_eq!(published[0].expected_predecessor.checkpoint_id, 2);
+    assert_eq!(published[0].target, CheckpointAttempt::canonical(3));
+    assert!(migrated.cursors.get(&identity('b')).is_none());
+    migrated.handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_parent_cut_the_parent_published_is_not_published_again_by_its_target() {
+    let migrated = migrated().await;
+    migrated.cursors.set(&identity('a'), 3);
+
+    migrated.publish_parent_cut(&["sink"], None).await.unwrap();
+
+    assert!(migrated.published.lock().is_empty());
+    assert!(migrated.cursors.get(&identity('b')).is_none());
+    migrated.handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_sink_the_migration_added_has_nothing_to_publish_in_the_parent_cut() {
+    let migrated = migrated().await;
+    let predecessor = migrated.committed(identity('a'), 2, &[]).await;
+
+    migrated
+        .publish_parent_cut(&[], Some(&predecessor))
+        .await
+        .unwrap();
+
+    assert!(migrated.published.lock().is_empty());
+    assert!(migrated.cursors.get(&identity('a')).is_none());
+    migrated.handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn another_pipelines_attempt_is_cleaned_in_its_namespace_and_only_for_recorded_sinks() {
+    let migrated = migrated().await;
+
+    migrated
+        .clean_open_attempt(&identity('a'), "sink")
+        .await
+        .unwrap();
+    migrated
+        .clean_open_attempt(&identity('a'), "removed")
+        .await
+        .unwrap();
+    let own = migrated
+        .clean_open_attempt(&identity('b'), "removed")
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert_eq!(*migrated.cleaned.lock(), [identity('a')]);
+    assert!(
+        own.contains("has no artifact intent for sink 'sink'"),
+        "an attempt of this pipeline must record each of its sinks: {own}"
+    );
+    migrated.handle.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -346,6 +503,34 @@ async fn a_migrated_sink_refuses_a_cut_its_parent_never_published() {
         missing.contains("has no external cursor for committed predecessor 2"),
         "a predecessor of the same pipeline must be in the sink's own namespace: {missing}"
     );
+    assert!(migrated.published.lock().is_empty());
+    migrated.handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_topology_migration_refuses_a_checkpoint_its_sinks_failed_to_publish() {
+    let mut migrated = migrated().await;
+    // A newer committer holds the sink's namespace, so publication fails once the cut commits.
+    migrated.cursors.set_fenced(&identity('b'), 0, 2);
+    migrated.target.begin_initial_epoch().await.unwrap();
+    let committed = migrated
+        .target
+        .checkpoint(CheckpointRequest::default())
+        .await
+        .unwrap();
+    assert!(
+        committed.success && committed.error.is_some(),
+        "{committed:?}"
+    );
+
+    // The migration's stop closes the committed epoch's sink-open witness before the settlement.
+    migrated.target.reconcile_sink_open_witness().await.unwrap();
+    let error = migrated
+        .target
+        .settle_sink_epoch_for_topology_migration()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("have not published"), "{error}");
     assert!(migrated.published.lock().is_empty());
     migrated.handle.close().await.unwrap();
 }

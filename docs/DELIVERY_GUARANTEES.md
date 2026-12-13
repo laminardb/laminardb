@@ -18,8 +18,8 @@ its checkpoints and, once one has committed, restores them on every restart. The
 before a start must be those or the ones last declared (the ones the database was first started
 with, until a reload or `LaminarDB::declare_topology` declares others); any other is refused before
 connector I/O (`LDB-6043`, or `LDB-6041` at the start). An embedded or single-node database
-with at-least-once or best-effort delivery changes them with a topology migration (exactly-once
-databases are refused): `LaminarDB::migrate_topology`, or, while the pipeline runs, a script of
+changes them with a topology migration (an exactly-once one only while its pipeline runs):
+`LaminarDB::migrate_topology`, or, while the pipeline runs, a script of
 `CREATE` and `DROP` statements sent to `execute` or `POST /api/v1/sql`; a single-node server's
 reload, and a start with `[server] config_topology = "migrate"`, migrate to the configuration. Kept objects keep their
 state and source positions, and their delivery guarantee does not change; added sources start from
@@ -30,8 +30,12 @@ a view reading a kept changelog aggregate or changelog view starts from its rows
 applies its changes. A running
 pipeline takes a checkpoint, stops and starts again from it without pausing its sources: a
 replayable source resumes from that checkpoint, so rows it delivered after it are processed a
-second time and sinks may receive them twice, as on any at-least-once restart, while under
-best-effort delivery a source that cannot replay loses them. Views and kept state stay exact at
+second time and at-least-once sinks may receive them twice, as on any at-least-once restart,
+while under best-effort delivery a source that cannot replay loses them. Under exactly-once
+delivery each exactly-once sink publishes every row once: the stop aborts the sinks' open epoch,
+a kept sink continues from the checkpoint, an added one publishes from it, and a removed one has
+published everything up to it. A stopped exactly-once pipeline is refused, since its sinks' last
+epoch stays open until the running pipeline settles it. Views and kept state stay exact at
 the checkpoint. A cluster keeps its catalog in
 the shared object store and changes it through topology migrations.
 
@@ -176,6 +180,7 @@ evidence behind each admitted exactly-once composition and exactly what that evi
 | NATS JetStream (replay, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/nats_replay_exactly_once.rs`: while ids are published to a stream, a child process forwards them through a stream into a local append table and is killed four times, unsplit and with `splits = 4` over the stream's subject partitions. After every kill the table may hold no id twice; at the end it must hold every acknowledged id once. Other exactly-once sinks rest on their own certification. |
 | Files (local or object-store directory, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/files_exactly_once.rs`: while JSON-lines files of 2,500 ids are written (eight before the first child starts; local files are renamed in whole), a child process forwards them through a stream into a local append table and is killed four times; every written id must be committed once. Runs over a local directory and over an S3 directory unsplit and with `splits = 4` (SeaweedFS). The same test at at-least-once commits ids twice, the first of them inside a file. |
 | Iceberg (append read, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/iceberg_exactly_once.rs`: while snapshots of 160,000 ids in 16 data files are appended to a REST-catalog table on S3 (three before the first child starts), a child process forwards an append read through a stream into a local append table and is killed four times, unsplit and with `read.splits = 4`; every appended id must be committed once. The kills land inside the bootstrap and inside appended snapshots. A second test bounds every checkpoint at one second while the bootstrap takes longer to read: the read must commit through it. The same kill test at at-least-once commits ids twice. Other exactly-once sinks rest on their own certification. |
+| Generator (splits) → Delta Lake append, across a topology migration | Embedded / single-node | `crates/laminar-db/tests/local_migration_exactly_once.rs`: a running exactly-once pipeline migrates, keeping one local append table's sink, removing one and adding one. The kept table must hold every id once, and the removed and added tables must split the ids, each once in one of them. `kill -9` of a child process at each point of the live migration (compiling, after its checkpoint, after its record, with the migrated pipeline's first attempt open, after its first commit), and an abandon after a kill with that attempt open, must leave the same. |
 | Generator (splits) → managed state | Embedded / single-node | `local_exact_source_state_kill9_soak` with `LAMINAR_SOAK_SPLITS=4`: `kill -9` inside a checkpoint while the finite source moves and three times after it is exhausted; each recovery must restore the exact aggregate of the finite prefix, from a cursor with one offset per split, without replaying input. `crates/laminar-db/tests/generator_splits.rs` restarts an embedded split generator under exactly-once. |
 
 ## Evidence for cluster at-least-once sinks
