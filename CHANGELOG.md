@@ -152,6 +152,18 @@
   only that node is briefly not ready. The other nodes still pause intake for the handoff, as for
   any vnode move, until the joining node has restarted. If that restart fails, the cluster recovers
   as before.
+- Cluster: a new cluster that loses a process before its first checkpoint commits replaces it and
+  starts over without state. Before, every node restarted with "assignment N was not certified
+  within 60s" until the checkpoint URL was changed, while the leader logged "assignment recovery
+  requires a committed cluster checkpoint". Sources start from their configured initial position
+  again: at-least-once sinks may receive rows twice, and a source that starts at the latest change,
+  such as MongoDB CDC without a snapshot, skips what changed before the new start. After
+  such a replacement, releases without this fix cannot read the cluster's control log: do not roll
+  back to one.
+- Cluster: with an exactly-once sink, a recovery before the first checkpoint committed could repeat
+  without end ("genesis recovery cannot install while checkpoint artifacts remain"). The leader
+  restarted first and reserved its next checkpoint, which the other nodes took for a leftover of the
+  stopped pipeline.
 - Cluster: a node that replaces one that had reported a fault accepts the recovery Release covering
   that fault when the round stopped it. It reported a fault of its own, which cost every node a
   second recovery round.

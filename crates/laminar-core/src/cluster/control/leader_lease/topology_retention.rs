@@ -152,8 +152,10 @@ impl LeaderLeaseStore {
 impl super::LeaderAuthorityRecord {
     pub(super) fn cleanup_is_pinned(&self, protected: &CommittedCheckpointRef) -> bool {
         if self.assignment_handoff_pin.as_ref().is_some_and(|pin| {
-            protected.epoch > pin.checkpoint.epoch
-                && protected.checkpoint_id > pin.checkpoint.checkpoint_id
+            pin.checkpoint.checkpoint().is_none_or(|checkpoint| {
+                protected.epoch > checkpoint.epoch
+                    && protected.checkpoint_id > checkpoint.checkpoint_id
+            })
         }) {
             return true;
         }

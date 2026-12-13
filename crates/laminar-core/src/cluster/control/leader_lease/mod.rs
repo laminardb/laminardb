@@ -23,11 +23,13 @@ mod topology_subscription;
 mod topology_target_preparation;
 
 mod checkpoint_publication;
+mod handoff_cut;
 mod history_retention;
 mod manager;
 mod release;
 
-pub use attempt_status::{ClusterAttemptStatus, ClusterCommitHead};
+pub use attempt_status::{ClusterAttemptStatus, ClusterCommitHead, IndexedClusterCommit};
+pub use handoff_cut::HandoffCut;
 pub use manager::LeaderLeaseManager;
 pub use subscription_replay::{
     SubscriptionReplayPin, SubscriptionReplayPinAcquire, SUBSCRIPTION_REPLAY_PIN_RENEW_INTERVAL,
@@ -750,7 +752,7 @@ pub struct AssignmentRecoveryDecision {
     /// Exact process-lease takeover proofs for every predecessor process absent from `target`.
     pub removed_process_fences: Vec<ProcessLeaseFence>,
     /// Exact committed state cut installed by this recovery.
-    pub recovery_checkpoint: CommittedCheckpointRef,
+    pub recovery_checkpoint: HandoffCut,
     /// Durable leader term that authorized this recovery.
     pub leader_proof: LeaderProof,
 }
@@ -765,7 +767,7 @@ impl AssignmentRecoveryDecision {
         target: CheckpointAssignmentFence,
         proposal: AssignmentSnapshotRef,
         removed_process_fences: Vec<ProcessLeaseFence>,
-        recovery_checkpoint: CommittedCheckpointRef,
+        recovery_checkpoint: impl Into<HandoffCut>,
         leader_proof: LeaderProof,
     ) -> Result<Self, String> {
         let decision = Self {
@@ -773,7 +775,7 @@ impl AssignmentRecoveryDecision {
             target,
             proposal,
             removed_process_fences,
-            recovery_checkpoint,
+            recovery_checkpoint: recovery_checkpoint.into(),
             leader_proof,
         };
         decision.validate().map_err(|error| error.to_string())?;
@@ -1028,7 +1030,7 @@ struct AuthorityAssignmentDecisionFloor {
 #[serde(deny_unknown_fields)]
 struct AssignmentHandoffPin {
     target: CheckpointAssignmentFence,
-    checkpoint: CommittedCheckpointRef,
+    checkpoint: HandoffCut,
 }
 
 impl AssignmentHandoffPin {
@@ -1038,7 +1040,7 @@ impl AssignmentHandoffPin {
                 "assignment handoff pin has an invalid target fence".into(),
             ));
         }
-        self.checkpoint.validate().map_err(LeaseError::Invalid)
+        self.checkpoint.validate()
     }
 }
 
@@ -1797,16 +1799,25 @@ impl LeaderAuthorityRecord {
             return Ok(());
         };
         pin.validate()?;
+        let HandoffCut::Checkpoint(checkpoint) = &pin.checkpoint else {
+            return if self.commit_head.is_none() {
+                Ok(())
+            } else {
+                Err(LeaseError::Invalid(
+                    "genesis assignment handoff pin follows a committed checkpoint".into(),
+                ))
+            };
+        };
         if self.commit_head.is_none_or(|head| {
-            head.epoch != pin.checkpoint.epoch || head.checkpoint_id != pin.checkpoint.checkpoint_id
+            head.epoch != checkpoint.epoch || head.checkpoint_id != checkpoint.checkpoint_id
         }) || self
             .outcome_floor
             .as_ref()
-            .is_some_and(|floor| floor.artifact_before_epoch > pin.checkpoint.epoch)
+            .is_some_and(|floor| floor.artifact_before_epoch > checkpoint.epoch)
             || self
                 .artifact_cleanup
                 .as_ref()
-                .is_some_and(|cursor| cursor.protected.epoch > pin.checkpoint.epoch)
+                .is_some_and(|cursor| cursor.protected.epoch > checkpoint.epoch)
         {
             return Err(LeaseError::Invalid(
                 "assignment handoff pin is outside its live checkpoint retention range".into(),
@@ -4763,7 +4774,7 @@ impl LeaderLeaseStore {
                     .await?;
                     Ok(Some(AssignmentHandoffPin {
                         target: drain.transition.target.clone(),
-                        checkpoint: reference.clone(),
+                        checkpoint: reference.clone().into(),
                     }))
                 }
                 AssignmentDrainVerdict::Abort => match current.assignment_handoff_pin.as_ref() {
@@ -4778,7 +4789,7 @@ impl LeaderLeaseStore {
                         match checkpoint {
                             Some(checkpoint) => Ok(Some(AssignmentHandoffPin {
                                 target: Self::aborted_handoff_target(&drain.transition)?,
-                                checkpoint,
+                                checkpoint: checkpoint.into(),
                             })),
                             None => Ok(None),
                         }
@@ -4806,14 +4817,19 @@ impl LeaderLeaseStore {
                         )
                         .into());
                     }
-                } else {
+                } else if let HandoffCut::Checkpoint(checkpoint) = &recovery.recovery_checkpoint {
                     self.validate_current_assignment_checkpoint(
                         current,
-                        &recovery.recovery_checkpoint,
+                        checkpoint,
                         &recovery.predecessor,
                         "assignment recovery",
                     )
                     .await?;
+                } else if current.commit_head.is_some() {
+                    return Err(DecisionError::Conflict(
+                        "genesis assignment recovery would discard a committed checkpoint".into(),
+                    )
+                    .into());
                 }
                 Ok(Some(AssignmentHandoffPin {
                     target: recovery.target.clone(),
@@ -5071,14 +5087,14 @@ impl LeaderLeaseStore {
         }
     }
 
-    /// Read the state handoff checkpoint pinned for one exact target assignment.
+    /// Read the state handoff cut pinned for one exact target assignment.
     ///
     /// # Errors
     /// Fails when `target` is invalid or the durable authority head is unavailable.
-    pub async fn assignment_handoff_checkpoint(
+    pub async fn assignment_handoff_cut(
         &self,
         target: &CheckpointAssignmentFence,
-    ) -> Result<Option<CommittedCheckpointRef>, ClusterCheckpointAuthorityError> {
+    ) -> Result<Option<HandoffCut>, ClusterCheckpointAuthorityError> {
         if !target.is_canonical() {
             return Err(LeaseError::Invalid(
                 "assignment handoff checkpoint lookup requires a canonical target fence".into(),

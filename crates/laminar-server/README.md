@@ -364,7 +364,10 @@ assignment, and the new owners range-restore the committed donor frames before i
   recover its vnodes from the last committed checkpoint, the same as a failed owner. Lease loss
   during the drain takes precedence.
 - **Failed owner:** when a process lease expires, survivors take its vnodes through a coordinated
-  recovery round from the last committed checkpoint. At-least-once output may replay.
+  recovery round from the last committed checkpoint. At-least-once output may replay. In a cluster
+  that never committed a checkpoint, every node starts over without state and sources start from
+  their configured initial position again, so one that starts at the latest change, such as MongoDB
+  CDC without a snapshot, skips what changed before the new start.
 
 A node restarted with the same `node_id` and a new boot is a new process incarnation; stale
 incarnations are fenced. Before you remove a node permanently, confirm that the assignment no

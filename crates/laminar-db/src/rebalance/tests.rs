@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
+use laminar_core::checkpoint::CheckpointAttempt;
 use object_store::memory::InMemory;
 use object_store::{ObjectStore, ObjectStoreExt};
 
@@ -466,11 +467,13 @@ pub(super) fn member(
     }
 }
 
+/// `committed` selects whether the predecessor assignment committed a checkpoint.
 async fn predecessor_failure_fixture(
     self_process: CheckpointParticipant,
     failed_process: CheckpointParticipant,
     owners: Vec<NodeId>,
     additional_successors: Vec<CheckpointParticipant>,
+    committed: bool,
 ) -> (
     Arc<LaminarDB>,
     Arc<ClusterController>,
@@ -584,13 +587,19 @@ async fn predecessor_failure_fixture(
         .await
         .unwrap();
     let checkpoint_authority = controller.checkpoint_authority().unwrap();
-    let resident_checkpoint = record_assignment_checkpoint_for_test(
-        &checkpoint_authority,
-        &shared_store,
-        &current.assignment_fence().unwrap(),
-        &controller.capture_leader_proof().unwrap(),
-    )
-    .await;
+    let resident_checkpoint = if committed {
+        Some(
+            record_assignment_checkpoint_for_test(
+                &checkpoint_authority,
+                &shared_store,
+                &current.assignment_fence().unwrap(),
+                &controller.capture_leader_proof().unwrap(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
 
     let vnode_count = u32::try_from(owners.len()).unwrap();
     let registry = Arc::new(VnodeRegistry::new_unassigned(vnode_count));
@@ -623,12 +632,14 @@ async fn predecessor_failure_fixture(
         .await
         .unwrap();
     let checkpoint_dir = install_running_test_vnode_state(&db, &current).await;
-    db.coordinator
-        .lock()
-        .await
-        .as_mut()
-        .expect("running test vnode state installs a checkpoint coordinator")
-        .set_last_committed_ref_for_test(resident_checkpoint);
+    if let Some(resident_checkpoint) = resident_checkpoint {
+        db.coordinator
+            .lock()
+            .await
+            .as_mut()
+            .expect("running test vnode state installs a checkpoint coordinator")
+            .set_last_committed_ref_for_test(resident_checkpoint);
+    }
     (
         db,
         controller,
@@ -667,13 +678,11 @@ async fn dead_predecessor_fixture() -> (
     tempfile::TempDir,
 ) {
     predecessor_failure_fixture(
-        CheckpointParticipant {
-            node_id: 1,
-            boot_incarnation: uuid::Uuid::from_u128(11),
-        },
+        SURVIVING_PREDECESSOR,
         DEAD_PREDECESSOR,
         vec![NodeId(1), NodeId(2)],
         Vec::new(),
+        true,
     )
     .await
 }
@@ -832,10 +841,10 @@ async fn stopped_recovery_drain_fixture(
     if verdict == AssignmentDrainVerdict::Abort {
         assert_eq!(
             authority
-                .assignment_handoff_checkpoint(&target.assignment_fence().unwrap())
+                .assignment_handoff_cut(&target.assignment_fence().unwrap())
                 .await
                 .unwrap(),
-            Some(handoff),
+            Some(handoff.into()),
             "Abort must retarget the predecessor Commit pin to its rollback generation"
         );
     }
@@ -948,7 +957,7 @@ async fn stopped_recovery_successor_fixture(
         controller
             .checkpoint_authority()
             .unwrap()
-            .assignment_handoff_checkpoint(&target_fence)
+            .assignment_handoff_cut(&target_fence)
             .await
             .unwrap(),
         Some(decision.recovery_checkpoint),
@@ -2102,6 +2111,7 @@ async fn failure_recovery_retains_a_healthy_predecessor_with_no_rendezvous_share
         failed,
         vec![NodeId(3), NodeId(9)],
         vec![successor_five, successor_seven],
+        true,
     )
     .await;
     controller.note_unresponsive(&[failed]);
@@ -3173,6 +3183,7 @@ async fn recover_over_an_older_assignments_checkpoint(settled_by_first_recovery:
         DEAD_PREDECESSOR,
         vec![NodeId(1), NodeId(2)],
         vec![SECOND_FAILURE],
+        true,
     )
     .await;
     let authority = controller.checkpoint_authority().unwrap();
@@ -3307,6 +3318,198 @@ async fn recovery_accepts_the_uncleaned_abort_of_an_older_assignment() {
 }
 
 #[tokio::test]
+async fn a_process_lost_before_the_first_commit_is_replaced_from_genesis() {
+    let (
+        db,
+        controller,
+        durable,
+        registry,
+        current,
+        _process_authority,
+        authority_store,
+        _checkpoint_dir,
+    ) = predecessor_failure_fixture(
+        SURVIVING_PREDECESSOR,
+        DEAD_PREDECESSOR,
+        vec![NodeId(1), NodeId(2)],
+        Vec::new(),
+        false,
+    )
+    .await;
+    controller.note_unresponsive(&[DEAD_PREDECESSOR]);
+
+    let adopted = try_rebalance(
+        &db,
+        &controller,
+        &durable,
+        &registry,
+        &[NodeId(1), NodeId(2)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .expect("a cluster without a commit must replace a lost process");
+    assert_eq!(adopted, Some(current.version + 1));
+    assert_eq!(registry.assignment_version(), current.version + 1);
+    assert_eq!(DbState::load(&db.state), DbState::Faulted);
+    assert!(db.cluster_intake_fenced());
+
+    let target = durable.load().await.unwrap().unwrap();
+    let target_fence = target.assignment_fence().unwrap();
+    let active =
+        audit_assignment_snapshot_authority_outcome(&durable, Some(controller.as_ref()), &target)
+            .await
+            .unwrap();
+    assert!(active.recovery_pin_is_active());
+    assert_eq!(active.handoff_cut(), Some(&HandoffCut::Genesis));
+    assert_eq!(active.recovery_origin(), None);
+
+    let first_commit = record_assignment_checkpoint_for_test(
+        &controller.checkpoint_authority().unwrap(),
+        &authority_store,
+        &target_fence,
+        &controller.capture_leader_proof().unwrap(),
+    )
+    .await;
+    let consumed =
+        audit_assignment_snapshot_authority_outcome(&durable, Some(controller.as_ref()), &target)
+            .await
+            .unwrap();
+    assert!(consumed.recovery_checkpoint_was_consumed());
+    assert_eq!(consumed.handoff_cut(), Some(&first_commit.into()));
+    assert_eq!(consumed.recovery_origin(), Some(&target_fence));
+}
+
+#[tokio::test]
+async fn genesis_recovery_aborts_the_unfinished_first_checkpoint() {
+    let (
+        db,
+        controller,
+        durable,
+        registry,
+        current,
+        _process_authority,
+        authority_store,
+        _checkpoint_dir,
+    ) = predecessor_failure_fixture(
+        SURVIVING_PREDECESSOR,
+        DEAD_PREDECESSOR,
+        vec![NodeId(1), NodeId(2)],
+        Vec::new(),
+        false,
+    )
+    .await;
+    let authority = controller.checkpoint_authority().unwrap();
+    let inventory = CheckpointArtifactInventory {
+        deployment_id: laminar_core::checkpoint_decision::CheckpointDecisionStore::new(
+            authority_store,
+        )
+        .load_or_create_deployment_id()
+        .await
+        .unwrap(),
+        pipeline_identity: laminar_core::checkpoint::PipelineIdentity::empty(),
+        attempt: CheckpointAttempt::canonical(1),
+        assignment_fence: Some(current.assignment_fence().unwrap()),
+        sink_artifact_intent_protocol: true,
+    };
+    authority
+        .begin_cluster_checkpoint_artifacts(
+            &controller.capture_leader_proof().unwrap(),
+            inventory.clone(),
+        )
+        .await
+        .unwrap();
+    controller.note_unresponsive(&[DEAD_PREDECESSOR]);
+
+    try_rebalance(
+        &db,
+        &controller,
+        &durable,
+        &registry,
+        &[NodeId(1), NodeId(2)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .expect("an unfinished first checkpoint must not block the recovery");
+
+    let settlement = authority
+        .cluster_attempt_settlement(inventory.attempt)
+        .await
+        .unwrap()
+        .expect("genesis recovery must settle the predecessor's first checkpoint");
+    assert!(outcome_is_exact_abort_for_inventory(
+        &settlement,
+        &inventory
+    ));
+}
+
+#[tokio::test]
+async fn a_genesis_recovery_stays_audited_while_its_successor_is_pending() {
+    let (
+        db,
+        controller,
+        durable,
+        registry,
+        _current,
+        _process_authority,
+        _authority_store,
+        _checkpoint_dir,
+    ) = predecessor_failure_fixture(
+        SURVIVING_PREDECESSOR,
+        DEAD_PREDECESSOR,
+        vec![NodeId(1), NodeId(2), NodeId(1), NodeId(2)],
+        vec![SECOND_FAILURE],
+        false,
+    )
+    .await;
+    controller.note_unresponsive(&[DEAD_PREDECESSOR]);
+    try_rebalance(
+        &db,
+        &controller,
+        &durable,
+        &registry,
+        &[NodeId(1), NodeId(2), NodeId(3)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .unwrap();
+    let first = durable.load().await.unwrap().unwrap();
+    assert_eq!(
+        first.participants,
+        [SURVIVING_PREDECESSOR, SECOND_FAILURE],
+        "the first recovery must leave a second process to lose"
+    );
+
+    let proposal = first
+        .next_for_participants(
+            AssignmentSnapshot::vnodes_from_vec(&[NodeId(1); 4]),
+            vec![SURVIVING_PREDECESSOR],
+        )
+        .unwrap();
+    let decision = authorize_recovery_successor(
+        &db,
+        &durable,
+        &controller,
+        &first,
+        proposal,
+        Duration::from_secs(5),
+        "second process lost before the first commit",
+    )
+    .await
+    .unwrap();
+    assert_eq!(decision.recovery_checkpoint, HandoffCut::Genesis);
+
+    let audited =
+        audit_assignment_snapshot_authority_outcome(&durable, Some(controller.as_ref()), &first)
+            .await
+            .expect("the installed recovery must stay audited until its successor is installed");
+    assert!(audited.recovery_checkpoint_was_propagated());
+    assert_eq!(
+        audited.propagated_recovery_successor(),
+        Some(&decision.target)
+    );
+}
+
+#[tokio::test]
 async fn the_rebalancer_replaces_an_assignment_that_was_never_certified() {
     recover_over_an_uncertified_assignment(true).await;
 }
@@ -3335,6 +3538,7 @@ async fn recover_over_an_uncertified_assignment(by_rebalancer: bool) {
         DEAD_PREDECESSOR,
         vec![NodeId(1), NodeId(2)],
         vec![SECOND_FAILURE, replacement],
+        true,
     )
     .await;
     controller.note_unresponsive(&[DEAD_PREDECESSOR]);
@@ -3692,7 +3896,7 @@ async fn faulted_owner_cold_adopts_the_authorized_recovery_generation() {
         controller
             .checkpoint_authority()
             .unwrap()
-            .assignment_handoff_checkpoint(&target)
+            .assignment_handoff_cut(&target)
             .await
             .unwrap(),
         Some(decision.recovery_checkpoint)
@@ -3756,14 +3960,14 @@ async fn committed_recovery_target_audits_after_consuming_and_pruning_its_handof
     .await;
     assert_eq!(
         authority
-            .assignment_handoff_checkpoint(&target_fence)
+            .assignment_handoff_cut(&target_fence)
             .await
             .unwrap(),
         None
     );
 
     laminar_core::checkpoint_decision::CheckpointDecisionStore::new(Arc::clone(&authority_store))
-        .delete_committed_checkpoint(&decision.recovery_checkpoint)
+        .delete_committed_checkpoint(decision.recovery_checkpoint.checkpoint().unwrap())
         .await
         .unwrap();
     let audited =
@@ -3775,7 +3979,7 @@ async fn committed_recovery_target_audits_after_consuming_and_pruning_its_handof
     assert!(audited.is_recovery());
     assert!(audited.recovery_checkpoint_was_consumed());
     assert!(!audited.recovery_pin_is_active());
-    assert_eq!(audited.handoff_checkpoint(), Some(&target_head));
+    assert_eq!(audited.handoff_cut(), Some(&target_head.into()));
     assert_eq!(audited.recovery_origin(), Some(&target_fence));
 }
 
@@ -3845,7 +4049,7 @@ async fn recovery_audit_reads_its_handoff_pin_with_the_commit_head() {
     .await;
     assert_eq!(
         authority
-            .assignment_handoff_checkpoint(&target_fence)
+            .assignment_handoff_cut(&target_fence)
             .await
             .unwrap(),
         None
@@ -3859,8 +4063,7 @@ async fn recovery_audit_reads_its_handoff_pin_with_the_commit_head() {
         .expect("a Commit landing mid-audit must not split the head from its handoff pin");
     assert!(matches!(
         audited,
-        AuditedRecoveryCheckpoint::Active { ref checkpoint, .. }
-            if *checkpoint == decision.recovery_checkpoint
+        AuditedRecoveryCheckpoint::Active { ref cut, .. } if *cut == decision.recovery_checkpoint
     ));
     let (_, reaudited, _) =
         audit_materialized_recovery_with_authority(&durable, Some(&authority), &target)
@@ -3868,7 +4071,7 @@ async fn recovery_audit_reads_its_handoff_pin_with_the_commit_head() {
             .unwrap();
     assert!(matches!(
         reaudited,
-        AuditedRecoveryCheckpoint::Consumed { ref checkpoint, .. } if *checkpoint == target_head
+        AuditedRecoveryCheckpoint::Consumed { ref cut, .. } if cut.checkpoint() == Some(&target_head)
     ));
     db.close();
 }
@@ -4055,17 +4258,17 @@ fn propagated_recovery_takeover_case() -> futures::future::BoxFuture<'static, ()
         assert_eq!(durable.load().await.unwrap(), Some(v2.clone()));
         assert_eq!(
             authority
-                .assignment_handoff_checkpoint(&v2.assignment_fence().unwrap())
+                .assignment_handoff_cut(&v2.assignment_fence().unwrap())
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
             authority
-                .assignment_handoff_checkpoint(&v3.assignment_fence().unwrap())
+                .assignment_handoff_cut(&v3.assignment_fence().unwrap())
                 .await
                 .unwrap(),
-            Some(recovery_checkpoint.clone())
+            Some(recovery_checkpoint.clone().into())
         );
 
         let current_first_lease = authority.load().await.unwrap().unwrap();
@@ -4115,7 +4318,10 @@ fn propagated_recovery_takeover_case() -> futures::future::BoxFuture<'static, ()
         assert!(audited.recovery_checkpoint_was_propagated());
         assert!(!audited.recovery_pin_is_active());
         assert!(!audited.recovery_checkpoint_was_consumed());
-        assert_eq!(audited.handoff_checkpoint(), Some(&recovery_checkpoint));
+        assert_eq!(
+            audited.handoff_cut(),
+            Some(&recovery_checkpoint.clone().into())
+        );
         assert_eq!(
             audited.recovery_origin(),
             Some(&v1.assignment_fence().unwrap())
@@ -4186,11 +4392,8 @@ fn propagated_recovery_takeover_case() -> futures::future::BoxFuture<'static, ()
 
         let v3_fence = v3.assignment_fence().unwrap();
         assert_eq!(
-            authority
-                .assignment_handoff_checkpoint(&v3_fence)
-                .await
-                .unwrap(),
-            Some(recovery_checkpoint.clone())
+            authority.assignment_handoff_cut(&v3_fence).await.unwrap(),
+            Some(recovery_checkpoint.clone().into())
         );
         let active = audit_assignment_snapshot_authority_outcome(
             &durable,
@@ -4203,7 +4406,7 @@ fn propagated_recovery_takeover_case() -> futures::future::BoxFuture<'static, ()
         assert!(active.recovery_pin_is_active());
         assert!(!active.recovery_checkpoint_was_propagated());
         assert!(!active.recovery_checkpoint_was_consumed());
-        assert_eq!(active.handoff_checkpoint(), Some(&recovery_checkpoint));
+        assert_eq!(active.handoff_cut(), Some(&recovery_checkpoint.into()));
         assert_eq!(active.predecessor(), Some(&v2.assignment_fence().unwrap()));
         assert_eq!(
             active.recovery_origin(),
@@ -4484,6 +4687,7 @@ async fn adopt_a_replacement_roster(prepare: impl AsyncFnOnce(&LaminarDB)) -> Ar
         },
         vec![local, failed],
         vec![replacement],
+        true,
     )
     .await;
     controller.note_unresponsive(&current.participants[1..]);
@@ -4566,7 +4770,8 @@ async fn live_finalization_settles_a_drain_whose_owner_died_without_a_replacemen
         _process_authority,
         _authority_store,
         _checkpoint_dir,
-    ) = predecessor_failure_fixture(survivor, dead, vec![NodeId(1), NodeId(2)], Vec::new()).await;
+    ) = predecessor_failure_fixture(survivor, dead, vec![NodeId(1), NodeId(2)], Vec::new(), true)
+        .await;
     let draining = current
         .next_draining(
             BTreeMap::from([(0, NodeId(1)), (1, NodeId(1))]),
@@ -4656,6 +4861,7 @@ async fn ownerless_process_stopped_by_an_ended_round_adopts_the_vnodes_it_gains(
         DEAD_PREDECESSOR,
         vec![leader, NodeId(DEAD_PREDECESSOR.node_id)],
         vec![stopped],
+        true,
     )
     .await;
     leader_controller.note_unresponsive(&[DEAD_PREDECESSOR]);

@@ -121,11 +121,8 @@ impl SharedCut {
         assert!(!installed.draining);
         assert_eq!(installed.assignment_fence().unwrap(), *target);
         assert_eq!(
-            self.leader
-                .assignment_handoff_checkpoint(target)
-                .await
-                .unwrap(),
-            Some(self.reference.clone())
+            self.leader.assignment_handoff_cut(target).await.unwrap(),
+            Some(self.reference.clone().into())
         );
     }
 
