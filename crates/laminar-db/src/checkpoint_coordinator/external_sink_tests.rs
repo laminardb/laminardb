@@ -1256,7 +1256,7 @@ async fn recovery_skips_cleanup_for_a_participant_that_never_reached_begin() {
 }
 
 #[tokio::test]
-async fn a_topology_migration_settles_the_open_sink_epoch_only_once_the_sinks_have_published() {
+async fn a_topology_migration_settles_the_sink_epoch_its_stop_left_open() {
     let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let (mut coordinator, decisions) =
         durable_cleanup_coordinator(objects, "migration-sink-epoch").await;
@@ -1281,15 +1281,7 @@ async fn a_topology_migration_settles_the_open_sink_epoch_only_once_the_sinks_ha
             .is_some()
     };
 
-    coordinator.failure_requires_recovery = true;
-    let error = coordinator
-        .settle_sink_epoch_for_topology_migration()
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("have not published"), "{error}");
     assert!(has_open_attempt().await);
-
-    coordinator.failure_requires_recovery = false;
     coordinator
         .settle_sink_epoch_for_topology_migration()
         .await

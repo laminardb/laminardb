@@ -30,11 +30,15 @@ struct Cursors(Arc<Mutex<HashMap<PipelineIdentity, CoordinatedCommitCursor>>>);
 
 impl Cursors {
     fn set(&self, identity: &PipelineIdentity, checkpoint_id: u64) {
+        self.set_fenced(identity, checkpoint_id, 1);
+    }
+
+    fn set_fenced(&self, identity: &PipelineIdentity, checkpoint_id: u64, fencing_token: u64) {
         self.0.lock().insert(
             identity.clone(),
             CoordinatedCommitCursor {
                 checkpoint_id,
-                fencing_token: 1,
+                fencing_token,
             },
         );
     }
@@ -65,6 +69,10 @@ impl SinkConnector for NamespacedSink {
 
     async fn write_batch(&mut self, _batch: &RecordBatch) -> Result<WriteResult, ConnectorError> {
         Ok(WriteResult::new(0, 0))
+    }
+
+    async fn pre_commit(&mut self, _epoch: u64) -> Result<Option<Vec<u8>>, ConnectorError> {
+        Ok(None)
     }
 
     async fn close(&mut self) -> Result<(), ConnectorError> {
@@ -495,6 +503,34 @@ async fn a_migrated_sink_refuses_a_cut_its_parent_never_published() {
         missing.contains("has no external cursor for committed predecessor 2"),
         "a predecessor of the same pipeline must be in the sink's own namespace: {missing}"
     );
+    assert!(migrated.published.lock().is_empty());
+    migrated.handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_topology_migration_refuses_a_checkpoint_its_sinks_failed_to_publish() {
+    let mut migrated = migrated().await;
+    // A newer committer holds the sink's namespace, so publication fails once the cut commits.
+    migrated.cursors.set_fenced(&identity('b'), 0, 2);
+    migrated.target.begin_initial_epoch().await.unwrap();
+    let committed = migrated
+        .target
+        .checkpoint(CheckpointRequest::default())
+        .await
+        .unwrap();
+    assert!(
+        committed.success && committed.error.is_some(),
+        "{committed:?}"
+    );
+
+    // The migration's stop closes the committed epoch's sink-open witness before the settlement.
+    migrated.target.reconcile_sink_open_witness().await.unwrap();
+    let error = migrated
+        .target
+        .settle_sink_epoch_for_topology_migration()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("have not published"), "{error}");
     assert!(migrated.published.lock().is_empty());
     migrated.handle.close().await.unwrap();
 }

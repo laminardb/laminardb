@@ -461,7 +461,7 @@ impl CheckpointCoordinator {
             .await
             .map_err(|_| DbError::Checkpoint("sink-open outcome read timed out".into()))?
             .map_err(|error| DbError::Checkpoint(format!("sink-open outcome read: {error}")))?;
-        match head.and_then(|head| head.latest_terminal) {
+        let is_committed = match head.and_then(|head| head.latest_terminal) {
             Some(outcome) if outcome.epoch > witness.attempt.epoch => {
                 return Err(DbError::Checkpoint(
                     "sink-open witness remained open past a newer terminal outcome".into(),
@@ -473,15 +473,13 @@ impl CheckpointCoordinator {
                         "sink-open witness conflicts with its terminal outcome".into(),
                     ));
                 }
-                if !outcome.is_commit() {
-                    self.rollback_sinks_until(witness.attempt.epoch, deadline)
-                        .await?;
-                }
+                outcome.is_commit()
             }
-            Some(_) | None => {
-                self.rollback_sinks_until(witness.attempt.epoch, deadline)
-                    .await?;
-            }
+            Some(_) | None => false,
+        };
+        if !is_committed {
+            self.rollback_sinks_until(witness.attempt.epoch, deadline)
+                .await?;
         }
         self.clear_sink_artifact_intents(witness.attempt);
         tokio::time::timeout_at(deadline, store.clear_sink_open_witness(&witness))
@@ -492,7 +490,11 @@ impl CheckpointCoordinator {
             witness.attempt.epoch,
             "reconciling sink-open ownership",
         )?);
-        self.failure_requires_recovery = false;
+        // A committed epoch still open never finished publishing: a failure recorded for it
+        // stands until a start publishes the checkpoint.
+        if !is_committed {
+            self.failure_requires_recovery = false;
+        }
         Ok(())
     }
 

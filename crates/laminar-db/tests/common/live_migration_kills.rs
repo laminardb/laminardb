@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::killed_pipeline::ChildPipeline;
-use super::local_catalog::version_path;
+use super::local_catalog::{version, version_path};
 
 const CHILD_STORAGE: &str = "LAMINARDB_LIVE_MIGRATING_CHILD_STORAGE";
 const CHILD_MARKER: &str = "LAMINARDB_LIVE_MIGRATING_CHILD_MARKER";
@@ -55,6 +55,15 @@ fn has_open_sink_epoch(storage: &Path) -> bool {
         .is_some_and(|slot| slot["state"]["status"] == "open")
 }
 
+/// Whether the migrated pipeline has committed a checkpoint, once the migration's catalog version
+/// exists: the latest commit is no longer the parent cut it records.
+fn has_target_committed(storage: &Path) -> bool {
+    decision_head(storage).is_some_and(|head| {
+        head["latest_commit"]["committed_checkpoint"]
+            != version(storage, 2)["migration"]["crossing"]["parent_cut"]
+    })
+}
+
 /// Child role: the storage directory to migrate in, and the marker file to create just before
 /// the migration starts; `None` outside a child.
 pub fn live_child_paths() -> Option<(PathBuf, PathBuf)> {
@@ -99,14 +108,9 @@ pub async fn kill_live_migrating_child(
             }
             LiveKillPoint::Recorded => recorded.exists(),
             LiveKillPoint::TargetAttemptOpen => {
-                recorded.exists()
-                    && has_open_sink_epoch(storage)
-                    && decision_head(storage).is_some_and(|head| !has_committed_since(&head))
+                recorded.exists() && has_open_sink_epoch(storage) && !has_target_committed(storage)
             }
-            LiveKillPoint::TargetCommitted => {
-                recorded.exists()
-                    && decision_head(storage).is_some_and(|head| has_committed_since(&head))
-            }
+            LiveKillPoint::TargetCommitted => recorded.exists() && has_target_committed(storage),
         };
         if is_reached {
             break;
