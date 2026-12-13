@@ -4,6 +4,7 @@
 use laminar_core::checkpoint::{CheckpointAttempt, CheckpointAttemptRelation};
 use laminar_core::checkpoint_decision::CheckpointArtifactInventory;
 use laminar_core::cluster::control::{
+    AssignmentDrainVerdict, AssignmentRecoveryDecision, AuthorityAssignmentDecision,
     CheckpointAssignmentFence, ClusterCommitHead, HandoffCut, LeaderLeaseStore,
 };
 
@@ -28,6 +29,72 @@ pub(super) fn recovery_origin(
             )
         })
         .transpose()
+}
+
+/// Audit a recovery whose unresolved pin left its target before a Commit. Recording the decision
+/// over that target moves the pin before the decided assignment is installed, so the recovery
+/// keeps its authority only while that decision, the pin and the unchanged cut all agree.
+pub(super) async fn audit_moved_recovery_pin(
+    authority: &LeaderLeaseStore,
+    head: &ClusterCommitHead,
+    recovery: &AssignmentRecoveryDecision,
+) -> Result<AuditedRecoveryCheckpoint, String> {
+    let version = recovery.target.assignment_version;
+    let next_version = version
+        .checked_add(1)
+        .ok_or_else(|| "assignment version exhausted during recovery audit".to_string())?;
+    let cut = head.cut();
+    if cut != recovery.recovery_checkpoint {
+        return Err(format!(
+            "assignment {version} recovery checkpoint is not the authoritative committed head"
+        ));
+    }
+    let origin = recovery_origin(head, &recovery.predecessor, "moved assignment recovery")?;
+    let decision = authority
+        .assignment_decision(next_version)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "assignment {version} recovery checkpoint was superseded before the target committed"
+            )
+        })?;
+    let audited = match decision {
+        AuthorityAssignmentDecision::Recovery(successor)
+            if successor.predecessor == recovery.target && successor.recovery_checkpoint == cut =>
+        {
+            AuditedRecoveryCheckpoint::Propagated {
+                cut,
+                origin,
+                successor: successor.target,
+            }
+        }
+        AuthorityAssignmentDecision::Drain(drain)
+            if drain.transition.predecessor == recovery.target
+                && drain.verdict == AssignmentDrainVerdict::Abort =>
+        {
+            AuditedRecoveryCheckpoint::RolledBack {
+                cut,
+                origin,
+                rollback: drain.transition.rollback(),
+            }
+        }
+        AuthorityAssignmentDecision::Recovery(_) | AuthorityAssignmentDecision::Drain(_) => {
+            return Err(format!(
+                "assignment {version} recovery checkpoint does not continue through its exact next decision"
+            ));
+        }
+    };
+    if audited
+        .moved_pin_target()
+        .and_then(|target| head.handoff_cut(target))
+        != Some(audited.cut())
+    {
+        return Err(format!(
+            "assignment {version} recovery checkpoint is not pinned to its exact next assignment"
+        ));
+    }
+    Ok(audited)
 }
 
 /// Select the cut that a recovery replacing `predecessor` resumes from. The authority admits

@@ -3497,6 +3497,20 @@ async fn a_genesis_recovery_stays_audited_while_its_successor_is_pending() {
     .await
     .unwrap();
     assert_eq!(decision.recovery_checkpoint, HandoffCut::Genesis);
+    let late_drain = first
+        .next_draining(
+            AssignmentSnapshot::vnodes_from_vec(&[NodeId(1); 4]),
+            vec![SURVIVING_PREDECESSOR],
+            controller.capture_leader_proof().unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        durable
+            .save_if_version(&late_drain, first.version)
+            .await
+            .unwrap(),
+        RotateOutcome::Rotated
+    ));
 
     let audited =
         audit_assignment_snapshot_authority_outcome(&durable, Some(controller.as_ref()), &first)
@@ -3507,6 +3521,153 @@ async fn a_genesis_recovery_stays_audited_while_its_successor_is_pending() {
         audited.propagated_recovery_successor(),
         Some(&decision.target)
     );
+}
+
+async fn record_drain_abort(
+    controller: &ClusterController,
+    durable: &AssignmentSnapshotStore,
+    draining: &AssignmentSnapshot,
+) {
+    let proof = controller.capture_leader_proof().unwrap();
+    let abort =
+        AssignmentDrainDecision::abort(draining.drain_transition.as_ref().unwrap(), proof.clone())
+            .unwrap();
+    assert!(matches!(
+        controller
+            .checkpoint_authority()
+            .unwrap()
+            .record_assignment_drain_decision_with_assignments(&proof, abort, durable)
+            .await
+            .unwrap(),
+        RecordAssignmentDrainDecisionResult::Created(_)
+    ));
+}
+
+/// The leader recorded a drain Abort over a recovery that has not committed yet, then stopped
+/// before it published the rollback. `committed` selects a checkpoint or genesis recovery.
+async fn finalize_a_recorded_drain_abort_over_an_uncommitted_recovery(committed: bool) {
+    let (
+        db,
+        controller,
+        durable,
+        registry,
+        _current,
+        _process_authority,
+        authority_store,
+        _checkpoint_dir,
+    ) = predecessor_failure_fixture(
+        SURVIVING_PREDECESSOR,
+        DEAD_PREDECESSOR,
+        vec![NodeId(1), NodeId(2)],
+        vec![SECOND_FAILURE],
+        committed,
+    )
+    .await;
+    controller.note_unresponsive(&[DEAD_PREDECESSOR]);
+    let live = [NodeId(1), NodeId(2), NodeId(3)];
+    try_rebalance(
+        &db,
+        &controller,
+        &durable,
+        &registry,
+        &live,
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .unwrap();
+    let recovered = durable.load().await.unwrap().unwrap();
+    let recovery_cut = audit_assignment_snapshot_authority_outcome(
+        &durable,
+        Some(controller.as_ref()),
+        &recovered,
+    )
+    .await
+    .unwrap()
+    .handoff_cut()
+    .cloned()
+    .unwrap();
+    assert_eq!(recovery_cut.checkpoint().is_some(), committed);
+    db.pending_vnode_transition.lock().take();
+    let _recovered_dir = install_running_test_vnode_state(&db, &recovered).await;
+
+    let proof = controller.capture_leader_proof().unwrap();
+    let draining = recovered
+        .next_draining(
+            AssignmentSnapshot::vnodes_from_vec(&[NodeId(1), NodeId(1)]),
+            vec![SURVIVING_PREDECESSOR],
+            proof.clone(),
+        )
+        .unwrap();
+    assert!(matches!(
+        durable
+            .save_if_version(&draining, recovered.version)
+            .await
+            .unwrap(),
+        RotateOutcome::Rotated
+    ));
+    record_drain_abort(&controller, &durable, &draining).await;
+
+    let audited = audit_assignment_snapshot_authority_outcome(
+        &durable,
+        Some(controller.as_ref()),
+        &recovered,
+    )
+    .await
+    .expect("the recovery must keep its authority until the rollback is published");
+    assert_eq!(audited.handoff_cut(), Some(&recovery_cut));
+    assert!(matches!(
+        audited.recovery_checkpoint,
+        Some(AuditedRecoveryCheckpoint::RolledBack { .. })
+    ));
+    assert_eq!(
+        startup_committed_assignment(&durable, Some(controller.as_ref()), draining.clone())
+            .await
+            .expect("a restarted process must resolve the retained recovery"),
+        recovered
+    );
+
+    assert_eq!(
+        try_rebalance(
+            &db,
+            &controller,
+            &durable,
+            &registry,
+            &live,
+            RebalanceConfig::test_defaults(),
+        )
+        .await
+        .expect("a recorded drain Abort must still publish its rollback"),
+        Some(draining.version)
+    );
+    let rollback = durable.load().await.unwrap().unwrap();
+    assert!(!rollback.draining);
+    assert_eq!(rollback.vnodes, recovered.vnodes);
+    assert_eq!(registry.assignment_version(), rollback.version);
+    let rollback_fence = rollback.assignment_fence().unwrap();
+    let authority = controller.checkpoint_authority().unwrap();
+    assert_eq!(
+        authority
+            .assignment_handoff_cut(&rollback_fence)
+            .await
+            .unwrap(),
+        Some(recovery_cut)
+    );
+
+    record_assignment_checkpoint_for_test(&authority, &authority_store, &rollback_fence, &proof)
+        .await;
+    audit_assignment_snapshot_authority_outcome(&durable, Some(controller.as_ref()), &recovered)
+        .await
+        .expect_err("a Commit under the rollback must retire the recovery it replaced");
+}
+
+#[tokio::test]
+async fn a_recorded_drain_abort_publishes_over_an_uncommitted_checkpoint_recovery() {
+    finalize_a_recorded_drain_abort_over_an_uncommitted_recovery(true).await;
+}
+
+#[tokio::test]
+async fn a_recorded_drain_abort_publishes_over_an_uncommitted_genesis_recovery() {
+    finalize_a_recorded_drain_abort_over_an_uncommitted_recovery(false).await;
 }
 
 #[tokio::test]
@@ -5750,6 +5911,7 @@ struct PublishedDrain {
     durable: Arc<AssignmentSnapshotStore>,
     committed: AssignmentSnapshot,
     draining: AssignmentSnapshot,
+    authority_store: Arc<dyn ObjectStore>,
     _process_authority: Arc<laminar_core::cluster::control::ProcessLeaseAuthority>,
     _leader_lease: tokio::sync::watch::Sender<Option<laminar_core::cluster::control::LeaderLease>>,
 }
@@ -5770,7 +5932,8 @@ async fn published_drain() -> PublishedDrain {
         Some(Arc::clone(&durable)),
     );
     let process_authority = install_test_process_authority(&controller, &[local]).await;
-    let leader_lease = grant_test_leadership(&controller).await;
+    let authority_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let leader_lease = grant_test_leadership_on(&controller, Arc::clone(&authority_store)).await;
     let draining = committed
         .next_draining(
             BTreeMap::from([(0, NodeId(2))]),
@@ -5793,6 +5956,7 @@ async fn published_drain() -> PublishedDrain {
         durable,
         committed,
         draining,
+        authority_store,
         _process_authority: process_authority,
         _leader_lease: leader_lease,
     }
@@ -5906,6 +6070,113 @@ async fn watcher_suspends_once_for_a_drain_whose_leader_was_superseded() {
     watching.await.unwrap();
 }
 
+/// Once the leader's assignment certificate is withdrawn, no recovery round starts over a decided
+/// drain, so yielding to recovery would strand the decision.
+#[tokio::test]
+async fn live_finalization_publishes_a_recorded_drain_abort_during_recovery() {
+    use crate::coordinated_recovery::current_recovery_assignment_fence;
+
+    let published = published_drain().await;
+    let watcher = published.watcher().await;
+    let PublishedDrain {
+        controller,
+        durable,
+        committed,
+        draining,
+        ..
+    } = &published;
+    let (db, registry) = (&watcher.db, &watcher.registry);
+    let _checkpoint_dir = install_running_test_vnode_state(db, committed).await;
+    controller.set_recovering(true);
+    db.fence_coordinated_recovery_lifecycle();
+    controller.publish_checkpoint_assignment_fence(None);
+    db.publish_local_vnode_state_report(controller, &registry.versioned_snapshot(), false)
+        .await
+        .unwrap();
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+    assert_eq!(
+        current_recovery_assignment_fence(db, controller, deadline())
+            .await
+            .unwrap(),
+        Some(committed.assignment_fence().unwrap()),
+        "recovery settles an undecided drain"
+    );
+
+    record_drain_abort(controller, durable, draining).await;
+    current_recovery_assignment_fence(db, controller, deadline())
+        .await
+        .expect_err("recovery must not freeze the predecessor of a decided drain");
+
+    try_rebalance(
+        db,
+        controller,
+        durable,
+        registry,
+        &[NodeId(1), NodeId(2)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .expect("live finalization must publish a recorded drain Abort");
+    let rollback = durable.load().await.unwrap().unwrap();
+    assert!(!rollback.draining);
+    assert_eq!(rollback.version, draining.version);
+    assert_eq!(rollback.vnodes, committed.vnodes);
+
+    db.publish_local_vnode_state_report(controller, &registry.versioned_snapshot(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        current_recovery_assignment_fence(db, controller, deadline())
+            .await
+            .unwrap(),
+        Some(rollback.assignment_fence().unwrap()),
+        "recovery must be able to start over the published rollback"
+    );
+}
+
+#[tokio::test]
+async fn live_finalization_publishes_a_recorded_drain_commit_during_recovery() {
+    let published = published_drain().await;
+    let watcher = published.watcher().await;
+    let PublishedDrain {
+        controller,
+        durable,
+        draining,
+        authority_store,
+        ..
+    } = &published;
+    let authority = controller.checkpoint_authority().unwrap();
+    let transition = draining.drain_transition.as_ref().unwrap();
+    let proof = controller.capture_leader_proof().unwrap();
+    let handoff = record_assignment_checkpoint_for_test(
+        &authority,
+        authority_store,
+        &transition.predecessor,
+        &proof,
+    )
+    .await;
+    let commit = AssignmentDrainDecision::commit(transition, proof.clone(), handoff).unwrap();
+    authority
+        .record_assignment_drain_decision_with_assignments(&proof, commit, durable)
+        .await
+        .unwrap();
+    controller.set_recovering(true);
+
+    try_rebalance(
+        &watcher.db,
+        controller,
+        durable,
+        &watcher.registry,
+        &[NodeId(1), NodeId(2)],
+        RebalanceConfig::test_defaults(),
+    )
+    .await
+    .expect("live finalization must publish a recorded drain Commit");
+    let target = durable.load().await.unwrap().unwrap();
+    assert!(!target.draining);
+    assert_eq!(target.assignment_fence().unwrap(), transition.target);
+}
+
 #[tokio::test]
 async fn draining_retry_yield_to_recovery_preserves_exact_predecessor_reactivation() {
     use laminar_core::shuffle::{ShuffleReceiver, ShuffleSender};
@@ -5919,6 +6190,7 @@ async fn draining_retry_yield_to_recovery_preserves_exact_predecessor_reactivati
         draining,
         _process_authority,
         _leader_lease,
+        ..
     } = published_drain().await;
     let self_boot = controller.recovery_incarnation();
 

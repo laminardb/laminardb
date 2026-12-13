@@ -41,11 +41,11 @@ pub use catalog_manifest::{
 pub use leader::leader_of;
 pub use leader_lease::{
     lease_grants_leadership, lease_grants_proof, AssignmentDrainDecision, AssignmentDrainVerdict,
-    AssignmentRecoveryDecision, ClusterArtifactCleanupCursor, ClusterArtifactCleanupPhase,
-    ClusterAttemptStatus, ClusterCheckpointAuthorityError, ClusterCommitHead,
-    ClusterOutcomeInventory, ClusterOutcomeRetentionBoundary, HandoffCut, IndexedClusterCommit,
-    LeaderCandidacy, LeaderLease, LeaderLeaseConfig, LeaderLeaseManager, LeaderLeaseObservation,
-    LeaderLeaseOwner, LeaderLeaseStore, LeaseError, LeaseOutcome,
+    AssignmentRecoveryDecision, AuthorityAssignmentDecision, ClusterArtifactCleanupCursor,
+    ClusterArtifactCleanupPhase, ClusterAttemptStatus, ClusterCheckpointAuthorityError,
+    ClusterCommitHead, ClusterOutcomeInventory, ClusterOutcomeRetentionBoundary, HandoffCut,
+    IndexedClusterCommit, LeaderCandidacy, LeaderLease, LeaderLeaseConfig, LeaderLeaseManager,
+    LeaderLeaseObservation, LeaderLeaseOwner, LeaderLeaseStore, LeaseError, LeaseOutcome,
     RecordAssignmentDrainDecisionResult, RecordAssignmentRecoveryDecisionResult,
     SubscriptionReplayPin, SubscriptionReplayPinAcquire, SUBSCRIPTION_REPLAY_PIN_RENEW_INTERVAL,
 };

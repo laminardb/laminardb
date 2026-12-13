@@ -848,6 +848,7 @@ pub enum RecordAssignmentRecoveryDecisionResult {
     },
 }
 
+/// Immutable decision that settles one assignment version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -855,8 +856,10 @@ pub enum RecordAssignmentRecoveryDecisionResult {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-enum AuthorityAssignmentDecision {
+pub enum AuthorityAssignmentDecision {
+    /// A drain committed its target or rolled back to its predecessor's owners.
     Drain(AssignmentDrainDecision),
+    /// A recovery replaced the predecessor.
     Recovery(AssignmentRecoveryDecision),
 }
 
@@ -879,11 +882,7 @@ impl AuthorityAssignmentDecision {
         match self {
             Self::Drain(decision) => match decision.verdict {
                 AssignmentDrainVerdict::Commit => decision.transition.target.clone(),
-                AssignmentDrainVerdict::Abort => {
-                    let mut target = decision.transition.predecessor.clone();
-                    target.assignment_version = decision.transition.target.assignment_version;
-                    target
-                }
+                AssignmentDrainVerdict::Abort => decision.transition.rollback(),
             },
             Self::Recovery(decision) => decision.target.clone(),
         }
@@ -4734,8 +4733,7 @@ impl LeaderLeaseStore {
     fn aborted_handoff_target(
         transition: &AssignmentDrainTransition,
     ) -> Result<CheckpointAssignmentFence, ClusterCheckpointAuthorityError> {
-        let mut target = transition.predecessor.clone();
-        target.assignment_version = transition.target.assignment_version;
+        let target = transition.rollback();
         if !target.is_canonical() {
             return Err(LeaseError::Invalid(
                 "assignment drain abort produced an invalid handoff target".into(),
@@ -5022,7 +5020,11 @@ impl LeaderLeaseStore {
         }
     }
 
-    async fn assignment_decision(
+    /// Read the immutable decision of either kind for one exact target assignment version.
+    ///
+    /// # Errors
+    /// Fails closed on malformed or incomplete authority history.
+    pub async fn assignment_decision(
         &self,
         target_version: u64,
     ) -> Result<Option<AuthorityAssignmentDecision>, ClusterCheckpointAuthorityError> {

@@ -46,7 +46,10 @@ use recovery_adoption::{
 };
 
 mod recovery_cut;
-use recovery_cut::{recovery_origin, select_recovery_cut, validate_superseded_attempt_follows_cut};
+use recovery_cut::{
+    audit_moved_recovery_pin, recovery_origin, select_recovery_cut,
+    validate_superseded_attempt_follows_cut,
+};
 
 /// Tunables for the rebalance control plane.
 #[derive(Debug, Clone, Copy)]
@@ -1366,6 +1369,13 @@ enum AuditedRecoveryCheckpoint {
         origin: Option<CheckpointAssignmentFence>,
         successor: CheckpointAssignmentFence,
     },
+    /// The unresolved cut has been carried forward to the rollback of an aborted drain, whose
+    /// authority decision is durable but which may not be materialized yet.
+    RolledBack {
+        cut: HandoffCut,
+        origin: Option<CheckpointAssignmentFence>,
+        rollback: CheckpointAssignmentFence,
+    },
     /// This target has committed its own successor cut and consumed the older handoff pin.
     Consumed {
         cut: HandoffCut,
@@ -1378,6 +1388,7 @@ impl AuditedRecoveryCheckpoint {
         match self {
             Self::Active { cut, .. }
             | Self::Propagated { cut, .. }
+            | Self::RolledBack { cut, .. }
             | Self::Consumed { cut, .. } => cut,
         }
     }
@@ -1387,6 +1398,7 @@ impl AuditedRecoveryCheckpoint {
         match self {
             Self::Active { origin, .. }
             | Self::Propagated { origin, .. }
+            | Self::RolledBack { origin, .. }
             | Self::Consumed { origin, .. } => origin.as_ref(),
         }
     }
@@ -1407,6 +1419,15 @@ impl AuditedRecoveryCheckpoint {
     fn propagated_successor(&self) -> Option<&CheckpointAssignmentFence> {
         match self {
             Self::Propagated { successor, .. } => Some(successor),
+            Self::Active { .. } | Self::RolledBack { .. } | Self::Consumed { .. } => None,
+        }
+    }
+
+    /// The assignment that holds the unresolved pin once it left this target.
+    fn moved_pin_target(&self) -> Option<&CheckpointAssignmentFence> {
+        match self {
+            Self::Propagated { successor, .. } => Some(successor),
+            Self::RolledBack { rollback, .. } => Some(rollback),
             Self::Active { .. } | Self::Consumed { .. } => None,
         }
     }
@@ -1904,49 +1925,7 @@ fn audit_materialized_recovery_with_authority<'a>(
             )?;
             AuditedRecoveryCheckpoint::Consumed { cut, origin }
         } else {
-            // Recording the exact next recovery decision moves the unresolved pin from this
-            // materialized target to its successor before that successor proposal is installed.
-            // Retain authority for this transient head only when all four immutable edges agree:
-            // D(n), D(n+1), the successor-keyed pin, and the unchanged committed cut.
-            let successor_version = snapshot
-                .version
-                .checked_add(1)
-                .ok_or_else(|| "assignment version exhausted during recovery audit".to_string())?;
-            let successor = authority
-                .assignment_recovery_decision(successor_version)
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| {
-                    format!(
-                        "assignment {} recovery checkpoint was superseded before the target committed",
-                        snapshot.version
-                    )
-                })?;
-            if successor.predecessor != decision.target
-                || successor.recovery_checkpoint != decision.recovery_checkpoint
-                || successor.recovery_checkpoint != cut
-            {
-                return Err(format!(
-                    "assignment {} recovery checkpoint does not continue through its exact successor decision",
-                    snapshot.version
-                ));
-            }
-            if commit_head.handoff_cut(&successor.target) != Some(&cut) {
-                return Err(format!(
-                    "assignment {} recovery checkpoint is not pinned to its exact pending successor",
-                    snapshot.version
-                ));
-            }
-            let origin = recovery_origin(
-                &commit_head,
-                &decision.predecessor,
-                "propagated assignment recovery",
-            )?;
-            AuditedRecoveryCheckpoint::Propagated {
-                cut,
-                origin,
-                successor: successor.target,
-            }
+            audit_moved_recovery_pin(authority, &commit_head, &decision).await?
         };
         Ok((
             decision.predecessor,
@@ -2029,7 +2008,7 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
             .assignment_fence()
             .map_err(|error| error.to_string())?;
         let pin_target = audited_recovery
-            .propagated_successor()
+            .moved_pin_target()
             .cloned()
             .unwrap_or_else(|| target.clone());
         let decision = tokio::time::timeout_at(
@@ -3823,11 +3802,14 @@ async fn leased_processes(
 }
 
 /// Whether coordinated recovery settles this drain. A round freezes the drain's whole predecessor
-/// roster, so once a process of that roster is gone only live finalization can settle it.
+/// roster, so once a process of that roster is gone only live finalization can settle it. Live
+/// finalization also publishes a decision that is already recorded: a leader without its local
+/// assignment certificate cannot start a round over a decided drain.
 ///
 /// INVARIANT: the leader commits no checkpoint while it recovers, and the round that ends recovery
-/// restarts every source from the last commit. So an Abort that live finalization publishes before a
-/// missing process stops loses no input, whatever that process has read past its drain cut.
+/// restarts every source from the last commit, which is also the handoff cut of a committed drain.
+/// So live finalization loses no input by publishing an Abort or a recorded decision before every
+/// process stops, whatever a process has read past its drain cut.
 async fn recovery_settles_drain(
     controller: &ClusterController,
     draining: &AssignmentSnapshot,
@@ -3842,6 +3824,19 @@ async fn recovery_settles_drain(
         .map(|transition| &transition.predecessor)
         .ok_or_else(|| "draining assignment has no exact transition".to_string())?;
     if !crate::coordinated_recovery::recovery_fence_participants_present(controller, predecessor) {
+        return Ok(false);
+    }
+    let authority = controller
+        .checkpoint_authority()
+        .map_err(|error| error.to_string())?;
+    let decision = tokio::time::timeout_at(
+        deadline,
+        authority.assignment_drain_decision(draining.version),
+    )
+    .await
+    .map_err(|_| "drain decision read timed out".to_string())?
+    .map_err(|error| error.to_string())?;
+    if decision.is_some() {
         return Ok(false);
     }
     let participant_ids = predecessor.participant_ids();

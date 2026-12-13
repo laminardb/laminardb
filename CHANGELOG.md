@@ -174,6 +174,11 @@
   without end ("genesis recovery cannot install while checkpoint artifacts remain"). The leader
   restarted first and reserved its next checkpoint, which the other nodes took for a leftover of the
   stopped pipeline.
+- Cluster: a vnode handover whose outcome was recorded but not yet published, because the leader
+  died or the object store failed in between, can no longer stay pending for good. Every retry
+  failed with "target version N was settled by assignment drain" when a recovery had not committed
+  a checkpoint since, or "live source-drain finalization yielded to coordinated recovery authority"
+  during a recovery round.
 - Cluster: a node that replaces one that had reported a fault accepts the recovery Release covering
   that fault when the round stopped it. It reported a fault of its own, which cost every node a
   second recovery round.
