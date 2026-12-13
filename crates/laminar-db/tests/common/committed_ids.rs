@@ -14,7 +14,7 @@ use super::killed_pipeline::{location, ChildPipeline};
 const CATCH_UP: Duration = Duration::from_secs(120);
 
 /// How often the sink committed each id.
-type Committed = BTreeMap<i64, u32>;
+pub type Committed = BTreeMap<i64, u32>;
 
 /// The output table of a child pipeline under `dir`.
 pub fn output_table(dir: &Path) -> PathBuf {
@@ -37,7 +37,7 @@ pub fn forward_ids_to_output(dir: &Path) -> [String; 2] {
 /// The ids the sink committed; empty until it created the table.
 // The Delta provider takes its storage options as a std `HashMap`.
 #[allow(clippy::disallowed_types)]
-async fn committed(output: &Path) -> Committed {
+pub async fn committed(output: &Path) -> Committed {
     let mut ids = Committed::new();
     let ctx = datafusion::prelude::SessionContext::new();
     if laminar_connectors::lakehouse::delta_table_provider::register_delta_table(

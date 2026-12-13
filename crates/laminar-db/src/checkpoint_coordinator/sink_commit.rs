@@ -59,8 +59,13 @@ async fn external_sink_commit_gate(
 }
 
 impl CheckpointCoordinator {
+    /// Clean up the aborted `attempt` in the commit namespace of `identity`, the pipeline that
+    /// opened it. Settling another pipeline's attempt, across a topology migration, skips this
+    /// pipeline's sinks that the attempt never recorded.
+    #[allow(clippy::too_many_arguments)] // Exact abort authority stays visible at connector I/O.
     pub(super) async fn cleanup_aborted_external_sinks_until(
         &self,
+        identity: &PipelineIdentity,
         attempt: CheckpointAttempt,
         participant_ids: &[u64],
         manifests: &[&CheckpointManifest],
@@ -76,12 +81,12 @@ impl CheckpointCoordinator {
                 "external sink cleanup requires a nonzero fencing token".into(),
             ));
         }
-        let identity = self.expected_pipeline_identity()?;
+        let is_own_attempt = *identity == self.expected_pipeline_identity()?;
         let deployment_id = self.expected_deployment_id()?.to_owned();
-        let mut pending = self
-            .sinks
-            .iter()
-            .filter(|sink| sink.handle.checkpoint_committable());
+        let mut pending = self.sinks.iter().filter(|sink| {
+            sink.handle.checkpoint_committable()
+                && (is_own_attempt || is_sink_recorded(manifests, open_intents, &sink.name))
+        });
         let mut active = FuturesOrdered::new();
         for sink in pending.by_ref().take(MAX_EXTERNAL_SINK_COMMIT_CONCURRENCY) {
             active.push_back(self.cleanup_aborted_external_sink_until(
@@ -91,7 +96,7 @@ impl CheckpointCoordinator {
                 manifests,
                 open_intents,
                 fencing_token,
-                &identity,
+                identity,
                 &deployment_id,
                 deadline,
             ));
@@ -109,7 +114,7 @@ impl CheckpointCoordinator {
                     manifests,
                     open_intents,
                     fencing_token,
-                    &identity,
+                    identity,
                     &deployment_id,
                     deadline,
                 ));
@@ -270,8 +275,12 @@ impl CheckpointCoordinator {
         Ok(entries)
     }
 
+    /// Publish `attempt` in the commit namespace of `identity`, the pipeline that committed it.
+    /// A topology migration's target recovering the parent's cut publishes it under the parent,
+    /// for the sinks the cut prepared: one the migration added has nothing in it.
     pub(super) async fn commit_external_sinks_until(
         &self,
+        identity: &PipelineIdentity,
         attempt: CheckpointAttempt,
         manifests: &[&CheckpointManifest],
         fencing_token: u64,
@@ -286,12 +295,12 @@ impl CheckpointCoordinator {
                 "external checkpoint publication requires a nonzero fencing token".into(),
             ));
         }
-        let identity = self.expected_pipeline_identity()?;
+        let is_own_cut = *identity == self.expected_pipeline_identity()?;
         let deployment_id = self.expected_deployment_id()?.to_owned();
-        let mut pending = self
-            .sinks
-            .iter()
-            .filter(|sink| sink.handle.checkpoint_committable());
+        let mut pending = self.sinks.iter().filter(|sink| {
+            sink.handle.checkpoint_committable()
+                && (is_own_cut || is_sink_prepared(manifests, &sink.name))
+        });
         let mut active = FuturesOrdered::new();
         for sink in pending.by_ref().take(MAX_EXTERNAL_SINK_COMMIT_CONCURRENCY) {
             active.push_back(self.commit_external_sink_until(
@@ -300,7 +309,7 @@ impl CheckpointCoordinator {
                 manifests,
                 fencing_token,
                 predecessor,
-                &identity,
+                identity,
                 &deployment_id,
                 deadline,
             ));
@@ -317,7 +326,7 @@ impl CheckpointCoordinator {
                     manifests,
                     fencing_token,
                     predecessor,
-                    &identity,
+                    identity,
                     &deployment_id,
                     deadline,
                 ));
@@ -659,6 +668,29 @@ async fn load_external_sink_abort_entry(
         descriptor: CoordinatedAbortDescriptor::Prepared(descriptor_payload),
         artifact_intent,
     }))
+}
+
+/// Whether every participant of a cut prepared a descriptor for `sink`.
+fn is_sink_prepared(manifests: &[&CheckpointManifest], sink: &str) -> bool {
+    manifests
+        .iter()
+        .all(|manifest| find_prepared_sink_descriptor(manifest, sink).is_ok())
+}
+
+/// Whether an aborted attempt recorded `sink`: every prepared participant has its descriptor and
+/// every open one its artifact intent, or no intent at all.
+fn is_sink_recorded(
+    manifests: &[&CheckpointManifest],
+    open_intents: &std::collections::BTreeMap<u64, Option<Vec<CheckpointSinkArtifactIntent>>>,
+    sink: &str,
+) -> bool {
+    is_sink_prepared(manifests, sink)
+        && open_intents.values().flatten().all(|intents| {
+            intents.is_empty()
+                || intents
+                    .binary_search_by(|intent| intent.sink_name.as_str().cmp(sink))
+                    .is_ok()
+        })
 }
 
 fn find_prepared_sink_descriptor<'a>(

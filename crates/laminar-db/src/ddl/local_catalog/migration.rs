@@ -169,19 +169,22 @@ impl LaminarDB {
     /// [`TopologyMigrationPhase::Committed`](super::TopologyMigrationPhase::Committed). A running pipeline holds its periodic checkpoints,
     /// takes one, stops, records the migration and starts again from that checkpoint, and the
     /// phase is [`TopologyMigrationPhase::Active`](super::TopologyMigrationPhase::Active). Its sources are not paused: rows read after
-    /// that checkpoint are processed again after the restart, as on any restart, so sinks may
-    /// receive them twice. The migration finishes even if the caller stops waiting for it.
+    /// that checkpoint are processed again after the restart, as on any restart, so at-least-once
+    /// sinks may receive them twice; exactly-once sinks publish them once, since the stop aborts
+    /// their open epoch. The migration finishes even if the caller stops waiting for it.
     ///
     /// # Errors
     /// Refuses, before recording anything or stopping the pipeline: a pipeline that is neither
-    /// stopped nor running, a database without a committed local checkpoint, exactly-once
-    /// delivery, process functions, custom functions or optimizer rules, other statements, an
-    /// object dropped and created again, a kept object whose definition changes, table and lookup
-    /// table changes, interval or temporal joins, added objects whose state cannot start empty, and
-    /// added stateful objects that read changes made before the checkpoint, except a materialized
-    /// view reading a kept changelog aggregate or changelog view directly, which starts from its
-    /// rows at the checkpoint, and an added materialized view over a kept append-only view. A running pipeline whose migration fails before it is
-    /// recorded starts again unchanged and returns the failure. A migration that is recorded but
+    /// stopped nor running, a database without a committed local checkpoint, a stopped
+    /// exactly-once pipeline, process functions, custom functions or optimizer rules, other
+    /// statements, an object dropped and created again, a kept object whose definition changes,
+    /// table and lookup table changes, interval or temporal joins, added objects whose state cannot
+    /// start empty, and added stateful objects that read changes made before the checkpoint,
+    /// except a materialized view reading a kept changelog aggregate or changelog view directly,
+    /// which starts from its rows at the checkpoint, and an added materialized view over a kept
+    /// append-only view. A running
+    /// pipeline whose migration fails before it is recorded starts again unchanged and returns the
+    /// failure, as does one whose exactly-once sinks have not published the latest checkpoint. A migration that is recorded but
     /// whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
     /// receipt; the next start runs it. A version a storage failure may have recorded, or
     /// recorded definitions that then fail to install, fence this process; the next process reads
@@ -269,6 +272,14 @@ impl LaminarDB {
         statements: &[String],
         bootstrap: LocalTopologyBootstrap,
     ) -> Result<ExecuteResult, DbError> {
+        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce {
+            return Err(DbError::Unsupported(
+                "a stopped exactly-once pipeline cannot migrate: its sinks' last epoch stays open \
+                 until the running pipeline settles it; start the pipeline, then migrate it while \
+                 it runs"
+                    .into(),
+            ));
+        }
         let parent = self.committed_parent().await?;
         let compiled = match self
             .compile_topology_migration(&parent.catalog.latest.entries, statements)
@@ -345,9 +356,7 @@ impl LaminarDB {
 
     fn ensure_topology_migration_allowed(&self) -> Result<(), DbError> {
         self.ensure_local_checkpoint("migrating a topology")?;
-        let refusal = if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce {
-            "exactly-once delivery"
-        } else if !self.connector_manager.lock().process_functions().is_empty() {
+        let refusal = if !self.connector_manager.lock().process_functions().is_empty() {
             "process functions, whose bindings are fixed for a checkpoint namespace"
         } else if self.has_custom_planning_extensions() {
             "custom functions or optimizer rules"
