@@ -157,10 +157,11 @@ pub(super) fn change_stream_options(
         Some(MongoResumePosition::ResumeAfter(token)) => options.resume_after = Some(token.clone()),
         Some(MongoResumePosition::StartAfter(token)) => options.start_after = Some(token.clone()),
         Some(MongoResumePosition::StartAt(at)) => {
-            options.start_at_operation_time = Some(if changelog {
-                next_cluster_time(*at)
-            } else {
-                *at
+            options.start_at_operation_time = Some(match config.output_mode {
+                // These rows add to what the snapshot copied rather than overwrite a key, so the
+                // stream skips the snapshot's own time.
+                SourceOutputMode::Changelog | SourceOutputMode::Insert => next_cluster_time(*at),
+                SourceOutputMode::History | SourceOutputMode::Document => *at,
             });
         }
         None => {}

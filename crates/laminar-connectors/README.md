@@ -34,8 +34,8 @@ composition before any connector I/O.
 `mongodb-cdc` reads one collection's change stream with the official Rust driver and delivers it
 straight to sinks: MongoDB → LaminarDB → destinations, with no broker in between. It runs in
 embedded and single-node server mode. A cluster runs `history` or `document` with
-`snapshot.mode=never` on one node at a time ([Cluster](#cluster)) and rejects the initial copy,
-which `changelog` needs.
+`snapshot.mode=never` on one node at a time ([Cluster](#cluster)), and rejects the initial copy,
+which `changelog` needs, and `insert`.
 
 New to it? [Try it locally](#try-mongodb-cdc-locally) first.
 
@@ -44,6 +44,7 @@ New to it? [Try it locally](#try-mongodb-cdc-locally) first.
 | `history` (default) | One immutable, versioned record per change event (and per snapshot copy) | Append-only | Append-only sinks; tested with files, Delta and Iceberg append, PostgreSQL append, and MongoDB `cdc_replay` |
 | `document` | Full post-image → keyed put; delete → key-only tombstone | Keyed upsert | PostgreSQL upsert + `changelog.mode`, Delta `write.mode=upsert` |
 | `changelog` | Z-set with a trailing `__weight BIGINT NOT NULL`: insert `+1`, delete `−1` pre-image, update or replace `−1` pre-image then `+1` post-image | Full changelog | Projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates and materialized views, and full-changelog sinks; windows, temporal joins and append-only sinks are rejected. Needs `snapshot.mode=initial` ([Changelog](#changelog)) |
+| `insert` | One row of typed columns per inserted document; a delete is skipped; an update or replace stops the source | Append-only | Windows, joins, aggregates and append-only sinks, for collections whose documents are only inserted ([Insert streams](#insert-streams)) |
 
 `snapshot.mode=never` (default) captures changes made after the source first opens; documents
 that already exist, and changes older than the oplog, are not read. `snapshot.mode=initial` first
@@ -275,11 +276,46 @@ SELECT side, SUM(qty) AS total, COUNT(*) AS levels FROM book GROUP BY side;
   ([Initial snapshot](#initial-snapshot)).
 - Columns, keys and types follow [document replication](#document-replication): the `PRIMARY KEY`
   is the document key, non-key columns are nullable because a document may omit them, and
-  `objectid.columns` and `document.json.column` apply. `change.time.column` is document-only.
+  `objectid.columns` and `document.json.column` apply. `change.time.column` does not apply.
 - Consumers are projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates (with
   `EMIT CHANGES`, or in a materialized view), and full-changelog sinks such as PostgreSQL upsert
   with `changelog.mode = 'true'` and Delta `write.mode = 'upsert'`. Windows, temporal joins and
   append-only sinks are rejected.
+
+#### Insert streams
+
+`insert` mode reads a collection whose documents are only inserted, such as trades, events or log
+records, as an append-only stream of typed rows. Windows, joins, aggregates and append-only sinks
+read it like any append-only source:
+
+```sql
+CREATE SOURCE trades (_id BIGINT NOT NULL, symbol VARCHAR, qty BIGINT, ts TIMESTAMP NOT NULL,
+    WATERMARK FOR ts AS ts - INTERVAL '1' SECOND)
+FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection' = 'trades',
+    'output.mode' = 'insert', 'snapshot.mode' = 'initial');
+
+CREATE STREAM per_second AS
+SELECT symbol, COUNT(*) AS trades FROM trades
+GROUP BY symbol, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE;
+```
+
+- Each inserted document becomes one row. A delete, such as a TTL expiry or a cleanup, is skipped:
+  rows keep what was inserted.
+- An update or replace stops the source and names the document; no row is emitted for it. Read a
+  collection whose documents change with `changelog` or `document`.
+- An insert event carries the inserted document, so the collection needs no pre- and post-images
+  and `full.document.mode` can stay at its default. A change-stream `pipeline` is rejected: it
+  could hide an update.
+- Columns and types follow [document replication](#document-replication), including
+  `objectid.columns` and `document.json.column`, but rows are appended, so declare no
+  `PRIMARY KEY`. A `NOT NULL` column fails the batch, naming the document, when a document omits
+  the field or holds `null` in it.
+- `snapshot.mode=initial` copies the existing documents first; the stream starts just after the
+  copy's snapshot time, so no document is counted twice ([Initial snapshot](#initial-snapshot)).
+- `change.time.column` receives each insert's server wall time and needs `snapshot.mode=never`,
+  because a copied document carries no insert time.
+- At-least-once: a replay after a crash can append a document again, and its `_id` identifies it.
+  Embedded and single-node only; a cluster rejects it.
 
 #### Initial snapshot
 
@@ -288,8 +324,8 @@ at *T*, commits *T* in a checkpoint before copying anything, copies the collecti
 order with `readConcern: snapshot` at *T*, then streams every change at or after *T*. The copy
 holds every write at or before *T* and the stream every change at or after it, so nothing is
 missed. Changes at exactly *T* (whole transactions included) arrive twice; puts, deletes and
-history consumers tolerate that. A `changelog` starts its stream just after *T* instead, so no
-write is counted twice. Resume tokens are never decoded.
+history consumers tolerate that. A `changelog` or `insert` stream starts just after *T* instead,
+so no write is counted twice. Resume tokens are never decoded.
 
 - A restart during the copy resumes after the last checkpointed `_id` at the same *T*. A
   restart before *T* commits copies nothing, so no partial copy can mix two snapshot times.
@@ -351,7 +387,7 @@ write is counted twice. Resume tokens are never decoded.
   input when its `PRIMARY KEY` holds every join column and the watermarked event-time column
   (such as a `TIMESTAMP` `_id`). The initial copy is rejected in a cluster, so a document joins
   only once a change after the source's start emits it.
-- `snapshot.mode=initial` is rejected in a cluster.
+- `snapshot.mode=initial` and `output.mode=insert` are rejected in a cluster.
 
 ### PostgreSQL CDC
 

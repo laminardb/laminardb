@@ -109,12 +109,16 @@ pub enum SourceOutputMode {
     /// delete retracts the pre-image, and an update or replace retracts the pre-image then adds
     /// the post-image.
     Changelog,
+    /// Each inserted document becomes one appended row of typed columns. A delete is skipped,
+    /// so rows keep what was inserted, and an update or replace stops the source.
+    Insert,
 }
 
 str_enum!(SourceOutputMode, lowercase, ConnectorError, "unknown output mode",
     History => "history";
     Document => "document";
-    Changelog => "changelog"
+    Changelog => "changelog";
+    Insert => "insert"
 );
 
 impl SourceOutputMode {
@@ -123,7 +127,7 @@ impl SourceOutputMode {
     pub fn projects_documents(self) -> bool {
         match self {
             Self::History => false,
-            Self::Document | Self::Changelog => true,
+            Self::Document | Self::Changelog | Self::Insert => true,
         }
     }
 }
@@ -272,24 +276,41 @@ impl MongoDbSourceConfig {
                     .into(),
             ));
         }
-        if self.change_time_column.is_some() && self.output_mode != SourceOutputMode::Document {
-            return Err(ConnectorError::ConfigurationError(
-                "MongoDB CDC change.time.column requires output.mode=document".into(),
-            ));
+        if self.change_time_column.is_some() {
+            match self.output_mode {
+                SourceOutputMode::Document => {}
+                SourceOutputMode::Insert if self.snapshot_mode == SnapshotMode::Never => {}
+                SourceOutputMode::Insert => {
+                    return Err(ConnectorError::ConfigurationError(
+                        "MongoDB CDC change.time.column in output.mode=insert requires \
+                         snapshot.mode=never: a copied document carries no insert time"
+                            .into(),
+                    ));
+                }
+                SourceOutputMode::History | SourceOutputMode::Changelog => {
+                    return Err(ConnectorError::ConfigurationError(
+                        "MongoDB CDC change.time.column requires output.mode=document or insert"
+                            .into(),
+                    ));
+                }
+            }
         }
         match self.output_mode {
             SourceOutputMode::History => {
                 if !self.objectid_columns.is_empty() || self.document_json_column.is_some() {
                     return Err(ConnectorError::ConfigurationError(
                         "MongoDB CDC objectid.columns and document.json.column require \
-                         output.mode=document or changelog"
+                         output.mode=document, changelog or insert"
                             .into(),
                     ));
                 }
             }
-            SourceOutputMode::Document | SourceOutputMode::Changelog => {
+            SourceOutputMode::Document | SourceOutputMode::Changelog | SourceOutputMode::Insert => {
                 let mode = self.output_mode;
-                if self.full_document_mode != FullDocumentMode::RequirePostImage {
+                // An insert event always carries the inserted document.
+                if mode != SourceOutputMode::Insert
+                    && self.full_document_mode != FullDocumentMode::RequirePostImage
+                {
                     return Err(ConnectorError::ConfigurationError(format!(
                         "MongoDB CDC output.mode={mode} requires full.document.mode=required: \
                          each update needs the exact post-image"
@@ -298,7 +319,8 @@ impl MongoDbSourceConfig {
                 if !self.pipeline.is_empty() {
                     return Err(ConnectorError::ConfigurationError(format!(
                         "MongoDB CDC output.mode={mode} cannot use a change-stream pipeline; \
-                         filtering changes would leave stale documents downstream"
+                         filtering changes would leave stale documents downstream or hide an \
+                         update that stops an insert stream"
                     )));
                 }
                 if mode == SourceOutputMode::Changelog
