@@ -12,7 +12,6 @@ use laminar_core::catalog::{
 };
 use rustc_hash::FxHashSet;
 
-use crate::config::{BackpressurePolicy, LaminarConfig};
 use crate::db::LaminarDB;
 use crate::error::DbError;
 use crate::pipeline_lifecycle::CompiledLocalTopology;
@@ -75,14 +74,12 @@ pub(super) async fn refuse_unseeded_additions(
     }
 
     let seeds = target.graph.added_view_seeds(&added_views, &added_names)?;
-    if seed_can_fail_the_first_cycle(&candidate.config) {
+    if candidate.config.seed_can_fail_the_first_cycle() {
         if let Some(seed) = seeds.first() {
             return Err(DbError::Unsupported(format!(
-                "added materialized view '{}' starts from the rows of '{}' at the checkpoint, \
-                 which can fill its input before the view first runs and stop every start under \
-                 the fail backpressure policy; migrate under the backpressure policy, or without \
-                 a byte limit and with more than one buffered batch",
-                seed.view, seed.upstream
+                "added {}; migrate under the backpressure policy, or without a byte limit and \
+                 with more than one buffered batch",
+                seed.fail_policy_conflict()
             )));
         }
     }
@@ -116,18 +113,6 @@ pub(super) async fn refuse_unseeded_additions(
         )));
     }
     Ok(())
-}
-
-/// Whether a seed can stop the target's first cycle. Recovery queues each seed as one batch,
-/// of any size, before the view first runs, and every producer upstream of the view checks and
-/// fills the view's input before that. Under the `Fail` policy a byte limit, or a limit of one
-/// batch, finds that input over its bound (a seeded view's producers emit one batch a run), and
-/// every later start queues the same seed again. The `Backpressure` policy holds the producers
-/// until the view drains its input, and `ShedOldest` never fails a cycle.
-fn seed_can_fail_the_first_cycle(config: &LaminarConfig) -> bool {
-    config.pipeline_backpressure_policy == BackpressurePolicy::Fail
-        && (config.pipeline_max_input_buf_bytes.is_some()
-            || config.pipeline_max_input_buf_batches == Some(1))
 }
 
 /// What the added streams read directly of kept objects whose rows from before the cut they do
@@ -213,34 +198,4 @@ fn kept_input_carries_changes(
         .catalog
         .get_source(name)
         .is_some_and(|source| !source.primary_key.is_empty()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_fail_policy_that_a_seed_can_fill_refuses_seeding() {
-        let cases = [
-            (BackpressurePolicy::Fail, None, Some(1024), true),
-            (BackpressurePolicy::Fail, Some(1), None, true),
-            (BackpressurePolicy::Fail, Some(2), None, false),
-            (BackpressurePolicy::Fail, None, None, false),
-            (BackpressurePolicy::Backpressure, Some(1), Some(1024), false),
-            (BackpressurePolicy::ShedOldest, Some(1), Some(1024), false),
-        ];
-        for (policy, batches, bytes, refused) in cases {
-            let config = LaminarConfig {
-                pipeline_backpressure_policy: policy,
-                pipeline_max_input_buf_batches: batches,
-                pipeline_max_input_buf_bytes: bytes,
-                ..LaminarConfig::default()
-            };
-            assert_eq!(
-                seed_can_fail_the_first_cycle(&config),
-                refused,
-                "{policy:?} batches={batches:?} bytes={bytes:?}"
-            );
-        }
-    }
 }

@@ -365,6 +365,19 @@ impl LaminarConfig {
         }
         Ok(())
     }
+
+    /// Whether a seed can stop the first cycle of a pipeline that starts an added view from a
+    /// kept changelog's rows. Recovery queues each seed as one batch, of any size, before the view
+    /// first runs, and every producer upstream of the view checks and fills the view's input
+    /// before that. Under the `Fail` policy a byte limit, or a limit of one batch, finds that
+    /// input over its bound (a seeded view's producers emit one batch a run), and every later
+    /// start queues the same seed again. The `Backpressure` policy holds the producers until the
+    /// view drains its input, and `ShedOldest` never fails a cycle.
+    pub(crate) fn seed_can_fail_the_first_cycle(&self) -> bool {
+        self.pipeline_backpressure_policy == BackpressurePolicy::Fail
+            && (self.pipeline_max_input_buf_bytes.is_some()
+                || self.pipeline_max_input_buf_batches == Some(1))
+    }
 }
 
 impl Default for LaminarConfig {
@@ -407,6 +420,33 @@ impl Default for LaminarConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_fail_policy_that_a_seed_can_fill_fails_a_seeded_first_cycle() {
+        use super::*;
+
+        let cases = [
+            (BackpressurePolicy::Fail, None, Some(1024), true),
+            (BackpressurePolicy::Fail, Some(1), None, true),
+            (BackpressurePolicy::Fail, Some(2), None, false),
+            (BackpressurePolicy::Fail, None, None, false),
+            (BackpressurePolicy::Backpressure, Some(1), Some(1024), false),
+            (BackpressurePolicy::ShedOldest, Some(1), Some(1024), false),
+        ];
+        for (policy, batches, bytes, can_fail) in cases {
+            let config = LaminarConfig {
+                pipeline_backpressure_policy: policy,
+                pipeline_max_input_buf_batches: batches,
+                pipeline_max_input_buf_bytes: bytes,
+                ..LaminarConfig::default()
+            };
+            assert_eq!(
+                config.seed_can_fail_the_first_cycle(),
+                can_fail,
+                "{policy:?} batches={batches:?} bytes={bytes:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn materialized_view_limits_apply_through_config_and_builder() {
         use super::*;

@@ -81,8 +81,9 @@
   added view over such updates that keep no rows to start it from (a changelog source, or a stream
   that only reshapes an aggregate's changes: read the aggregate instead), an added view over a kept
   append-only view, a seeded view under the `fail` backpressure policy with a byte limit or a
-  one-batch limit (its rows, queued before it first runs, would stop every start), and a topology
-  left with nothing to run. `LaminarDB::abandon_topology_migration` restores the previous definitions until the migrated
+  one-batch limit (its rows, queued before it first runs, would stop every start; until the
+  migrated pipeline commits a checkpoint, a start under those settings is refused the same way,
+  naming the view, instead of failing its first cycle), and a topology left with nothing to run. `LaminarDB::abandon_topology_migration` restores the previous definitions until the migrated
   pipeline commits a checkpoint; files an abandoned exactly-once sink staged stay uncommitted in
   its table.
 - Single-node: reloading the configuration of a server that checkpoints to the local filesystem
