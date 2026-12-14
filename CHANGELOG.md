@@ -53,6 +53,9 @@
   state, several times its real size, and the checkpoint bytes as well, so a pipeline well inside
   its limit could stop with `LDB-4008` on its next start. Only the restored state is charged now.
   The memory used to decode a checkpoint comes on top of the limit.
+- Cluster: after a topology change, a recovery could need several rounds of about seven seconds
+  each. A node that was slower than the leader to consume a committed recovery Release found the
+  leader's announcement already cleared, rejected the Release and asked for another round.
 
 ## [0.46.0]
 

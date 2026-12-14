@@ -478,6 +478,42 @@ async fn topology_coordinated_recovery_completes_first_release_with_real_held_ac
 }
 
 #[tokio::test]
+async fn topology_release_stays_current_after_its_driver_clears_the_announcement() {
+    let (fixture, _committed, _probe) = activation::installed().await;
+    request_recovery(&fixture);
+    released(&fixture).await;
+    let monitor = fixture.db.recovery_monitor.lock().take().unwrap();
+    monitor.abort();
+    let _ = monitor.await;
+    let controller = &fixture.authority.controller;
+    assert!(controller
+        .observe_recover_control()
+        .await
+        .unwrap()
+        .is_none());
+    let terminal = controller
+        .latest_committed_recover_release()
+        .await
+        .unwrap()
+        .unwrap();
+
+    // A follower still has to consume the same committed Release.
+    controller.set_recovering(true);
+    fixture.db.fence_coordinated_recovery_lifecycle();
+    fixture.db.topology_cut_hold.store(true, Ordering::Release);
+    fixture
+        .db
+        .validate_recovered_cluster_topology_release(&terminal)
+        .await
+        .unwrap();
+
+    controller.set_recovering(false);
+    fixture.db.topology_cut_hold.store(false, Ordering::Release);
+    fixture.db.release_coordinated_recovery_lifecycle();
+    fixture.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn topology_coordinated_recovery_replaces_active_runtime_without_reusing_original_release() {
     let (fixture, committed, probe) = activation::installed().await;
     let original = fixture

@@ -243,16 +243,24 @@ impl LaminarDB {
             .clone()
             .ok_or(TopologyError::Fenced)?;
         let epoch = start_epoch(start)?;
-        let observed = controller
+        let current = match controller
             .observe_recover_control()
             .await
             .map_err(|error| TopologyError::Conflict(error.to_string()))?
-            .ok_or(TopologyError::Fenced)?;
-        if observed.round != start.round
-            || !matches!(observed.phase,
-                RecoverPhase::Start { epoch: selected } | RecoverPhase::Release { epoch: selected }
-                | RecoverPhase::ReleaseCommitted { epoch: selected } if selected == epoch)
         {
+            Some(active) => {
+                active.round == start.round
+                    && matches!(active.phase,
+                        RecoverPhase::Start { epoch: selected } | RecoverPhase::Release { epoch: selected }
+                        if selected == epoch)
+            }
+            // The driver clears its announcement once it has consumed the committed Release.
+            None => Box::pin(controller.observe_committed_recover_release(&start.round, epoch))
+                .await
+                .map_err(|error| TopologyError::Conflict(error.to_string()))?
+                .is_some(),
+        };
+        if !current {
             return Err(TopologyError::Fenced.into());
         }
         let fresh = controller
