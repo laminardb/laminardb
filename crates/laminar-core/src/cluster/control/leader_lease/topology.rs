@@ -9,11 +9,8 @@ use super::{
     AuthorityCreateOutcome, CatalogManifest, CatalogManifestError, CatalogManifestRef,
     CheckpointDecisionStore, DecisionError, LeaderAuthorityRecord, LeaderLease, LeaderLeaseStore,
     LeaderProof, LeaseError, AUTHORITY_RECORD_VERSION, TOPOLOGY_ADMISSION_RECORD_VERSION,
-    TOPOLOGY_AUTHORITY_RECORD_VERSION, TOPOLOGY_COMMIT_RECORD_VERSION, TOPOLOGY_CUT_RECORD_VERSION,
-    TOPOLOGY_INSTALLATION_RECORD_VERSION, TOPOLOGY_MIGRATION_ROOT_RECORD_VERSION,
-    TOPOLOGY_PREPARATION_RECORD_VERSION, TOPOLOGY_RECOVERY_RECORD_VERSION,
-    TOPOLOGY_SOURCE_ROOT_RECORD_VERSION, TOPOLOGY_SUBMISSION_RECORD_VERSION,
-    TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION,
+    TOPOLOGY_AUTHORITY_RECORD_VERSION, TOPOLOGY_CUT_RECORD_VERSION,
+    TOPOLOGY_PREPARATION_RECORD_VERSION,
 };
 use crate::cluster::control::catalog_manifest::CatalogSealOutcome;
 use crate::cluster::control::topology::{
@@ -30,21 +27,7 @@ impl LeaderAuthorityRecord {
             (TOPOLOGY_ADMISSION_RECORD_VERSION, None) if self.topology_operations.is_empty() => {
                 Ok(())
             }
-            (
-                TOPOLOGY_AUTHORITY_RECORD_VERSION
-                | TOPOLOGY_ADMISSION_RECORD_VERSION
-                | TOPOLOGY_CUT_RECORD_VERSION
-                | TOPOLOGY_PREPARATION_RECORD_VERSION
-                | TOPOLOGY_MIGRATION_ROOT_RECORD_VERSION
-                | TOPOLOGY_SOURCE_ROOT_RECORD_VERSION
-                | TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION
-                | TOPOLOGY_COMMIT_RECORD_VERSION
-                | TOPOLOGY_INSTALLATION_RECORD_VERSION
-                | TOPOLOGY_RECOVERY_RECORD_VERSION
-                | TOPOLOGY_SUBMISSION_RECORD_VERSION,
-                // Installation capability is an explicit coordinated binary format upgrade.
-                Some(baseline),
-            ) => {
+            (TOPOLOGY_AUTHORITY_RECORD_VERSION.., Some(baseline)) => {
                 baseline
                     .validate()
                     .map_err(|error| LeaseError::Invalid(error.to_string()))?;

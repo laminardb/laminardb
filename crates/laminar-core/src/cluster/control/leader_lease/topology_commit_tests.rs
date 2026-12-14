@@ -527,9 +527,7 @@ async fn topology_commit_pruning_retains_decision_and_corrupt_anchor_fails_catal
             .await
             .unwrap();
     }
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     assert_eq!(
         authority
             .topology_operation_status(committed.operation_id)

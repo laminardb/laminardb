@@ -67,9 +67,20 @@ impl LeaderAuthorityRecord {
         &self,
         baseline: &TopologyBaseline,
     ) -> Result<(), LeaseError> {
-        let mut version = baseline.topology_version;
-        let mut manifest = &baseline.manifest;
-        let mut sequence = baseline.authority_sequence;
+        let (mut version, mut manifest, mut sequence) = self.topology_history.as_ref().map_or(
+            (
+                baseline.topology_version,
+                &baseline.manifest,
+                baseline.authority_sequence,
+            ),
+            |history| {
+                (
+                    history.topology_version,
+                    &history.manifest,
+                    history.authority_sequence,
+                )
+            },
+        );
         for operation in &self.topology_operations {
             let Some(commit) = &operation.commit else {
                 continue;

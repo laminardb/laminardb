@@ -392,10 +392,13 @@ A topology request is admitted between two checkpoints. While the leader admits 
 its next periodic checkpoint (manual checkpoints are not delayed) until the request is admitted
 or fails, for at most the 45 s submission deadline.
 
-The topology request journal keeps every admitted request identity, including finished ones, so
-a retried request returns its original outcome. It holds 64 requests and does not compact yet.
-`GET /api/v1/cluster/topology` reports `journal.retained` and `journal.capacity`. Once it is full,
-new topology requests are rejected; retries of existing identities still work.
+The topology request journal keeps admitted request identities, including finished ones, so a
+retried request returns its original outcome. It holds up to 64 requests and drops the oldest
+finished ones in the background from 32 requests on, or earlier on clusters with many nodes. A
+request retried after its identity was dropped is judged as a new one, and is refused when its
+expected parent version has passed. A view subscription cannot start at a checkpoint older than a
+dropped topology change. `GET /api/v1/cluster/topology` reports `journal.retained` and
+`journal.capacity`.
 
 ### Reading skew
 

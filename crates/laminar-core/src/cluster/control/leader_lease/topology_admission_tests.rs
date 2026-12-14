@@ -585,9 +585,7 @@ async fn authority_pruning_retains_request_and_abort_anchors_and_fails_on_corrup
             .await
             .unwrap();
     }
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     assert!(
         read_authority_record(authority.store.as_ref(), admitted.admitted_sequence)
             .await
@@ -619,16 +617,40 @@ async fn authority_pruning_retains_request_and_abort_anchors_and_fails_on_corrup
         .topology_operation_status(plan.operation_id)
         .await
         .is_err());
-    assert!(LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .is_err());
+    let restarted = LeaderLeaseStore::new(Arc::clone(&authority.store), 30_000);
+    assert!(restarted.prune_history(0).await.is_err());
 }
 
 #[tokio::test]
-async fn journal_exhaustion_fails_before_staging_another_request() {
+async fn pruning_audits_a_finished_request_once() {
+    let (raw, authority) = blocking_get_once_at(30_000, OsPath::from("unused"));
+    let (lease, assignments, plan, target) = fixture(&authority).await;
+    let admitted = authority
+        .admit_topology_plan(&lease.proof(), &assignments, &plan, &target)
+        .await
+        .unwrap();
+    authority
+        .abort_topology_plan(&lease.proof(), plan.operation_id, &admitted.plan)
+        .await
+        .unwrap();
+    disable_history_pruning_for_test(&authority).await;
+    authority.prune_history(0).await.unwrap();
+
+    raw.clear_get_counts();
+    authority.prune_history(0).await.unwrap();
+    assert_eq!(raw.get_count_prefix("control/topology-plans/"), 0);
+
+    let restarted = LeaderLeaseStore::new(Arc::clone(&authority.store), 30_000);
+    restarted.prune_history(0).await.unwrap();
+    assert_ne!(raw.get_count_prefix("control/topology-plans/"), 0);
+}
+
+#[tokio::test]
+async fn a_trim_keeps_records_within_the_prune_grace() {
     let authority = store(30_000);
     let (lease, assignments, mut plan, target) = fixture(&authority).await;
-    for value in 0..MAX_TOPOLOGY_OPERATIONS {
+    disable_history_pruning_for_test(&authority).await;
+    for value in 0..MAX_TOPOLOGY_OPERATIONS / 2 {
         plan.operation_id = operation(100 + value as u128);
         let admitted = authority
             .admit_topology_plan(&lease.proof(), &assignments, &plan, &target)
@@ -639,50 +661,71 @@ async fn journal_exhaustion_fails_before_staging_another_request() {
             .await
             .unwrap();
     }
-    assert_eq!(
-        authority.topology_journal_usage().await.unwrap(),
-        crate::cluster::control::TopologyJournalUsage {
-            retained: MAX_TOPOLOGY_OPERATIONS,
-            capacity: MAX_TOPOLOGY_OPERATIONS,
-        }
-    );
-    // A full journal still answers an exact retry with its original outcome and still rejects
-    // an old identity bound to a different payload; neither consumes capacity.
-    let mut retry = plan.clone();
-    retry.operation_id = operation(100);
+    let recent = authority.list_seqs().await.unwrap();
+
+    authority.prune_running.store(false, Ordering::Release);
+    authority.schedule_history_prune();
+    disable_history_pruning_for_test(&authority).await;
+    // Long enough for a prune that the trim's own append may have started.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let usage = authority.topology_journal_usage().await.unwrap();
+    assert!(usage.retained < MAX_TOPOLOGY_OPERATIONS / 2, "{usage:?}");
+    let kept = authority.list_seqs().await.unwrap();
+    assert!(recent.iter().all(|sequence| kept.contains(sequence)));
+}
+
+#[tokio::test]
+async fn finished_requests_never_exhaust_the_journal() {
+    let authority = store(30_000);
+    let (lease, assignments, mut plan, target) = fixture(&authority).await;
+    for value in 0..MAX_TOPOLOGY_OPERATIONS * 2 {
+        plan.operation_id = operation(100 + value as u128);
+        let admitted = authority
+            .admit_topology_plan(&lease.proof(), &assignments, &plan, &target)
+            .await
+            .unwrap();
+        // A change in preparation keeps the journal as it is.
+        let retained = authority.topology_journal_usage().await.unwrap().retained;
+        authority.forget_topology_operations().await.unwrap();
+        assert_eq!(
+            authority.topology_journal_usage().await.unwrap().retained,
+            retained
+        );
+        authority
+            .abort_topology_plan(&lease.proof(), plan.operation_id, &admitted.plan)
+            .await
+            .unwrap();
+        authority.forget_topology_operations().await.unwrap();
+    }
+    let usage = authority.topology_journal_usage().await.unwrap();
+    assert!(usage.retained < MAX_TOPOLOGY_OPERATIONS / 2, "{usage:?}");
+    assert!(authority
+        .topology_operation_status(operation(100))
+        .await
+        .unwrap()
+        .is_none());
+    // A retained request still answers an exact retry with its original outcome and still rejects
+    // an old identity bound to a different payload.
     let original = authority
-        .topology_operation_status(retry.operation_id)
+        .topology_operation_status(plan.operation_id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
         authority
-            .admit_topology_plan(&lease.proof(), &assignments, &retry, &target)
+            .admit_topology_plan(&lease.proof(), &assignments, &plan, &target)
             .await
             .unwrap(),
         original
     );
-    retry.expected_parent = TopologyVersion::new(9).unwrap();
-    assert!(matches!(
-        authority
-            .admit_topology_plan(&lease.proof(), &assignments, &retry, &target)
-            .await,
-        Err(TopologyError::Conflict(_))
-    ));
-    plan.operation_id = operation(1000);
-    let before = authority.load().await.unwrap().unwrap();
+    plan.expected_parent = TopologyVersion::new(9).unwrap();
     assert!(matches!(
         authority
             .admit_topology_plan(&lease.proof(), &assignments, &plan, &target)
             .await,
         Err(TopologyError::Conflict(_))
     ));
-    assert_eq!(authority.load().await.unwrap().unwrap(), before);
-    assert!(authority
-        .topology_operation_status(plan.operation_id)
-        .await
-        .unwrap()
-        .is_none());
 }
 
 #[tokio::test]
@@ -789,9 +832,7 @@ async fn assignment_proposal_cleanup_respects_pending_and_terminal_retention() {
         "control/assignment-drain-proposals/v1/v{:020}/{}.json",
         reservation.proposal.version, reservation.proposal.sha256
     ));
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     assert!(authority.store.get(&path).await.is_ok());
     let abort =
         AssignmentDrainDecision::abort(proposal.drain_transition.as_ref().unwrap(), lease.proof())
@@ -836,9 +877,7 @@ async fn assignment_proposal_cleanup_respects_pending_and_terminal_retention() {
         .prune_assignment_drain_decisions_before(&lease.proof(), 3)
         .await
         .unwrap();
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     assert!(matches!(
         authority.store.get(&path).await,
         Err(object_store::Error::NotFound { .. })

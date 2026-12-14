@@ -101,7 +101,7 @@ impl LeaderLeaseStore {
             self.audit_topology_baseline(baseline).await?;
             retained.insert(baseline.authority_sequence);
         }
-        self.audit_topology_journal(head.topology_operations.iter(), drop)
+        self.audit_changed_topology_operations(&head.topology_operations)
             .await?;
         for operation in &head.topology_operations {
             retained.insert(operation.admitted_sequence);

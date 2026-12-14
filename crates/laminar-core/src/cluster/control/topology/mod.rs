@@ -33,6 +33,7 @@ pub use admission::{
     MAX_TOPOLOGY_OPERATIONS,
 };
 pub use commit::{TopologyCommit, TOPOLOGY_COMMIT_PROTOCOL_VERSION};
+pub(super) use compatibility::is_digest;
 pub use compatibility::{
     ClusterTopologyObjectPlan, ClusterTopologyObjectTransition, ClusterTopologyValidation,
     TopologyActivationRequirement, TopologyCompatibilityRef, TopologyInitialization,
