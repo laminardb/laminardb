@@ -268,10 +268,8 @@ impl MongoDbCdcSource {
         };
         match &item.payload {
             BufferedMongoPayload::Change(record) => {
-                position.next_sequence = next_sequence(
-                    position.next_sequence,
-                    self.change_row_count(record.operation)?,
-                )?;
+                position.next_sequence =
+                    next_sequence(position.next_sequence, self.change_row_count(record)?)?;
                 position.position = MongoCheckpointPosition::Stream(
                     if record.operation == ChangeOperation::Invalidate {
                         StreamPosition::StartAfter(record.token.clone())
@@ -311,8 +309,9 @@ impl MongoDbCdcSource {
     }
 
     /// How many output rows a change event becomes in this output mode.
-    fn change_row_count(&self, operation: ChangeOperation) -> Result<u64, ConnectorError> {
+    fn change_row_count(&self, record: &buffering::ChangeRecord) -> Result<u64, ConnectorError> {
         let mode = self.config.output_mode;
+        let operation = record.operation;
         match (mode, operation) {
             (SourceOutputMode::Changelog, ChangeOperation::Update | ChangeOperation::Replace) => {
                 Ok(2)
@@ -324,8 +323,14 @@ impl MongoDbCdcSource {
                 | ChangeOperation::Update
                 | ChangeOperation::Replace
                 | ChangeOperation::Delete,
-            ) => Ok(1),
-            (_, ChangeOperation::Metadata) => Ok(0),
+            )
+            | (SourceOutputMode::Insert, ChangeOperation::Insert) => Ok(1),
+            // Rows keep what was inserted: a TTL expiry or cleanup retracts nothing.
+            (SourceOutputMode::Insert, ChangeOperation::Delete)
+            | (_, ChangeOperation::Metadata) => Ok(0),
+            (SourceOutputMode::Insert, ChangeOperation::Update | ChangeOperation::Replace) => {
+                Err(self.insert_stream_stop(record))
+            }
             (
                 _,
                 ChangeOperation::Invalidate
@@ -488,7 +493,7 @@ impl MongoDbCdcSource {
             })
             .collect::<Result<Vec<RawDocumentBuf>, _>>()?;
         let mut snapshot_keys = snapshot_keys.iter();
-        let changelog = self.config.output_mode == SourceOutputMode::Changelog;
+        let mode = self.config.output_mode;
         let mut rows = Vec::with_capacity(pending.items.len());
         for item in &pending.items {
             match &item.payload {
@@ -497,18 +502,28 @@ impl MongoDbCdcSource {
                     let key = snapshot_keys.next().ok_or_else(|| {
                         ConnectorError::Internal("snapshot key bookkeeping".into())
                     })?;
-                    rows.push(if changelog {
-                        DocumentRow::Weighted {
+                    rows.push(match mode {
+                        SourceOutputMode::Changelog => DocumentRow::Weighted {
                             key,
                             image: &record.raw,
                             weight: 1,
-                        }
-                    } else {
-                        DocumentRow::Put {
+                        },
+                        // An insert stream with a change-time column never copies a snapshot.
+                        SourceOutputMode::Insert => DocumentRow::Inserted {
                             key,
                             document: &record.raw,
-                            // A copied document holds the version current at the snapshot's time.
-                            changed_at_ms: pending.snapshot_at.map(|at| i64::from(at.time) * 1_000),
+                            changed_at_ms: None,
+                        },
+                        SourceOutputMode::Document | SourceOutputMode::History => {
+                            DocumentRow::Put {
+                                key,
+                                document: &record.raw,
+                                // A copied document holds the version current at the snapshot's
+                                // time.
+                                changed_at_ms: pending
+                                    .snapshot_at
+                                    .map(|at| i64::from(at.time) * 1_000),
+                            }
                         }
                     });
                 }
@@ -531,7 +546,7 @@ impl MongoDbCdcSource {
         record: &'a buffering::ChangeRecord,
         rows: &mut Vec<DocumentRow<'a>>,
     ) -> Result<(), ConnectorError> {
-        if self.change_row_count(record.operation)? == 0 {
+        if self.change_row_count(record)? == 0 {
             return Ok(());
         }
         let change = decode_change(&record.raw)?;
@@ -562,6 +577,15 @@ impl MongoDbCdcSource {
             return Ok(());
         }
         let changed_at_ms = change.wall_time_us.map(|micros| micros / 1_000);
+        if self.config.output_mode == SourceOutputMode::Insert {
+            let document = self.required_image(&change, change.full_document, "post")?;
+            rows.push(DocumentRow::Inserted {
+                key,
+                document,
+                changed_at_ms,
+            });
+            return Ok(());
+        }
         if record.operation == ChangeOperation::Delete {
             rows.push(DocumentRow::Tombstone { key, changed_at_ms });
             return Ok(());
@@ -573,6 +597,20 @@ impl MongoDbCdcSource {
             changed_at_ms,
         });
         Ok(())
+    }
+
+    /// Why an insert stream stops at a change to a document it emitted.
+    fn insert_stream_stop(&self, record: &buffering::ChangeRecord) -> ConnectorError {
+        let key = decode_change(&record.raw)
+            .ok()
+            .and_then(|change| change.document_key)
+            .map_or_else(|| "<missing key>".into(), document::describe_key);
+        ConnectorError::ConfigurationError(format!(
+            "MongoDB CDC output.mode=insert of {}.{} stopped at the {:?} of document {key}; \
+             no rows were emitted for it. An insert stream reads a collection whose \
+             documents never change; use output.mode=changelog or document to follow changes",
+            self.config.database, self.config.collection, record.operation
+        ))
     }
 
     /// A pre- or post-image the output mode needs; a missing one is never read as a delete.

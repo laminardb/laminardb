@@ -75,12 +75,18 @@ pub(super) enum DocumentRow<'a> {
         image: &'a RawDocument,
         weight: i64,
     },
+    /// An inserted document, appended as one row; `key` names it in errors only.
+    Inserted {
+        key: &'a RawDocument,
+        document: &'a RawDocument,
+        changed_at_ms: Option<i64>,
+    },
 }
 
 /// How declared columns are filled, from the source's configuration.
 pub(super) struct ProjectionOptions<'a> {
-    /// `document` or `changelog`; a changelog's rows carry a trailing `__weight` instead of an
-    /// upsert mutation.
+    /// `document`, `changelog` or `insert`; a changelog's rows carry a trailing `__weight`
+    /// instead of an upsert mutation, and an insert stream's rows carry neither.
     pub(super) output_mode: SourceOutputMode,
     pub(super) objectid_columns: &'a [String],
     pub(super) document_json_column: Option<&'a str>,
@@ -97,7 +103,7 @@ pub(super) struct DocumentProjection {
     key_names: BTreeSet<String>,
     /// The column filled with each change's wall time rather than a document field.
     change_time_column: Option<usize>,
-    weighted: bool,
+    output_mode: SourceOutputMode,
 }
 
 fn projection_error(mode: SourceOutputMode, message: impl Into<String>) -> ConnectorError {
@@ -135,14 +141,28 @@ fn column_kind(data_type: &DataType, objectid: bool, document: bool) -> Result<C
     Ok(kind)
 }
 
+/// A document or changelog projection is keyed by the document key; an insert stream appends.
+fn check_primary_key(mode: SourceOutputMode, primary_key: &[String]) -> Result<(), ConnectorError> {
+    let refusal = match (mode, primary_key.is_empty()) {
+        (SourceOutputMode::Insert, true) => return Ok(()),
+        (SourceOutputMode::Insert, false) => "rows are appended, so do not declare a PRIMARY KEY",
+        (_, true) => "declare PRIMARY KEY with the collection's document key fields (normally _id)",
+        (_, false) if !primary_key.iter().any(|column| column == "_id") => {
+            "PRIMARY KEY must include _id"
+        }
+        (_, false) => return Ok(()),
+    };
+    Err(projection_error(mode, refusal))
+}
+
 impl DocumentProjection {
     /// Validate a declared projection before any document is read.
     ///
     /// # Errors
-    /// Rejects reserved or path-like names, unsupported types, a primary key without `_id`,
-    /// nullable keys, non-key columns that cannot hold an absent field, a change-time column
-    /// that is not a non-key `TIMESTAMP NOT NULL`, and a changelog without its trailing
-    /// `__weight BIGINT NOT NULL`.
+    /// Rejects reserved or path-like names, unsupported types, a primary key without `_id` (or
+    /// any primary key on an insert stream, whose rows are appended), nullable keys, non-key
+    /// columns that cannot hold an absent field, a change-time column that is not a non-key
+    /// `TIMESTAMP NOT NULL`, and a changelog without its trailing `__weight BIGINT NOT NULL`.
     pub(super) fn try_new(
         schema: &SchemaRef,
         primary_key: &[String],
@@ -150,15 +170,7 @@ impl DocumentProjection {
     ) -> Result<Self, ConnectorError> {
         let mode = options.output_mode;
         let weighted = mode == SourceOutputMode::Changelog;
-        if primary_key.is_empty() {
-            return Err(projection_error(
-                mode,
-                "declare PRIMARY KEY with the collection's document key fields (normally _id)",
-            ));
-        }
-        if !primary_key.iter().any(|column| column == "_id") {
-            return Err(projection_error(mode, "PRIMARY KEY must include _id"));
-        }
+        check_primary_key(mode, primary_key)?;
         let fields = if weighted {
             fields_before_weight(schema.fields()).ok_or_else(|| {
                 projection_error(mode, "declare a trailing '__weight BIGINT NOT NULL' column")
@@ -255,7 +267,7 @@ impl DocumentProjection {
             key_columns,
             key_names: primary_key.iter().cloned().collect(),
             change_time_column: change_time_column_index,
-            weighted,
+            output_mode: mode,
         })
     }
 
@@ -264,7 +276,8 @@ impl DocumentProjection {
     }
 
     /// Build one batch in emitted order, with the row-aligned mutations of a document projection
-    /// (a changelog's rows carry their weights instead, and its mutations are empty).
+    /// (a changelog's rows carry their weights instead, and its mutations are empty, as are an
+    /// insert stream's).
     pub(super) fn build(
         &self,
         rows: &[DocumentRow<'_>],
@@ -277,31 +290,48 @@ impl DocumentProjection {
         let mut mutations = Vec::new();
         let mut weights = Vec::new();
         for row in rows {
-            if self.weighted != matches!(row, DocumentRow::Weighted { .. }) {
-                return Err(ConnectorError::Internal(format!(
-                    "MongoDB rows mix keyed mutations and changelog weights (weighted={})",
-                    self.weighted
-                )));
-            }
-            let (key, document, changed_at_ms) = match row {
+            let (row_mode, key, document, changed_at_ms) = match row {
                 DocumentRow::Put {
                     key,
                     document,
                     changed_at_ms,
                 } => {
                     mutations.push(SourceMutation::Put);
-                    (*key, Some(*document), *changed_at_ms)
+                    (
+                        SourceOutputMode::Document,
+                        *key,
+                        Some(*document),
+                        *changed_at_ms,
+                    )
                 }
                 DocumentRow::Tombstone { key, changed_at_ms } => {
                     mutations.push(SourceMutation::Tombstone);
-                    (*key, None, *changed_at_ms)
+                    (SourceOutputMode::Document, *key, None, *changed_at_ms)
                 }
                 DocumentRow::Weighted { key, image, weight } => {
                     weights.push(*weight);
-                    (*key, Some(*image), None)
+                    (SourceOutputMode::Changelog, *key, Some(*image), None)
                 }
+                DocumentRow::Inserted {
+                    key,
+                    document,
+                    changed_at_ms,
+                } => (
+                    SourceOutputMode::Insert,
+                    *key,
+                    Some(*document),
+                    *changed_at_ms,
+                ),
             };
-            self.check_key_shape(key)?;
+            if row_mode != self.output_mode {
+                return Err(ConnectorError::Internal(format!(
+                    "MongoDB output.mode={} received a row of output.mode={row_mode}",
+                    self.output_mode
+                )));
+            }
+            if row_mode != SourceOutputMode::Insert {
+                self.check_key_shape(key)?;
+            }
             for (index, (column, builder)) in self.columns.iter().zip(&mut builders).enumerate() {
                 if self.change_time_column == Some(index) {
                     builder.push_change_time(column, changed_at_ms)?;
@@ -332,7 +362,7 @@ impl DocumentProjection {
             .zip(builders)
             .map(|(column, builder)| builder.finish(column.kind))
             .collect::<Result<Vec<_>, _>>()?;
-        if self.weighted {
+        if self.output_mode == SourceOutputMode::Changelog {
             arrays.push(Arc::new(Int64Array::from(weights)));
         }
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), arrays).map_err(|error| {
@@ -398,7 +428,7 @@ fn document_value<'a>(
     }
 }
 
-fn describe_key(key: &RawDocument) -> String {
+pub(super) fn describe_key(key: &RawDocument) -> String {
     canonical_document_extjson(key).unwrap_or_else(|_| "<malformed key>".into())
 }
 

@@ -95,7 +95,11 @@ fn projected_source(config: MongoDbSourceConfig, schema: &SchemaRef) -> MongoDbC
         document_json_column: None,
         change_time_column: None,
     };
-    let projection = DocumentProjection::try_new(schema, &["_id".into()], &options).unwrap();
+    let primary_key = match config.output_mode {
+        SourceOutputMode::Insert => vec![],
+        _ => vec!["_id".to_string()],
+    };
+    let projection = DocumentProjection::try_new(schema, &primary_key, &options).unwrap();
     let mut source = admitted_source(config);
     source.schema = Arc::clone(projection.schema());
     source.projection = Some(projection);
@@ -121,6 +125,22 @@ fn changelog_config() -> MongoDbSourceConfig {
 
 fn changelog_source() -> MongoDbCdcSource {
     projected_source(changelog_config(), &changelog_schema())
+}
+
+fn insert_config() -> MongoDbSourceConfig {
+    let mut config = MongoDbSourceConfig::new("mongodb://localhost:27017", "testdb", "users");
+    config.output_mode = SourceOutputMode::Insert;
+    config
+}
+
+/// An insert stream's projection: every column nullable and no PRIMARY KEY.
+fn insert_source(config: MongoDbSourceConfig) -> MongoDbCdcSource {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Utf8, true),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("age", DataType::Int64, true),
+    ]));
+    projected_source(config, &schema)
 }
 
 /// A change carrying both images, as a changelog source requests them.
@@ -1420,6 +1440,131 @@ fn a_changelog_is_a_full_changelog_that_needs_its_copy_and_both_images() {
     assert_eq!(
         identity.get("wire.protocol").map(String::as_str),
         Some("change-stream-changelog-v1")
+    );
+}
+
+#[test]
+fn an_insert_stream_appends_inserts_skips_deletes_and_stops_at_a_change() {
+    let mut source = insert_source(insert_config());
+    enqueue(&mut source, put("t1", "insert", "a", "first"));
+    enqueue(&mut source, delete("t2", "a"));
+    enqueue(&mut source, put("t3", "insert", "b", "second"));
+    let batch = source.drain_to_batch(10).unwrap().unwrap();
+    assert!(batch.mutations().is_none(), "inserted rows are appended");
+    assert_eq!(
+        strings(&batch.records, "name").iter().collect::<Vec<_>>(),
+        [Some("first"), Some("second")],
+        "a delete retracts nothing"
+    );
+    assert_eq!(source.checkpoint().get_offset(SEQUENCE_OFFSET), Some("2"));
+    assert_eq!(source.metrics.deletes.get(), 1);
+
+    for (operation, named) in [("update", "Update"), ("replace", "Replace")] {
+        enqueue(&mut source, put("t4", operation, "b", "changed"));
+        let error = source.drain_to_batch(10).unwrap_err();
+        for expected in [
+            "output.mode=insert",
+            &format!("the {named} of document"),
+            r#"{"_id":"b"}"#,
+            "output.mode=changelog",
+        ] {
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(!error.is_transient());
+        assert_eq!(source.checkpoint().get_offset(SEQUENCE_OFFSET), Some("2"));
+        source.event_buffer.clear();
+    }
+}
+
+#[test]
+fn an_insert_copy_appends_each_copied_document() {
+    let mut config = insert_config();
+    config.snapshot_mode = SnapshotMode::Initial;
+    let mut source = insert_source(config);
+    enqueue(
+        &mut source,
+        snapshot_row(&doc! { "_id": "s", "name": "copied" }),
+    );
+    enqueue(&mut source, BufferedMongoPayload::SnapshotComplete);
+    source.emitted = Some(EmittedPosition {
+        position: MongoCheckpointPosition::Snapshot(SnapshotCut {
+            at: mongodb::bson::Timestamp {
+                time: 1,
+                increment: 1,
+            },
+            after_key: None,
+        }),
+        next_sequence: 0,
+    });
+    enqueue(&mut source, put("t1", "insert", "a", "streamed"));
+    let batch = source.drain_to_batch(10).unwrap().unwrap();
+    assert!(batch.mutations().is_none());
+    assert_eq!(
+        strings(&batch.records, "name").iter().collect::<Vec<_>>(),
+        [Some("copied"), Some("streamed")]
+    );
+}
+
+#[test]
+fn an_insert_stream_is_append_only_needs_no_images_and_stays_out_of_a_cluster() {
+    let source = MongoDbCdcSource::new(MongoDbSourceConfig::default(), None);
+    let mut insert = valid_connector_config();
+    insert.set("output.mode", "insert");
+    let contract = source.contract(&insert).unwrap();
+    assert_eq!(contract.input_mode, SourceInputMode::AppendOnly);
+    assert_eq!(contract.consistency, SourceConsistency::Replayable);
+    assert_eq!(
+        contract.row_positions,
+        crate::connector::SourceRowPositionCapability::OrderedDeterministic
+    );
+    assert!(!contract.supports_cluster_singleton_placement());
+    assert!(contract
+        .cluster_singleton_refusal()
+        .is_some_and(|refusal| refusal.contains("output.mode=insert")));
+    assert_eq!(
+        source
+            .recovery_identity_options(&insert)
+            .unwrap()
+            .unwrap()
+            .get("wire.protocol")
+            .map(String::as_str),
+        Some("change-stream-insert-v1")
+    );
+
+    let mut timed = insert.clone();
+    timed.set("change.time.column", "inserted_at");
+    source.contract(&timed).unwrap();
+    timed.set("snapshot.mode", "initial");
+    assert!(source
+        .contract(&timed)
+        .unwrap_err()
+        .to_string()
+        .contains("copied document carries no insert time"));
+
+    let mut filtered = insert;
+    filtered.set("pipeline", r#"[{"$match":{"operationType":"insert"}}]"#);
+    assert!(source
+        .contract(&filtered)
+        .unwrap_err()
+        .to_string()
+        .contains("pipeline"));
+}
+
+#[test]
+fn an_insert_cursor_starts_after_its_snapshot_time() {
+    let at = mongodb::bson::Timestamp {
+        time: 5,
+        increment: 1,
+    };
+    let options = change_stream_options(&insert_config(), Some(&MongoResumePosition::StartAt(at)));
+    assert!(options.full_document.is_none() && options.full_document_before_change.is_none());
+    assert_eq!(
+        options.start_at_operation_time,
+        Some(mongodb::bson::Timestamp {
+            time: 5,
+            increment: 2
+        }),
+        "an appended copy must not be appended again from the stream"
     );
 }
 

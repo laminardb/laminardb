@@ -51,7 +51,8 @@ pub(super) fn declared_primary_key(config: &ConnectorConfig) -> Vec<String> {
         .collect()
 }
 
-/// Document or changelog projection from the engine-supplied declared schema and primary key.
+/// Document, changelog or insert projection from the engine-supplied declared schema and primary
+/// key.
 pub(super) fn document_projection(
     parsed: &MongoDbSourceConfig,
     config: &ConnectorConfig,
@@ -62,7 +63,7 @@ pub(super) fn document_projection(
     }
     let schema = schema.ok_or_else(|| {
         ConnectorError::ConfigurationError(format!(
-            "MongoDB CDC output.mode={} requires declared columns and a PRIMARY KEY",
+            "MongoDB CDC output.mode={} requires declared columns",
             parsed.output_mode
         ))
     })?;
@@ -140,6 +141,7 @@ impl SourceConnector for MongoDbCdcSource {
             SourceOutputMode::History => "change-stream-history-v1",
             SourceOutputMode::Document => "change-stream-document-v1",
             SourceOutputMode::Changelog => "change-stream-changelog-v1",
+            SourceOutputMode::Insert => "change-stream-insert-v1",
         };
         let mut identity = BTreeMap::from([
             ("collection".into(), parsed.collection),
@@ -371,7 +373,7 @@ impl SourceConnector for MongoDbCdcSource {
             SnapshotMode::Initial => SourceConsistency::CommitCoupled,
         };
         let input_mode = match parsed.output_mode {
-            SourceOutputMode::History => SourceInputMode::AppendOnly,
+            SourceOutputMode::History | SourceOutputMode::Insert => SourceInputMode::AppendOnly,
             SourceOutputMode::Document => SourceInputMode::KeyedUpsert,
             SourceOutputMode::Changelog => SourceInputMode::FullChangelog,
         };
@@ -381,11 +383,14 @@ impl SourceConnector for MongoDbCdcSource {
         } else {
             contract
         };
-        // Any one node may follow the change stream: it resumes after the committed token, the
-        // whole cursor in every mode (projected updates carry their images).
-        Ok(match parsed.snapshot_mode {
-            SnapshotMode::Never => contract.with_cluster_singleton_placement(),
-            SnapshotMode::Initial => contract.with_cluster_singleton_refusal(
+        Ok(match (parsed.output_mode, parsed.snapshot_mode) {
+            (SourceOutputMode::Insert, _) => contract.with_cluster_singleton_refusal(
+                "cluster MongoDB CDC sources do not support output.mode=insert; it runs only in embedded and single-node mode",
+            ),
+            // Any one node may follow the change stream: it resumes after the committed token,
+            // the whole cursor (projected updates carry their images).
+            (_, SnapshotMode::Never) => contract.with_cluster_singleton_placement(),
+            (_, SnapshotMode::Initial) => contract.with_cluster_singleton_refusal(
                 "cluster MongoDB CDC sources require snapshot.mode=never; the initial copy runs only in embedded and single-node mode",
             ),
         })

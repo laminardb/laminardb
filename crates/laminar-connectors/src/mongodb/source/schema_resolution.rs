@@ -21,7 +21,7 @@ pub(super) async fn resolve(
         SourceOutputMode::History => {
             fixed_binding(config, explicit, &super::mongodb_history_schema())?
         }
-        SourceOutputMode::Document | SourceOutputMode::Changelog => {
+        SourceOutputMode::Document | SourceOutputMode::Changelog | SourceOutputMode::Insert => {
             let projection = super::lifecycle::document_projection(&parsed, config, explicit)?
                 .ok_or_else(|| {
                     ConnectorError::Internal("document projection is required".into())

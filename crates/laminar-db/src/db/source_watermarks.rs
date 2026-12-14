@@ -301,13 +301,25 @@ impl SourceWatermarkState {
             let floor = self.generator.advance_watermark(admission_floor);
             let event = match self.extractor.extract(batch) {
                 Ok(timestamp) => self.generator.on_event(timestamp).map(|wm| wm.timestamp()),
-                Err(laminar_core::time::EventTimeError::NullTimestamp { .. }) => None,
+                // A row-less batch carries only its source's cursor.
+                Err(
+                    laminar_core::time::EventTimeError::NullTimestamp { .. }
+                    | laminar_core::time::EventTimeError::EmptyBatch,
+                ) => None,
                 Err(error) => return Err(error.to_string()),
             };
             return Ok(event.or_else(|| floor.map(|watermark| watermark.timestamp())));
         };
         if state.inventory.is_none() {
             return Err("ordered event-time source emitted a batch before installing its input-channel inventory".into());
+        }
+        // Reconciling a row-less batch's input channels can still move the frontier.
+        if batch.num_rows() == 0 {
+            let frontier = state.frontier();
+            return Ok(self
+                .generator
+                .advance_watermark(frontier)
+                .map(|watermark| watermark.timestamp()));
         }
         let timestamps = self
             .extractor
@@ -546,6 +558,36 @@ mod tests {
         let progress = state.input_channel_progress().unwrap().unwrap();
         assert_eq!(progress[0].watermark, Some(timestamp));
         assert!(!progress[0].idle);
+    }
+
+    #[test]
+    fn a_batch_without_rows_carries_no_event_time() {
+        let mut ordered = state(rustc_hash::FxHashMap::default(), None);
+        ordered
+            .install_input_channels(Some(Arc::from([b"ordered".to_vec()])), i64::MIN)
+            .unwrap();
+        let rows = batch(1_000);
+        ordered.observe_input_channels(&rows, i64::MIN).unwrap();
+        let watermark = ordered.generator.current_watermark();
+        assert_eq!(
+            ordered
+                .observe_input_channels(&rows.slice(0, 0), i64::MIN)
+                .unwrap(),
+            None
+        );
+        assert_eq!(ordered.generator.current_watermark(), watermark);
+
+        let mut unordered = SourceWatermarkState::new(
+            laminar_core::time::EventTimeExtractor::from_column("ts"),
+            Box::new(laminar_core::time::BoundedOutOfOrdernessGenerator::new(0)),
+            "ts".into(),
+        );
+        assert_eq!(
+            unordered
+                .observe_input_channels(&rows.slice(0, 0), i64::MIN)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

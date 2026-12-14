@@ -427,6 +427,78 @@ fn a_changelog_retracts_the_pre_image_and_adds_the_post_image() {
     assert!(matches!(error, ConnectorError::Internal(_)), "{error}");
 }
 
+const INSERT: ProjectionOptions<'static> = ProjectionOptions {
+    output_mode: SourceOutputMode::Insert,
+    objectid_columns: &[],
+    document_json_column: None,
+    change_time_column: None,
+};
+
+#[test]
+fn an_insert_stream_appends_documents_without_a_key_or_mutations() {
+    let projection = DocumentProjection::try_new(
+        &schema(vec![
+            Field::new("_id", DataType::Utf8, true),
+            Field::new("qty", DataType::Int64, true),
+            changed_at(),
+        ]),
+        &[],
+        &ProjectionOptions {
+            change_time_column: Some("changed_at"),
+            ..INSERT
+        },
+    )
+    .unwrap();
+    // A sharded collection's document key holds its shard key too; an appended row needs no key.
+    let key = raw(&doc! { "_id": "a", "region": "eu" });
+    let first = raw(&doc! { "_id": "a", "qty": 5_i64 });
+    let second = raw(&doc! { "_id": "a", "qty": 7_i64 });
+    let (batch, mutations) = projection
+        .build(&[
+            DocumentRow::Inserted {
+                key: &key,
+                document: &first,
+                changed_at_ms: Some(1_700_000_000_123),
+            },
+            DocumentRow::Inserted {
+                key: &key,
+                document: &second,
+                changed_at_ms: Some(1_700_000_000_456),
+            },
+        ])
+        .unwrap();
+    assert!(mutations.is_empty(), "inserted rows are appended");
+    assert_eq!(batch.schema(), *projection.schema());
+    let quantities = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(quantities.values(), &[5, 7]);
+
+    let error = projection
+        .build(&[DocumentRow::Put {
+            key: &key,
+            document: &first,
+            changed_at_ms: None,
+        }])
+        .unwrap_err();
+    assert!(matches!(error, ConnectorError::Internal(_)), "{error}");
+}
+
+#[test]
+fn an_insert_stream_declares_no_primary_key() {
+    let error = DocumentProjection::try_new(
+        &schema(vec![string_id(), Field::new("qty", DataType::Int64, true)]),
+        &["_id".to_string()],
+        &INSERT,
+    )
+    .unwrap_err();
+    for expected in ["output.mode=insert", "do not declare a PRIMARY KEY"] {
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
 #[test]
 fn a_changelog_declares_exactly_one_trailing_weight() {
     for fields in [

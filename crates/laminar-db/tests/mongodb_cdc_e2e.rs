@@ -2834,3 +2834,171 @@ async fn a_changelog_view_stays_equal_to_the_collection_through_changes_and_a_re
         db.shutdown().await.expect("shutdown");
     }
 }
+
+/// Event time of trade `id`: ten milliseconds apart from a whole second.
+fn trade_time_ms(id: i64) -> i64 {
+    1_700_000_000_000 + id * 10
+}
+
+fn symbol(id: i64) -> &'static str {
+    if id % 2 == 0 {
+        "BTC"
+    } else {
+        "ETH"
+    }
+}
+
+fn trade(id: i64) -> Document {
+    doc! {
+        "_id": id,
+        "symbol": symbol(id),
+        "qty": id,
+        "ts": mongodb::bson::DateTime::from_millis(trade_time_ms(id)),
+    }
+}
+
+/// `symbol -> (SUM(qty), COUNT(*))` over trades `ids`: what an insert stream holds, deleted
+/// documents included.
+fn inserted_totals(ids: std::ops::Range<i64>) -> view_totals::Totals {
+    let mut totals = view_totals::Totals::new();
+    for id in ids {
+        let (total, count) = totals.entry(symbol(id).to_string()).or_default();
+        *total += id;
+        *count += 1;
+    }
+    totals
+}
+
+/// `symbol -> (trades, windows)` over the one-second windows a watermark one second behind trade
+/// `last` has closed.
+fn closed_window_totals(last: i64) -> view_totals::Totals {
+    let watermark = trade_time_ms(last) - 1_000;
+    let closed_until = watermark - watermark.rem_euclid(1_000);
+    let mut windows = std::collections::BTreeMap::<(&str, i64), i64>::new();
+    for id in (0..=last).filter(|id| trade_time_ms(*id) < closed_until) {
+        *windows
+            .entry((symbol(id), trade_time_ms(id).div_euclid(1_000)))
+            .or_default() += 1;
+    }
+    let mut totals = view_totals::Totals::new();
+    for ((symbol, _), trades) in windows {
+        let (total, count) = totals.entry(symbol.to_string()).or_default();
+        *total += trades;
+        *count += 1;
+    }
+    totals
+}
+
+/// An insert stream appends each inserted document once: the copied ones, inserts racing the
+/// copy's snapshot time, and inserts made while the pipeline was down. A delete (a TTL expiry or
+/// a cleanup) retracts nothing, an event-time window reads the stream, and an update stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_stream_appends_each_inserted_document_once() {
+    let Some(client) = mongo(MONGO_URI).await else {
+        return;
+    };
+    let database = unique("ticks");
+    let trades = client.database(&database).collection::<Document>("trades");
+    trades.insert_many((0..300_i64).map(trade)).await.unwrap();
+    let statements = vec![
+        format!(
+            "CREATE SOURCE trades (_id BIGINT, symbol VARCHAR, qty BIGINT, ts TIMESTAMP, \
+             WATERMARK FOR ts AS ts - INTERVAL '1' SECOND) FROM \"mongodb-cdc\" (\
+             'connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
+             'collection' = 'trades', 'output.mode' = 'insert', 'snapshot.mode' = 'initial')"
+        ),
+        "CREATE MATERIALIZED VIEW totals AS SELECT symbol AS side, SUM(qty) AS total, \
+         COUNT(*) AS n FROM trades GROUP BY symbol"
+            .to_string(),
+        "CREATE STREAM per_second AS SELECT symbol, COUNT(*) AS n FROM trades \
+         GROUP BY symbol, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
+            .to_string(),
+        "CREATE MATERIALIZED VIEW windowed AS SELECT symbol AS side, SUM(n) AS total, \
+         COUNT(*) AS n FROM per_second GROUP BY symbol"
+            .to_string(),
+    ];
+    let converged = async |db: &LaminarDB, expected: view_totals::Totals, context: &str| {
+        let observed = eventually(
+            CONVERGE,
+            || view_totals::read(db, SIDE_TOTALS, CONVERGE),
+            |got| got == &expected,
+        )
+        .await;
+        assert_eq!(observed, expected, "{context}");
+    };
+    let storage = tempfile::tempdir().unwrap();
+    {
+        let db = open(storage.path()).await;
+        execute_all(&db, &statements).await;
+        // Inserts race the copy, so some land at or just after its snapshot time.
+        let racing = {
+            let trades = trades.clone();
+            tokio::spawn(async move {
+                for id in 300..340_i64 {
+                    trades.insert_one(trade(id)).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        db.start().await.expect("start");
+        racing.await.unwrap();
+        converged(
+            &db,
+            inserted_totals(0..340),
+            "after the copy and the racing inserts",
+        )
+        .await;
+
+        trades
+            .delete_many(doc! { "_id": { "$lt": 100_i64 } })
+            .await
+            .unwrap();
+        trades.insert_many((340..360_i64).map(trade)).await.unwrap();
+        converged(&db, inserted_totals(0..360), "deletes retract nothing").await;
+        let expected = closed_window_totals(359);
+        let closed = eventually(
+            CONVERGE,
+            || view_totals::read(&db, "SELECT side, total, n FROM windowed", CONVERGE),
+            |got| got == &expected,
+        )
+        .await;
+        assert_eq!(closed, expected, "closed windows count each trade once");
+        assert!(db.checkpoint().await.unwrap().success);
+        db.shutdown().await.expect("shutdown");
+    }
+    trades.insert_many((360..380_i64).map(trade)).await.unwrap();
+    trades.delete_one(doc! { "_id": 300_i64 }).await.unwrap();
+    {
+        let db = reopen(storage.path(), &statements).await;
+        db.start().await.expect("restart");
+        converged(
+            &db,
+            inserted_totals(0..380),
+            "inserts made while the pipeline was down",
+        )
+        .await;
+        assert_eq!(db.last_fault(), None);
+
+        trades
+            .update_one(doc! { "_id": 379_i64 }, doc! { "$set": { "qty": 0_i64 } })
+            .await
+            .unwrap();
+        // Each supervised restart replays to the same update and stops there again.
+        let fault = eventually(
+            CONVERGE,
+            || async { db.last_fault() },
+            |fault| {
+                fault
+                    .as_deref()
+                    .is_some_and(|fault| fault.contains("output.mode=insert"))
+            },
+        )
+        .await
+        .expect("the update stops the source");
+        assert!(
+            fault.contains(r#"{"_id":{"$numberLong":"379"}}"#),
+            "{fault}"
+        );
+        let _ = db.shutdown().await;
+    }
+}

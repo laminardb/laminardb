@@ -94,6 +94,7 @@ pub(super) fn mongodb_stream_identity(config: &MongoDbSourceConfig) -> String {
             SourceOutputMode::History => 0,
             SourceOutputMode::Document => 1,
             SourceOutputMode::Changelog => 2,
+            SourceOutputMode::Insert => 3,
         },
         match config.snapshot_mode {
             SnapshotMode::Never => 0,
