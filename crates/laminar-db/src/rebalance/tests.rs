@@ -1050,6 +1050,43 @@ async fn install_stopped_recovery_prepare(
     round
 }
 
+fn assignment_adoption(
+    participant: CheckpointParticipant,
+    fence: &CheckpointAssignmentFence,
+) -> CheckpointAssignmentAdoption {
+    CheckpointAssignmentAdoption {
+        participant,
+        assignment_version: fence.assignment_version,
+        partitioning_abi_version: fence.partitioning_abi_version,
+        vnode_count: fence.vnode_count,
+        assignment_digest: fence.assignment_digest,
+        vnode_state_ready: false,
+    }
+}
+
+/// A round that also stopped `evidence`, a process that reported a fault and owns no vnode.
+fn round_with_evidence(
+    round: &laminar_core::cluster::control::RecoveryRound,
+    evidence: CheckpointParticipant,
+) -> laminar_core::cluster::control::RecoveryRound {
+    let sequence = round.fault_revision().checked_add(1).unwrap();
+    let mut faults = round.faults.clone();
+    faults.push(laminar_core::cluster::control::RecoveryFault {
+        reporter: NodeId(evidence.node_id),
+        sequence,
+        disposition: laminar_core::cluster::control::RecoveryFaultDisposition::Recoverable,
+    });
+    laminar_core::cluster::control::RecoveryRound::new(
+        round.id.generation.checked_add(1).unwrap(),
+        round.leader_proof.clone(),
+        round.assignment_fence.clone(),
+        vec![evidence],
+        sequence,
+        faults,
+    )
+    .unwrap()
+}
+
 #[derive(Clone, Copy)]
 enum EvidenceStoppedReport {
     Exact,
@@ -1390,22 +1427,7 @@ async fn stopped_recovery_owner_publishes_successor_after_driver_candidacy_loss(
             .unwrap(),
         laminar_core::cluster::control::ProcessLeaseOutcome::Acquired(_)
     ));
-    let evidence_sequence = round.fault_revision().checked_add(1).unwrap();
-    let mut evidence_faults = round.faults.clone();
-    evidence_faults.push(laminar_core::cluster::control::RecoveryFault {
-        reporter: NodeId(live_evidence.node_id),
-        sequence: evidence_sequence,
-        disposition: laminar_core::cluster::control::RecoveryFaultDisposition::Recoverable,
-    });
-    let evidence_round = laminar_core::cluster::control::RecoveryRound::new(
-        round.id.generation.checked_add(1).unwrap(),
-        round.leader_proof.clone(),
-        round.assignment_fence.clone(),
-        vec![live_evidence],
-        evidence_sequence,
-        evidence_faults,
-    )
-    .unwrap();
+    let evidence_round = round_with_evidence(&round, live_evidence);
     assert!(
         crate::coordinated_recovery::recovery_prepare_supersession_fence_after_assignment_settlement(
             &db,
@@ -1416,6 +1438,100 @@ async fn stopped_recovery_owner_publishes_successor_after_driver_candidacy_loss(
         .unwrap()
         .is_none(),
         "a durably current stopped evidence boot must adopt the target even when discovery does not list it"
+    );
+}
+
+/// A drain takes the assignment after the one the round is frozen on. Once it is rolled back, the
+/// recovery that replaces a lost process takes the assignment after that.
+#[tokio::test]
+async fn stopped_prepare_hands_off_to_a_recovery_that_follows_a_drain_rollback() {
+    let (
+        db,
+        controller,
+        durable,
+        _registry,
+        current,
+        _process_authority,
+        _authority_store,
+        _checkpoint_dir,
+    ) = predecessor_failure_fixture(
+        SURVIVING_PREDECESSOR,
+        DEAD_PREDECESSOR,
+        vec![NodeId(1), NodeId(2)],
+        vec![SECOND_FAILURE],
+        true,
+    )
+    .await;
+    crate::coordinated_recovery::request_local_fault(&controller, &db.pending_recovery_fault)
+        .await
+        .unwrap();
+    let round = install_stopped_recovery_prepare(&controller, &current, true).await;
+
+    let draining = current
+        .next_draining(
+            BTreeMap::from([(0, NodeId(1)), (1, NodeId(1))]),
+            vec![SURVIVING_PREDECESSOR],
+            controller.capture_leader_proof().unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        durable
+            .save_if_version(&draining, current.version)
+            .await
+            .unwrap(),
+        RotateOutcome::Rotated
+    ));
+    record_drain_abort(&controller, &durable, &draining).await;
+    let rollback = draining.aborted_target(&current).unwrap();
+    durable.finalize_drain(&draining, &rollback).await.unwrap();
+
+    controller.note_unresponsive(&[DEAD_PREDECESSOR]);
+    let recovered = materialize_recovery_successor(
+        &db,
+        &durable,
+        &controller,
+        &rollback,
+        &[SURVIVING_PREDECESSOR],
+    )
+    .await;
+    assert_eq!(recovered.version, current.version + 2);
+    let recovered_fence = recovered.assignment_fence().unwrap();
+
+    let supersession_fence = |round| {
+        crate::coordinated_recovery::recovery_prepare_supersession_fence_after_assignment_settlement(
+            &db,
+            &controller,
+            round,
+        )
+    };
+    controller
+        .announce_adopted_assignment(&assignment_adoption(
+            SURVIVING_PREDECESSOR,
+            &rollback.assignment_fence().unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        supersession_fence(&round).await.unwrap(),
+        None,
+        "a survivor still on the rollback keeps the stopped Prepare"
+    );
+    controller
+        .announce_adopted_assignment(&assignment_adoption(
+            SURVIVING_PREDECESSOR,
+            &recovered_fence,
+        ))
+        .await
+        .unwrap();
+    let evidence_round = round_with_evidence(&round, SECOND_FAILURE);
+    assert_eq!(
+        supersession_fence(&evidence_round).await.unwrap(),
+        None,
+        "a live process the round stopped must leave its assignment too"
+    );
+    assert_eq!(
+        supersession_fence(&round).await.unwrap(),
+        Some(recovered_fence)
     );
 }
 
@@ -1758,28 +1874,21 @@ async fn stopped_prepare_hands_off_once_an_ownerless_evidence_boot_reports_the_a
     .await
     .unwrap();
     let target_fence = target.assignment_fence().unwrap();
-    let adoption = |participant: CheckpointParticipant, fence: &CheckpointAssignmentFence| {
-        CheckpointAssignmentAdoption {
-            participant,
-            assignment_version: fence.assignment_version,
-            partitioning_abi_version: fence.partitioning_abi_version,
-            vnode_count: fence.vnode_count,
-            assignment_digest: fence.assignment_digest,
-            vnode_state_ready: false,
-        }
-    };
     let owner = current.participants[0];
     kv.seed(
         NodeId(owner.node_id),
         "control:adopted-assignment",
-        serde_json::to_string(&adoption(owner, &target_fence)).unwrap(),
+        serde_json::to_string(&assignment_adoption(owner, &target_fence)).unwrap(),
     );
     let evidence = CheckpointParticipant {
         node_id: controller.instance_id().0,
         boot_incarnation: controller.recovery_incarnation(),
     };
     controller
-        .announce_adopted_assignment(&adoption(evidence, &current.assignment_fence().unwrap()))
+        .announce_adopted_assignment(&assignment_adoption(
+            evidence,
+            &current.assignment_fence().unwrap(),
+        ))
         .await
         .unwrap();
     assert_eq!(
