@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- MongoDB CDC: `output.mode = 'insert'` reads a collection whose documents are only inserted, such
+  as trades or events, as an append-only stream of typed columns, so windows, joins and append-only
+  sinks can read it. A delete, such as a TTL expiry, is skipped; an update or replace stops the
+  source and names the document. It needs no pre- or post-images, declares no `PRIMARY KEY`, and with
+  `snapshot.mode=initial` copies the existing documents once. Embedded and single-node server; a
+  cluster rejects it.
+
+### Fixed
+
+- Every mode: a source with a watermark no longer faults when it emits a batch without rows to
+  advance its position. Before, the pipeline restarted with "Cannot extract timestamp from empty
+  batch".
+
 ## [0.46.0]
 
 Upgrading a cluster: stop every node, then start them all on 0.46.0. Nodes only accept peers of
@@ -121,12 +136,6 @@ and exactly-once sinks continue from the last committed checkpoint.
   collection therefore stay equal to its current contents. It needs `snapshot.mode=initial`; the
   change stream starts just after the copy's snapshot time, so no write is counted twice. Embedded
   and single-node server.
-- MongoDB CDC: `output.mode = 'insert'` reads a collection whose documents are only inserted, such
-  as trades or events, as an append-only stream of typed columns, so windows, joins and append-only
-  sinks can read it. A delete, such as a TTL expiry, is skipped; an update or replace stops the
-  source and names the document. It needs no pre- or post-images, declares no `PRIMARY KEY`, and with
-  `snapshot.mode=initial` copies the existing documents once. Embedded and single-node server; a
-  cluster rejects it.
 
 ### Changed
 
@@ -147,9 +156,6 @@ and exactly-once sinks continue from the last committed checkpoint.
 
 ### Fixed
 
-- Every mode: a source with a watermark no longer faults when it emits a batch without rows to
-  advance its position. Before, the pipeline restarted with "Cannot extract timestamp from empty
-  batch".
 - Every mode: committed reads keep answering from the last committed checkpoint while the pipeline
   restarts. Before, they failed with "[LDB-8003] no checkpoint has committed yet" until the restart
   had restored a checkpoint, in a cluster during every topology migration and recovery round.
