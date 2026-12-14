@@ -361,8 +361,10 @@ assignment, and the new owners range-restore the committed donor frames before i
   `server.drain_timeout` (default `checkpoint.timeout` + 30 s) for the leader to move its vnodes.
   The value must be at least `checkpoint.timeout`. If the allowance runs out, the node stops
   fenced and exits with `graceful drain incomplete`. Its process lease then expires and survivors
-  recover its vnodes from the last committed checkpoint, the same as a failed owner. Lease loss
-  during the drain takes precedence.
+  recover its vnodes from the last committed checkpoint, the same as a failed owner. A node that
+  sees no other node to take its vnodes for 5 s, as when every node stops at once, exits the same
+  way without waiting longer, and the next start recovers them. Lease loss during the drain takes
+  precedence.
 - **Failed owner:** when a process lease expires, survivors take its vnodes through a coordinated
   recovery round from the last committed checkpoint. At-least-once output may replay. In a cluster
   that never committed a checkpoint, every node starts over without state and sources start from

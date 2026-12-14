@@ -66,6 +66,9 @@ replace one node at a time.
 - Cluster: after a topology change, a recovery could need several rounds of about seven seconds
   each. A node that was slower than the leader to consume a committed recovery Release found the
   leader's announcement already cleared, rejected the Release and asked for another round.
+- Cluster: stopping every node at once took the whole `drain_timeout` (150 s by default), because
+  each node waited for another one to take its vnodes. A node now stops waiting after it has seen no
+  other node for 5 s, and still exits with `graceful drain incomplete`.
 
 ## [0.46.0]
 

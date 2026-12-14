@@ -17,12 +17,16 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 
-use laminar_core::cluster::discovery::NodeState;
+use laminar_core::cluster::discovery::{NodeId, NodeInfo, NodeState};
 
 use super::discovery::{announce_node_state_with_bound, stop_discovery_with_bound, DiscoveryImpl};
 
 use super::leases::LeaderLeaseRuntime;
 use super::{ClusterHandle, ClusterStartupError, CLUSTER_TASK_SHUTDOWN_TIMEOUT};
+
+/// How long a draining node sees no peer to take its vnodes before it stops waiting. A peer that
+/// only missed heartbeats is back within it.
+const NO_SUCCESSOR_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ClusterShutdownTrigger {
@@ -284,15 +288,15 @@ impl ClusterHandle {
             info!("Received shutdown signal, shutting down cluster node...");
         }
 
-        let mut drain_incomplete = false;
+        let mut drain_incomplete = None;
         if !authority_lost {
             match drain_local_vnodes(&mut self, &terminal).await {
                 DrainOutcome::Drained => {}
                 DrainOutcome::AuthorityLost => authority_lost = true,
-                DrainOutcome::Incomplete => {
+                outcome @ (DrainOutcome::Incomplete | DrainOutcome::NoSuccessor) => {
                     // Still-owned vnodes must not publish from a node that is leaving. Exit
                     // fenced; the expiring process lease drives failed-owner recovery.
-                    drain_incomplete = true;
+                    drain_incomplete = Some(outcome);
                     self.db.revoke_cluster_authority();
                 }
             }
@@ -301,8 +305,12 @@ impl ClusterHandle {
         self.leader_lease.cancel();
 
         let (shutdown_result, runtime_tasks_clean, mut authority_lost) =
-            teardown_runtime_and_database(&mut self, &terminal, authority_lost || drain_incomplete)
-                .await;
+            teardown_runtime_and_database(
+                &mut self,
+                &terminal,
+                authority_lost || drain_incomplete.is_some(),
+            )
+            .await;
 
         authority_lost |= terminal.is_cancelled();
         authority_lost |= !self.process_lease.disarm_for_shutdown();
@@ -332,13 +340,20 @@ impl ClusterHandle {
             Err(ClusterStartupError::AuthorityLost(
                 "stable node identity lease expired or was superseded".into(),
             ))
-        } else if drain_incomplete {
+        } else if let Some(outcome) = drain_incomplete {
             if let Err(error) = &shutdown_result {
                 warn!(%error, "Database shutdown after an incomplete drain failed");
             }
+            let reason = if outcome == DrainOutcome::NoSuccessor {
+                "no other node is left to take the owned vnodes".into()
+            } else {
+                format!(
+                    "owned vnodes were not reassigned within {:?}",
+                    self.drain_timeout
+                )
+            };
             Err(ClusterStartupError::DrainIncomplete(format!(
-                "owned vnodes were not reassigned within {:?}; exited fenced for failed-owner                  recovery",
-                self.drain_timeout
+                "{reason}; exited fenced for failed-owner recovery"
             )))
         } else {
             shutdown_result
@@ -361,12 +376,42 @@ pub(super) enum DrainOutcome {
     Drained,
     /// The allowance expired with vnodes still owned; ownership moves by failed-owner recovery.
     Incomplete,
+    /// No peer is left to take the vnodes; the next start recovers them.
+    NoSuccessor,
     /// Process authority ended first and takes precedence.
     AuthorityLost,
 }
 
+/// Completes once no peer could have taken vnodes for [`NO_SUCCESSOR_GRACE`], as when every node
+/// stops at once. A drain already in flight cannot finish without one; the next start rolls it back.
+/// Never completes when membership is no longer observed.
+pub(super) async fn wait_until_no_successor(
+    mut members: tokio::sync::watch::Receiver<Vec<NodeInfo>>,
+    me: NodeId,
+) {
+    let has_successor = |members: &[NodeInfo]| {
+        members.iter().any(|peer| {
+            peer.id != me && matches!(peer.state, NodeState::Active | NodeState::Joining)
+        })
+    };
+    while members
+        .wait_for(|members| !has_successor(members))
+        .await
+        .is_ok()
+    {
+        let returned = members.wait_for(|members| has_successor(members));
+        match tokio::time::timeout(NO_SUCCESSOR_GRACE, returned).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => break,
+            Err(_) => return,
+        }
+    }
+    std::future::pending().await
+}
+
 /// Announce Draining, flip the local drain flag, and block until the leader has reassigned every
-/// vnode we own, bounded by the configured drain allowance. Leases keep renewing meanwhile.
+/// vnode we own or no peer is left to take them, bounded by the configured drain allowance. Leases
+/// keep renewing meanwhile.
 pub(super) async fn drain_local_vnodes(
     handle: &mut ClusterHandle,
     terminal: &tokio_util::sync::CancellationToken,
@@ -415,6 +460,10 @@ pub(super) async fn drain_local_vnodes(
         biased;
         () = terminal.cancelled() => DrainOutcome::AuthorityLost,
         drained = drain => if drained { DrainOutcome::Drained } else { DrainOutcome::Incomplete },
+        () = wait_until_no_successor(
+            handle.cluster_controller.members_watch(),
+            handle.local_node.id,
+        ) => DrainOutcome::NoSuccessor,
     };
     match outcome {
         DrainOutcome::Drained => info!("Drain complete: all owned vnodes reassigned"),
@@ -422,6 +471,9 @@ pub(super) async fn drain_local_vnodes(
             drain_timeout = ?handle.drain_timeout,
             "Drain allowance exhausted with vnodes still owned; exiting fenced"
         ),
+        DrainOutcome::NoSuccessor => {
+            info!("No other node is left to take the owned vnodes; exiting fenced");
+        }
         DrainOutcome::AuthorityLost => {
             warn!("Process lease lost while draining; switching to terminal shutdown");
         }
