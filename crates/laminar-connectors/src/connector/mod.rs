@@ -33,10 +33,10 @@ pub use source::{
 pub use source_batch::{
     schema_with_source_mutations_and_row_positions, schema_with_source_row_positions,
     source_mutations, source_mutations_routed, source_row_positions, strip_source_mutations,
-    strip_source_mutations_routed, strip_source_row_positions, SourceBatch, SourceBatchCursor,
-    SourceMutation, SourceMutationView, SourceRowPositionRef, SourceRowPositionView,
-    SourceRowPositions, SOURCE_MUTATION_COLUMN, SOURCE_ORDER_KEY_COLUMN, SOURCE_PARTITION_COLUMN,
-    SOURCE_SUB_OFFSET_COLUMN,
+    strip_source_mutations_routed, strip_source_row_positions, EventTimeFloor, SourceBatch,
+    SourceBatchCursor, SourceMutation, SourceMutationView, SourceRowPositionRef,
+    SourceRowPositionView, SourceRowPositions, SOURCE_MUTATION_COLUMN, SOURCE_ORDER_KEY_COLUMN,
+    SOURCE_PARTITION_COLUMN, SOURCE_SUB_OFFSET_COLUMN,
 };
 pub use task_tracking::{
     ConnectorCancellationPolicy, ConnectorTaskAdmission, ConnectorTaskGuard, ConnectorTaskOwner,

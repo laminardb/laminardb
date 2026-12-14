@@ -211,6 +211,12 @@ fn mongodb_cdc_config_keys() -> Vec<ConfigKeySpec> {
             "",
         ),
         ConfigKeySpec::optional(
+            "change.time.idle.lag.ms",
+            "Advance change.time.column while the collection is quiet, to the change stream's \
+             server time less this many milliseconds (0 to 3600000)",
+            "",
+        ),
+        ConfigKeySpec::optional(
             "pipeline",
             "JSON array of up to 64 $match stages (maximum 256 KiB)",
             "[]",

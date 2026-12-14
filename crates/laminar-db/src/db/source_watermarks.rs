@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::array::{Array, BinaryArray, RecordBatch};
+use laminar_connectors::connector::EventTimeFloor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WatermarkCutMode {
@@ -27,6 +28,23 @@ struct InputChannelWatermark {
     generator: laminar_core::time::BoundedOutOfOrdernessGenerator,
     idle: bool,
     last_activity: Instant,
+}
+
+impl InputChannelWatermark {
+    /// Record activity at `observed_at`; an idle channel resumes from `activation_floor`.
+    fn observe(&mut self, timestamp: Option<i64>, activation_floor: i64, observed_at: Instant) {
+        if self.idle {
+            laminar_core::time::WatermarkGenerator::advance_watermark(
+                &mut self.generator,
+                activation_floor,
+            );
+        }
+        self.idle = false;
+        self.last_activity = observed_at;
+        if let Some(timestamp) = timestamp {
+            laminar_core::time::WatermarkGenerator::on_event(&mut self.generator, timestamp);
+        }
+    }
 }
 
 struct PartitionedSourceWatermarks {
@@ -347,20 +365,53 @@ impl SourceWatermarkState {
             let channel = state.channels.get_mut(input_channel).ok_or_else(|| {
                 format!("row {row} references an input channel outside the installed inventory")
             })?;
-            if channel.idle {
-                laminar_core::time::WatermarkGenerator::advance_watermark(
-                    &mut channel.generator,
-                    activation_floor,
-                );
-            }
-            channel.idle = false;
-            channel.last_activity = observed_at;
-            if !timestamps.is_null(row) {
-                laminar_core::time::WatermarkGenerator::on_event(
-                    &mut channel.generator,
-                    timestamps.value(row),
-                );
-            }
+            let timestamp = (!timestamps.is_null(row)).then(|| timestamps.value(row));
+            channel.observe(timestamp, activation_floor, observed_at);
+        }
+        let frontier = state.frontier();
+        Ok(self
+            .generator
+            .advance_watermark(frontier)
+            .map(|watermark| watermark.timestamp()))
+    }
+
+    /// Observe a staged source batch: its rows, then the event-time floor its connector reported
+    /// for this source's watermark column.
+    pub(crate) fn observe_source_batch(
+        &mut self,
+        batch: &RecordBatch,
+        event_time_floor: Option<&EventTimeFloor>,
+        admission_floor: i64,
+    ) -> Result<Option<i64>, String> {
+        let observed = self.observe_input_channels(batch, admission_floor)?;
+        let Some(floor) = event_time_floor.filter(|floor| floor.column() == self.column) else {
+            return Ok(observed);
+        };
+        Ok(self
+            .observe_event_time_floor(floor.timestamp_ms(), admission_floor)?
+            .or(observed))
+    }
+
+    /// Advance every input channel as a row at `timestamp_ms` would.
+    fn observe_event_time_floor(
+        &mut self,
+        timestamp_ms: i64,
+        admission_floor: i64,
+    ) -> Result<Option<i64>, String> {
+        // A fixed-batch cut must follow from the replayed rows alone.
+        if self.cut_mode == WatermarkCutMode::FixedBatch {
+            return Err("a fixed-batch replay source reported an event-time floor".into());
+        }
+        let Some(state) = self.partitioned.as_mut() else {
+            return Ok(self
+                .generator
+                .on_event(timestamp_ms)
+                .map(|watermark| watermark.timestamp()));
+        };
+        let observed_at = Instant::now();
+        let activation_floor = admission_floor.max(self.generator.current_watermark());
+        for channel in state.channels.values_mut() {
+            channel.observe(Some(timestamp_ms), activation_floor, observed_at);
         }
         let frontier = state.frontier();
         Ok(self
@@ -588,6 +639,66 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    fn observe_floor(
+        state: &mut SourceWatermarkState,
+        column: &str,
+        timestamp_ms: i64,
+    ) -> Result<Option<i64>, String> {
+        let floor = EventTimeFloor::new(Arc::from(column), timestamp_ms);
+        state.observe_source_batch(&batch(0).slice(0, 0), Some(&floor), i64::MIN)
+    }
+
+    #[test]
+    fn an_event_time_floor_moves_the_watermark_as_a_row_would() {
+        let mut ordered = state(rustc_hash::FxHashMap::default(), None);
+        ordered
+            .install_input_channels(Some(Arc::from([b"ordered".to_vec()])), i64::MIN)
+            .unwrap();
+        ordered
+            .observe_source_batch(&batch(1_000), None, i64::MIN)
+            .unwrap();
+        assert!(ordered.tick_input_channel_idleness().1);
+        assert_eq!(
+            observe_floor(&mut ordered, "ts", 5_000).unwrap(),
+            Some(5_000)
+        );
+        assert!(
+            !ordered.input_channel_progress().unwrap().unwrap()[0].idle,
+            "a floor is source progress"
+        );
+        for (column, timestamp_ms) in [("other", 9_000), ("ts", 4_000)] {
+            assert_eq!(
+                observe_floor(&mut ordered, column, timestamp_ms).unwrap(),
+                None
+            );
+        }
+        assert_eq!(ordered.generator.current_watermark(), 5_000);
+
+        let mut unordered = SourceWatermarkState::new(
+            laminar_core::time::EventTimeExtractor::from_column("ts"),
+            Box::new(laminar_core::time::BoundedOutOfOrdernessGenerator::new(
+                2_000,
+            )),
+            "ts".into(),
+        );
+        assert_eq!(
+            observe_floor(&mut unordered, "ts", 10_000).unwrap(),
+            Some(8_000),
+            "the declared delay applies to a floor as to a row"
+        );
+    }
+
+    #[test]
+    fn a_fixed_batch_source_may_not_report_an_event_time_floor() {
+        let mut state = state(rustc_hash::FxHashMap::default(), None);
+        state.install_replay_batch_cuts(Duration::ZERO).unwrap();
+        state
+            .install_input_channels(Some(Arc::from([b"ordered".to_vec()])), i64::MIN)
+            .unwrap();
+        let error = observe_floor(&mut state, "ts", 5_000).unwrap_err();
+        assert!(error.contains("event-time floor"), "{error}");
     }
 
     #[test]

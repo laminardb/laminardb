@@ -106,7 +106,7 @@ impl StreamingCoordinator {
         self.source_admission
             .headroom
             .get_mut(*source_idx)
-            .is_none_or(|room| room.try_charge(batch))
+            .is_none_or(|room| room.try_charge(&batch.records))
     }
 
     /// No later message fits during the shutdown drain.
@@ -137,7 +137,7 @@ impl StreamingCoordinator {
                 .headroom
                 .get(*source_idx)
                 .copied()
-                .is_none_or(|mut room| room.try_charge(batch)),
+                .is_none_or(|mut room| room.try_charge(&batch.records)),
             _ => true,
         };
         fits || callback.has_runnable_deferred_input()

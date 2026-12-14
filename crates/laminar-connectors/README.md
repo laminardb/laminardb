@@ -248,7 +248,9 @@ rows behind.
       'change.time.column' = 'changed_at');
   ```
 
-  The change time is the server's clock, so a probe's time must come from comparable clocks.
+  The change time is the server's clock, so a probe's time must come from comparable clocks. A
+  quiet rates collection holds trades back until its next change, unless
+  [`change.time.idle.lag.ms`](#quiet-collections) is set.
 
 #### Changelog
 
@@ -317,6 +319,36 @@ GROUP BY symbol, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE;
 - At-least-once: a replay after a crash can append a document again, and its `_id` identifies it.
   Embedded and single-node only; a cluster rejects it.
 
+#### Quiet collections
+
+A watermark on `change.time.column` moves only when a change arrives, so a window or a temporal
+join over a quiet collection waits for its next write. With `change.time.idle.lag.ms` the change
+time also advances while the collection is quiet:
+
+```sql
+CREATE SOURCE trades (_id BIGINT NOT NULL, symbol VARCHAR, changed_at TIMESTAMP NOT NULL,
+    WATERMARK FOR changed_at AS changed_at - INTERVAL '1' SECOND)
+FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection' = 'trades',
+    'output.mode' = 'insert', 'change.time.column' = 'changed_at',
+    'change.time.idle.lag.ms' = '1000');
+```
+
+- With no change to read, the change stream's resume token still moves on with the server's
+  cluster time: writes to other collections advance it, and on an idle deployment the server's
+  periodic no-op write advances it about every 10 s. No later change has an earlier cluster time,
+  so the source reports the token's time less the lag as the earliest change time to come. The
+  watermark advances as a change at that time would, `WATERMARK` delay included.
+- Changes are stamped with a member's wall clock (`wallTime`) and tokens with the cluster time, a
+  logical clock that can run ahead of a member's wall clock, for example after a failover to a
+  member whose clock is behind. Set the lag to at least the clock difference between members, at
+  most one hour; `0` trusts that they agree. A change stamped below the change time already
+  reported stops the source and names the lag to raise.
+- MongoDB does not document the token format. The source reads the cluster time from tokens of
+  MongoDB 6.0 to 8.0, a layout verified on replica sets and a sharded cluster; for a token it
+  cannot read, it logs a warning once and the change time advances only with changes.
+- It needs `change.time.column`, so `output.mode=document`, or `insert` with
+  `snapshot.mode=never`. Embedded and single-node only; a cluster rejects it.
+
 #### Initial snapshot
 
 The server chooses a majority snapshot time *T*. The source checks the change stream can start
@@ -325,7 +357,8 @@ order with `readConcern: snapshot` at *T*, then streams every change at or after
 holds every write at or before *T* and the stream every change at or after it, so nothing is
 missed. Changes at exactly *T* (whole transactions included) arrive twice; puts, deletes and
 history consumers tolerate that. A `changelog` or `insert` stream starts just after *T* instead,
-so no write is counted twice. Resume tokens are never decoded.
+so no write is counted twice. Only [`change.time.idle.lag.ms`](#quiet-collections) reads a resume
+token's contents.
 
 - A restart during the copy resumes after the last checkpointed `_id` at the same *T*. A
   restart before *T* commits copies nothing, so no partial copy can mix two snapshot times.

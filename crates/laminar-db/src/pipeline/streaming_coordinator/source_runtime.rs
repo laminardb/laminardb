@@ -2,7 +2,8 @@
 
 use super::{
     Arc, AtomicBool, CheckpointBarrier, ConnectorTaskTracker, DbError, Duration, Ordering,
-    OwnedConnectorTaskFences, RecordBatch, SourceBatchCursor, SourceCheckpoint, SourceMsgTx,
+    OwnedConnectorTaskFences, PreparedSourceBatch, SourceBatchCursor, SourceCheckpoint,
+    SourceMsgTx,
 };
 #[cfg(feature = "cluster")]
 use super::{
@@ -94,7 +95,7 @@ pub(super) async fn wait_coordinator_delay(
 pub(super) enum SourceMsg {
     Batch {
         source_idx: usize,
-        batch: RecordBatch,
+        batch: PreparedSourceBatch,
         /// Committed to `committed_offsets` only after successful cycle publication.
         cursor: SourceBatchCursor,
     },

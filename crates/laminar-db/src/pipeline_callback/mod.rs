@@ -4999,6 +4999,7 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
         &mut self,
         source_name: &str,
         batch: &RecordBatch,
+        event_time_floor: Option<&laminar_connectors::connector::EventTimeFloor>,
         admission_floor: i64,
     ) -> Result<(), crate::pipeline::CycleError> {
         #[cfg(feature = "cluster")]
@@ -5018,7 +5019,7 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
                 wm_state.advance_external_watermark(external_wm);
             }
             let advanced = wm_state
-                .observe_input_channels(batch, admission_floor)
+                .observe_source_batch(batch, event_time_floor, admission_floor)
                 .map_err(|error| {
                     crate::pipeline::CycleError::Recovery(format!(
                     "source '{source_name}' watermark extraction failed for column '{}': {error}",

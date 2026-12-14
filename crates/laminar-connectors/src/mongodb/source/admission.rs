@@ -225,6 +225,7 @@ impl MongoDbCdcSource {
                 std::sync::Arc::clone(projection.schema())
             });
         self.projection = projection;
+        self.idle_change_time = super::IdleChangeTime::new(&config, &emitted.position);
         self.config = config;
         self.metrics
             .snapshot_in_progress

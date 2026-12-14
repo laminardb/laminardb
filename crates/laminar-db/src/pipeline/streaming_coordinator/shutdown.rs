@@ -187,20 +187,10 @@ impl StreamingCoordinator {
 
         if !halted && fault.is_none() && !intake_fenced {
             let staged_source_progress = !self.pending_watermark_batches.is_empty();
-            let watermark_result =
-                self.pending_watermark_batches
-                    .drain(..)
-                    .try_for_each(|pending| {
-                        callback.reconcile_source_input_channels(
-                            &pending.source_name,
-                            pending.input_channels,
-                        )?;
-                        callback.extract_watermark(
-                            &pending.source_name,
-                            &pending.batch,
-                            pending.admission_floor,
-                        )
-                    });
+            let watermark_result = self
+                .pending_watermark_batches
+                .drain(..)
+                .try_for_each(|pending| pending.observe(callback));
             let watermarks_valid = match watermark_result {
                 Ok(()) => true,
                 Err(error) => {

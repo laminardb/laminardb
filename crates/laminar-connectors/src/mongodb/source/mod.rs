@@ -48,6 +48,7 @@ mod checkpoint;
 mod decoding;
 mod document;
 mod history;
+mod idle_change_time;
 mod lifecycle;
 mod reader;
 mod schema_resolution;
@@ -64,6 +65,7 @@ use checkpoint::{
 use decoding::decode_change;
 use document::{DocumentProjection, DocumentRow, ProjectionOptions};
 use history::{history_batch, id_key, HistoryIdentity};
+use idle_change_time::IdleChangeTime;
 use reader::{run_change_stream_reader, MongoResumePosition, ReaderStart, READER_SHUTDOWN_TIMEOUT};
 
 /// `MongoDB` CDC source connector.
@@ -89,6 +91,9 @@ pub struct MongoDbCdcSource {
 
     /// Document-mode projection, validated before the reader starts.
     projection: Option<DocumentProjection>,
+
+    /// The change-time floor reported while the collection is quiet, when configured.
+    idle_change_time: Option<IdleChangeTime>,
 
     /// Opens the snapshot copy once a checkpoint carrying the fresh snapshot cut is durable.
     snapshot_committed: Option<(Timestamp, tokio::sync::watch::Sender<bool>)>,
@@ -245,6 +250,7 @@ impl MongoDbCdcSource {
             collection_uuid: None,
             deployment_identity: None,
             projection: None,
+            idle_change_time: None,
             snapshot_committed: None,
             data_ready: Arc::new(Notify::new()),
             reader_handle: None,
@@ -394,7 +400,11 @@ impl MongoDbCdcSource {
         let Some(pending) = self.plan_batch(max_records)? else {
             return Ok(None);
         };
-        let result = if pending.items.iter().any(BufferedMongoEvent::is_record) {
+        let floor = self
+            .idle_change_time
+            .as_mut()
+            .and_then(|idle| idle.next_floor(&pending.items));
+        let result = if floor.is_some() || pending.items.iter().any(BufferedMongoEvent::is_record) {
             self.build_batch(&pending).map(Some)
         } else {
             Ok(None)
@@ -418,7 +428,12 @@ impl MongoDbCdcSource {
                     .snapshot_in_progress
                     .set(i64::from(pending.next.in_snapshot()));
                 self.emitted = Some(pending.next);
-                Ok(batch)
+                Ok(match (batch, floor, self.idle_change_time.as_mut()) {
+                    (Some(batch), Some(floor), Some(idle)) => {
+                        Some(batch.with_event_time_floor(idle.report(floor)))
+                    }
+                    (batch, _, _) => batch,
+                })
             }
             Err(error) => {
                 for item in pending.items.into_iter().rev() {
@@ -577,6 +592,9 @@ impl MongoDbCdcSource {
             return Ok(());
         }
         let changed_at_ms = change.wall_time_us.map(|micros| micros / 1_000);
+        if let Some(idle) = &self.idle_change_time {
+            idle.check(changed_at_ms)?;
+        }
         if self.config.output_mode == SourceOutputMode::Insert {
             let document = self.required_image(&change, change.full_document, "post")?;
             rows.push(DocumentRow::Inserted {

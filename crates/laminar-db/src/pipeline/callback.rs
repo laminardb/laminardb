@@ -10,7 +10,7 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use laminar_connectors::checkpoint::SourceCheckpoint;
 use laminar_connectors::config::ConnectorConfig;
-use laminar_connectors::connector::{SourceConnector, SourcePosition};
+use laminar_connectors::connector::{EventTimeFloor, SourceConnector, SourcePosition};
 use laminar_core::checkpoint::{CheckpointAttempt, CheckpointAttemptRelation};
 use laminar_core::checkpoint::{CheckpointBarrier, CheckpointBarrierInjector};
 use laminar_core::cluster::control::CheckpointAssignmentFence;
@@ -640,7 +640,8 @@ pub trait PipelineCallback: Send + 'static {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), CycleError>;
 
-    /// Extract watermark from a batch for a given source.
+    /// Extract watermark from a batch for a given source, then from the event-time floor its
+    /// connector reported with it: the earliest event time the source's later rows can carry.
     ///
     /// # Errors
     ///
@@ -649,6 +650,7 @@ pub trait PipelineCallback: Send + 'static {
         &mut self,
         source_name: &str,
         batch: &RecordBatch,
+        event_time_floor: Option<&EventTimeFloor>,
         admission_floor: i64,
     ) -> Result<(), CycleError>;
 

@@ -11,7 +11,7 @@ use laminar_core::streaming::StreamingError;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
-use super::SourceMsg;
+use super::{PreparedSourceBatch, SourceMsg};
 
 pub(super) struct QueuedSourceMsg {
     pub(super) message: SourceMsg,
@@ -167,8 +167,11 @@ impl SourceMsgTx {
 
     // Bound the producer's one pending-cursor/waiting batch before retaining it. Connector decode
     // scratch exists before this boundary; it is not part of the shared queue budget.
-    pub(super) fn validate_batch(&self, batch: RecordBatch) -> Result<RecordBatch, StreamingError> {
-        self.batch_bytes(&batch)
+    pub(super) fn validate_batch(
+        &self,
+        batch: PreparedSourceBatch,
+    ) -> Result<PreparedSourceBatch, StreamingError> {
+        self.batch_bytes(&batch.records)
             .map_err(|error| StreamingError::InvalidConfig(error.to_string()))?;
         Ok(batch)
     }
@@ -180,7 +183,7 @@ impl SourceMsgTx {
         };
         let permit = match &message {
             SourceMsg::Batch { batch, .. } => {
-                let bytes = self.batch_bytes(batch)?;
+                let bytes = self.batch_bytes(&batch.records)?;
                 let acquire = Arc::clone(&self.budget).acquire_many_owned(bytes);
                 Some(
                     wait.time(acquire)
@@ -199,7 +202,7 @@ impl SourceMsgTx {
     pub(super) fn try_send(&self, message: SourceMsg) -> Result<(), SourceQueueError> {
         let permit = match &message {
             SourceMsg::Batch { batch, .. } => {
-                let bytes = self.batch_bytes(batch)?;
+                let bytes = self.batch_bytes(&batch.records)?;
                 Some(
                     Arc::clone(&self.budget)
                         .try_acquire_many_owned(bytes)
