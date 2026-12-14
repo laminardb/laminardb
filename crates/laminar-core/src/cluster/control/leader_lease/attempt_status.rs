@@ -8,26 +8,40 @@ use crate::checkpoint::{
 };
 use crate::checkpoint_decision::{CheckpointDecisionStore, CheckpointOutcome, DecisionError};
 
-use super::{AssignmentHandoffPin, ClusterCheckpointAuthorityError, LeaderLeaseStore};
+use super::{AssignmentHandoffPin, ClusterCheckpointAuthorityError, HandoffCut, LeaderLeaseStore};
 
-/// Greatest live cluster Commit, its committed checkpoint index, and the assignment handoff pin,
-/// all observed through one authority record.
+/// One cluster Commit and the committed checkpoint index it references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedClusterCommit {
+    /// The Commit.
+    pub outcome: CheckpointOutcome,
+    /// The Commit's checkpoint reference.
+    pub reference: CommittedCheckpointRef,
+    /// Committed checkpoint index loaded through `reference`.
+    pub index: CommittedCheckpointIndex,
+}
+
+/// Greatest live cluster Commit and the assignment handoff pin, observed through one authority
+/// record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterCommitHead {
-    /// Greatest live cluster Commit.
-    pub outcome: CheckpointOutcome,
-    /// Committed checkpoint index loaded through the Commit's own reference.
-    pub index: CommittedCheckpointIndex,
+    /// Greatest live cluster Commit, or `None` in a cluster that never committed a checkpoint.
+    pub commit: Option<IndexedClusterCommit>,
     handoff_pin: Option<AssignmentHandoffPin>,
 }
 
 impl ClusterCommitHead {
-    /// Checkpoint pinned for `target` in the authority record that selected this Commit.
+    /// Cut that an assignment authorized over this record starts from.
     #[must_use]
-    pub fn handoff_checkpoint(
-        &self,
-        target: &CheckpointAssignmentFence,
-    ) -> Option<&CommittedCheckpointRef> {
+    pub fn cut(&self) -> HandoffCut {
+        self.commit.as_ref().map_or(HandoffCut::Genesis, |commit| {
+            HandoffCut::Checkpoint(commit.reference.clone())
+        })
+    }
+
+    /// Cut pinned for `target` in this record.
+    #[must_use]
+    pub fn handoff_cut(&self, target: &CheckpointAssignmentFence) -> Option<&HandoffCut> {
         self.handoff_pin
             .as_ref()
             .filter(|pin| pin.target == *target)
@@ -85,8 +99,8 @@ impl LeaderLeaseStore {
         Ok(settlement_from_outcomes(attempt, &outcomes))
     }
 
-    /// Greatest live cluster Commit together with its validated committed checkpoint index and the
-    /// assignment handoff pin of the same authority record.
+    /// Greatest live cluster Commit, if any, together with its validated committed checkpoint index
+    /// and the assignment handoff pin of the same authority record.
     ///
     /// The index is loaded through the selected Commit's own reference. A second lookup by epoch
     /// can miss a head that retention retired as soon as a newer Commit landed between the reads.
@@ -96,32 +110,44 @@ impl LeaderLeaseStore {
     /// # Errors
     /// Returns an error for an unavailable or invalid authority chain, or for a committed index
     /// that is missing or mismatched while its Commit is still the head.
-    pub async fn highest_cluster_commit_with_checkpoint(
+    pub async fn cluster_commit_head(
         &self,
-    ) -> Result<Option<ClusterCommitHead>, ClusterCheckpointAuthorityError> {
+    ) -> Result<ClusterCommitHead, ClusterCheckpointAuthorityError> {
         const LOOKUP_RETRIES: usize = 3;
         let decisions = CheckpointDecisionStore::new(Arc::clone(&self.store));
         for _ in 0..LOOKUP_RETRIES {
             let (record, outcomes) = self.audited_cluster_outcomes().await?;
-            let Some(outcome) =
-                Self::cluster_outcome_inventory_from_audit(record.as_ref(), &outcomes)
-                    .outcomes
-                    .into_iter()
-                    .rev()
-                    .find(CheckpointOutcome::is_commit)
-            else {
-                return Ok(None);
+            let commit = Self::cluster_outcome_inventory_from_audit(record.as_ref(), &outcomes)
+                .outcomes
+                .into_iter()
+                .rev()
+                .find(CheckpointOutcome::is_commit);
+            let handoff_pin = record.and_then(|record| record.assignment_handoff_pin);
+            let Some(outcome) = commit else {
+                return Ok(ClusterCommitHead {
+                    commit: None,
+                    handoff_pin,
+                });
             };
+            let reference = outcome.committed_checkpoint.clone().ok_or_else(|| {
+                DecisionError::Conflict(format!(
+                    "cluster Commit {} has no checkpoint reference",
+                    outcome.checkpoint_id
+                ))
+            })?;
             let error = match decisions
                 .validate_committed_checkpoint_for_outcome(&outcome)
                 .await
             {
                 Ok(index) => {
-                    return Ok(Some(ClusterCommitHead {
-                        outcome,
-                        index,
-                        handoff_pin: record.and_then(|record| record.assignment_handoff_pin),
-                    }))
+                    return Ok(ClusterCommitHead {
+                        commit: Some(IndexedClusterCommit {
+                            outcome,
+                            reference,
+                            index,
+                        }),
+                        handoff_pin,
+                    })
                 }
                 Err(error) => error,
             };

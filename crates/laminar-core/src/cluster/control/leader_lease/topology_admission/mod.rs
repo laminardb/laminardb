@@ -60,7 +60,7 @@ impl LeaderAuthorityRecord {
         };
         operation.has_target_commit()
             && operation.phase != TopologyAdmissionPhase::Active
-            && pin.checkpoint == commit.checkpoint
+            && pin.checkpoint.checkpoint() == Some(&commit.checkpoint)
             && pin.target.assignment_version >= assignment.assignment_version
             && pin.target.assignment_digest == assignment.assignment_digest
             && pin.target.vnode_count == assignment.vnode_count

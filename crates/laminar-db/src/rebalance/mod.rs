@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use laminar_connectors::connector::{SourceDrainOutcome, SourceDrainResolution};
 use laminar_core::checkpoint::{
-    AssignmentDrainId, AssignmentDrainTransition, CheckpointAttempt, CheckpointAttemptRelation,
-    CheckpointScope, CommittedCheckpointIndex, CommittedCheckpointRef,
+    AssignmentDrainId, AssignmentDrainTransition, CheckpointScope, CommittedCheckpointIndex,
+    CommittedCheckpointRef,
 };
 use laminar_core::checkpoint_decision::{
     CheckpointArtifactInventory, CheckpointOutcome, CheckpointVerdict, RecordOutcomeResult,
@@ -23,9 +23,9 @@ use laminar_core::checkpoint_decision::{
 use laminar_core::cluster::control::{
     AssignmentDrainDecision, AssignmentDrainVerdict, AssignmentRecoveryDecision,
     AssignmentSnapshot, AssignmentSnapshotStore, CheckpointAssignmentAdoption,
-    CheckpointAssignmentFence, CheckpointParticipant, ClusterController, LeaderLeaseStore,
-    LeaderProof, RecordAssignmentDrainDecisionResult, RecordAssignmentRecoveryDecisionResult,
-    RotateOutcome, SnapshotError,
+    CheckpointAssignmentFence, CheckpointParticipant, ClusterController, HandoffCut,
+    LeaderLeaseStore, LeaderProof, RecordAssignmentDrainDecisionResult,
+    RecordAssignmentRecoveryDecisionResult, RotateOutcome, SnapshotError,
 };
 use laminar_core::state::{rendezvous_assignment, NodeId, VnodeRegistry};
 #[cfg(test)]
@@ -43,6 +43,12 @@ use recovery_adoption::{
     ensure_local_recovery_fault, local_recovery_assignment_scope,
     prepare_recovery_assignment_adoption, prepare_watched_recovery_adoption,
     LocalRecoveryAssignmentScope,
+};
+
+mod recovery_cut;
+use recovery_cut::{
+    audit_moved_recovery_pin, recovery_origin, select_recovery_cut,
+    validate_superseded_attempt_follows_cut,
 };
 
 /// Tunables for the rebalance control plane.
@@ -1343,7 +1349,7 @@ pub(crate) struct AuditedDrainOutcome {
 pub(crate) struct AuditedAssignmentAuthority {
     target_version: u64,
     predecessor: Option<CheckpointAssignmentFence>,
-    handoff_checkpoint: Option<CommittedCheckpointRef>,
+    handoff_cut: Option<HandoffCut>,
     recovery_checkpoint: Option<AuditedRecoveryCheckpoint>,
     recovery_leader_proof: Option<LeaderProof>,
     terminal: Option<AuditedDrainOutcome>,
@@ -1353,37 +1359,47 @@ pub(crate) struct AuditedAssignmentAuthority {
 enum AuditedRecoveryCheckpoint {
     /// The unresolved cut is still pinned to this exact recovery target.
     Active {
-        checkpoint: CommittedCheckpointRef,
-        origin: CheckpointAssignmentFence,
+        cut: HandoffCut,
+        origin: Option<CheckpointAssignmentFence>,
     },
     /// The unresolved cut has been carried forward to the exact next recovery target, whose
     /// immutable authority decision is durable but whose proposal is not materialized yet.
     Propagated {
-        checkpoint: CommittedCheckpointRef,
-        origin: CheckpointAssignmentFence,
+        cut: HandoffCut,
+        origin: Option<CheckpointAssignmentFence>,
         successor: CheckpointAssignmentFence,
+    },
+    /// The unresolved cut has been carried forward to the rollback of an aborted drain, whose
+    /// authority decision is durable but which may not be materialized yet.
+    RolledBack {
+        cut: HandoffCut,
+        origin: Option<CheckpointAssignmentFence>,
+        rollback: CheckpointAssignmentFence,
     },
     /// This target has committed its own successor cut and consumed the older handoff pin.
     Consumed {
-        checkpoint: CommittedCheckpointRef,
-        origin: CheckpointAssignmentFence,
+        cut: HandoffCut,
+        origin: Option<CheckpointAssignmentFence>,
     },
 }
 
 impl AuditedRecoveryCheckpoint {
-    fn checkpoint(&self) -> &CommittedCheckpointRef {
+    fn cut(&self) -> &HandoffCut {
         match self {
-            Self::Active { checkpoint, .. }
-            | Self::Propagated { checkpoint, .. }
-            | Self::Consumed { checkpoint, .. } => checkpoint,
+            Self::Active { cut, .. }
+            | Self::Propagated { cut, .. }
+            | Self::RolledBack { cut, .. }
+            | Self::Consumed { cut, .. } => cut,
         }
     }
 
-    fn origin(&self) -> &CheckpointAssignmentFence {
+    /// The assignment that committed the checkpoint, or `None` for genesis.
+    fn origin(&self) -> Option<&CheckpointAssignmentFence> {
         match self {
             Self::Active { origin, .. }
             | Self::Propagated { origin, .. }
-            | Self::Consumed { origin, .. } => origin,
+            | Self::RolledBack { origin, .. }
+            | Self::Consumed { origin, .. } => origin.as_ref(),
         }
     }
 
@@ -1403,6 +1419,15 @@ impl AuditedRecoveryCheckpoint {
     fn propagated_successor(&self) -> Option<&CheckpointAssignmentFence> {
         match self {
             Self::Propagated { successor, .. } => Some(successor),
+            Self::Active { .. } | Self::RolledBack { .. } | Self::Consumed { .. } => None,
+        }
+    }
+
+    /// The assignment that holds the unresolved pin once it left this target.
+    fn moved_pin_target(&self) -> Option<&CheckpointAssignmentFence> {
+        match self {
+            Self::Propagated { successor, .. } => Some(successor),
+            Self::RolledBack { rollback, .. } => Some(rollback),
             Self::Active { .. } | Self::Consumed { .. } => None,
         }
     }
@@ -1413,7 +1438,7 @@ impl AuditedAssignmentAuthority {
         Self {
             target_version,
             predecessor: None,
-            handoff_checkpoint: None,
+            handoff_cut: None,
             recovery_checkpoint: None,
             recovery_leader_proof: None,
             terminal: None,
@@ -1426,11 +1451,11 @@ impl AuditedAssignmentAuthority {
         recovery_checkpoint: AuditedRecoveryCheckpoint,
         recovery_leader_proof: LeaderProof,
     ) -> Self {
-        let handoff_checkpoint = recovery_checkpoint.checkpoint().clone();
+        let handoff_cut = recovery_checkpoint.cut().clone();
         Self {
             target_version,
             predecessor: Some(predecessor),
-            handoff_checkpoint: Some(handoff_checkpoint),
+            handoff_cut: Some(handoff_cut),
             recovery_checkpoint: Some(recovery_checkpoint),
             recovery_leader_proof: Some(recovery_leader_proof),
             terminal: None,
@@ -1438,11 +1463,11 @@ impl AuditedAssignmentAuthority {
     }
 
     fn drain(target_version: u64, terminal: AuditedDrainOutcome) -> Self {
-        let handoff_checkpoint = terminal.committed_handoff_checkpoint().cloned();
+        let handoff_cut = terminal.committed_handoff_cut();
         Self {
             target_version,
             predecessor: Some(terminal.transition.predecessor.clone()),
-            handoff_checkpoint,
+            handoff_cut,
             recovery_checkpoint: None,
             recovery_leader_proof: None,
             terminal: Some(terminal),
@@ -1461,14 +1486,14 @@ impl AuditedAssignmentAuthority {
         self.predecessor.as_ref()
     }
 
-    pub(crate) fn handoff_checkpoint(&self) -> Option<&CommittedCheckpointRef> {
-        self.handoff_checkpoint.as_ref()
+    pub(crate) fn handoff_cut(&self) -> Option<&HandoffCut> {
+        self.handoff_cut.as_ref()
     }
 
     pub(crate) fn recovery_origin(&self) -> Option<&CheckpointAssignmentFence> {
         self.recovery_checkpoint
             .as_ref()
-            .map(AuditedRecoveryCheckpoint::origin)
+            .and_then(AuditedRecoveryCheckpoint::origin)
     }
 
     pub(crate) fn recovery_pin_is_active(&self) -> bool {
@@ -1565,12 +1590,10 @@ impl AuditedDrainOutcome {
     }
 
     #[must_use]
-    pub(crate) fn committed_handoff_checkpoint(&self) -> Option<&CommittedCheckpointRef> {
-        if self.outcome == SourceDrainOutcome::Commit {
-            self.handoff_checkpoint.as_ref()
-        } else {
-            None
-        }
+    pub(crate) fn committed_handoff_cut(&self) -> Option<HandoffCut> {
+        (self.outcome == SourceDrainOutcome::Commit)
+            .then(|| self.handoff_checkpoint.clone().map(HandoffCut::from))
+            .flatten()
     }
 
     /// The exact transition whose target durably committed, if this was not an abort.
@@ -1711,13 +1734,13 @@ pub(crate) fn audit_assignment_snapshot_authority_outcome<'a>(
             .await
             .map_err(|error| error.to_string())?
         else {
-            let (predecessor, handoff_checkpoint, leader_proof) =
+            let (predecessor, handoff_cut, leader_proof) =
                 audit_materialized_recovery_with_authority(store, authority.as_deref(), snapshot)
                     .await?;
             return Ok(AuditedAssignmentAuthority::recovery(
                 snapshot.version,
                 predecessor,
-                handoff_checkpoint,
+                handoff_cut,
                 leader_proof,
             ));
         };
@@ -1870,103 +1893,39 @@ fn audit_materialized_recovery_with_authority<'a>(
         // The head, its index, and both handoff pins come from one authority record: a target
         // Commit clears the pin in the same write that moves the head.
         let commit_head = authority
-            .highest_cluster_commit_with_checkpoint()
+            .cluster_commit_head()
             .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| {
-                format!(
-                    "assignment {} recovery has no committed checkpoint head",
-                    snapshot.version
-                )
-            })?;
-        let (committed_head, committed_index) = (&commit_head.outcome, &commit_head.index);
-        let head_reference = committed_head.committed_checkpoint.clone().ok_or_else(|| {
-            format!(
-                "assignment {} recovery committed head has no checkpoint reference",
-                snapshot.version
-            )
-        })?;
-        let pinned = commit_head.handoff_checkpoint(&decision.target).cloned();
+            .map_err(|error| error.to_string())?;
+        let cut = commit_head.cut();
+        let committed_under_target = commit_head.commit.as_ref().is_some_and(|commit| {
+            commit.outcome.assignment_fence.as_ref() == Some(&decision.target)
+        });
 
-        let recovery_checkpoint = if let Some(pinned) = pinned {
-            if pinned != decision.recovery_checkpoint || head_reference != pinned {
+        let recovery_checkpoint = if let Some(pinned) = commit_head.handoff_cut(&decision.target) {
+            if *pinned != decision.recovery_checkpoint || *pinned != cut {
                 return Err(format!(
                     "assignment {} recovery does not retain its exact authoritative checkpoint head",
                     snapshot.version
                 ));
             }
-            let origin = validate_portable_recovery_cut(
-                committed_head,
-                committed_index,
-                &pinned,
+            let origin = recovery_origin(
+                &commit_head,
                 &decision.predecessor,
                 "materialized assignment recovery",
             )?;
-            AuditedRecoveryCheckpoint::Active {
-                checkpoint: pinned,
-                origin,
-            }
-        } else if committed_head.assignment_fence.as_ref() == Some(&decision.target) {
+            AuditedRecoveryCheckpoint::Active { cut, origin }
+        } else if committed_under_target {
             // A Commit under the recovery target atomically consumes its handoff pin. The older
             // decision checkpoint may then be garbage-collected; validate and recover from the
             // exact target-fenced head instead of reopening that retired artifact.
-            let origin = validate_portable_recovery_cut(
-                committed_head,
-                committed_index,
-                &head_reference,
+            let origin = recovery_origin(
+                &commit_head,
                 &decision.target,
                 "consumed assignment recovery",
             )?;
-            AuditedRecoveryCheckpoint::Consumed {
-                checkpoint: head_reference,
-                origin,
-            }
+            AuditedRecoveryCheckpoint::Consumed { cut, origin }
         } else {
-            // Recording the exact next recovery decision moves the unresolved pin from this
-            // materialized target to its successor before that successor proposal is installed.
-            // Retain authority for this transient head only when all four immutable edges agree:
-            // D(n), D(n+1), the successor-keyed pin, and the unchanged committed cut.
-            let successor_version = snapshot
-                .version
-                .checked_add(1)
-                .ok_or_else(|| "assignment version exhausted during recovery audit".to_string())?;
-            let successor = authority
-                .assignment_recovery_decision(successor_version)
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| {
-                    format!(
-                        "assignment {} recovery checkpoint was superseded before the target committed",
-                        snapshot.version
-                    )
-                })?;
-            if successor.predecessor != decision.target
-                || successor.recovery_checkpoint != decision.recovery_checkpoint
-                || successor.recovery_checkpoint != head_reference
-            {
-                return Err(format!(
-                    "assignment {} recovery checkpoint does not continue through its exact successor decision",
-                    snapshot.version
-                ));
-            }
-            if commit_head.handoff_checkpoint(&successor.target) != Some(&head_reference) {
-                return Err(format!(
-                    "assignment {} recovery checkpoint is not pinned to its exact pending successor",
-                    snapshot.version
-                ));
-            }
-            let origin = validate_portable_recovery_cut(
-                committed_head,
-                committed_index,
-                &head_reference,
-                &decision.predecessor,
-                "propagated assignment recovery",
-            )?;
-            AuditedRecoveryCheckpoint::Propagated {
-                checkpoint: head_reference,
-                origin,
-                successor: successor.target,
-            }
+            audit_moved_recovery_pin(authority, &commit_head, &decision).await?
         };
         Ok((
             decision.predecessor,
@@ -2044,12 +2003,12 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
     deadline: tokio::time::Instant,
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
     Box::pin(async move {
-        let recovery_checkpoint = audited_recovery.checkpoint().clone();
+        let recovery_checkpoint = audited_recovery.cut().clone();
         let target = snapshot
             .assignment_fence()
             .map_err(|error| error.to_string())?;
         let pin_target = audited_recovery
-            .propagated_successor()
+            .moved_pin_target()
             .cloned()
             .unwrap_or_else(|| target.clone());
         let decision = tokio::time::timeout_at(
@@ -2110,80 +2069,26 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
             ));
         }
 
-        let pinned = tokio::time::timeout_at(
-            deadline,
-            authority.assignment_handoff_checkpoint(&pin_target),
-        )
-        .await
-        .map_err(|_| "recovery handoff checkpoint lookup timed out".to_string())?
-        .map_err(|error| error.to_string())?;
+        let pinned =
+            tokio::time::timeout_at(deadline, authority.assignment_handoff_cut(&pin_target))
+                .await
+                .map_err(|_| "recovery handoff checkpoint lookup timed out".to_string())?
+                .map_err(|error| error.to_string())?;
         if pinned.as_ref() != Some(&recovery_checkpoint) {
             return Err(format!(
                 "assignment {} recovery lost its exact target-keyed checkpoint pin",
                 snapshot.version
             ));
         }
-        let committed_head =
-            tokio::time::timeout_at(deadline, authority.highest_cluster_committed_outcome())
-                .await
-                .map_err(|_| "recovery committed-head lookup timed out".to_string())?
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| {
-                    "recovery assignment has no committed checkpoint head".to_string()
-                })?;
-        if committed_head.committed_checkpoint.as_ref() != Some(&recovery_checkpoint) {
-            return Err(format!(
-                "assignment {} recovery pin is not the authoritative committed checkpoint head",
-                snapshot.version
-            ));
-        }
-        let (observed_outcome, observed_index) = tokio::time::timeout_at(
-            deadline,
-            authority.cluster_outcome_with_committed_checkpoint(recovery_checkpoint.epoch),
-        )
-        .await
-        .map_err(|_| "recovery checkpoint head load timed out".to_string())?
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "recovery checkpoint head disappeared".to_string())?;
-        if observed_outcome != committed_head {
-            return Err(format!(
-                "assignment {} recovery checkpoint head changed during predecessor settlement",
-                snapshot.version
-            ));
-        }
-        let recovery_index = observed_index
-            .ok_or_else(|| "recovery checkpoint Commit has no committed index".to_string())?;
-        let observed_origin = validate_portable_recovery_cut(
-            &observed_outcome,
-            &recovery_index,
-            &recovery_checkpoint,
+        validate_superseded_attempt_follows_cut(
+            &authority,
+            &audited_recovery,
+            &inventory,
             &predecessor,
-            "predecessor checkpoint settlement",
-        )?;
-        if &observed_origin != audited_recovery.origin() {
-            return Err(format!(
-                "assignment {} recovery checkpoint origin changed during predecessor settlement",
-                snapshot.version
-            ));
-        }
-        if inventory.deployment_id != recovery_index.deployment_id
-            || inventory.pipeline_identity != recovery_index.pipeline_identity
-        {
-            return Err(format!(
-            "assignment {} recovery checkpoint and active predecessor artifacts are not one pipeline cut",
-            snapshot.version
-        ));
-        }
-        let recovery_attempt =
-            CheckpointAttempt::new(recovery_checkpoint.epoch, recovery_checkpoint.checkpoint_id);
-        if inventory.attempt.relation_to(recovery_attempt) != CheckpointAttemptRelation::Newer {
-            return Err(format!(
-            "assignment {} recovery cannot abort checkpoint {} because it does not follow pinned checkpoint {}",
             snapshot.version,
-            inventory.attempt.checkpoint_id,
-            recovery_checkpoint.checkpoint_id
-        ));
-        }
+            deadline,
+        )
+        .await?;
 
         let existing = tokio::time::timeout_at(
             deadline,
@@ -2238,13 +2143,11 @@ fn settle_audited_recovery_predecessor_checkpoint<'a>(
                 inventory.attempt.checkpoint_id
             ));
         }
-        let final_pin = tokio::time::timeout_at(
-            deadline,
-            authority.assignment_handoff_checkpoint(&pin_target),
-        )
-        .await
-        .map_err(|_| "post-Abort recovery handoff checkpoint lookup timed out".to_string())?
-        .map_err(|error| error.to_string())?;
+        let final_pin =
+            tokio::time::timeout_at(deadline, authority.assignment_handoff_cut(&pin_target))
+                .await
+                .map_err(|_| "post-Abort recovery handoff checkpoint lookup timed out".to_string())?
+                .map_err(|error| error.to_string())?;
         if final_pin.as_ref() != Some(&recovery_checkpoint) {
             return Err(format!(
                 "assignment {} recovery checkpoint pin changed while publishing predecessor Abort",
@@ -3082,62 +2985,7 @@ fn authorize_recovery_successor<'a>(
             }
         }
 
-        let committed_head =
-            tokio::time::timeout_at(deadline, authority.highest_cluster_committed_outcome())
-                .await
-                .map_err(|_| {
-                    "recovery checkpoint lookup exceeded the fencing deadline".to_string()
-                })?
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| {
-                    "assignment recovery requires a committed cluster checkpoint".to_string()
-                })?;
-        let head_reference = committed_head.committed_checkpoint.clone().ok_or_else(|| {
-            "latest committed cluster checkpoint has no committed index reference".to_string()
-        })?;
-        let pinned_checkpoint = tokio::time::timeout_at(
-            deadline,
-            authority.assignment_handoff_checkpoint(&predecessor),
-        )
-        .await
-        .map_err(|_| "recovery handoff lookup exceeded the fencing deadline".to_string())?
-        .map_err(|error| error.to_string())?;
-        let recovery_checkpoint = if let Some(reference) = pinned_checkpoint {
-            if reference != head_reference {
-                return Err(
-                    "recovery handoff pin is not the exact latest committed checkpoint head".into(),
-                );
-            }
-            reference
-        } else {
-            if committed_head.assignment_fence.as_ref() != Some(&predecessor) {
-                return Err(
-                    "latest committed cluster checkpoint does not bind the recovery predecessor"
-                        .into(),
-                );
-            }
-            head_reference
-        };
-        let (observed_outcome, observed_index) = tokio::time::timeout_at(
-            deadline,
-            authority.cluster_outcome_with_committed_checkpoint(recovery_checkpoint.epoch),
-        )
-        .await
-        .map_err(|_| "recovery checkpoint head load exceeded the fencing deadline".to_string())?
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "recovery checkpoint Commit disappeared during fencing".to_string())?;
-        if observed_outcome != committed_head {
-            return Err("recovery checkpoint head changed during successor authorization".into());
-        }
-        let recovery_index = observed_index
-            .ok_or_else(|| "recovery checkpoint Commit has no committed index".to_string())?;
-        validate_portable_recovery_cut(
-            &observed_outcome,
-            &recovery_index,
-            &recovery_checkpoint,
-            &predecessor,
-            "assignment recovery authorization",
-        )?;
+        let recovery_checkpoint = select_recovery_cut(&authority, &predecessor, deadline).await?;
         let leader_proof = controller.capture_leader_proof().ok_or_else(|| {
             "assignment recovery lost the current durable leader proof".to_string()
         })?;
@@ -3164,8 +3012,9 @@ fn authorize_recovery_successor<'a>(
         warn!(
             predecessor_version = current.version,
             target_version = decision.target_version(),
+            from_genesis = decision.recovery_checkpoint == HandoffCut::Genesis,
             %reason,
-            "authorized successor assignment from the last committed cluster cut"
+            "authorized successor assignment"
         );
         Ok(decision)
     })
@@ -3953,11 +3802,14 @@ async fn leased_processes(
 }
 
 /// Whether coordinated recovery settles this drain. A round freezes the drain's whole predecessor
-/// roster, so once a process of that roster is gone only live finalization can settle it.
+/// roster, so once a process of that roster is gone only live finalization can settle it. Live
+/// finalization also publishes a decision that is already recorded: a leader without its local
+/// assignment certificate cannot start a round over a decided drain.
 ///
 /// INVARIANT: the leader commits no checkpoint while it recovers, and the round that ends recovery
-/// restarts every source from the last commit. So an Abort that live finalization publishes before a
-/// missing process stops loses no input, whatever that process has read past its drain cut.
+/// restarts every source from the last commit, which is also the handoff cut of a committed drain.
+/// So live finalization loses no input by publishing an Abort or a recorded decision before every
+/// process stops, whatever a process has read past its drain cut.
 async fn recovery_settles_drain(
     controller: &ClusterController,
     draining: &AssignmentSnapshot,
@@ -3972,6 +3824,19 @@ async fn recovery_settles_drain(
         .map(|transition| &transition.predecessor)
         .ok_or_else(|| "draining assignment has no exact transition".to_string())?;
     if !crate::coordinated_recovery::recovery_fence_participants_present(controller, predecessor) {
+        return Ok(false);
+    }
+    let authority = controller
+        .checkpoint_authority()
+        .map_err(|error| error.to_string())?;
+    let decision = tokio::time::timeout_at(
+        deadline,
+        authority.assignment_drain_decision(draining.version),
+    )
+    .await
+    .map_err(|_| "drain decision read timed out".to_string())?
+    .map_err(|error| error.to_string())?;
+    if decision.is_some() {
         return Ok(false);
     }
     let participant_ids = predecessor.participant_ids();
@@ -4637,22 +4502,19 @@ pub(crate) async fn settle_stopped_source_drain_after_recovery_quorum(
                     "stable source-drain Commit does not materialize its exact target fence".into(),
                 );
             }
-            let handoff = terminal
-                .committed_handoff_checkpoint()
-                .cloned()
-                .ok_or_else(|| {
-                    "stable source-drain Commit has no exact handoff checkpoint".to_string()
-                })?;
+            let handoff = terminal.committed_handoff_cut().ok_or_else(|| {
+                "stable source-drain Commit has no exact handoff checkpoint".to_string()
+            })?;
             let authority = controller
                 .checkpoint_authority()
                 .map_err(|error| error.to_string())?;
-            let pinned = tokio::time::timeout_at(
-                deadline,
-                authority.assignment_handoff_checkpoint(&target_fence),
-            )
-            .await
-            .map_err(|_| "stopped source-drain Commit handoff-pin read timed out".to_string())?
-            .map_err(|error| error.to_string())?;
+            let pinned =
+                tokio::time::timeout_at(deadline, authority.assignment_handoff_cut(&target_fence))
+                    .await
+                    .map_err(|_| {
+                        "stopped source-drain Commit handoff-pin read timed out".to_string()
+                    })?
+                    .map_err(|error| error.to_string())?;
             if pinned.as_ref() != Some(&handoff) {
                 return Err(
                     "stable source-drain Commit no longer retains its exact active handoff checkpoint pin"
@@ -4682,13 +4544,13 @@ pub(crate) async fn settle_stopped_source_drain_after_recovery_quorum(
             );
         }
         if let Some((authority, handoff)) = commit_pin {
-            let confirmed_pin = tokio::time::timeout_at(
-                deadline,
-                authority.assignment_handoff_checkpoint(&target_fence),
-            )
-            .await
-            .map_err(|_| "stopped source-drain Commit handoff-pin recheck timed out".to_string())?
-            .map_err(|error| error.to_string())?;
+            let confirmed_pin =
+                tokio::time::timeout_at(deadline, authority.assignment_handoff_cut(&target_fence))
+                    .await
+                    .map_err(|_| {
+                        "stopped source-drain Commit handoff-pin recheck timed out".to_string()
+                    })?
+                    .map_err(|error| error.to_string())?;
             if confirmed_pin.as_ref() != Some(&handoff) {
                 return Err(
                     "stable source-drain Commit handoff pin changed during reconciliation".into(),

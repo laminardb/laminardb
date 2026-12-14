@@ -517,7 +517,7 @@ const RECOVERY_DIAGNOSTIC_MARKERS: [(&str, &str); 111] = [
     ),
     (
         "recovery_successor_authorized",
-        "authorized successor assignment from the last committed cluster cut",
+        "authorized successor assignment",
     ),
     (
         "recovery_closure_serialization_deadline",
@@ -16953,7 +16953,7 @@ fn recovery_log_diagnostics_count_markers_without_copying_log_values() {
                recovery Release consumed; source gate opened\n\
                committed recovery Release was not observable before its deadline\n\
                could not audit recovery Release assignment: credential=secret\n\
-               authorized successor assignment from the last committed cluster cut\n\
+               authorized successor assignment\n\
                coordinated recovery cancelled fenced checkpoint durable tails\n\
                timed out serializing assignment authority closure\n\
                timed out draining assignment execution after closure\n\

@@ -2565,7 +2565,9 @@ impl LaminarDB {
             })?;
             let audited_recovery = audited_target.is_recovery();
             let audited_predecessor = audited_target.predecessor().cloned();
-            let committed_handoff_checkpoint = audited_target.handoff_checkpoint().cloned();
+            let handoff_cut = audited_target.handoff_cut().cloned();
+            let committed_handoff_checkpoint =
+                handoff_cut.as_ref().and_then(|cut| cut.checkpoint());
             let recovery_origin = audited_target.recovery_origin().cloned();
             let recovery_proof = audited_target.active_recovery_leader_proof().cloned();
             let recovery_was_consumed = audited_target.recovery_checkpoint_was_consumed();
@@ -2597,6 +2599,8 @@ impl LaminarDB {
             let target_fence = snapshot
                 .assignment_fence()
                 .map_err(|error| DbError::Checkpoint(error.to_string()))?;
+            // Genesis has no origin: it carries no archive bound to an older assignment, and a live
+            // graph that acquires a vnode under it is refused below for want of a checkpoint.
             let recovery_requires_cold = audited_recovery
                 && (recovery_was_consumed
                     || recovery_origin.as_ref().is_some_and(|origin| {
@@ -2612,7 +2616,7 @@ impl LaminarDB {
                     )));
                 }
                 if audited_recovery {
-                    let expected_handoff = committed_handoff_checkpoint.as_ref().ok_or_else(|| {
+                    let expected_handoff = handoff_cut.as_ref().ok_or_else(|| {
                         DbError::Checkpoint(format!(
                             "[LDB-6053] recovery assignment {} has no pinned predecessor checkpoint",
                             snapshot.version
@@ -2627,7 +2631,7 @@ impl LaminarDB {
                     if recovery_proof.is_some() {
                         let pinned = tokio::time::timeout_at(
                             deadline,
-                            authority.assignment_handoff_checkpoint(&target_fence),
+                            authority.assignment_handoff_cut(&target_fence),
                         )
                         .await
                         .map_err(|_| {
@@ -2673,7 +2677,7 @@ impl LaminarDB {
                             ))
                         })?;
                         if head.assignment_fence.as_ref() != Some(&target_fence)
-                            || head.committed_checkpoint.as_ref() != Some(expected_handoff)
+                            || head.committed_checkpoint.as_ref() != expected_handoff.checkpoint()
                         {
                             return Err(DbError::Checkpoint(format!(
                                 "[LDB-6053] recovery assignment {} no longer owns its consumed committed head",
@@ -2985,9 +2989,8 @@ impl LaminarDB {
                 && target_fence.participant_incarnation(self_id.0).is_none();
             let stopped_aborted_topology_shape =
                 stopped_aborted_owner_topology_shape || stopped_aborted_ownerless_topology_shape;
-            let stopped_recovery_successor_topology_shape = recovery_proof.is_some()
-                && committed_handoff_checkpoint.is_some()
-                && predecessor_fence.is_some();
+            let stopped_recovery_successor_topology_shape =
+                recovery_proof.is_some() && handoff_cut.is_some() && predecessor_fence.is_some();
             let prepared_recovery_fault_is_active = if stopped_recovery_topology_common
                 && ownerless_acquisition_shape
                 && prepared_recovery_fault != 0
@@ -3063,7 +3066,7 @@ impl LaminarDB {
                     assignment_authority::handoff_pin_is_active(
                         &controller,
                         &target_fence,
-                        committed_handoff_checkpoint
+                        handoff_cut
                             .as_ref()
                             .expect("committed drain authority has a handoff checkpoint"),
                         &format!(
@@ -3217,7 +3220,7 @@ impl LaminarDB {
                 && !vnodes_requiring_restore.is_empty()
                 && !startup_restore_deferred
             {
-                let handoff = committed_handoff_checkpoint.as_ref().ok_or_else(|| {
+                let handoff = committed_handoff_checkpoint.ok_or_else(|| {
                 DbError::Checkpoint(format!(
                     "[LDB-6050] assignment {} has no exact committed checkpoint authority for vnode acquisition",
                     snapshot.version
@@ -3237,7 +3240,7 @@ impl LaminarDB {
                 && ownerless_acquisition_shape
                 && predecessor_fence
                     .as_ref()
-                    .zip(committed_handoff_checkpoint.as_ref())
+                    .zip(committed_handoff_checkpoint)
                     .is_some_and(|(predecessor, handoff)| {
                         self.request_handoff_restart(predecessor, &target_fence, handoff.epoch)
                     })
@@ -3251,7 +3254,6 @@ impl LaminarDB {
                 && !prepared_handoff_cut_mismatch
             {
                 let handoff = committed_handoff_checkpoint
-                    .as_ref()
                     .expect("live vnode acquisition checked exact committed checkpoint authority");
                 let predecessor = predecessor_fence.as_ref().ok_or_else(|| {
                     DbError::Checkpoint(format!(
@@ -3296,7 +3298,7 @@ impl LaminarDB {
             // it acquires a vnode. Without a handoff cut there is nothing to adopt from, and the
             // leader refuses a cut that loses a departed participant's segments.
             let adopted_view_logs = match (
-                committed_handoff_checkpoint.as_ref(),
+                committed_handoff_checkpoint,
                 predecessor_fence.as_ref(),
                 guard.as_ref(),
             ) {
@@ -3421,7 +3423,7 @@ impl LaminarDB {
                 assignment_authority::handoff_pin_is_active(
                     &controller,
                     &target_fence,
-                    committed_handoff_checkpoint
+                    handoff_cut
                         .as_ref()
                         .expect("committed drain authority has a handoff checkpoint"),
                     &format!(
@@ -3441,7 +3443,7 @@ impl LaminarDB {
                 assignment_authority::handoff_pin_is_active(
                     &controller,
                     &target_fence,
-                    committed_handoff_checkpoint
+                    handoff_cut
                         .as_ref()
                         .expect("recovery successor authority has a handoff checkpoint"),
                     &format!(
@@ -3466,7 +3468,7 @@ impl LaminarDB {
             {
                 guard.as_ref().and_then(
                     crate::checkpoint_coordinator::CheckpointCoordinator::last_committed_ref,
-                ) != committed_handoff_checkpoint.as_ref()
+                ) != committed_handoff_checkpoint
             } else {
                 false
             };

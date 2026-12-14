@@ -3608,17 +3608,16 @@ pub(crate) async fn recovery_prepare_supersession_fence_after_assignment_settlem
         if !audited.recovery_pin_is_active() {
             return Ok(None);
         }
-        let handoff = audited.handoff_checkpoint().cloned().ok_or_else(|| {
+        let handoff = audited.handoff_cut().cloned().ok_or_else(|| {
             "materialized recovery successor has no exact handoff checkpoint".to_string()
         })?;
         let authority = controller
             .checkpoint_authority()
             .map_err(|error| error.to_string())?;
-        let pinned =
-            tokio::time::timeout_at(deadline, authority.assignment_handoff_checkpoint(&target))
-                .await
-                .map_err(|_| "recovery Prepare retirement handoff-pin read timed out".to_string())?
-                .map_err(|error| error.to_string())?;
+        let pinned = tokio::time::timeout_at(deadline, authority.assignment_handoff_cut(&target))
+            .await
+            .map_err(|_| "recovery Prepare retirement handoff-pin read timed out".to_string())?
+            .map_err(|error| error.to_string())?;
         if pinned.as_ref() != Some(&handoff) {
             return Err(
                 "materialized recovery successor no longer retains its exact active handoff checkpoint pin"
@@ -3654,14 +3653,13 @@ pub(crate) async fn recovery_prepare_supersession_fence_after_assignment_settlem
                 return Err("materialized Commit does not bind its exact target fence".into());
             }
             let handoff = terminal
-                .committed_handoff_checkpoint()
-                .cloned()
+                .committed_handoff_cut()
                 .ok_or_else(|| "materialized Commit has no exact handoff checkpoint".to_string())?;
             let authority = controller
                 .checkpoint_authority()
                 .map_err(|error| error.to_string())?;
             let pinned =
-                tokio::time::timeout_at(deadline, authority.assignment_handoff_checkpoint(&target))
+                tokio::time::timeout_at(deadline, authority.assignment_handoff_cut(&target))
                     .await
                     .map_err(|_| {
                         "recovery Prepare retirement handoff-pin read timed out".to_string()
@@ -3733,7 +3731,7 @@ pub(crate) async fn recovery_prepare_supersession_fence_after_assignment_settlem
     }
     if let Some((authority, handoff)) = target_handoff {
         let confirmed_pin =
-            tokio::time::timeout_at(deadline, authority.assignment_handoff_checkpoint(&target))
+            tokio::time::timeout_at(deadline, authority.assignment_handoff_cut(&target))
                 .await
                 .map_err(|_| {
                     "recovery Prepare retirement handoff-pin recheck timed out".to_string()

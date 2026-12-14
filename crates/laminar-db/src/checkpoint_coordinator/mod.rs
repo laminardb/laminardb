@@ -189,6 +189,9 @@ mod subscription_output_tests;
 #[cfg(all(test, feature = "cluster"))]
 mod handoff_tests;
 
+#[cfg(all(test, feature = "cluster"))]
+mod genesis_recovery_tests;
+
 /// Bytes of the data objects a participant writes for one checkpoint: node data and view log.
 fn data_object_bytes(manifest: &CheckpointManifest) -> u64 {
     manifest.node_data.object_length.saturating_add(
