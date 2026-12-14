@@ -374,11 +374,15 @@ incarnations are fenced. Before you remove a node permanently, confirm that the 
 longer names it. More owners do not split a hot key, add source partitions or speed up a slow
 sink.
 
+Nodes only accept peers of their own LaminarDB version. To upgrade, stop every node, then start
+them all on the new version; they continue from the last committed checkpoint. While old nodes
+still run, a node on the new version waits for peers and does not become healthy.
+
 After a [topology migration](../../README.md#change-a-running-clusters-topology) commits, the
 complete owner map stays frozen until the new topology is Active **and** has committed its own
 checkpoint. Until then, only same-slot replacement of a failed process is admitted. Do not scale
 in or out while `GET /api/v1/cluster/topology` reports `live_migration`. Afterwards all three ownership changes work normally, and a later
-migration freezes whatever owner map is current when it is admitted. Upgrade every node before
+migration freezes whatever owner map is current when it is admitted. Upgrade the cluster before
 rescaling a migrated deployment: older binaries reject a changed owner map after a migration
 and stay fenced. A joining or restarted node that owns no vnodes yet starts its sources from
 the last committed checkpoint, so sources a migration created with a non-replayable start
