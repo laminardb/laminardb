@@ -327,48 +327,6 @@ impl OperatorGraph {
         Ok(projected)
     }
 
-    fn transition_payload_bytes(&self, frames: &[RecoveredStateFrame]) -> Result<usize, DbError> {
-        frames.iter().try_fold(0usize, |total, frame| {
-            total.checked_add(frame.payload.len()).ok_or_else(|| {
-                DbError::ManagedStateBudgetExceeded {
-                    context: "vnode transition staged payload".into(),
-                    accounted_bytes: usize::MAX,
-                    limit_bytes: self.max_managed_state_bytes,
-                }
-            })
-        })
-    }
-
-    pub(in crate::operator_graph) fn validate_transition_state_budget(
-        &mut self,
-        payload_bytes: usize,
-        context: impl Into<String>,
-    ) -> Result<(), DbError> {
-        let mut accounted_bytes = self
-            .managed_state_accounted_bytes()
-            .saturating_add(payload_bytes);
-        if accounted_bytes > self.max_managed_state_bytes {
-            let _reported_evicted_bytes = self
-                .nodes
-                .iter_mut()
-                .filter(|node| !node.removed)
-                .fold(0usize, |total, node| {
-                    total.saturating_add(node.operator.evict_optional_managed_state())
-                });
-            accounted_bytes = self
-                .managed_state_accounted_bytes()
-                .saturating_add(payload_bytes);
-        }
-        if accounted_bytes > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: context.into(),
-                accounted_bytes,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-        Ok(())
-    }
-
     fn transition_operator_indices(&self) -> Vec<usize> {
         let mut indices = Vec::new();
         for (node_idx, node) in self.nodes.iter().enumerate() {
@@ -402,13 +360,11 @@ impl OperatorGraph {
         &mut self,
         state_frames: &'a [RecoveredStateFrame],
         empty_at_cut: &[&str],
-    ) -> Result<(usize, Vec<usize>, Vec<ProjectedTransitionFrames<'a>>), DbError> {
-        let payload_bytes = self.transition_payload_bytes(state_frames)?;
-        self.validate_transition_state_budget(payload_bytes, "vnode transition staged payload")?;
+    ) -> Result<(Vec<usize>, Vec<ProjectedTransitionFrames<'a>>), DbError> {
         let mut node_indices = self.transition_operator_indices();
         node_indices.retain(|&index| !empty_at_cut.contains(&self.nodes[index].name.as_ref()));
         let projected = self.project_transition_frames(&node_indices, state_frames)?;
-        Ok((payload_bytes, node_indices, projected))
+        Ok((node_indices, projected))
     }
 
     #[allow(clippy::too_many_arguments)] // The cut and empty additions belong to one restore transaction.
@@ -422,7 +378,7 @@ impl OperatorGraph {
         mode: ManagedVnodeTransitionMode<'_>,
         empty_at_cut: &[&str],
     ) -> Result<PreparedManagedOperators, DbError> {
-        let (payload_bytes, node_indices, projected) =
+        let (node_indices, projected) =
             self.prepare_transition_frames(state_frames, empty_at_cut)?;
         let mut attempted = Vec::new();
         for (node_idx, frames) in node_indices.into_iter().zip(projected) {
@@ -511,9 +467,7 @@ impl OperatorGraph {
                     "[LDB-6051] vnode transition preparation for operator '{name}' failed: {error}"
                 )));
             }
-            if let Err(error) =
-                self.validate_transition_state_budget(payload_bytes, "vnode transition preparation")
-            {
+            if let Err(error) = self.validate_managed_state_budget("vnode transition preparation") {
                 let prepared = PreparedManagedOperators {
                     node_indices: attempted,
                 };

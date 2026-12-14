@@ -1157,7 +1157,7 @@ fn replay_only_and_zero_affinity_checkpoint_round_trip() {
 }
 
 #[test]
-fn keyed_live_checkpoint_rejects_tight_budget_before_ipc_materialization() {
+fn keyed_restore_is_bounded_by_its_exact_size() {
     let mut keyed = keyed_normalizer();
     keyed
         .prepare(
@@ -1184,30 +1184,24 @@ fn keyed_live_checkpoint_rejects_tight_budget_before_ipc_materialization() {
         },
         max_retained_bytes: usize::MAX,
     };
-    let restore_peak = BoundedJoinInputNormalizer::checkpoint_restore_preflight_bytes(
-        &checkpoint,
-        plain_schema().as_ref(),
-        &config,
-    )
-    .unwrap();
-    let error = match BoundedJoinInputNormalizer::from_checkpoint(
-        &checkpoint,
-        plain_schema(),
-        config.clone(),
-        restore_peak - 1,
-    ) {
-        Ok(_) => panic!("tight restore headroom must fail before decoding compacted IPC"),
-        Err(error) => error,
-    };
-    assert!(matches!(error, DbError::ManagedStateBudgetExceeded { .. }));
-
     let restored = BoundedJoinInputNormalizer::from_checkpoint(
         &checkpoint,
         plain_schema(),
-        config,
-        restore_peak,
+        config.clone(),
+        usize::MAX,
     )
     .unwrap();
+    let restored_bytes = restored.accounted_state_bytes();
+    let restore_within = |limit| {
+        BoundedJoinInputNormalizer::from_checkpoint(
+            &checkpoint,
+            plain_schema(),
+            config.clone(),
+            limit,
+        )
+    };
+    restore_within(restored_bytes).unwrap();
+    assert!(restore_within(restored_bytes - 1).is_err());
     let ModeState::Keyed(restored_keyed) = &restored.mode else {
         unreachable!()
     };

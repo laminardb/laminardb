@@ -713,7 +713,8 @@ fn selected_graph_payload_bytes(frames: &[StateFrame], limit: usize) -> Result<u
         total
             .checked_add(length)
             .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
-                context: "checkpoint recovery graph payload".into(),
+                context: "checkpoint recovery graph payload (checkpoint.max_node_data_bytes)"
+                    .into(),
                 accounted_bytes: usize::MAX,
                 limit_bytes: limit,
             })
@@ -723,7 +724,7 @@ fn selected_graph_payload_bytes(frames: &[StateFrame], limit: usize) -> Result<u
 fn enforce_graph_payload_limit(bytes: usize, limit: usize) -> Result<(), DbError> {
     if bytes > limit {
         return Err(DbError::ManagedStateBudgetExceeded {
-            context: "checkpoint recovery graph payload".into(),
+            context: "checkpoint recovery graph payload (checkpoint.max_node_data_bytes)".into(),
             accounted_bytes: bytes,
             limit_bytes: limit,
         });

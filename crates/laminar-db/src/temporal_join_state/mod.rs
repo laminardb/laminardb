@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::array::{
-    make_array, new_null_array, Array, ArrayData, ArrayRef, BinaryArray, Int64Array, RecordBatch,
+    new_null_array, Array, ArrayData, ArrayRef, BinaryArray, Int64Array, RecordBatch,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt32Array,
 };
@@ -16,16 +16,18 @@ use laminar_connectors::connector::{
     SourceMutation, SourceMutationView, SOURCE_ORDER_KEY_COLUMN as SOURCE_ORDER_COLUMN,
     SOURCE_PARTITION_COLUMN, SOURCE_SUB_OFFSET_COLUMN,
 };
-use laminar_core::serialization::{deserialize_batch_stream, serialize_batches_stream_bounded};
+use laminar_core::serialization::{
+    deserialize_batch_stream, detach_batch, serialize_batches_stream_bounded,
+};
 use laminar_core::state::PartitionKeyCodecV1;
 use laminar_sql::temporal::{TemporalJoinKind, TemporalProbeSchedule};
 use rustc_hash::{FxHashMap, FxHashSet};
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::error::DbError;
+use crate::operator::with_aligned_checkpoint_bytes;
 
 const FORMAT_VERSION: u8 = 3;
-const CHECKPOINT_ALIGNMENT: usize = rkyv::util::AlignedVec::<16>::ALIGNMENT;
 const MAP_ENTRY_CHARGE: usize = 128;
 const VERSION_ENTRY_CHARGE: usize = 256;
 const TIMER_ENTRY_CHARGE: usize = 96;
@@ -1740,17 +1742,10 @@ impl TemporalJoinVnodeState {
         config: TemporalJoinStateConfig,
         bytes: &[u8],
     ) -> Result<Self, DbError> {
-        let aligned;
-        let bytes = if bytes.as_ptr().align_offset(CHECKPOINT_ALIGNMENT) == 0 {
-            bytes
-        } else {
-            let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-            copy.extend_from_slice(bytes);
-            aligned = copy;
-            &aligned
-        };
-        let checkpoint = rkyv::from_bytes::<TemporalJoinCheckpoint, rkyv::rancor::Error>(bytes)
-            .map_err(|error| DbError::Checkpoint(format!("temporal checkpoint: {error}")))?;
+        let checkpoint = with_aligned_checkpoint_bytes(bytes, |bytes| {
+            rkyv::from_bytes::<TemporalJoinCheckpoint, rkyv::rancor::Error>(bytes)
+                .map_err(|error| DbError::Checkpoint(format!("temporal checkpoint: {error}")))
+        })?;
         let mut state = Self::try_new(left_schema, right_schema, config)?;
         if checkpoint.format_version != FORMAT_VERSION {
             return Err(DbError::Checkpoint(format!(
@@ -3453,47 +3448,8 @@ fn compact_detached_rows(
     rows: &[RowRef],
     side: &str,
 ) -> Result<RecordBatch, DbError> {
-    let compacted = compact_rows(schema, rows, side)?;
-    let columns = compacted
-        .columns()
-        .iter()
-        .map(|column| detach_compacted_buffers(column, side))
-        .collect::<Result<Vec<_>, _>>()?;
-    RecordBatch::try_new(Arc::new(schema.clone()), columns)
+    detach_batch(&compact_rows(schema, rows, side)?)
         .map_err(|error| DbError::Checkpoint(format!("temporal {side} compaction: {error}")))
-}
-
-fn detach_compacted_buffers(array: &ArrayRef, side: &str) -> Result<ArrayRef, DbError> {
-    fn detach_data(data: ArrayData) -> Result<ArrayData, arrow::error::ArrowError> {
-        // Dictionary and nested interleave paths may return zero-copy slices of their inputs.
-        // Retained temporal state must not keep any allocation owned by the expanded legacy IPC
-        // batch, so recursively detach every buffer after row canonicalization. Copy byte-view
-        // buffers as-is: Arrow's `gc` duplicates repeated non-inline views and is not charge-
-        // monotone for deduplicated data buffers.
-        let children = data
-            .child_data()
-            .iter()
-            .cloned()
-            .map(detach_data)
-            .collect::<Result<Vec<_>, _>>()?;
-        let buffers = data
-            .buffers()
-            .iter()
-            .map(|buffer| arrow::buffer::Buffer::from(buffer.as_slice()))
-            .collect();
-        let nulls = data
-            .nulls()
-            .map(|nulls| nulls.iter().collect::<arrow::buffer::NullBuffer>());
-        data.into_builder()
-            .buffers(buffers)
-            .child_data(children)
-            .nulls(nulls)
-            .build()
-    }
-
-    detach_data(array.to_data())
-        .map(make_array)
-        .map_err(|error| DbError::Checkpoint(format!("temporal {side} buffer compaction: {error}")))
 }
 
 fn batch_charge(batch: &RecordBatch) -> Option<usize> {

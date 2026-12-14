@@ -6,8 +6,9 @@
 /// Canonical JSONB binary format type tag constants.
 pub mod jsonb_tags;
 
-use arrow::buffer::Buffer;
-use arrow_array::RecordBatch;
+use arrow::array::ArrayData;
+use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow_array::{make_array, RecordBatch};
 use arrow_ipc::reader::{StreamDecoder, StreamReader};
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_schema::{ArrowError, Schema};
@@ -106,6 +107,65 @@ pub fn deserialize_batch_stream(bytes: &[u8]) -> Result<RecordBatch, arrow_schem
     reader.next().ok_or_else(|| {
         arrow_schema::ArrowError::IpcError("no record batch in IPC stream".to_string())
     })?
+}
+
+/// Copies every column of `batch` into buffers of its own.
+///
+/// All columns of a decoded batch share one IPC body. A batch that stays in memory would keep
+/// that whole body alive, and Arrow's memory size would count it once per column.
+///
+/// # Errors
+///
+/// Returns [`ArrowError`] if a column does not hold valid data.
+pub fn detach_batch(batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
+    fn copy(bytes: &[u8]) -> Buffer {
+        let mut buffer = Buffer::from(bytes);
+        buffer.shrink_to_fit();
+        buffer
+    }
+
+    // `gc` on byte views duplicates repeated views, so their buffers are copied as they are.
+    fn detach(data: ArrayData) -> Result<ArrayData, ArrowError> {
+        let children = data
+            .child_data()
+            .iter()
+            .cloned()
+            .map(detach)
+            .collect::<Result<Vec<_>, _>>()?;
+        let buffers = data
+            .buffers()
+            .iter()
+            .map(|buffer| copy(buffer.as_slice()))
+            .collect();
+        let nulls = data.nulls().map(|nulls| {
+            NullBuffer::new(BooleanBuffer::new(
+                copy(nulls.validity()),
+                nulls.offset(),
+                nulls.len(),
+            ))
+        });
+        data.into_builder()
+            .buffers(buffers)
+            .child_data(children)
+            .nulls(nulls)
+            .build()
+    }
+
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| detach(column.to_data()).map(make_array))
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(batch.schema(), columns)
+}
+
+/// Deserializes a single [`RecordBatch`] that stays in memory, with buffers of its own.
+///
+/// # Errors
+///
+/// Returns [`ArrowError`] if the bytes are invalid or contain no batches.
+pub fn deserialize_detached_batch(bytes: &[u8]) -> Result<RecordBatch, ArrowError> {
+    detach_batch(&deserialize_batch_stream(bytes)?)
 }
 
 /// Test encoder for exercising incrementally chunked Arrow IPC streams.

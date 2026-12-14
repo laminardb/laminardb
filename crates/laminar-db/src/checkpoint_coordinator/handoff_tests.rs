@@ -195,7 +195,6 @@ async fn handoff_loads_only_acquired_graph_frames_from_each_donor() {
             &fixture.owners,
             &[1, 2],
             true,
-            1024 * 1024,
             tokio::time::Instant::now() + Duration::from_secs(2),
         )
         .await
@@ -249,7 +248,6 @@ async fn handoff_loads_only_acquired_graph_frames_from_each_donor() {
             &fixture.owners,
             &[1, 2],
             false,
-            1024 * 1024,
             tokio::time::Instant::now() + Duration::from_secs(2),
         )
         .await
@@ -261,9 +259,10 @@ async fn handoff_loads_only_acquired_graph_frames_from_each_donor() {
 }
 
 #[tokio::test]
-async fn handoff_rejects_selected_payload_above_the_pipeline_budget() {
-    let fixture = handoff_fixture().await;
+async fn handoff_rejects_selected_payload_above_the_node_data_limit() {
+    let mut fixture = handoff_fixture().await;
     let limit = fixture.manifest_bytes + 1;
+    fixture.coordinator.recovery_graph_payload_limit = limit;
     let error = fixture
         .coordinator
         .load_handoff_state_frames(
@@ -272,7 +271,6 @@ async fn handoff_rejects_selected_payload_above_the_pipeline_budget() {
             &fixture.owners,
             &[1, 2],
             true,
-            limit,
             tokio::time::Instant::now() + Duration::from_secs(2),
         )
         .await

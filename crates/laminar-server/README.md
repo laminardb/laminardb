@@ -505,9 +505,11 @@ startup, restore or during a cycle; its accounting is a lower bound and is not R
 fails it, or that would give an aggregate or window more than 1,000,000 groups, halts the
 pipeline with LDB-4008 instead of recovering, since replay would rebuild the same state. In a cluster,
 each node charges only the vnodes it owns, so rescaling changes per-node state but a single hot
-key still lands on one owner. Recovery and reassignment stage restored frames against the same
-budget, so leave headroom for restore. Shuffle queues have fixed per-peer and per-node byte
-budgets that are not configurable. Reference tables are local only; cluster plans requiring
+key still lands on one owner. State that fits the budget while the pipeline runs also fits when it
+restarts or changes owner; the checkpoint bytes being decoded are not charged, so leave process
+memory for them. In a cluster a node reads at most `checkpoint.max_node_data_bytes` of them in one
+recovery or handoff. Shuffle queues have fixed per-peer and per-node byte budgets that are not
+configurable. Reference tables are local only; cluster plans requiring
 them remain rejected.
 
 For a production deployment, start with a representative peak workload and a durable checkpoint

@@ -235,7 +235,6 @@ impl SharedCut {
                 &[NodeId(7), NodeId(8), NodeId(7), NodeId(8)],
                 acquired,
                 true,
-                1024 * 1024,
                 tokio::time::Instant::now() + DEADLINE,
             )
             .await

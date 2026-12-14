@@ -178,7 +178,8 @@ fn validate_handoff_manifest_budget(
     let manifest_bytes = donors.iter().try_fold(0usize, |total, donor| {
         let bytes = usize::try_from(donor.participant.manifest_len).map_err(|_| {
             DbError::ManagedStateBudgetExceeded {
-                context: "[LDB-6050] vnode handoff manifests".into(),
+                context: "[LDB-6050] vnode handoff manifests (checkpoint.max_node_data_bytes)"
+                    .into(),
                 accounted_bytes: usize::MAX,
                 limit_bytes: max_payload_bytes,
             }
@@ -186,14 +187,15 @@ fn validate_handoff_manifest_budget(
         total
             .checked_add(bytes)
             .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
-                context: "[LDB-6050] vnode handoff manifests".into(),
+                context: "[LDB-6050] vnode handoff manifests (checkpoint.max_node_data_bytes)"
+                    .into(),
                 accounted_bytes: usize::MAX,
                 limit_bytes: max_payload_bytes,
             })
     })?;
     if manifest_bytes > max_payload_bytes {
         return Err(DbError::ManagedStateBudgetExceeded {
-            context: "[LDB-6050] vnode handoff manifests".into(),
+            context: "[LDB-6050] vnode handoff manifests (checkpoint.max_node_data_bytes)".into(),
             accounted_bytes: manifest_bytes,
             limit_bytes: max_payload_bytes,
         });
@@ -256,7 +258,7 @@ fn select_handoff_plan(
     let selected_bytes = selected.iter().try_fold(0usize, |total, frame| {
         let bytes = usize::try_from(frame.range.length).map_err(|_| {
             DbError::ManagedStateBudgetExceeded {
-                context: "[LDB-6050] vnode handoff payload".into(),
+                context: "[LDB-6050] vnode handoff payload (checkpoint.max_node_data_bytes)".into(),
                 accounted_bytes: usize::MAX,
                 limit_bytes: max_payload_bytes,
             }
@@ -264,7 +266,7 @@ fn select_handoff_plan(
         total
             .checked_add(bytes)
             .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
-                context: "[LDB-6050] vnode handoff payload".into(),
+                context: "[LDB-6050] vnode handoff payload (checkpoint.max_node_data_bytes)".into(),
                 accounted_bytes: usize::MAX,
                 limit_bytes: max_payload_bytes,
             })
@@ -339,14 +341,14 @@ fn validate_handoff_payload_budget(
         total
             .checked_add(*bytes)
             .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
-                context: "[LDB-6050] vnode handoff payload".into(),
+                context: "[LDB-6050] vnode handoff payload (checkpoint.max_node_data_bytes)".into(),
                 accounted_bytes: usize::MAX,
                 limit_bytes: max_payload_bytes,
             })
     })?;
     if payload_bytes > max_payload_bytes {
         return Err(DbError::ManagedStateBudgetExceeded {
-            context: "[LDB-6050] vnode handoff payload".into(),
+            context: "[LDB-6050] vnode handoff payload (checkpoint.max_node_data_bytes)".into(),
             accounted_bytes: payload_bytes,
             limit_bytes: max_payload_bytes,
         });
@@ -362,9 +364,9 @@ impl CheckpointCoordinator {
         predecessor_owners: &[NodeId],
         acquired_vnodes: &[u32],
         include_whole: bool,
-        max_payload_bytes: usize,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<RecoveredStateFrame>, DbError> {
+        let max_payload_bytes = self.recovery_graph_payload_limit;
         validate_handoff_request(
             self.store.as_ref(),
             predecessor,

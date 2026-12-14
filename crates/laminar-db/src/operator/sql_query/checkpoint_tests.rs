@@ -1,4 +1,5 @@
 use super::*;
+use crate::operator::CHECKPOINT_ARCHIVE_ALIGNMENT;
 #[cfg(feature = "cluster")]
 use crate::operator_graph::{ManagedVnodeRestore, ManagedVnodeTransitionMode};
 use arrow::array::{DictionaryArray, Int64Array, Int8Array, StringArray};
@@ -909,19 +910,14 @@ pub(super) fn context_and_batch() -> (SessionContext, RecordBatch) {
 }
 
 fn unaligned_aggregate_archive_transport(bytes: &[u8]) -> bytes::Bytes {
-    let mut transport = vec![0_u8; bytes.len() + AGG_CHECKPOINT_ARCHIVE_ALIGNMENT];
+    let mut transport = vec![0_u8; bytes.len() + CHECKPOINT_ARCHIVE_ALIGNMENT];
     let base = transport.as_ptr() as usize;
-    let offset = (0..AGG_CHECKPOINT_ARCHIVE_ALIGNMENT)
-        .find(|offset| !(base + offset).is_multiple_of(AGG_CHECKPOINT_ARCHIVE_ALIGNMENT))
+    let offset = (0..CHECKPOINT_ARCHIVE_ALIGNMENT)
+        .find(|offset| !(base + offset).is_multiple_of(CHECKPOINT_ARCHIVE_ALIGNMENT))
         .expect("an aggregate archive transport offset must be unaligned");
     transport[offset..offset + bytes.len()].copy_from_slice(bytes);
     let bytes = bytes::Bytes::from(transport).slice(offset..offset + bytes.len());
-    assert_ne!(
-        bytes
-            .as_ptr()
-            .align_offset(AGG_CHECKPOINT_ARCHIVE_ALIGNMENT),
-        0
-    );
+    assert_ne!(bytes.as_ptr().align_offset(CHECKPOINT_ARCHIVE_ALIGNMENT), 0);
     bytes
 }
 
@@ -2992,106 +2988,11 @@ async fn aggregate_checkpoint_bootstrap_requires_every_whole_donor_and_installs_
             },
         )
         .collect::<Vec<_>>();
-    let raw_payload = restores
-        .iter()
-        .map(|restore| restore.state.len())
-        .chain(unaligned_whole.iter().map(|restore| restore.state.len()))
-        .sum::<usize>();
-    let alignment_copy = restores
-        .iter()
-        .map(|restore| aggregate_checkpoint_alignment_copy_bytes(restore.state))
-        .chain(
-            unaligned_whole
-                .iter()
-                .map(|restore| aggregate_checkpoint_alignment_copy_bytes(restore.state)),
-        )
-        .max()
-        .unwrap();
-    let roster_scratch = aggregate_transition_roster_scratch_bytes(
-        predecessor.participants.len(),
-        restores.len(),
-        restores.len(),
-    )
-    .unwrap();
-    let payload_peak = raw_payload + alignment_copy + roster_scratch;
-    target_operator.set_managed_state_budget(payload_peak - 1);
-    let unaligned_transition = ManagedVnodeTransition {
+    let unaligned_transition = || ManagedVnodeTransition {
         whole_restores: &unaligned_whole,
         ..transition()
     };
-    assert!(matches!(
-        target_operator.prepare_vnode_transition(unaligned_transition),
-        Err(DbError::ManagedStateBudgetExceeded {
-            accounted_bytes,
-            limit_bytes,
-            ..
-        }) if accounted_bytes == payload_peak && limit_bytes == payload_peak - 1
-    ));
-    assert!(target_operator.prepared_vnode_transition.is_none());
-
-    let QueryState::Agg(aggregate) = &target_operator.state else {
-        panic!("expected aggregate transition target");
-    };
-    let profile = aggregate.vnode_archive_restore_profile();
-    let restore_preflights = restores
-        .iter()
-        .map(|restore| {
-            with_aligned_aggregate_checkpoint_bytes(restore.state, |state| {
-                profile
-                    .preflight(state, format_args!("transition decode-bound test"))
-                    .map(|archive| archive.restore_preflight())
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert!(restore_preflights
-        .iter()
-        .any(|preflight| preflight.group_count() != 0));
-    let raw_payload = restores
-        .iter()
-        .map(|restore| restore.state.len())
-        .chain(whole_restores.iter().map(|restore| restore.state.len()))
-        .sum::<usize>();
-    let alignment_copy = restores
-        .iter()
-        .map(|restore| aggregate_checkpoint_alignment_copy_bytes(restore.state))
-        .chain(
-            whole_restores
-                .iter()
-                .map(|restore| aggregate_checkpoint_alignment_copy_bytes(restore.state)),
-        )
-        .max()
-        .unwrap_or(0);
-    let payload_phase = raw_payload
-        + alignment_copy
-        + aggregate_transition_roster_scratch_bytes(
-            predecessor.participants.len(),
-            restores.len(),
-            restores.len(),
-        )
-        .unwrap();
-    let topology_upper =
-        target_owners.len() * (std::mem::size_of::<NodeId>() + std::mem::size_of::<u64>());
-    let decode_base = target_operator.checked_live_state_bytes().unwrap()
-        + payload_phase
-        + aggregate
-            .vnode_transition_restore_roster_bytes(restores.len(), revoked.len())
-            .unwrap()
-        + topology_upper;
-    // The first vnode decodes with nothing replaced yet, so its whole bound is charged.
-    let first_decode_peak = restore_preflights[0]
-        .decode_peak_bytes(decode_base)
-        .unwrap();
-    target_operator.set_managed_state_budget(first_decode_peak - 1);
-    assert!(matches!(
-        target_operator.prepare_vnode_transition(transition()),
-        Err(DbError::ManagedStateBudgetExceeded {
-            accounted_bytes,
-            limit_bytes,
-            ..
-        }) if accounted_bytes == first_decode_peak && limit_bytes == first_decode_peak - 1
-    ));
-    assert!(target_operator.prepared_vnode_transition.is_none());
+    assert_transition_fits_exactly(&mut target_operator, unaligned_transition);
 
     target_operator.set_managed_state_budget(usize::MAX);
     target_operator
@@ -3105,9 +3006,31 @@ async fn aggregate_checkpoint_bootstrap_requires_every_whole_donor_and_installs_
     target_operator.finish_vnode_transition();
 }
 
+/// A transition needs its live and prepared state to fit the limit, and nothing more.
+#[cfg(feature = "cluster")]
+fn assert_transition_fits_exactly<'a>(
+    operator: &mut SqlQueryOperator,
+    transition: impl Fn() -> ManagedVnodeTransition<'a>,
+) {
+    operator.set_managed_state_budget(usize::MAX);
+    operator.prepare_vnode_transition(transition()).unwrap();
+    let accounting = operator.managed_state_accounting().unwrap();
+    let required = accounting.live + accounting.prepared;
+    for (limit, fits) in [(required - 1, false), (required, true)] {
+        operator.abort_vnode_transition();
+        operator.finish_vnode_transition();
+        operator.set_managed_state_budget(limit);
+        let prepared = operator.prepare_vnode_transition(transition());
+        assert_eq!(prepared.is_ok(), fits, "limit {limit}: {prepared:?}");
+        assert_eq!(operator.prepared_vnode_transition.is_some(), fits);
+    }
+    operator.abort_vnode_transition();
+    operator.finish_vnode_transition();
+}
+
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn aggregate_transition_restores_unaligned_vnode_archive_with_bounded_copy() {
+async fn aggregate_transition_restores_unaligned_vnode_archive() {
     use laminar_core::checkpoint::{CheckpointAssignmentFence, CheckpointParticipant};
 
     let predecessor_owners = [2, 1, 1, 1, 1, 1, 1, 1];
@@ -3190,50 +3113,14 @@ async fn aggregate_transition_restores_unaligned_vnode_archive_with_bounded_copy
         state: &donor_whole,
     }];
     let revoked = rustc_hash::FxHashSet::default();
-    let payload_phase_bytes = donor_vnode
-        .len()
-        .checked_add(donor_whole.len())
-        .and_then(|bytes| {
-            bytes.checked_add(
-                aggregate_checkpoint_alignment_copy_bytes(&donor_vnode)
-                    .max(aggregate_checkpoint_alignment_copy_bytes(&donor_whole)),
-            )
-        })
-        .and_then(|bytes| {
-            bytes.checked_add(
-                aggregate_transition_roster_scratch_bytes(
-                    predecessor.participants.len(),
-                    restores.len(),
-                    restores.len(),
-                )
-                .unwrap(),
-            )
-        })
-        .unwrap();
-    let payload_limit = payload_phase_bytes - 1;
-    target_operator.set_managed_state_budget(payload_limit);
-    let error = target_operator
-        .prepare_vnode_transition(ManagedVnodeTransition {
-            predecessor: &predecessor,
-            target: &target,
-            revoked: &revoked,
-            restores: &restores,
-            whole_restores: &whole_restores,
-            mode: ManagedVnodeTransitionMode::Live,
-        })
-        .unwrap_err();
-    match error {
-        DbError::ManagedStateBudgetExceeded {
-            accounted_bytes,
-            limit_bytes,
-            ..
-        } => {
-            assert_eq!(accounted_bytes, payload_phase_bytes);
-            assert_eq!(limit_bytes, payload_limit);
-        }
-        other => panic!("unaligned aggregate transition returned the wrong error: {other}"),
-    }
-    assert!(target_operator.prepared_vnode_transition.is_none());
+    assert_transition_fits_exactly(&mut target_operator, || ManagedVnodeTransition {
+        predecessor: &predecessor,
+        target: &target,
+        revoked: &revoked,
+        restores: &restores,
+        whole_restores: &whole_restores,
+        mode: ManagedVnodeTransitionMode::Live,
+    });
 
     target_operator.set_managed_state_budget(usize::MAX);
     target_operator
@@ -3261,7 +3148,7 @@ async fn aggregate_transition_restores_unaligned_vnode_archive_with_bounded_copy
 
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn aggregate_transition_charges_decoded_vnodes_at_their_accounted_size() {
+async fn aggregate_state_that_fits_live_restores_under_the_same_limit() {
     use laminar_core::checkpoint::{CheckpointAssignmentFence, CheckpointParticipant};
 
     let predecessor_owners = [2, 2, 2, 2, 1, 1, 1, 1];
@@ -3289,13 +3176,15 @@ async fn aggregate_transition_charges_decoded_vnodes_at_their_accounted_size() {
     )
     .unwrap();
     donor.process(&[vec![batch]], &[100]).await.unwrap();
-    let acquired = [0, 1, 2, 3];
+    let QueryState::Agg(aggregate) = &donor.state else {
+        panic!("expected donor aggregate state");
+    };
+    let live_limit = aggregate.accounted_state_bytes();
     let donor_vnodes = donor
         .checkpoint_vnodes(&(0..8).collect::<Vec<_>>(), 8, u64::MAX)
         .unwrap()
         .unwrap()
         .into_iter()
-        .filter(|frame| acquired.contains(&frame.vnode))
         .map(|frame| {
             let capture = frame.state.unwrap();
             let mut staged = capture.retained_bytes();
@@ -3305,7 +3194,15 @@ async fn aggregate_transition_charges_decoded_vnodes_at_their_accounted_size() {
             )
         })
         .collect::<Vec<_>>();
-    assert_eq!(donor_vnodes.len(), acquired.len());
+    assert_eq!(donor_vnodes.len(), 8);
+
+    let mut restarted =
+        SqlQueryOperator::new_with_key_groups("sum", sql, context.clone(), None, false, key_groups);
+    restarted.initialize_managed_state().await.unwrap();
+    restarted.set_managed_state_budget(live_limit);
+    for (vnode, state) in &donor_vnodes {
+        restarted.restore_vnode(*vnode, 8, state).unwrap();
+    }
 
     let mut target_operator =
         SqlQueryOperator::new_with_key_groups("sum", sql, context, None, false, key_groups);
@@ -3343,6 +3240,7 @@ async fn aggregate_transition_charges_decoded_vnodes_at_their_accounted_size() {
 
     let restores = donor_vnodes
         .iter()
+        .filter(|(vnode, _)| predecessor_owners[*vnode as usize] == 2)
         .map(|(vnode, state)| ManagedVnodeRestore {
             participant_id: 2,
             vnode: *vnode,
@@ -3355,24 +3253,7 @@ async fn aggregate_transition_charges_decoded_vnodes_at_their_accounted_size() {
         state: &donor_whole,
     }];
     let revoked = rustc_hash::FxHashSet::default();
-    let QueryState::Agg(aggregate) = &target_operator.state else {
-        panic!("expected aggregate transition target");
-    };
-    let profile = aggregate.vnode_archive_restore_profile();
-    let summed_final_state_bound = restores
-        .iter()
-        .map(|restore| {
-            with_aligned_aggregate_checkpoint_bytes(restore.state, |state| {
-                profile
-                    .preflight(state, format_args!("summed decode-bound test"))
-                    .map(|archive| archive.restore_preflight().final_state_upper_bytes())
-            })
-            .unwrap()
-        })
-        .sum::<usize>();
-
-    // Charging every acquired vnode at its decode bound at once would need more than this.
-    target_operator.set_managed_state_budget(summed_final_state_bound - 1);
+    target_operator.set_managed_state_budget(live_limit);
     target_operator
         .prepare_vnode_transition(ManagedVnodeTransition {
             predecessor: &predecessor,
@@ -3389,7 +3270,6 @@ async fn aggregate_transition_charges_decoded_vnodes_at_their_accounted_size() {
         panic!("expected restored aggregate state");
     };
     assert!(aggregate.logical_group_count_for_test() > 0);
-    assert!(target_operator.checked_live_state_bytes().unwrap() < summed_final_state_bound);
 }
 
 #[tokio::test]
@@ -3567,119 +3447,14 @@ async fn vnode_capture_is_incremental_and_restores_unaligned_without_whole_state
             (frame.vnode, unaligned_aggregate_archive_transport(&state))
         })
         .collect::<Vec<_>>();
-    assert!(frames.iter().all(|(_, state)| {
-        state
-            .as_ptr()
-            .align_offset(AGG_CHECKPOINT_ARCHIVE_ALIGNMENT)
-            != 0
-    }));
-
-    let mut limited = SqlQueryOperator::new_with_key_groups(
-        "sum",
-        "SELECT key, SUM(value) AS total FROM events GROUP BY key",
-        context.clone(),
-        None,
-        false,
-        key_groups,
-    );
-    limited.initialize_managed_state().await.unwrap();
-    let (limited_vnode, limited_state) = &frames[0];
-    let alignment_accounted = limited_state.len().checked_mul(2).unwrap();
-    let limit = alignment_accounted - 1;
-    limited.set_managed_state_budget(limit);
-    let error = limited
-        .restore_vnode(*limited_vnode, 8, limited_state)
-        .unwrap_err();
-    match error {
-        DbError::ManagedStateBudgetExceeded {
-            accounted_bytes,
-            limit_bytes,
-            ..
-        } => {
-            assert_eq!(accounted_bytes, alignment_accounted);
-            assert_eq!(limit_bytes, limit);
-        }
-        other => panic!("unaligned aggregate restore returned the wrong error: {other}"),
-    }
-    let QueryState::Agg(limited_state) = &limited.state else {
-        panic!("expected limited aggregate state");
-    };
-    assert_eq!(limited_state.logical_group_count_for_test(), 0);
-
-    let (decode_vnode, decode_state) = frames
+    assert!(frames
         .iter()
-        .find(|(_, state)| {
-            let QueryState::Agg(aggregate) = &limited.state else {
-                return false;
-            };
-            let profile = aggregate.vnode_archive_restore_profile();
-            with_aligned_aggregate_checkpoint_bytes(state, |state| {
-                profile
-                    .preflight(state, format_args!("decode-bound test"))
-                    .map(|archive| archive.group_count() != 0)
-            })
-            .unwrap()
-        })
-        .expect("captured aggregate has a nonempty vnode");
-    let mut decode_limited = SqlQueryOperator::new_with_key_groups(
-        "sum",
-        "SELECT key, SUM(value) AS total FROM events GROUP BY key",
-        context.clone(),
-        None,
-        false,
-        key_groups,
-    );
-    decode_limited.initialize_managed_state().await.unwrap();
-    let QueryState::Agg(aggregate) = &decode_limited.state else {
-        panic!("expected decode-limited aggregate state");
-    };
-    let profile = aggregate.vnode_archive_restore_profile();
-    let restore_preflight = with_aligned_aggregate_checkpoint_bytes(decode_state, |state| {
-        profile
-            .preflight(state, format_args!("decode-bound test"))
-            .map(|archive| archive.restore_preflight())
-    })
-    .unwrap();
-    let decode_peak = aggregate
-        .accounted_state_bytes()
-        .checked_add(decode_state.len())
-        .and_then(|bytes| {
-            bytes.checked_add(aggregate_checkpoint_alignment_copy_bytes(decode_state))
-        })
-        .and_then(|bytes| {
-            aggregate
-                .vnode_transition_restore_roster_bytes(1, 0)
-                .ok()
-                .and_then(|roster| bytes.checked_add(roster))
-        })
-        .and_then(|bytes| {
-            restore_preflight
-                .sequential_decode_bytes()
-                .and_then(|decode| bytes.checked_add(decode))
-        })
-        .and_then(|bytes| bytes.checked_add(restore_preflight.final_state_upper_bytes()))
-        .unwrap();
-    decode_limited.set_managed_state_budget(decode_peak - 1);
-    let error = decode_limited
-        .restore_vnode(*decode_vnode, 8, decode_state)
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        DbError::ManagedStateBudgetExceeded {
-            accounted_bytes,
-            limit_bytes,
-            ..
-        } if accounted_bytes == decode_peak && limit_bytes == decode_peak - 1
-    ));
-    let QueryState::Agg(aggregate) = &decode_limited.state else {
-        panic!("expected decode-limited aggregate state");
-    };
-    assert_eq!(aggregate.logical_group_count_for_test(), 0);
+        .all(|(_, state)| { state.as_ptr().align_offset(CHECKPOINT_ARCHIVE_ALIGNMENT) != 0 }));
 
     let mut restored = SqlQueryOperator::new_with_key_groups(
         "sum",
         "SELECT key, SUM(value) AS total FROM events GROUP BY key",
-        context,
+        context.clone(),
         None,
         false,
         key_groups,
@@ -3692,6 +3467,23 @@ async fn vnode_capture_is_incremental_and_restores_unaligned_without_whole_state
         panic!("expected restored aggregate state");
     };
     assert_eq!(aggregate.logical_group_count_for_test(), 2);
+    let restored_bytes = aggregate.accounted_state_bytes();
+    for (limit, fits) in [(restored_bytes, true), (restored_bytes - 1, false)] {
+        let mut limited = SqlQueryOperator::new_with_key_groups(
+            "sum",
+            "SELECT key, SUM(value) AS total FROM events GROUP BY key",
+            context.clone(),
+            None,
+            false,
+            key_groups,
+        );
+        limited.initialize_managed_state().await.unwrap();
+        limited.set_managed_state_budget(limit);
+        let outcome = frames
+            .iter()
+            .try_for_each(|(vnode, state)| limited.restore_vnode(*vnode, 8, state));
+        assert_eq!(outcome.is_ok(), fits, "limit {limit}: {outcome:?}");
+    }
     let expected = donor.process(&[Vec::new()], &[200]).await.unwrap();
     let actual = restored.process(&[Vec::new()], &[200]).await.unwrap();
     assert_eq!(actual, expected);

@@ -1,6 +1,5 @@
 //! Canonical Arrow IPC schema, framing, and buffer-layout validation.
 
-use super::IpcRestorePreflight;
 use crate::error::DbError;
 
 #[derive(Clone, Copy)]
@@ -319,9 +318,9 @@ fn align_ipc_body_offset(value: usize) -> Option<usize> {
     value.checked_add(63).map(|value| value & !63)
 }
 
-// WHY: `buffer_index`, `variadic_index`, and `shared_payload_bytes` advance through one canonical
-// Arrow body roster. Keeping their transitions together makes missing, overlapping, or surplus
-// buffers auditable and prevents helper boundaries from hiding cursor ownership.
+// WHY: `buffer_index` and `variadic_index` advance through one canonical Arrow body roster. Keeping
+// their transitions together makes missing, overlapping, or surplus buffers auditable and prevents
+// helper boundaries from hiding cursor ownership.
 fn validate_ipc_batch_layout<F>(
     batch: arrow_ipc::RecordBatch<'_>,
     expected_rows: usize,
@@ -329,7 +328,7 @@ fn validate_ipc_batch_layout<F>(
     columns: usize,
     mut shape_at: F,
     context: std::fmt::Arguments<'_>,
-) -> Result<usize, DbError>
+) -> Result<(), DbError>
 where
     F: FnMut(usize) -> Result<IpcPhysicalShape, DbError>,
 {
@@ -431,7 +430,6 @@ where
 
     let mut buffer_index = 0usize;
     let mut variadic_index = 0usize;
-    let mut shared_payload_bytes = 0usize;
     for column in 0..columns {
         let node = nodes.get(column);
         let node_rows = usize::try_from(node.length())
@@ -509,14 +507,7 @@ where
                                 "View variadic count exceeds the buffer roster",
                             ));
                         }
-                        while buffer_index < end {
-                            shared_payload_bytes = shared_payload_bytes
-                                .checked_add(buffer_len(buffer_index)?)
-                                .ok_or_else(|| {
-                                    invalid_ipc_shape(context, "View payload accounting overflows")
-                                })?;
-                            buffer_index += 1;
-                        }
+                        buffer_index = end;
                     }
                     IpcPhysicalShape::Null => unreachable!(),
                 }
@@ -529,7 +520,7 @@ where
             "buffer count does not match the schema",
         ));
     }
-    Ok(shared_payload_bytes)
+    Ok(())
 }
 
 // COMPAT: Canonical stream acceptance depends on visible schema -> dictionaries -> record-batch ->
@@ -541,7 +532,7 @@ pub(super) fn preflight_scalar_ipc_restore(
     minimum_columns: usize,
     maximum_columns: usize,
     context: std::fmt::Arguments<'_>,
-) -> Result<IpcRestorePreflight, DbError> {
+) -> Result<(), DbError> {
     const CONTINUATION: u32 = u32::MAX;
 
     if bytes.is_empty() || minimum_columns == 0 || minimum_columns > maximum_columns {
@@ -555,9 +546,6 @@ pub(super) fn preflight_scalar_ipc_restore(
     let mut dictionary_count = 0usize;
     let mut next_dictionary = 0usize;
     let mut rows = None;
-    let mut dictionary_rows = 0usize;
-    let mut dictionary_body_bytes = 0usize;
-    let mut shared_payload_bytes = 0usize;
     loop {
         let prefix_end = offset
             .checked_add(4)
@@ -669,7 +657,7 @@ pub(super) fn preflight_scalar_ipc_restore(
                 let batch_rows = usize::try_from(data.length()).map_err(|_| {
                     invalid_ipc_shape(context, "dictionary-batch length is invalid")
                 })?;
-                let shared = validate_ipc_batch_layout(
+                validate_ipc_batch_layout(
                     data,
                     batch_rows,
                     body_len,
@@ -677,17 +665,6 @@ pub(super) fn preflight_scalar_ipc_restore(
                     |_| Ok(field_shape.value),
                     context,
                 )?;
-                shared_payload_bytes =
-                    shared_payload_bytes.checked_add(shared).ok_or_else(|| {
-                        invalid_ipc_shape(context, "shared-buffer accounting overflows")
-                    })?;
-                dictionary_body_bytes =
-                    dictionary_body_bytes.checked_add(body_len).ok_or_else(|| {
-                        invalid_ipc_shape(context, "dictionary body accounting overflows")
-                    })?;
-                dictionary_rows = dictionary_rows.checked_add(batch_rows).ok_or_else(|| {
-                    invalid_ipc_shape(context, "dictionary row accounting overflows")
-                })?;
                 next_dictionary += 1;
             }
             arrow_ipc::MessageHeader::RecordBatch
@@ -698,7 +675,7 @@ pub(super) fn preflight_scalar_ipc_restore(
                     .ok_or_else(|| invalid_ipc_shape(context, "record-batch header is missing"))?;
                 let parsed_schema = schema.expect("schema is present");
                 let fields = parsed_schema.fields().expect("validated schema has fields");
-                let shared = validate_ipc_batch_layout(
+                validate_ipc_batch_layout(
                     batch,
                     expected_rows,
                     body_len,
@@ -711,10 +688,6 @@ pub(super) fn preflight_scalar_ipc_restore(
                     },
                     context,
                 )?;
-                shared_payload_bytes =
-                    shared_payload_bytes.checked_add(shared).ok_or_else(|| {
-                        invalid_ipc_shape(context, "shared-buffer accounting overflows")
-                    })?;
                 rows = Some(expected_rows);
             }
             _ => {
@@ -723,11 +696,5 @@ pub(super) fn preflight_scalar_ipc_restore(
         }
         offset = body_end;
     }
-    Ok(IpcRestorePreflight {
-        rows: rows.expect("canonical stream has one record batch"),
-        columns: columns.expect("canonical stream has one schema"),
-        dictionary_rows,
-        dictionary_body_bytes,
-        shared_payload_bytes,
-    })
+    Ok(())
 }

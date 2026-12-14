@@ -156,12 +156,6 @@ impl CheckpointCoordinator {
         self.install_recovered_metadata(selection.outcome(), selection.checkpoint(), recovered)
     }
 
-    #[cfg(feature = "cluster")]
-    pub(crate) fn set_recovery_graph_payload_limit(&mut self, bytes: usize) {
-        debug_assert_ne!(bytes, 0);
-        self.recovery_graph_payload_limit = bytes;
-    }
-
     fn recovery_scope(&self) -> CheckpointScope {
         #[cfg(feature = "cluster")]
         if self.cluster_controller.is_some() {

@@ -258,7 +258,7 @@ impl ProcessFunctionOperator {
     fn transition_preflight_bytes(
         &self,
         transition: &ManagedVnodeTransition<'_>,
-    ) -> Result<(usize, usize), DbError> {
+    ) -> Result<usize, DbError> {
         let retained_live_bytes = self
             .state
             .iter()
@@ -271,28 +271,6 @@ impl ProcessFunctionOperator {
             })
             .saturating_add(due_charge(self.due.iter()))
             .saturating_add(self.cluster_retained_bytes());
-        let payload_bytes = transition
-            .restores
-            .iter()
-            .map(|restore| restore.state.len())
-            .chain(
-                transition
-                    .whole_restores
-                    .iter()
-                    .map(|restore| restore.state.len()),
-            )
-            .try_fold(0usize, usize::checked_add)
-            .unwrap_or(usize::MAX)
-            .saturating_add(
-                transition
-                    .whole_restores
-                    .iter()
-                    .fold(0usize, |bytes, restore| {
-                        bytes
-                            .saturating_add(restore.state.len().saturating_mul(6))
-                            .saturating_add(std::mem::size_of::<OperatorFrame>() + 64)
-                    }),
-            );
         // Bound the replacement channel tree and its temporary decoded frontier roster.
         let topology_bytes = if self.execution.local_id().is_some() {
             transition
@@ -305,12 +283,8 @@ impl ProcessFunctionOperator {
         } else {
             0
         };
-        self.check_transition_budget(
-            retained_live_bytes
-                .saturating_add(payload_bytes)
-                .saturating_add(topology_bytes),
-        )?;
-        Ok((retained_live_bytes, payload_bytes))
+        self.check_transition_budget(retained_live_bytes.saturating_add(topology_bytes))?;
+        Ok(retained_live_bytes)
     }
 
     pub(super) fn prepare_transition(
@@ -318,7 +292,7 @@ impl ProcessFunctionOperator {
         transition: &ManagedVnodeTransition<'_>,
     ) -> Result<PreparedProcessTransition, DbError> {
         self.validate_transition(transition)?;
-        let (retained_live_bytes, payload_bytes) = self.transition_preflight_bytes(transition)?;
+        let retained_live_bytes = self.transition_preflight_bytes(transition)?;
         let (metadata, donors, frontier) = self.transition_metadata(transition)?;
         let (execution, shuffle) =
             self.prepare_transition_execution(transition.target, frontier)?;
@@ -341,11 +315,7 @@ impl ProcessFunctionOperator {
                     .map_or(0, ProcessExecution::retained_bytes),
             )
             .saturating_add(shuffle.retained_bytes());
-        self.check_transition_budget(
-            retained_live_bytes
-                .saturating_add(fixed_bytes)
-                .saturating_add(payload_bytes),
-        )?;
+        self.check_transition_budget(retained_live_bytes.saturating_add(fixed_bytes))?;
         let retired_bytes = scaffold_bytes
             .saturating_add(due_charge(self.due.iter()))
             .saturating_add(self.shuffle.retained_bytes())
@@ -405,25 +375,10 @@ impl ProcessFunctionOperator {
         prepared.prepared_bytes = prepared
             .prepared_bytes
             .saturating_add(due_charge(retained()));
-        self.check_transition_budget(
-            retained_live_bytes
-                .saturating_add(prepared.prepared_bytes)
-                .saturating_add(payload_bytes),
-        )?;
+        self.check_transition_budget(retained_live_bytes.saturating_add(prepared.prepared_bytes))?;
         prepared.due.extend(retained().cloned());
-        self.stage_acquired_vnodes(
-            transition,
-            &donors,
-            payload_bytes,
-            retained_live_bytes,
-            &mut prepared,
-        )?;
-        self.check_transition_budget(
-            prepared
-                .live_bytes
-                .saturating_add(prepared.retired_bytes)
-                .saturating_add(payload_bytes),
-        )?;
+        self.stage_acquired_vnodes(transition, &donors, retained_live_bytes, &mut prepared)?;
+        self.check_transition_budget(prepared.live_bytes.saturating_add(prepared.retired_bytes))?;
         Ok(prepared)
     }
 
@@ -431,19 +386,10 @@ impl ProcessFunctionOperator {
         &self,
         transition: &ManagedVnodeTransition<'_>,
         donors: &BTreeMap<u64, OperatorFrame>,
-        payload_bytes: usize,
         retained_live_bytes: usize,
         prepared: &mut PreparedProcessTransition,
     ) -> Result<(), DbError> {
         for restore in transition.restores {
-            // Reserve decode headroom in addition to retained live/prepared state and borrowed payloads.
-            let decode_bytes = restore.state.len().saturating_mul(6).saturating_add(128);
-            self.check_transition_budget(
-                retained_live_bytes
-                    .saturating_add(prepared.prepared_bytes)
-                    .saturating_add(payload_bytes)
-                    .saturating_add(decode_bytes),
-            )?;
             let state_limit = self
                 .descriptor
                 .limits
@@ -488,9 +434,7 @@ impl ProcessFunctionOperator {
                 )
                 .saturating_add(due_charge(restored.due.iter()));
             self.check_transition_budget(
-                retained_live_bytes
-                    .saturating_add(prepared.prepared_bytes)
-                    .saturating_add(payload_bytes),
+                retained_live_bytes.saturating_add(prepared.prepared_bytes),
             )?;
             prepared.due.append(&mut restored.due);
             prepared.slots.push(VnodeSlot {
@@ -505,7 +449,7 @@ impl ProcessFunctionOperator {
     fn check_transition_budget(&self, accounted_bytes: usize) -> Result<(), DbError> {
         if accounted_bytes > self.graph_budget {
             return Err(DbError::ManagedStateBudgetExceeded {
-                context: "process vnode transition retained state and decode".into(),
+                context: "process vnode transition retained state".into(),
                 accounted_bytes,
                 limit_bytes: self.graph_budget,
             });

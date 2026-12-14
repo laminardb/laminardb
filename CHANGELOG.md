@@ -48,6 +48,11 @@
 - Cluster: the checkpoints that topology changes started from are deleted once nothing needs them.
   Each change kept its checkpoint, and every checkpoint before it that the cleanup had not reached
   yet, for good. The first cleanup on this release also deletes those left by earlier releases.
+- State that fits `pipeline_max_managed_state_bytes` while a pipeline runs also fits when it
+  restarts, recovers or changes owner, in every mode. Restoring charged an estimate of the decoded
+  state, several times its real size, and the checkpoint bytes as well, so a pipeline well inside
+  its limit could stop with `LDB-4008` on its next start. Only the restored state is charged now.
+  The memory used to decode a checkpoint comes on top of the limit.
 
 ## [0.46.0]
 

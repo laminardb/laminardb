@@ -140,7 +140,8 @@ pub(super) fn select_reassigned_state_frames(
                 target.max_graph_payload_bytes,
             )?)
             .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
-                context: "checkpoint recovery graph payload".into(),
+                context: "checkpoint recovery graph payload (checkpoint.max_node_data_bytes)"
+                    .into(),
                 accounted_bytes: usize::MAX,
                 limit_bytes: target.max_graph_payload_bytes,
             })?;
