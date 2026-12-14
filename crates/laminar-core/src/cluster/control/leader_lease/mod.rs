@@ -5761,14 +5761,12 @@ impl LeaderLeaseStore {
                 return Ok(None);
             };
             let stop_before = Self::cleanup_stop_before(current);
-            if stop_before
-                .as_ref()
-                .is_some_and(|stop| expired.epoch <= stop.epoch)
-            {
+            if matches!(&stop_before, Some(stop) if expired.epoch <= stop.epoch) {
                 return Ok(None);
             }
-            // Retained roots remain metadata/state pins, even after ordinary target cuts expire.
-            self.audit_topology_cleanup_roots().await?;
+            Box::pin(self.topology_migration_checkpoint())
+                .await
+                .map_err(|error| DecisionError::Conflict(error.to_string()))?;
             let expired_index = decisions.load_committed_checkpoint(&expired).await?;
             protected_index
                 .validate_predecessor_index(&expired_index)

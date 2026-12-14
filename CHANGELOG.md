@@ -45,6 +45,9 @@
 - Cluster: an idle leader reads the object store less. It checked the evidence of every recorded
   topology change again after each lease renewal, which after 15 changes was about 200 requests a
   second. It now checks a change once, and again only when the change has moved on.
+- Cluster: the checkpoints that topology changes started from are deleted once nothing needs them.
+  Each change kept its checkpoint, and every checkpoint before it that the cleanup had not reached
+  yet, for good. The first cleanup on this release also deletes those left by earlier releases.
 
 ## [0.46.0]
 

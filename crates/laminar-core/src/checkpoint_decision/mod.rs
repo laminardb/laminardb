@@ -198,12 +198,14 @@ const CHECKPOINT_DECISION_HEAD_MAX_BYTES: u64 = 128 * 1_024;
 const CHECKPOINT_RETENTION_HEAD_VERSION: u32 = 1;
 const CHECKPOINT_RETENTION_HEAD_MAX_BYTES: u64 = 64 * 1_024;
 const ABORTED_COMMITTED_CHECKPOINT_SEAL_VERSION: u32 = 1;
+const COMMITTED_CHECKPOINT_PREFIX: &str = "committed-checkpoints";
 
-#[derive(Debug, serde::Serialize)]
-struct AbortedCommittedCheckpointSeal<'a> {
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbortedCommittedCheckpointSeal {
     version: u32,
-    deployment_id: &'a str,
-    candidate: &'a CommittedCheckpointRef,
+    deployment_id: String,
+    candidate: CommittedCheckpointRef,
 }
 
 impl CheckpointOutcome {
@@ -760,9 +762,34 @@ impl CheckpointDecisionStore {
 
     fn committed_checkpoint_path(reference: &CommittedCheckpointRef) -> OsPath {
         OsPath::from(format!(
-            "committed-checkpoints/epoch={:020}/checkpoint={:020}/sha256={}",
+            "{COMMITTED_CHECKPOINT_PREFIX}/epoch={:020}/checkpoint={:020}/sha256={}",
             reference.epoch, reference.checkpoint_id, reference.sha256
         ))
+    }
+
+    fn committed_checkpoint_from_path(
+        path: &OsPath,
+        len: u64,
+    ) -> Result<CommittedCheckpointRef, DecisionError> {
+        fn parse(path: &str, len: u64) -> Option<CommittedCheckpointRef> {
+            let mut parts = path
+                .strip_prefix(COMMITTED_CHECKPOINT_PREFIX)?
+                .strip_prefix('/')?
+                .split('/');
+            Some(CommittedCheckpointRef {
+                epoch: parts.next()?.strip_prefix("epoch=")?.parse().ok()?,
+                checkpoint_id: parts.next()?.strip_prefix("checkpoint=")?.parse().ok()?,
+                sha256: parts.next()?.strip_prefix("sha256=")?.to_owned(),
+                len,
+            })
+        }
+        parse(path.as_ref(), len)
+            .filter(|reference| {
+                reference.validate().is_ok() && Self::committed_checkpoint_path(reference) == *path
+            })
+            .ok_or_else(|| {
+                DecisionError::Conflict(format!("'{path}' is not a committed checkpoint path"))
+            })
     }
 
     fn deployment_identity_path() -> OsPath {
