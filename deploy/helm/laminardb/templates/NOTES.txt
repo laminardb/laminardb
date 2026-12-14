@@ -49,6 +49,6 @@ Cluster mode info:
   Discovery: {{ ($cluster.discovery | default dict).strategy }}
   Control plane: shared-store leader lease and assignment CAS
   Headless service: {{ include "laminardb.headlessServiceName" . }}
-  Version upgrades: stop every pod first; a rolling update cannot change the version.
-    See "Upgrading a cluster" in the chart README.
+  Version upgrades: a rolling update works from 0.46.1 on, unless the new release changes the
+    cluster protocol. See "Upgrading a cluster" in the chart README.
 {{- end }}

@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     publish_if_changed, Discovery, DiscoveryError, NodeId, NodeInfo, NodeMetadata, NodeState,
+    CLUSTER_PROTOCOL_VERSION,
 };
 
 /// TCP connect timeout for heartbeat connections.
@@ -30,7 +31,6 @@ const MAX_MESSAGE_SIZE: usize = 1_048_576;
 const LEFT_REAP_THRESHOLD: u32 = 30;
 
 const DISCOVERY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-const STATIC_DISCOVERY_PROTOCOL_VERSION: u16 = 2;
 
 fn current_node_metadata() -> NodeMetadata {
     NodeMetadata {
@@ -127,7 +127,7 @@ struct StaticHeartbeat {
 impl StaticHeartbeat {
     fn new(node: NodeInfo, process_generation: u64, process_incarnation: uuid::Uuid) -> Self {
         Self {
-            protocol_version: STATIC_DISCOVERY_PROTOCOL_VERSION,
+            protocol_version: CLUSTER_PROTOCOL_VERSION,
             node,
             process_generation,
             process_incarnation: process_incarnation.into_bytes(),
@@ -142,9 +142,10 @@ impl StaticHeartbeat {
     }
 
     fn validate(&self) -> Result<(), DiscoveryError> {
-        if self.protocol_version != STATIC_DISCOVERY_PROTOCOL_VERSION {
+        if self.protocol_version != CLUSTER_PROTOCOL_VERSION {
             return Err(DiscoveryError::Serialization(format!(
-                "static discovery protocol version must be {STATIC_DISCOVERY_PROTOCOL_VERSION}"
+                "cluster protocol version must be {CLUSTER_PROTOCOL_VERSION}, not {}",
+                self.protocol_version
             )));
         }
         if self.process_generation == 0 {
@@ -156,12 +157,6 @@ impl StaticHeartbeat {
             return Err(DiscoveryError::Serialization(
                 "static discovery process incarnation must be a non-nil UUID".into(),
             ));
-        }
-        if self.node.metadata.version != env!("CARGO_PKG_VERSION") {
-            return Err(DiscoveryError::Serialization(format!(
-                "static discovery node version must be {:?}",
-                env!("CARGO_PKG_VERSION")
-            )));
         }
         Ok(())
     }
@@ -512,7 +507,7 @@ impl StaticDiscovery {
                                 if remote_heartbeat.node.id == local_snapshot.id {
                                     // Still respond so the heartbeater gets a reply
                                     let heartbeat = StaticHeartbeat {
-                                        protocol_version: STATIC_DISCOVERY_PROTOCOL_VERSION,
+                                        protocol_version: CLUSTER_PROTOCOL_VERSION,
                                         node: local_snapshot,
                                         process_generation: local_identity.generation,
                                         process_incarnation: local_identity.incarnation,
@@ -536,7 +531,7 @@ impl StaticDiscovery {
 
                             let local_snapshot = local_info.borrow().clone();
                             let heartbeat = StaticHeartbeat {
-                                protocol_version: STATIC_DISCOVERY_PROTOCOL_VERSION,
+                                protocol_version: CLUSTER_PROTOCOL_VERSION,
                                 node: local_snapshot,
                                 process_generation: local_identity.generation,
                                 process_incarnation: local_identity.incarnation,

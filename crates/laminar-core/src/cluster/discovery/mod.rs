@@ -16,6 +16,12 @@ use tokio::sync::watch;
 
 pub use crate::state::NodeId;
 
+/// Revision of everything the nodes of one cluster exchange or share: discovery, shuffle, control
+/// records, checkpoints and state frames. A node accepts only peers of its own revision, whatever
+/// their release, so a cluster can move between two releases of one revision a node at a time.
+/// Raise it with any change the previous release cannot read.
+pub const CLUSTER_PROTOCOL_VERSION: u16 = 3;
+
 /// Publish the membership watch only on a real change. Unconditional `send` each
 /// discovery tick starves consumers that debounce on `changed()` for a quiet period
 /// (the rebalance controller, so a dead node's vnodes are never shed).

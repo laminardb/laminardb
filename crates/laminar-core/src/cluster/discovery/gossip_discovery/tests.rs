@@ -21,7 +21,7 @@ fn current_node_kvs(boot: u128) -> HashMap<String, String> {
         (keys::NODE_VERSION.into(), env!("CARGO_PKG_VERSION").into()),
         (
             keys::PROTOCOL_VERSION.into(),
-            DISCOVERY_PROTOCOL_VERSION.into(),
+            CLUSTER_PROTOCOL_VERSION.to_string(),
         ),
     ]);
     add_process_identity(&mut kvs, boot);
@@ -94,12 +94,21 @@ fn test_parse_node_info_rejects_invalid_current_identity() {
     assert!(GossipDiscovery::parse_node_info("node-1", &kvs).is_none());
 
     let mut kvs = current_node_kvs(1);
-    kvs.insert(keys::NODE_VERSION.into(), "0.0.0".into());
+    kvs.insert(keys::NODE_VERSION.into(), String::new());
     assert!(GossipDiscovery::parse_node_info("node-1", &kvs).is_none());
+}
 
+#[test]
+fn peers_are_accepted_by_cluster_protocol_rather_than_release() {
     let mut kvs = current_node_kvs(1);
-    kvs.insert(keys::PROTOCOL_VERSION.into(), "1".into());
-    assert!(GossipDiscovery::parse_node_info("node-1", &kvs).is_none());
+    kvs.insert(keys::NODE_VERSION.into(), "0.0.0".into());
+    let peer = GossipDiscovery::parse_node_info("node-1", &kvs).unwrap();
+    assert_eq!(peer.metadata.version, "0.0.0");
+
+    for other in [CLUSTER_PROTOCOL_VERSION - 1, CLUSTER_PROTOCOL_VERSION + 1] {
+        kvs.insert(keys::PROTOCOL_VERSION.into(), other.to_string());
+        assert!(GossipDiscovery::parse_node_info("node-1", &kvs).is_none());
+    }
 }
 
 #[test]
@@ -129,7 +138,7 @@ fn test_local_kvs() {
     assert!(kvs.iter().any(|(k, _)| k == keys::RPC_ADDRESS));
     assert!(kvs.iter().any(|(k, _)| k == keys::FAILURE_DOMAIN));
     assert!(kvs.iter().any(|(key, value)| {
-        key == keys::PROTOCOL_VERSION && value == DISCOVERY_PROTOCOL_VERSION
+        key == keys::PROTOCOL_VERSION && *value == CLUSTER_PROTOCOL_VERSION.to_string()
     }));
     let encoded_tags = kvs
         .iter()
@@ -144,7 +153,7 @@ fn test_local_kvs() {
     );
 
     let mut invalid = info;
-    invalid.metadata.version = "0.0.0".into();
+    invalid.metadata.version.clear();
     assert!(GossipDiscovery::local_kvs(&invalid).is_err());
 }
 
@@ -481,7 +490,7 @@ async fn local_node_watch_follows_announcements_as_peers_parse_them() {
     assert_eq!(*local_node.borrow(), draining);
 
     let mut rejected = draining.clone();
-    rejected.metadata.version = "0.0.0".into();
+    rejected.metadata.version.clear();
     assert!(discovery.announce(rejected).await.is_err());
     assert_eq!(*local_node.borrow(), draining);
 

@@ -2,8 +2,16 @@
 
 ## [Unreleased]
 
+Upgrading a cluster to this release: stop every node, then start them all on it. Later releases can
+replace one node at a time.
+
 ### Added
 
+- Cluster: nodes of different releases form one cluster while they speak the same cluster protocol,
+  so an upgrade can replace one node at a time, and topology changes keep working meanwhile; one
+  submitted while a node rejoins is refused with `LDB-6061` for up to about 25 s and can be retried.
+  Nodes only accepted peers of their own version. A release that changes the protocol says so here
+  and still needs a full stop, as does the upgrade to this one.
 - MongoDB CDC: `output.mode = 'insert'` reads a collection whose documents are only inserted, such
   as trades or events, as an append-only stream of typed columns, so windows, joins and append-only
   sinks can read it. A delete, such as a TTL expiry, is skipped; an update or replace stops the

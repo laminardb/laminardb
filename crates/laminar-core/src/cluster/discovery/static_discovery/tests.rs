@@ -131,14 +131,24 @@ fn test_deserialize_invalid() {
     assert!(result.is_err());
 
     let mut heartbeat = test_heartbeat(test_node(1, "node:9000", NodeState::Active), 1, 1);
+    heartbeat.process_generation = 0;
+    let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&heartbeat).unwrap();
+    assert!(StaticDiscovery::deserialize_heartbeat(&encoded).is_err());
+}
+
+#[test]
+fn heartbeats_are_accepted_by_cluster_protocol_rather_than_release() {
+    let mut heartbeat = test_heartbeat(test_node(1, "node:9000", NodeState::Active), 1, 1);
     heartbeat.node.metadata.version = "0.0.0".into();
     let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&heartbeat).unwrap();
-    assert!(StaticDiscovery::deserialize_heartbeat(&encoded).is_err());
+    let peer = StaticDiscovery::deserialize_heartbeat(&encoded).unwrap();
+    assert_eq!(peer.node.metadata.version, "0.0.0");
 
-    let mut heartbeat = test_heartbeat(test_node(1, "node:9000", NodeState::Active), 1, 1);
-    heartbeat.protocol_version = STATIC_DISCOVERY_PROTOCOL_VERSION - 1;
-    let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&heartbeat).unwrap();
-    assert!(StaticDiscovery::deserialize_heartbeat(&encoded).is_err());
+    for other in [CLUSTER_PROTOCOL_VERSION - 1, CLUSTER_PROTOCOL_VERSION + 1] {
+        heartbeat.protocol_version = other;
+        let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&heartbeat).unwrap();
+        assert!(StaticDiscovery::deserialize_heartbeat(&encoded).is_err());
+    }
 }
 
 #[test]
@@ -302,12 +312,6 @@ async fn test_announce_updates_local_advertisement() {
     let local_node = disc.local_node_watch();
 
     let mut local = disc.local_info.borrow().clone();
-    local.metadata.version = "0.0.0".into();
-    assert!(disc.announce(local.clone()).await.is_err());
-    assert_ne!(disc.local_info.borrow().metadata.version, "0.0.0");
-    assert_ne!(local_node.borrow().metadata.version, "0.0.0");
-
-    local.metadata.version = env!("CARGO_PKG_VERSION").into();
     local.state = NodeState::Draining;
     disc.announce(local.clone()).await.unwrap();
 
