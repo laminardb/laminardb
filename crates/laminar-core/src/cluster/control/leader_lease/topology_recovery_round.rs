@@ -360,7 +360,8 @@ impl LeaderLeaseStore {
         // the replacement assignment. Waiting for it to disappear would prevent that runtime
         // from ever starting. Retain the pin and accept only its exact target and payload.
         if head.assignment_handoff_pin.as_ref().is_some_and(|pin| {
-            pin.target != fence || outcome.committed_checkpoint.as_ref() != Some(&pin.checkpoint)
+            pin.target != fence
+                || outcome.committed_checkpoint.as_ref() != pin.checkpoint.checkpoint()
         }) {
             return Err(DecisionError::Conflict(
                 "topology recovery handoff pin differs from its exact assignment or selected checkpoint"

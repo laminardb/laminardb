@@ -253,6 +253,28 @@ async fn assignment_recovery_decision(
     leader_proof: LeaderProof,
     updated_at_ms: i64,
 ) -> AssignmentRecoveryDecision {
+    assignment_recovery_decision_from(
+        store,
+        predecessor_version,
+        predecessor_processes,
+        target_processes,
+        leader_proof,
+        updated_at_ms,
+        None,
+    )
+    .await
+}
+
+/// A recovery from `cut`, or by default from the predecessor's committed checkpoint.
+async fn assignment_recovery_decision_from(
+    store: &LeaderLeaseStore,
+    predecessor_version: u64,
+    predecessor_processes: &[LeaderLeaseOwner],
+    target_processes: &[LeaderLeaseOwner],
+    leader_proof: LeaderProof,
+    updated_at_ms: i64,
+    cut: Option<HandoffCut>,
+) -> AssignmentRecoveryDecision {
     assert!(!predecessor_processes.is_empty());
     assert!(!target_processes.is_empty());
     assert!(predecessor_processes
@@ -370,8 +392,12 @@ async fn assignment_recovery_decision(
             ProcessLeaseFence::new(predecessor, successor).unwrap()
         })
         .collect();
-    let recovery_checkpoint =
-        recovery_checkpoint_for_test(store, &leader_proof, &predecessor).await;
+    let recovery_checkpoint = match cut {
+        Some(cut) => cut,
+        None => recovery_checkpoint_for_test(store, &leader_proof, &predecessor)
+            .await
+            .into(),
+    };
     AssignmentRecoveryDecision::new(
         predecessor,
         target,
@@ -521,9 +547,10 @@ async fn recovery_checkpoint_for_test(
     predecessor: &CheckpointAssignmentFence,
 ) -> CommittedCheckpointRef {
     if let Some(reference) = store
-        .assignment_handoff_checkpoint(predecessor)
+        .assignment_handoff_cut(predecessor)
         .await
         .unwrap()
+        .and_then(|pinned| pinned.checkpoint().cloned())
     {
         return reference;
     }
@@ -3773,7 +3800,7 @@ async fn recovery_requires_the_current_cut_and_pins_it_until_the_target_commits(
         2,
     )
     .await;
-    assert_eq!(recovery.recovery_checkpoint, current);
+    assert_eq!(recovery.recovery_checkpoint, current.clone().into());
     assert!(matches!(
         store
             .record_assignment_recovery_decision(&proof, recovery.clone())
@@ -3783,10 +3810,10 @@ async fn recovery_requires_the_current_cut_and_pins_it_until_the_target_commits(
     ));
     assert_eq!(
         store
-            .assignment_handoff_checkpoint(&recovery.target)
+            .assignment_handoff_cut(&recovery.target)
             .await
             .unwrap(),
-        Some(current)
+        Some(current.into())
     );
 
     assert!(matches!(
@@ -3795,7 +3822,7 @@ async fn recovery_requires_the_current_cut_and_pins_it_until_the_target_commits(
     ));
     assert_eq!(
         store
-            .assignment_handoff_checkpoint(&recovery.target)
+            .assignment_handoff_cut(&recovery.target)
             .await
             .unwrap(),
         None
@@ -4121,7 +4148,7 @@ async fn drain_and_recovery_share_one_ordered_retention_chain() {
         .unwrap();
     assert_eq!(propagated_pin.target, recovery.target);
     assert_eq!(
-        Some(&propagated_pin.checkpoint),
+        propagated_pin.checkpoint.checkpoint(),
         drain.handoff_checkpoint.as_ref()
     );
 
@@ -7604,24 +7631,15 @@ async fn drain_abort_requires_a_matching_cut_and_pins_it_until_rollback_commits(
     ));
     let rollback = LeaderLeaseStore::aborted_handoff_target(&transition).unwrap();
     assert_eq!(
-        store
-            .assignment_handoff_checkpoint(&rollback)
-            .await
-            .unwrap(),
-        Some(checkpoint)
+        store.assignment_handoff_cut(&rollback).await.unwrap(),
+        Some(checkpoint.into())
     );
 
     assert!(matches!(
         record_commit(&store, &proof, &rollback, 3, 3).await,
         RecordOutcomeResult::Created(_)
     ));
-    assert_eq!(
-        store
-            .assignment_handoff_checkpoint(&rollback)
-            .await
-            .unwrap(),
-        None
-    );
+    assert_eq!(store.assignment_handoff_cut(&rollback).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -7684,11 +7702,10 @@ async fn handoff_pin_rejects_stale_commits_and_releases_on_a_target_commit() {
     ));
     assert_eq!(
         store
-            .assignment_handoff_checkpoint(&transition.target)
+            .assignment_handoff_cut(&transition.target)
             .await
-            .unwrap()
-            .as_ref(),
-        Some(&handoff)
+            .unwrap(),
+        Some(handoff.clone().into())
     );
 
     let rejected_inventory =
@@ -7713,7 +7730,7 @@ async fn handoff_pin_rejects_stale_commits_and_releases_on_a_target_commit() {
     };
     assert_eq!(
         store
-            .assignment_handoff_checkpoint(&transition.target)
+            .assignment_handoff_cut(&transition.target)
             .await
             .unwrap(),
         None
@@ -7734,7 +7751,7 @@ async fn highest_commit_lookup_survives_retention_of_the_head_it_selected() {
         Arc::clone(&store.store),
         committed_checkpoint_path(&references[1]),
     );
-    let lookup = tokio::spawn(async move { reader.highest_cluster_commit_with_checkpoint().await });
+    let lookup = tokio::spawn(async move { reader.cluster_commit_head().await });
     tokio::time::timeout(Duration::from_secs(1), raw.entered.acquire())
         .await
         .unwrap()
@@ -7764,11 +7781,11 @@ async fn highest_commit_lookup_survives_retention_of_the_head_it_selected() {
         .unwrap();
     raw.release.add_permits(1);
 
-    let head = lookup.await.unwrap().unwrap().unwrap();
-    assert_eq!(head.outcome, newer);
+    let commit = lookup.await.unwrap().unwrap().commit.unwrap();
+    assert_eq!(commit.outcome, newer);
     assert_eq!(
-        head.outcome.committed_checkpoint.as_ref(),
-        Some(&head.index.encode_and_reference().unwrap().1)
+        commit.reference,
+        commit.index.encode_and_reference().unwrap().1
     );
 }
 
@@ -7980,6 +7997,9 @@ async fn cluster_artifact_cleanup_is_preserved_and_fenced_across_takeover() {
         .unwrap();
     assert_eq!(metadata.phase, ClusterArtifactCleanupPhase::DeleteMetadata);
 }
+
+#[path = "handoff_cut_tests.rs"]
+mod handoff_cut;
 
 #[path = "topology_preparation_tests.rs"]
 mod topology_preparation;

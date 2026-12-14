@@ -144,7 +144,9 @@ impl DatabasePeer {
         let version = registry.assignment_version();
         let handoff = if version > 1 {
             match authority.assignment_recovery_decision(version).await {
-                Ok(decision) => decision.map(|decision| decision.recovery_checkpoint),
+                Ok(decision) => {
+                    decision.and_then(|decision| decision.recovery_checkpoint.checkpoint().cloned())
+                }
                 // A drain, not recovery, settled a live handoff's assignment.
                 Err(_)
                     if authority

@@ -420,6 +420,15 @@ impl AssignmentDrainTransition {
                     == Some(self.leader.owner.boot_id))
     }
 
+    /// Assignment that an aborted drain installs: the predecessor's owners at the target version.
+    #[must_use]
+    pub fn rollback(&self) -> CheckpointAssignmentFence {
+        CheckpointAssignmentFence {
+            assignment_version: self.target.assignment_version,
+            ..self.predecessor.clone()
+        }
+    }
+
     /// Compact identity carried by source commands and receipts.
     #[must_use]
     pub fn id(&self) -> AssignmentDrainId {

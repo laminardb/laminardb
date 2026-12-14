@@ -504,7 +504,7 @@ impl LaminarDB {
 pub(super) async fn handoff_pin_is_active(
     controller: &ClusterController,
     target: &CheckpointAssignmentFence,
-    expected: &laminar_core::checkpoint::CommittedCheckpointRef,
+    expected: &laminar_core::cluster::control::HandoffCut,
     context: &str,
     deadline: tokio::time::Instant,
 ) -> Result<bool, DbError> {
@@ -513,7 +513,7 @@ pub(super) async fn handoff_pin_is_active(
             "[LDB-6053] {context}: checkpoint authority is unavailable: {error}"
         ))
     })?;
-    let pinned = tokio::time::timeout_at(deadline, authority.assignment_handoff_checkpoint(target))
+    let pinned = tokio::time::timeout_at(deadline, authority.assignment_handoff_cut(target))
         .await
         .map_err(|_| DbError::Checkpoint(format!("[LDB-6053] {context} timed out")))?
         .map_err(|error| DbError::Checkpoint(format!("[LDB-6053] {context} failed: {error}")))?;

@@ -8,7 +8,10 @@ use laminar_core::checkpoint_decision::{
     CheckpointArtifactInventory, CheckpointDecisionHead, CheckpointDecisionStore, CheckpointOutcome,
 };
 #[cfg(feature = "cluster")]
-use laminar_core::cluster::control::ClusterController;
+use laminar_core::cluster::control::{
+    ClusterAttemptStatus, ClusterCheckpointAuthorityError, ClusterController, HandoffCut,
+    LeaderLeaseStore,
+};
 #[cfg(feature = "cluster")]
 use std::collections::BTreeMap;
 
@@ -240,7 +243,7 @@ impl CheckpointCoordinator {
         })?;
         let pinned = tokio::time::timeout_at(
             deadline,
-            authority.assignment_handoff_checkpoint(&target.assignment),
+            authority.assignment_handoff_cut(&target.assignment),
         )
         .await
         .map_err(|_| DbError::Checkpoint("assignment handoff checkpoint lookup timed out".into()))?
@@ -249,7 +252,7 @@ impl CheckpointCoordinator {
                 "assignment handoff checkpoint lookup failed: {error}"
             ))
         })?;
-        if pinned.as_ref() != Some(expected) {
+        if pinned.as_ref().and_then(HandoffCut::checkpoint) != Some(expected) {
             return Err(DbError::Checkpoint(
                 "recovery checkpoint is not the durable handoff pin for the active assignment"
                     .into(),
@@ -669,18 +672,8 @@ impl CheckpointCoordinator {
         let authority = controller.checkpoint_authority().map_err(|error| {
             DbError::Checkpoint(format!("cluster checkpoint authority: {error}"))
         })?;
-        if tokio::time::timeout_at(deadline, authority.cluster_checkpoint_artifacts())
-            .await
-            .map_err(|_| DbError::Checkpoint("genesis recovery artifact audit timed out".into()))?
-            .map_err(|error| {
-                DbError::Checkpoint(format!("genesis recovery artifact audit failed: {error}"))
-            })?
-            .is_some()
-        {
-            return Err(DbError::Checkpoint(
-                "genesis recovery cannot install while checkpoint artifacts remain".into(),
-            ));
-        }
+        self.refuse_genesis_over_leftover_artifacts(controller, &authority, deadline)
+            .await?;
         if let Some(reference) = self
             .authoritative_committed_predecessor_until(CheckpointScope::Cluster, deadline)
             .await?
@@ -703,6 +696,47 @@ impl CheckpointCoordinator {
             .replace_recovered_checkpoint_progress(&[], &BTreeMap::new())
             .map_err(DbError::Checkpoint)?;
         Ok(None)
+    }
+
+    /// The recovery leader settles every earlier attempt before it publishes Start. An attempt
+    /// still pending under the target assignment is therefore the sink epoch the leader opened
+    /// after its own restart, which cannot commit without this participant.
+    #[cfg(feature = "cluster")]
+    async fn refuse_genesis_over_leftover_artifacts(
+        &self,
+        controller: &ClusterController,
+        authority: &LeaderLeaseStore,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), DbError> {
+        let is_leftover = async {
+            let Some((inventory, leader_proof)) =
+                authority.cluster_checkpoint_artifact_admission().await?
+            else {
+                return Ok(false);
+            };
+            let Some(target) = controller
+                .checkpoint_assignment_fence(self.assignment_version)
+                .filter(|target| inventory.assignment_fence.as_ref() == Some(target))
+            else {
+                return Ok(true);
+            };
+            let status = authority
+                .cluster_attempt_status(inventory.attempt, &target, &leader_proof)
+                .await?;
+            Ok::<_, ClusterCheckpointAuthorityError>(status != ClusterAttemptStatus::Pending)
+        };
+        let is_leftover = tokio::time::timeout_at(deadline, is_leftover)
+            .await
+            .map_err(|_| DbError::Checkpoint("genesis recovery artifact audit timed out".into()))?
+            .map_err(|error| {
+                DbError::Checkpoint(format!("genesis recovery artifact audit failed: {error}"))
+            })?;
+        if is_leftover {
+            return Err(DbError::Checkpoint(
+                "genesis recovery cannot install while checkpoint artifacts remain".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "cluster")]

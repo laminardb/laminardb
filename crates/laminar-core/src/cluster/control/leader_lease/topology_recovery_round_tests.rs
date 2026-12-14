@@ -681,11 +681,8 @@ async fn topology_recovery_round_settled_target_redistributes_failed_owner_with_
         Some(original)
     );
     assert_eq!(
-        authority
-            .assignment_handoff_checkpoint(&target)
-            .await
-            .unwrap(),
-        Some(checkpoint.clone())
+        authority.assignment_handoff_cut(&target).await.unwrap(),
+        Some(checkpoint.clone().into())
     );
 
     let mut inventory = input.operation().cut.as_ref().unwrap().inventory.clone();
@@ -716,10 +713,7 @@ async fn topology_recovery_round_settled_target_redistributes_failed_owner_with_
         .await
         .unwrap();
     assert_eq!(
-        authority
-            .assignment_handoff_checkpoint(&target)
-            .await
-            .unwrap(),
+        authority.assignment_handoff_cut(&target).await.unwrap(),
         None
     );
 }
@@ -827,7 +821,10 @@ async fn topology_recovery_round_replaces_boot_before_first_target_checkpoint() 
             let mut changed = head.clone();
             let pin = changed.assignment_handoff_pin.as_mut().unwrap();
             if invalid == 0 {
-                pin.checkpoint.sha256 = "f".repeat(64);
+                let HandoffCut::Checkpoint(checkpoint) = &mut pin.checkpoint else {
+                    panic!("recovery of a committed topology must pin its checkpoint");
+                };
+                checkpoint.sha256 = "f".repeat(64);
             } else {
                 pin.target.assignment_digest[0] ^= 1;
             }
@@ -842,11 +839,8 @@ async fn topology_recovery_round_replaces_boot_before_first_target_checkpoint() 
         assert_eq!(selection.cut(), TopologyRecoveryCut::MigrationRoot);
         assert_eq!(selection.checkpoint(), &fixture.index);
         assert_eq!(
-            authority
-                .assignment_handoff_checkpoint(&target)
-                .await
-                .unwrap(),
-            Some(checkpoint.clone())
+            authority.assignment_handoff_cut(&target).await.unwrap(),
+            Some(checkpoint.clone().into())
         );
         let round = recovery_round(&authority, &fixture, &input, 1).await;
         assert!(certify_recovered(
@@ -890,11 +884,8 @@ async fn topology_recovery_round_replaces_boot_before_first_target_checkpoint() 
         );
         assert_eq!(head.topology_operations[0].commit, original_commit);
         assert_eq!(
-            authority
-                .assignment_handoff_checkpoint(&target)
-                .await
-                .unwrap(),
-            Some(checkpoint)
+            authority.assignment_handoff_cut(&target).await.unwrap(),
+            Some(checkpoint.into())
         );
         assert!(authority
             .authorize_recovery_release_with_topology(
