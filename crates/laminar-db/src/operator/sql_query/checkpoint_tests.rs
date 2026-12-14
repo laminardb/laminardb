@@ -3147,8 +3147,7 @@ async fn aggregate_transition_restores_unaligned_vnode_archive() {
 }
 
 #[cfg(feature = "cluster")]
-#[tokio::test]
-async fn aggregate_state_that_fits_live_restores_under_the_same_limit() {
+async fn restores_under_its_live_size(emit_changelog: bool) {
     use laminar_core::checkpoint::{CheckpointAssignmentFence, CheckpointParticipant};
 
     let predecessor_owners = [2, 2, 2, 2, 1, 1, 1, 1];
@@ -3158,8 +3157,14 @@ async fn aggregate_state_that_fits_live_restores_under_the_same_limit() {
     let key_groups = KeyGroupCount::try_from(8_u16).unwrap();
     let sql = "SELECT key, SUM(value) AS total FROM events GROUP BY key";
 
-    let mut donor =
-        SqlQueryOperator::new_with_key_groups("sum", sql, context.clone(), None, false, key_groups);
+    let mut donor = SqlQueryOperator::new_with_key_groups(
+        "sum",
+        sql,
+        context.clone(),
+        None,
+        emit_changelog,
+        key_groups,
+    );
     donor.initialize_managed_state().await.unwrap();
     let keys = (0..2_000)
         .map(|key| format!("key-{key}"))
@@ -3196,16 +3201,28 @@ async fn aggregate_state_that_fits_live_restores_under_the_same_limit() {
         .collect::<Vec<_>>();
     assert_eq!(donor_vnodes.len(), 8);
 
-    let mut restarted =
-        SqlQueryOperator::new_with_key_groups("sum", sql, context.clone(), None, false, key_groups);
+    let mut restarted = SqlQueryOperator::new_with_key_groups(
+        "sum",
+        sql,
+        context.clone(),
+        None,
+        emit_changelog,
+        key_groups,
+    );
     restarted.initialize_managed_state().await.unwrap();
     restarted.set_managed_state_budget(live_limit);
     for (vnode, state) in &donor_vnodes {
         restarted.restore_vnode(*vnode, 8, state).unwrap();
     }
 
-    let mut target_operator =
-        SqlQueryOperator::new_with_key_groups("sum", sql, context, None, false, key_groups);
+    let mut target_operator = SqlQueryOperator::new_with_key_groups(
+        "sum",
+        sql,
+        context,
+        None,
+        emit_changelog,
+        key_groups,
+    );
     target_operator.initialize_managed_state().await.unwrap();
     target_operator.attach_cluster_shuffle(scope.clone());
     let participant = |node_id| CheckpointParticipant {
@@ -3270,6 +3287,18 @@ async fn aggregate_state_that_fits_live_restores_under_the_same_limit() {
         panic!("expected restored aggregate state");
     };
     assert!(aggregate.logical_group_count_for_test() > 0);
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn aggregate_state_that_fits_live_restores_under_the_same_limit() {
+    restores_under_its_live_size(false).await;
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn changelog_aggregate_state_that_fits_live_restores_under_the_same_limit() {
+    restores_under_its_live_size(true).await;
 }
 
 #[tokio::test]

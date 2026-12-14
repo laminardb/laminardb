@@ -1981,13 +1981,12 @@ impl IncrementalAggState {
             self.admit_group_count(replacement_group_count, || {
                 "aggregate vnode transition replacement".into()
             })?;
-            let replacement = AggregateVnodeState::try_from_recovered(
+            let replacement = AggregateVnodeState::from_recovered(
                 staged.groups,
                 staged.last_emitted,
                 next_output_sequence,
                 self.emit_changelog,
-            )
-            .map_err(|(component, error)| reserve_error(component, error))?;
+            );
             replaced(replacement.usage().accounted_bytes());
             // Ownership lives in the graph, not in this sparse working set. An authoritative EMPTY
             // image therefore clears any old slot without adding an inert active-roster entry.

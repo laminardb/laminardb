@@ -317,8 +317,8 @@ impl IncrementalAggState {
         self.vnode_states
             .iter_mut()
             .filter_map(|(vnode, state)| {
-                (!state.emit_dirty_keys.is_empty())
-                    .then(|| (vnode, std::mem::take(&mut state.emit_dirty_keys)))
+                let dirty = state.take_emit_dirty_keys()?;
+                Some((vnode, dirty))
             })
             .collect()
     }

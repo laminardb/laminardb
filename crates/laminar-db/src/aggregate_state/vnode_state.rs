@@ -21,6 +21,9 @@ pub(super) struct AggregateVnodeState {
     pub(super) groups: GroupMap,
     pub(super) last_emitted: FxHashMap<arrow::row::OwnedRow, Vec<ScalarValue>>,
     pub(super) emit_dirty_keys: FxHashSet<arrow::row::OwnedRow>,
+    /// Every group awaits emission after a restore. Its key is not copied into `emit_dirty_keys`,
+    /// so restored state is charged no more than the state it was captured from.
+    emit_every_group: bool,
     pub(super) next_output_sequence: u64,
     usage: AggregateStateUsage,
 }
@@ -41,6 +44,7 @@ impl Default for AggregateVnodeState {
             groups: GroupMap::default(),
             last_emitted: FxHashMap::default(),
             emit_dirty_keys: FxHashSet::default(),
+            emit_every_group: false,
             next_output_sequence: 0,
             usage: vnode_inline_usage::<AggregateVnodeState>(1),
         }
@@ -76,28 +80,21 @@ impl AggregateVnodeState {
             .saturating_add(self.collection_spare_usage());
     }
 
-    pub(super) fn try_from_recovered(
+    pub(super) fn from_recovered(
         groups: GroupMap,
         last_emitted: FxHashMap<arrow::row::OwnedRow, Vec<ScalarValue>>,
         next_output_sequence: u64,
-        mark_emit_dirty: bool,
-    ) -> Result<Self, (&'static str, std::collections::TryReserveError)> {
+        emit_every_group: bool,
+    ) -> Self {
         let mut state = Self {
+            emit_every_group: emit_every_group && !groups.is_empty(),
             groups,
             last_emitted,
             next_output_sequence,
             ..Self::default()
         };
-        if mark_emit_dirty {
-            state
-                .emit_dirty_keys
-                .try_reserve(state.groups.len())
-                .map_err(|error| ("changelog dirty keys", error))?;
-            state.emit_dirty_keys.extend(state.groups.keys().cloned());
-        }
-        // Reconcile once, after all fallible reservations and retained collections are complete.
         state.refresh_usage();
-        Ok(state)
+        state
     }
 
     pub(super) fn group_usage(
@@ -140,7 +137,17 @@ impl AggregateVnodeState {
             .saturating_add(usage(current));
     }
 
+    pub(super) fn take_emit_dirty_keys(&mut self) -> Option<FxHashSet<arrow::row::OwnedRow>> {
+        if self.emit_every_group {
+            return Some(self.groups.keys().cloned().collect());
+        }
+        (!self.emit_dirty_keys.is_empty()).then(|| std::mem::take(&mut self.emit_dirty_keys))
+    }
+
     pub(super) fn insert_emit_dirty_key(&mut self, key: arrow::row::OwnedRow) {
+        if self.emit_every_group {
+            return;
+        }
         let previous_spare = self.collection_spare_usage();
         let usage = Self::dirty_key_usage(&key);
         if self.emit_dirty_keys.insert(key) {
@@ -154,6 +161,10 @@ impl AggregateVnodeState {
         mut dirty: FxHashSet<arrow::row::OwnedRow>,
         emission_succeeded: bool,
     ) {
+        if self.emit_every_group {
+            self.emit_every_group = !emission_succeeded;
+            return;
+        }
         let previous_spare = Self::hash_set_spare_usage(&dirty);
         if emission_succeeded {
             let released = dirty
