@@ -113,7 +113,7 @@ changes pods; the LaminarDB leader then moves vnodes with a checkpoint and a fen
 1. Check `GET /api/v1/cluster/topology`. Do not scale while `live_migration` is set: a
    committed topology migration has not yet reached `Active` with its own checkpoint, and until
    then only same-slot pod replacement is supported.
-2. Scale out with `kubectl scale statefulset <release>-laminardb --replicas=N+1`. With gossip
+2. Scale out with `kubectl scale statefulset my-laminardb --replicas=N+1`. With gossip
    discovery, generated seeds come from `replicaCount`; also raise `replicaCount` in your values
    so later upgrades keep the same seeds.
 3. Scale in one pod at a time. The highest ordinal receives SIGTERM, drains for up to
@@ -129,6 +129,26 @@ does not see migrations, source partition counts, hot keys or slow sinks. In clu
 chart disables HPA scale-down (`selectPolicy: Disabled`) unless
 `autoscaling.scaleDown.enabled=true`, and it requires gossip discovery. Use the manual steps
 above for production.
+
+## Upgrading a cluster
+
+Cluster nodes only accept peers of their own LaminarDB version. In a rolling update the first
+replaced pod cannot join the old pods, fails its startup probe and blocks the rollout, while the
+old pods keep running. Upgrade with a short outage instead. State, source positions and
+exactly-once sinks continue from the last committed checkpoint.
+
+1. Stop every pod: run `helm upgrade` with the values you run now and `--set replicaCount=0`.
+2. Wait until all pods are gone. Each waits out `drainTimeoutSeconds` (150 s by default), logs
+   `Drain allowance exhausted` and exits with an error, because no node is left to take its vnodes.
+   That is expected.
+3. Run `helm upgrade` with `image.tag` set to the new version and your usual `replicaCount`.
+
+With `autoscaling.enabled` the chart does not set the replica count. Use
+`kubectl scale statefulset my-laminardb --replicas=0` for step 1, and scale back to at least
+`replicaCount` after step 3.
+
+The same steps finish a version upgrade that is already stuck halfway. A rolling restart that keeps
+the version needs none of this.
 
 ## 🔑 Custom Secrets, Credentials, & Kafka Configuration
 

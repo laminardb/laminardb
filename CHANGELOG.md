@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.46.0]
+
+Upgrading a cluster: stop every node, then start them all on 0.46.0. Nodes only accept peers of
+their own version, so a rolling update stops at the first replaced node. State, source positions
+and exactly-once sinks continue from the last committed checkpoint.
+
 ### Added
 
 - Streams that unnest or project through subqueries and CTEs forward their input's event-time
@@ -209,8 +215,7 @@
   not been classified" }". The planner now certifies a query whose plan only projects, filters and
   unnests one named input, at any nesting, and the cluster runs it like a projection. A query that
   joins, aggregates, sorts, limits, uses a window function or reads an expression subquery stays
-  rejected, and the message now names the shapes a cluster admits. Upgrade every node before
-  creating such a stream: an older node refuses it.
+  rejected, and the message now names the shapes a cluster admits.
 - An aggregate or window with `UNNEST` in its own `SELECT` now fails at `CREATE` with "an
   aggregate cannot UNNEST in its own SELECT; UNNEST in a named stream that the aggregate reads, or
   that reads the aggregate" instead of an internal `__unnest_placeholder` planning error or a
