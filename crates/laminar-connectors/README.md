@@ -289,7 +289,7 @@ records, as an append-only stream of typed rows. Windows, joins, aggregates and 
 read it like any append-only source:
 
 ```sql
-CREATE SOURCE trades (_id BIGINT, symbol VARCHAR, qty BIGINT, ts TIMESTAMP,
+CREATE SOURCE trades (_id BIGINT NOT NULL, symbol VARCHAR, qty BIGINT, ts TIMESTAMP NOT NULL,
     WATERMARK FOR ts AS ts - INTERVAL '1' SECOND)
 FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection' = 'trades',
     'output.mode' = 'insert', 'snapshot.mode' = 'initial');
@@ -308,7 +308,8 @@ GROUP BY symbol, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE;
   could hide an update.
 - Columns and types follow [document replication](#document-replication), including
   `objectid.columns` and `document.json.column`, but rows are appended, so declare no
-  `PRIMARY KEY`. Columns are nullable, because a document may omit a field.
+  `PRIMARY KEY`. A `NOT NULL` column fails the batch, naming the document, when a document omits
+  the field or holds `null` in it.
 - `snapshot.mode=initial` copies the existing documents first; the stream starts just after the
   copy's snapshot time, so no document is counted twice ([Initial snapshot](#initial-snapshot)).
 - `change.time.column` receives each insert's server wall time and needs `snapshot.mode=never`,

@@ -487,6 +487,43 @@ fn an_insert_stream_appends_documents_without_a_key_or_mutations() {
 }
 
 #[test]
+fn an_insert_stream_may_declare_not_null_columns_that_every_document_must_fill() {
+    let projection = DocumentProjection::try_new(
+        &schema(vec![
+            Field::new("_id", DataType::Utf8, false),
+            Field::new("qty", DataType::Int64, false),
+            Field::new("note", DataType::Utf8, true),
+        ]),
+        &[],
+        &INSERT,
+    )
+    .unwrap();
+    let key = raw(&doc! { "_id": "a" });
+    let filled = raw(&doc! { "_id": "a", "qty": 5_i64 });
+    let (batch, _) = projection
+        .build(&[DocumentRow::Inserted {
+            key: &key,
+            document: &filled,
+            changed_at_ms: None,
+        }])
+        .unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    for document in [doc! { "_id": "a" }, doc! { "_id": "a", "qty": null }] {
+        let document = raw(&document);
+        let error = projection
+            .build(&[DocumentRow::Inserted {
+                key: &key,
+                document: &document,
+                changed_at_ms: None,
+            }])
+            .unwrap_err();
+        for expected in [r#"{"_id":"a"}"#, "NOT NULL column 'qty'"] {
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+}
+
+#[test]
 fn an_insert_stream_declares_no_primary_key() {
     let error = DocumentProjection::try_new(
         &schema(vec![string_id(), Field::new("qty", DataType::Int64, true)]),

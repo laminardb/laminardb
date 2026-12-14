@@ -2902,7 +2902,8 @@ async fn an_insert_stream_appends_each_inserted_document_once() {
     trades.insert_many((0..300_i64).map(trade)).await.unwrap();
     let statements = vec![
         format!(
-            "CREATE SOURCE trades (_id BIGINT, symbol VARCHAR, qty BIGINT, ts TIMESTAMP, \
+            "CREATE SOURCE trades (_id BIGINT NOT NULL, symbol VARCHAR, qty BIGINT, \
+             ts TIMESTAMP NOT NULL, \
              WATERMARK FOR ts AS ts - INTERVAL '1' SECOND) FROM \"mongodb-cdc\" (\
              'connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
              'collection' = 'trades', 'output.mode' = 'insert', 'snapshot.mode' = 'initial')"

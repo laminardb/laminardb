@@ -55,6 +55,7 @@ enum ColumnKind {
 struct ColumnPlan {
     name: String,
     kind: ColumnKind,
+    nullable: bool,
 }
 
 /// One output row in emitted order.
@@ -160,9 +161,10 @@ impl DocumentProjection {
     ///
     /// # Errors
     /// Rejects reserved or path-like names, unsupported types, a primary key without `_id` (or
-    /// any primary key on an insert stream, whose rows are appended), nullable keys, non-key
-    /// columns that cannot hold an absent field, a change-time column that is not a non-key
-    /// `TIMESTAMP NOT NULL`, and a changelog without its trailing `__weight BIGINT NOT NULL`.
+    /// any primary key on an insert stream, whose rows are appended), nullable keys, `NOT NULL`
+    /// non-key columns of a document or changelog projection, whose deletes carry only the key, a
+    /// change-time column that is not a non-key `TIMESTAMP NOT NULL`, and a changelog without its
+    /// trailing `__weight BIGINT NOT NULL`.
     pub(super) fn try_new(
         schema: &SchemaRef,
         primary_key: &[String],
@@ -241,7 +243,7 @@ impl DocumentProjection {
                     ));
                 }
                 key_columns.push(index);
-            } else if !field.is_nullable() {
+            } else if !field.is_nullable() && mode != SourceOutputMode::Insert {
                 return Err(projection_error(
                     mode,
                     format!(
@@ -253,6 +255,7 @@ impl DocumentProjection {
             columns.push(ColumnPlan {
                 name: name.clone(),
                 kind,
+                nullable: field.is_nullable(),
             });
         }
         if key_columns.len() != primary_key.len() {
@@ -511,6 +514,13 @@ impl ColumnValues {
                 column.kind
             ))
         };
+        if value.is_none() && !column.nullable {
+            return Err(ConnectorError::SchemaMismatch(format!(
+                "MongoDB document {} omits NOT NULL column '{}' or holds null in it",
+                describe_key(key),
+                column.name
+            )));
+        }
         match (self, value) {
             (Self::Text(builder), None) => builder.append_null(),
             (Self::Int32(values), None) => values.push(None),
