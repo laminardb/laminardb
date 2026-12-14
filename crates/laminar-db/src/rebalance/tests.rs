@@ -3187,26 +3187,8 @@ async fn recover_over_an_older_assignments_checkpoint(settled_by_first_recovery:
     )
     .await;
     let authority = controller.checkpoint_authority().unwrap();
-    let committed = authority
-        .highest_cluster_committed_outcome()
-        .await
-        .unwrap()
-        .and_then(|outcome| outcome.committed_checkpoint)
-        .expect("fixture must publish the predecessor checkpoint");
-    let committed = authority
-        .load_committed_checkpoint(&committed)
-        .await
-        .unwrap();
-    let inventory = admit_cluster_checkpoint_artifacts_for_test(
-        &authority,
-        &controller.capture_leader_proof().unwrap(),
-        &laminar_core::checkpoint::CommittedCheckpointIndex {
-            epoch: committed.epoch + 1,
-            checkpoint_id: committed.checkpoint_id + 1,
-            ..committed
-        },
-    )
-    .await;
+    let inventory =
+        admit_next_checkpoint(&authority, &controller.capture_leader_proof().unwrap()).await;
 
     controller.note_unresponsive(&[DEAD_PREDECESSOR]);
     let first = materialize_recovery_successor(
@@ -4912,8 +4894,7 @@ async fn recovery_settles_a_drain_only_while_its_whole_predecessor_roster_is_pre
 
 /// Recovery cannot freeze a roster with a process missing, and a killed process keeps its lease
 /// registration until a replacement takes it over.
-#[tokio::test]
-async fn live_finalization_settles_a_drain_whose_owner_died_without_a_replacement() {
+async fn live_finalization_settles_a_drain_whose_owner_died(checkpoint_open: bool) {
     let survivor = CheckpointParticipant {
         node_id: 1,
         boot_incarnation: uuid::Uuid::from_u128(11),
@@ -4947,6 +4928,14 @@ async fn live_finalization_settles_a_drain_whose_owner_died_without_a_replacemen
             .unwrap(),
         RotateOutcome::Rotated
     ));
+    if checkpoint_open {
+        let authority = controller.checkpoint_authority().unwrap();
+        let proof = controller.capture_leader_proof().unwrap();
+        admit_next_checkpoint(&authority, &proof).await;
+        crate::coordinated_recovery::request_local_fault(&controller, &db.pending_recovery_fault)
+            .await
+            .unwrap();
+    }
     controller.set_recovering(true);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     assert!(controller
@@ -4967,6 +4956,16 @@ async fn live_finalization_settles_a_drain_whose_owner_died_without_a_replacemen
     let settled = durable.load().await.unwrap().unwrap();
     assert!(!settled.draining, "{outcome:?}");
     assert_eq!(settled.vnodes, current.vnodes);
+}
+
+#[tokio::test]
+async fn live_finalization_settles_a_drain_whose_owner_died_without_a_replacement() {
+    live_finalization_settles_a_drain_whose_owner_died(false).await;
+}
+
+#[tokio::test]
+async fn live_finalization_settles_a_drain_whose_owner_died_with_a_checkpoint_open() {
+    live_finalization_settles_a_drain_whose_owner_died(true).await;
 }
 
 /// A migration that cannot install its target leaves the parent graph retired with this node's
@@ -7624,8 +7623,31 @@ async fn draining_head_with_dead_predecessor_owner_uses_retained_roster() {
     );
 }
 
-#[tokio::test]
-async fn replacement_process_aborts_drain_through_the_same_authority_sequence() {
+/// Admit the checkpoint that follows the committed head, under the same assignment.
+async fn admit_next_checkpoint(
+    authority: &LeaderLeaseStore,
+    proof: &laminar_core::checkpoint::LeaderProof,
+) -> CheckpointArtifactInventory {
+    let committed = authority
+        .cluster_commit_head()
+        .await
+        .unwrap()
+        .commit
+        .expect("fixture must publish the predecessor checkpoint")
+        .index;
+    admit_cluster_checkpoint_artifacts_for_test(
+        authority,
+        proof,
+        &laminar_core::checkpoint::CommittedCheckpointIndex {
+            epoch: committed.epoch + 1,
+            checkpoint_id: committed.checkpoint_id + 1,
+            ..committed
+        },
+    )
+    .await
+}
+
+async fn replacement_process_settles_the_drain_it_finds(checkpoint_open: bool) {
     use laminar_core::cluster::control::{
         ClusterCheckpointAuthorityError, ClusterKv, InMemoryKv, LeaderLeaseOwner, LeaseOutcome,
         ProcessLeaseAuthority, ProcessLeaseOutcome,
@@ -7681,6 +7703,9 @@ async fn replacement_process_aborts_drain_through_the_same_authority_sequence() 
         &old_proof,
     )
     .await;
+    if checkpoint_open {
+        admit_next_checkpoint(&authority, &old_proof).await;
+    }
 
     let new_owner = LeaderLeaseOwner {
         node: self_id,
@@ -7819,6 +7844,16 @@ async fn replacement_process_aborts_drain_through_the_same_authority_sequence() 
             .await,
         Err(ClusterCheckpointAuthorityError::Fenced)
     ));
+}
+
+#[tokio::test]
+async fn replacement_process_aborts_drain_through_the_same_authority_sequence() {
+    replacement_process_settles_the_drain_it_finds(false).await;
+}
+
+#[tokio::test]
+async fn replacement_process_aborts_a_drain_whose_hand_off_checkpoint_is_still_open() {
+    replacement_process_settles_the_drain_it_finds(true).await;
 }
 
 #[tokio::test]

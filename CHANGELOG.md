@@ -204,6 +204,9 @@ and exactly-once sinks continue from the last committed checkpoint.
 - Cluster: a node that replaces one that had reported a fault accepts the recovery Release covering
   that fault when the round stopped it. It reported a fault of its own, which cost every node a
   second recovery round.
+- Cluster: a drain interrupted by the loss of a node, or by stopping every node, could not be rolled
+  back while the last checkpoint was still open or had files to delete. The cluster then never
+  recovered, or never started again. The leader now aborts that checkpoint and rolls the drain back.
 - Embedded and single-node server: a `start()` right after `stop_pipeline()` could fail with
   `LDB-0014` (checkpoint namespace owned by another live process) while a checkpoint cleanup write
   was still finishing. A stop or shutdown now releases the checkpoint namespace only after its

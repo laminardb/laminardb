@@ -698,10 +698,75 @@ impl LeaderLeaseStore {
         }
         Ok(())
     }
+
+    /// Settle the predecessor's checkpoint before a drain decision overtakes it. A rollback aborts
+    /// one that its admitting leader can no longer commit, or must not since recovery is requested.
+    /// It leaves the artifacts admitted: the recovery round that deletes them may need the
+    /// rolled-back assignment to start.
+    ///
+    /// Returns whether the authority head moved past `current`.
+    pub(super) async fn settle_checkpoint_before_drain(
+        &self,
+        current: &LeaderAuthorityRecord,
+        decision: &AuthorityAssignmentDecision,
+    ) -> Result<bool, ClusterCheckpointAuthorityError> {
+        let Some(checkpoint) = current.checkpoint_under_drain_rollback(decision) else {
+            return current
+                .reject_assignment_checkpoint_overtake(decision)
+                .map(|()| false);
+        };
+        let settled = current.outcome_head.is_some_and(|head| {
+            CheckpointAttempt::new(head.epoch, head.checkpoint_id) == checkpoint.attempt
+        });
+        if settled {
+            return Ok(false);
+        }
+        let proof = decision.leader_proof();
+        let recovery_requested = current.recovery_fault_slots.iter().any(|slot| slot.active);
+        if current.active_checkpoint_artifact_leader_proof.as_ref() == Some(proof)
+            && !recovery_requested
+        {
+            return current
+                .reject_assignment_checkpoint_overtake(decision)
+                .map(|()| false);
+        }
+        let recorded = Box::pin(self.record_cluster_outcome(
+            proof,
+            checkpoint.attempt.epoch,
+            checkpoint.attempt.checkpoint_id,
+            decision.predecessor().clone(),
+            CheckpointVerdict::Abort,
+            None,
+        ))
+        .await?;
+        match recorded {
+            RecordOutcomeResult::Created(_) | RecordOutcomeResult::Unchanged(_) => Ok(true),
+            RecordOutcomeResult::Conflict { winner } => Err(DecisionError::Conflict(format!(
+                "checkpoint {} settled as {:?} while its drain was rolled back",
+                winner.checkpoint_id, winner.verdict
+            ))
+            .into()),
+        }
+    }
 }
 
 impl LeaderAuthorityRecord {
-    pub(super) fn reject_assignment_checkpoint_overtake(
+    fn checkpoint_under_drain_rollback(
+        &self,
+        decision: &AuthorityAssignmentDecision,
+    ) -> Option<&CheckpointArtifactInventory> {
+        let AuthorityAssignmentDecision::Drain(drain) = decision else {
+            return None;
+        };
+        if drain.verdict != AssignmentDrainVerdict::Abort {
+            return None;
+        }
+        self.active_checkpoint_artifacts.as_ref().filter(|active| {
+            active.assignment_fence.as_ref() == Some(&drain.transition.predecessor)
+        })
+    }
+
+    fn reject_assignment_checkpoint_overtake(
         &self,
         decision: &AuthorityAssignmentDecision,
     ) -> Result<(), ClusterCheckpointAuthorityError> {

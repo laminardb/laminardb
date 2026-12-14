@@ -4918,6 +4918,148 @@ async fn active_predecessor_artifacts_block_drain_settlement_but_not_recovery() 
 }
 
 #[tokio::test]
+async fn a_later_leader_rolls_a_drain_back_over_the_checkpoint_it_inherited() {
+    let store = store(10);
+    let incumbent = owner(1, 1, 1);
+    let LeaseOutcome::Acquired(lease) = store.begin_new_term(&incumbent, 0).await.unwrap() else {
+        unreachable!()
+    };
+    let proof = lease.proof();
+    let transition = assignment_drain_transition(&incumbent, proof.clone());
+    assert!(matches!(
+        record_commit(&store, &proof, &transition.predecessor, 1, 1).await,
+        RecordOutcomeResult::Created(_)
+    ));
+    let inherited = begin_checkpoint_artifacts(&store, &proof, &transition.predecessor, 2).await;
+
+    let current = store.load().await.unwrap().unwrap();
+    let successor = owner(2, 2, 1);
+    let observation = store.observe_rival(&successor, &current).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let LeaseOutcome::Acquired(lease) = store
+        .try_takeover(&successor, &observation, 40)
+        .await
+        .unwrap()
+    else {
+        panic!("an expired term must be taken over");
+    };
+    let successor_proof = lease.proof();
+
+    let abort = AssignmentDrainDecision::abort(&transition, successor_proof.clone()).unwrap();
+    assert!(matches!(
+        store
+            .record_assignment_drain_decision(&successor_proof, abort.clone())
+            .await
+            .unwrap(),
+        RecordAssignmentDrainDecisionResult::Created(_)
+    ));
+    let settlement = store
+        .cluster_attempt_settlement(inherited.attempt)
+        .await
+        .unwrap()
+        .expect("the inherited checkpoint must be settled before its drain");
+    assert_eq!(settlement.verdict, CheckpointVerdict::Abort);
+    assert_eq!(
+        store.cluster_checkpoint_artifacts().await.unwrap(),
+        Some(inherited),
+        "only a recovery round deletes the artifacts"
+    );
+    assert!(matches!(
+        store
+            .record_assignment_drain_decision(&successor_proof, abort)
+            .await
+            .unwrap(),
+        RecordAssignmentDrainDecisionResult::Unchanged(_)
+    ));
+}
+
+#[tokio::test]
+async fn an_aborted_checkpoint_blocks_a_drain_commit_but_not_its_rollback() {
+    let store = store(1_000);
+    let incumbent = owner(1, 1, 1);
+    let LeaseOutcome::Acquired(lease) = store.begin_new_term(&incumbent, 0).await.unwrap() else {
+        unreachable!()
+    };
+    let proof = lease.proof();
+    let transition = assignment_drain_transition(&incumbent, proof.clone());
+    let commit = committed_drain_decision_for_test(&store, &transition, proof.clone(), 1).await;
+    let checkpoint = begin_checkpoint_artifacts(&store, &proof, &transition.predecessor, 2).await;
+    assert!(matches!(
+        store
+            .record_cluster_outcome(
+                &proof,
+                checkpoint.attempt.epoch,
+                checkpoint.attempt.checkpoint_id,
+                transition.predecessor.clone(),
+                CheckpointVerdict::Abort,
+                None,
+            )
+            .await
+            .unwrap(),
+        RecordOutcomeResult::Created(_)
+    ));
+
+    store
+        .record_assignment_drain_decision(&proof, commit)
+        .await
+        .expect_err("a drain commits only on its own hand-off checkpoint");
+    let abort = AssignmentDrainDecision::abort(&transition, proof.clone()).unwrap();
+    assert!(matches!(
+        store
+            .record_assignment_drain_decision(&proof, abort)
+            .await
+            .unwrap(),
+        RecordAssignmentDrainDecisionResult::Created(_)
+    ));
+    assert_eq!(
+        store.cluster_checkpoint_artifacts().await.unwrap(),
+        Some(checkpoint),
+        "only a recovery round deletes the artifacts"
+    );
+}
+
+#[tokio::test]
+async fn a_recovering_leader_rolls_a_drain_back_over_its_own_open_checkpoint() {
+    let store = store(1_000);
+    let incumbent = owner(1, 1, 1);
+    let LeaseOutcome::Acquired(lease) = store.begin_new_term(&incumbent, 0).await.unwrap() else {
+        unreachable!()
+    };
+    let proof = lease.proof();
+    let transition = assignment_drain_transition(&incumbent, proof.clone());
+    let commit = committed_drain_decision_for_test(&store, &transition, proof.clone(), 1).await;
+    let checkpoint = begin_checkpoint_artifacts(&store, &proof, &transition.predecessor, 2).await;
+    store
+        .record_recovery_fault(owner_recovery_fault_publisher(&incumbent), 1)
+        .await
+        .unwrap();
+
+    store
+        .record_assignment_drain_decision(&proof, commit)
+        .await
+        .expect_err("recovery does not let a drain commit over an open checkpoint");
+    let abort = AssignmentDrainDecision::abort(&transition, proof.clone()).unwrap();
+    assert!(matches!(
+        store
+            .record_assignment_drain_decision(&proof, abort)
+            .await
+            .unwrap(),
+        RecordAssignmentDrainDecisionResult::Created(_)
+    ));
+    let settlement = store
+        .cluster_attempt_settlement(checkpoint.attempt)
+        .await
+        .unwrap()
+        .expect("the open checkpoint must be settled before its drain");
+    assert_eq!(settlement.verdict, CheckpointVerdict::Abort);
+    assert_eq!(
+        store.cluster_checkpoint_artifacts().await.unwrap(),
+        Some(checkpoint),
+        "only a recovery round deletes the artifacts"
+    );
+}
+
+#[tokio::test]
 async fn contended_identical_artifact_admission_rechecks_a_recovery_decision() {
     // The recovery checkpoint advances authority through artifact admission and Commit, so the
     // delayed successor admission below contends at the fourth authority record.
