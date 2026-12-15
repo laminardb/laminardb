@@ -76,29 +76,36 @@ sql = "SELECT id FROM priced WHERE rate = key + {RATE_BASE}"
     )
 }
 
-/// Wait until the source owner has read a heartbeat, which grows its `received` metric, then
-/// for two checkpoints so the committed cut holds the source's position. Returns the last of
-/// them.
+/// Wait until the rates owner reports a watermark, from a heartbeat or from the source's
+/// event-time floor, then for two checkpoints so the committed cut holds the source's position.
+/// Returns the last of them.
 pub(super) fn warm_up(
     nodes: &mut [Node],
-    heartbeat: &mut Worker,
+    mut heartbeat: Option<&mut Worker>,
     settings: &SoakSettings,
     latest: DurableCheckpointStatus,
-    received: &str,
 ) -> DurableCheckpointStatus {
     wait_for(
-        "the source owner to read a heartbeat",
+        "the rates owner to report a watermark",
         settings.recovery_ceiling,
         || {
-            heartbeat.assert_running();
-            nodes
-                .iter()
-                .any(|node| node.metric(received).is_some_and(|events| events > 0.0))
+            if let Some(heartbeat) = heartbeat.as_mut() {
+                heartbeat.assert_running();
+            }
+            reports_rates_watermark(nodes)
         },
     );
     let deadline = Instant::now() + settings.recovery_ceiling;
     let first = wait_for_converged_durable_checkpoint(nodes, deadline, "warm-up", Some(latest));
     wait_for_converged_durable_checkpoint(nodes, deadline, "warm-up", Some(first))
+}
+
+/// Whether some node reports a watermark for the rates, which only their owner computes.
+fn reports_rates_watermark(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| {
+        node.metric_with_labels("laminardb_source_watermark_ms", &["source=\"rates\""])
+            .is_some_and(|watermark| watermark > 0.0)
+    })
 }
 
 /// The output once every produced trade reached it.
@@ -109,20 +116,24 @@ pub(super) struct PricedTrades {
     pub(super) owners: BTreeSet<usize>,
 }
 
-/// Stop the trader and wait until every produced trade reached the output; the heartbeat keeps
-/// moving the rates' watermark past the last trades until they are priced. No other id may reach
-/// the output, and more than one node must have opened the rates source.
+/// Stop the trader and wait until every produced trade reached the output; the caller's heartbeat,
+/// or the rates' event-time floor without one, keeps moving the rates' watermark past the last
+/// trades until they are priced. No other id may reach the output, and more than one node must
+/// have opened the rates source.
 pub(super) fn priced_trades(
     nodes: &[Node],
     trader: Worker,
-    heartbeat: Worker,
     oracle: Oracle,
     settings: &SoakSettings,
 ) -> PricedTrades {
     let owners = placed_owners(nodes, "rates");
     let produced = trader.stop();
+    let stopped = Instant::now();
     let observed = wait_for_delivery(oracle, 0..produced, settings.recovery_ceiling);
-    heartbeat.stop();
+    eprintln!(
+        "soak: every trade reached the output {} ms after the trader stopped",
+        stopped.elapsed().as_millis()
+    );
     let unexpected: Vec<u64> = observed.range(produced..).map(|(id, _)| *id).collect();
     assert!(
         unexpected.is_empty(),

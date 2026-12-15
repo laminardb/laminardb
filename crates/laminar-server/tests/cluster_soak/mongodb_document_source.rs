@@ -1,7 +1,10 @@
-//! Three-node at-least-once soak for a MongoDB document source on a temporal join's right side,
+//! Three-node at-least-once soaks for a MongoDB document source on a temporal join's right side,
 //! which one node at a time follows. Each key's rate document is written, acknowledged by the
-//! majority, before any trade can use it, and a heartbeat document changes every 250 ms so the
-//! rates' change-time watermark keeps passing the trades. A Kafka writer produces trades `0..`
+//! majority, before any trade can use it. What keeps the rates' change-time watermark passing the
+//! trades differs by leg: in `three_node_mongodb_document_temporal_kill9_soak` a heartbeat
+//! document changes every 250 ms, and in `three_node_mongodb_document_idle_advance_kill9_soak` no
+//! document changes after the rates and `change.time.idle.advance` moves it with the server's
+//! cluster time, on whichever node follows the change stream. A Kafka writer produces trades `0..`
 //! stamped with the wall time; a temporal `LEFT JOIN` prices each trade with its key's rate, a
 //! stream keeps only the trades priced with their key's rate, and a MongoDB sink receives their
 //! ids. The observed leader and each follower are killed inside a checkpoint and rejoin
@@ -18,6 +21,8 @@
 //!   mongodb_document_source::three_node_mongodb_document_temporal_kill9_soak \
 //!   -- --ignored --exact --nocapture
 //! ```
+//!
+//! The idle-advance leg runs the same way under its own name.
 //!
 //! It reads the shared `LAMINAR_SOAK_CHECKPOINT_URL`, `LAMINAR_SOAK_S3_*`,
 //! `LAMINAR_SOAK_KEY_GROUPS`, `LAMINAR_SOAK_INTERVAL_MS`, `LAMINAR_SOAK_MAX_RECOVERY_MS` and
@@ -53,12 +58,30 @@ use super::{
 };
 
 const BROKERS: &str = "LAMINAR_SOAK_KAFKA_SOURCE_BROKERS";
-/// Grows only on the node that follows the rates' change stream; every node reads trades.
-const RATES_RECEIVED: &str = "laminardb_mongodb_cdc_events_received_total";
+
+/// What keeps the rates' watermark moving while no rate changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Freshness {
+    /// A heartbeat document changes every [`HEARTBEAT_EVERY`].
+    Heartbeat,
+    /// No document changes after the rates: the source's event-time floor follows the server's
+    /// cluster time.
+    IdleAdvance,
+}
 
 #[test]
 #[ignore = "spawns 3 real laminardb processes with S3, Kafka and a MongoDB replica set"]
 fn three_node_mongodb_document_temporal_kill9_soak() {
+    soak(Freshness::Heartbeat);
+}
+
+#[test]
+#[ignore = "spawns 3 real laminardb processes with S3, Kafka and a MongoDB replica set"]
+fn three_node_mongodb_document_idle_advance_kill9_soak() {
+    soak(Freshness::IdleAdvance);
+}
+
+fn soak(freshness: Freshness) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
             .unwrap_or_else(|error| panic!("invalid soak server executable: {error}")),
@@ -97,7 +120,13 @@ fn three_node_mongodb_document_temporal_kill9_soak() {
         &settings,
         &checkpoint_url,
         "",
-        &workload(&brokers, &trades, &rates, &sink.sink_properties(&output)),
+        &workload(
+            &brokers,
+            &trades,
+            &rates,
+            &sink.sink_properties(&output),
+            freshness,
+        ),
     );
 
     let mut latest = boot(
@@ -106,19 +135,16 @@ fn three_node_mongodb_document_temporal_kill9_soak() {
         &settings,
         CHECKPOINTS_COMPLETED,
     );
-    let mut heartbeat = spawn_heartbeat(source_uri.clone(), rates.clone());
-    latest = warm_up(
-        &mut nodes,
-        &mut heartbeat,
-        &settings,
-        latest,
-        RATES_RECEIVED,
-    );
+    let mut heartbeat = (freshness == Freshness::Heartbeat)
+        .then(|| spawn_heartbeat(source_uri.clone(), rates.clone()));
+    latest = warm_up(&mut nodes, heartbeat.as_mut(), &settings, latest);
     block_on(write_rates(&source_uri, &rates));
     std::thread::sleep(RATES_SETTLE);
     let mut trader = spawn_trader(brokers.clone(), trades.clone(), settings.rps);
     let mut live = || {
-        heartbeat.assert_running();
+        if let Some(heartbeat) = heartbeat.as_mut() {
+            heartbeat.assert_running();
+        }
         trader.assert_running();
         oracle.assert_running();
     };
@@ -150,9 +176,12 @@ fn three_node_mongodb_document_temporal_kill9_soak() {
         produced,
         duplicates,
         owners,
-    } = priced_trades(&nodes, trader, heartbeat, oracle, &settings);
+    } = priced_trades(&nodes, trader, oracle, &settings);
+    if let Some(heartbeat) = heartbeat {
+        heartbeat.stop();
+    }
     eprintln!(
-        "soak: MongoDB document source across {NODES} nodes: produced={produced} priced \
+        "soak: MongoDB document source ({freshness:?}) across {NODES} nodes: produced={produced} priced \
          correctly, lost=0 duplicates={duplicates} owners={owners:?} kills={} (followers \
          {killed_followers:?})",
         settings.kills
@@ -168,7 +197,11 @@ fn three_node_mongodb_document_temporal_kill9_soak() {
     sink.delete(&output);
 }
 
-fn workload(brokers: &str, trades: &str, rates: &str, sink: &str) -> String {
+fn workload(brokers: &str, trades: &str, rates: &str, sink: &str, freshness: Freshness) -> String {
+    let idle_advance = match freshness {
+        Freshness::Heartbeat => "",
+        Freshness::IdleAdvance => "\n\"change.time.idle.advance\" = \"true\"",
+    };
     format!(
         r#"
 [[source]]
@@ -181,7 +214,7 @@ database = "{SOURCE_DATABASE}"
 collection = "{rates}"
 "output.mode" = "document"
 "full.document.mode" = "required"
-"change.time.column" = "changed_at"
+"change.time.column" = "changed_at"{idle_advance}
 [[source.schema]]
 name = "_id"
 type = "BIGINT"
