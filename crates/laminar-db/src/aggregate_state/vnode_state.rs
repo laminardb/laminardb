@@ -51,6 +51,29 @@ impl Default for AggregateVnodeState {
     }
 }
 
+/// Groups the next emission evaluates.
+pub(super) enum EmitDirtyKeys {
+    /// Every group of a restored vnode, read in place.
+    EveryGroup,
+    Changed(FxHashSet<arrow::row::OwnedRow>),
+}
+
+impl EmitDirtyKeys {
+    pub(super) fn keys<'a>(
+        &'a self,
+        groups: &'a GroupMap,
+    ) -> impl Iterator<Item = &'a arrow::row::OwnedRow> {
+        let (every, changed) = match self {
+            Self::EveryGroup => (Some(groups.keys()), None),
+            Self::Changed(keys) => (None, Some(keys.iter())),
+        };
+        every
+            .into_iter()
+            .flatten()
+            .chain(changed.into_iter().flatten())
+    }
+}
+
 impl AggregateVnodeState {
     fn hash_set_spare_usage(values: &FxHashSet<arrow::row::OwnedRow>) -> AggregateStateUsage {
         logical_collection_spare_capacity_usage::<arrow::row::OwnedRow>(
@@ -137,11 +160,12 @@ impl AggregateVnodeState {
             .saturating_add(usage(current));
     }
 
-    pub(super) fn take_emit_dirty_keys(&mut self) -> Option<FxHashSet<arrow::row::OwnedRow>> {
+    pub(super) fn take_emit_dirty_keys(&mut self) -> Option<EmitDirtyKeys> {
         if self.emit_every_group {
-            return Some(self.groups.keys().cloned().collect());
+            return Some(EmitDirtyKeys::EveryGroup);
         }
-        (!self.emit_dirty_keys.is_empty()).then(|| std::mem::take(&mut self.emit_dirty_keys))
+        (!self.emit_dirty_keys.is_empty())
+            .then(|| EmitDirtyKeys::Changed(std::mem::take(&mut self.emit_dirty_keys)))
     }
 
     pub(super) fn insert_emit_dirty_key(&mut self, key: arrow::row::OwnedRow) {
@@ -158,13 +182,16 @@ impl AggregateVnodeState {
 
     pub(super) fn replace_emit_dirty_keys_after_attempt(
         &mut self,
-        mut dirty: FxHashSet<arrow::row::OwnedRow>,
+        dirty: EmitDirtyKeys,
         emission_succeeded: bool,
     ) {
-        if self.emit_every_group {
-            self.emit_every_group = !emission_succeeded;
-            return;
-        }
+        let mut dirty = match dirty {
+            EmitDirtyKeys::EveryGroup => {
+                self.emit_every_group = !emission_succeeded;
+                return;
+            }
+            EmitDirtyKeys::Changed(dirty) => dirty,
+        };
         let previous_spare = Self::hash_set_spare_usage(&dirty);
         if emission_succeeded {
             let released = dirty

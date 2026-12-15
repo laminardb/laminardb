@@ -224,6 +224,11 @@ impl TopologyAdmissionStatus {
         self.phase == TopologyAdmissionPhase::Planned
     }
 
+    /// Cut of the old pipeline this change started from, once that cut committed.
+    pub(crate) fn committed_cut(&self) -> Option<&TopologyCutCommit> {
+        self.cut.as_ref()?.committed.as_ref()
+    }
+
     pub(crate) fn is_preparing(&self) -> bool {
         matches!(
             self.phase,

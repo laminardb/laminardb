@@ -663,8 +663,9 @@ async fn a_trim_keeps_records_within_the_prune_grace() {
     }
     let recent = authority.list_seqs().await.unwrap();
 
+    let head = authority.load_record().await.unwrap().unwrap();
     authority.prune_running.store(false, Ordering::Release);
-    authority.schedule_history_prune();
+    authority.schedule_history_prune(&head);
     disable_history_pruning_for_test(&authority).await;
     // Long enough for a prune that the trim's own append may have started.
     tokio::time::sleep(Duration::from_millis(50)).await;

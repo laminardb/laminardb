@@ -283,10 +283,10 @@ fn whole_checkpoint_preflight_bounds_unaligned_owned_vectors() {
 
     let (operator, _, _) = operator(8);
     operator
-        .validate_whole_checkpoint_archive(&encoded, |_| Ok(()))
+        .decode_whole_checkpoint_archive(&encoded, |_| Ok(()))
         .unwrap();
     assert!(operator
-        .validate_whole_checkpoint_archive(&[0xff, 0xfe, 0xfd], |_| Ok(()))
+        .decode_whole_checkpoint_archive(&[0xff, 0xfe, 0xfd], |_| Ok(()))
         .is_err());
 }
 

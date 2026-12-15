@@ -2005,7 +2005,7 @@ impl ClusterOutcomeRetentionBoundary {
             terminal_anchor: floor.and_then(|floor| floor.terminal_anchor.clone()),
             migration_checkpoint: head
                 .and_then(LeaderAuthorityRecord::committed_topology_operation)
-                .and_then(|operation| operation.cut.as_ref()?.committed.as_ref())
+                .and_then(super::topology::TopologyAdmissionStatus::committed_cut)
                 .map(|cut| cut.checkpoint.clone()),
         }
     }
@@ -2694,7 +2694,9 @@ impl LeaderLeaseStore {
         Ok(sequences)
     }
 
-    fn schedule_history_prune(&self) {
+    /// Prune history in the background, trimming the journal first when `head` has changes to
+    /// forget.
+    fn schedule_history_prune(&self, head: &LeaderAuthorityRecord) {
         if self
             .prune_running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2714,9 +2716,12 @@ impl LeaderLeaseStore {
             ..Self::new(Arc::clone(&self.store), self.ttl_ms)
         };
         let grace_ms = self.ttl_ms.saturating_mul(2).max(1);
+        let trims_journal = head.reaches_topology_trim_bound();
         runtime.spawn(async move {
             let _latch = latch;
-            authority.trim_topology_journal().await;
+            if trims_journal {
+                authority.trim_topology_journal().await;
+            }
             match tokio::time::timeout(
                 LEADER_LEASE_PRUNE_TIMEOUT,
                 authority.prune_history(grace_ms),
@@ -3551,7 +3556,7 @@ impl LeaderLeaseStore {
             .await?;
         if published_sequence > candidate.lease.seq {
             if created {
-                self.schedule_history_prune();
+                self.schedule_history_prune(candidate);
             }
             let winner = self
                 .load_record()
@@ -3559,7 +3564,7 @@ impl LeaderLeaseStore {
                 .ok_or_else(|| LeaseError::Io("newer published authority head vanished".into()))?;
             return Ok(AuthorityCreateOutcome::Contended(Box::new(winner)));
         }
-        self.schedule_history_prune();
+        self.schedule_history_prune(candidate);
         if created {
             Ok(AuthorityCreateOutcome::Created)
         } else {
@@ -5208,7 +5213,7 @@ impl LeaderLeaseStore {
             }
             if let Some(floor) = current.assignment_decision_floor.as_ref() {
                 if floor.before_target_version >= before_target_version {
-                    self.schedule_history_prune();
+                    self.schedule_history_prune(current);
                     return Ok(floor.before_target_version);
                 }
             }
@@ -5261,7 +5266,7 @@ impl LeaderLeaseStore {
                 AuthorityCreateOutcome::Contended(winner) => {
                     if let Some(winner_floor) = winner.assignment_decision_floor.as_ref() {
                         if winner_floor.before_target_version >= before_target_version {
-                            self.schedule_history_prune();
+                            self.schedule_history_prune(&winner);
                             return Ok(winner_floor.before_target_version);
                         }
                     }
@@ -5764,6 +5769,8 @@ impl LeaderLeaseStore {
             if matches!(&stop_before, Some(stop) if expired.epoch <= stop.epoch) {
                 return Ok(None);
             }
+            // The newest migration's checkpoint stays a pin: refuse to delete while its evidence
+            // is damaged.
             Box::pin(self.topology_migration_checkpoint())
                 .await
                 .map_err(|error| DecisionError::Conflict(error.to_string()))?;

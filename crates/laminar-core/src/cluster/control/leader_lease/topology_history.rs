@@ -67,7 +67,7 @@ impl TopologyHistory {
         retired_names: RetiredNamesRef,
     ) -> Option<Self> {
         let commit = operation.commit.as_ref()?;
-        let cut = operation.cut.as_ref()?.committed.as_ref()?;
+        let cut = operation.committed_cut()?;
         Some(Self {
             topology_version: commit.topology_version,
             manifest: commit.manifest.clone(),
@@ -131,6 +131,11 @@ impl LeaderAuthorityRecord {
             bytes -= size;
         }
         Ok(forgotten)
+    }
+
+    pub(super) fn reaches_topology_trim_bound(&self) -> bool {
+        self.forgettable_topology_operations()
+            .map_or(true, |forgotten| !forgotten.is_empty())
     }
 
     /// A trim removes finished changes and records the newest removed commit, and nothing else.
@@ -225,8 +230,7 @@ impl LeaderLeaseStore {
         let history = match commits.last() {
             None => head.topology_history.clone(),
             Some(newest) => {
-                let mut names = self.forgotten_retired_names(&head).await?;
-                self.merge_retired_names(&commits, &mut names).await?;
+                let names = self.retired_names_through(&head, &commits).await?;
                 let retired_names = self.store_retired_names(&names).await?;
                 TopologyHistory::ending_at(newest, retired_names)
             }
@@ -255,21 +259,21 @@ impl LeaderLeaseStore {
         &self,
         head: &LeaderAuthorityRecord,
     ) -> Result<BTreeMap<String, u64>, TopologyError> {
-        let mut names = self.forgotten_retired_names(head).await?;
         let commits = head
             .topology_operations
             .iter()
             .filter(|operation| operation.commit.is_some())
             .collect::<Vec<_>>();
-        self.merge_retired_names(&commits, &mut names).await?;
-        Ok(names)
+        self.retired_names_through(head, &commits).await
     }
 
-    async fn merge_retired_names(
+    /// Last retired incarnation of each name, from the forgotten commits and `commits`.
+    async fn retired_names_through(
         &self,
+        head: &LeaderAuthorityRecord,
         commits: &[&TopologyAdmissionStatus],
-        names: &mut BTreeMap<String, u64>,
-    ) -> Result<(), TopologyError> {
+    ) -> Result<BTreeMap<String, u64>, TopologyError> {
+        let mut names = self.forgotten_retired_names(head).await?;
         let descriptors = read_roster(commits.iter().copied().map(|operation| async move {
             let plan = self.load_topology_plan(&operation.plan).await?;
             let reference = plan.compatibility.as_ref().ok_or_else(|| {
@@ -286,7 +290,7 @@ impl LeaderLeaseStore {
             let generation = names.entry(object.name).or_default();
             *generation = (*generation).max(object.catalog_generation);
         }
-        Ok(())
+        Ok(names)
     }
 
     async fn forgotten_retired_names(

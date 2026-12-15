@@ -366,7 +366,7 @@ impl CheckpointCoordinator {
         include_whole: bool,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<RecoveredStateFrame>, DbError> {
-        let max_payload_bytes = self.recovery_graph_payload_limit;
+        let max_payload_bytes = self.recovery_graph_payload_limit();
         validate_handoff_request(
             self.store.as_ref(),
             predecessor,

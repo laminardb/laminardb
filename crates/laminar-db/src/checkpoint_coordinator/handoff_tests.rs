@@ -262,7 +262,7 @@ async fn handoff_loads_only_acquired_graph_frames_from_each_donor() {
 async fn handoff_rejects_selected_payload_above_the_node_data_limit() {
     let mut fixture = handoff_fixture().await;
     let limit = fixture.manifest_bytes + 1;
-    fixture.coordinator.recovery_graph_payload_limit = limit;
+    fixture.coordinator.config.max_node_data_bytes = u64::try_from(limit).unwrap();
     let error = fixture
         .coordinator
         .load_handoff_state_frames(

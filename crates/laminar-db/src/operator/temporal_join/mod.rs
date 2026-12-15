@@ -1908,11 +1908,11 @@ impl ManagedTemporalJoinOperator {
         ]
     }
 
-    fn validate_whole_checkpoint_archive(
+    fn decode_whole_checkpoint_archive(
         &self,
         bytes: &[u8],
         validate: impl FnOnce(&ArchivedTemporalJoinOperatorCheckpoint) -> Result<(), DbError>,
-    ) -> Result<(), DbError> {
+    ) -> Result<TemporalJoinOperatorCheckpoint, DbError> {
         with_aligned_checkpoint_bytes(bytes, |bytes| {
             let archived =
                 rkyv::access::<ArchivedTemporalJoinOperatorCheckpoint, rkyv::rancor::Error>(bytes)
@@ -2015,7 +2015,13 @@ impl ManagedTemporalJoinOperator {
                     }
                 }
             }
-            Ok(())
+            rkyv::deserialize::<TemporalJoinOperatorCheckpoint, rkyv::rancor::Error>(archived)
+                .map_err(|error| {
+                    DbError::Checkpoint(format!(
+                        "temporal join [{}] operator checkpoint: {error}",
+                        self.name
+                    ))
+                })
         })
     }
 
@@ -4914,7 +4920,7 @@ impl GraphOperator for ManagedTemporalJoinOperator {
             )));
         }
         let OperatorCheckpoint { data } = checkpoint;
-        self.validate_whole_checkpoint_archive(
+        let checkpoint = self.decode_whole_checkpoint_archive(
             &data,
             |archived| {
                 #[cfg(feature = "cluster")]
@@ -4962,23 +4968,7 @@ impl GraphOperator for ManagedTemporalJoinOperator {
                 Ok(())
             },
         )?;
-        let checkpoint = with_aligned_checkpoint_bytes(&data, |data| {
-            rkyv::from_bytes::<TemporalJoinOperatorCheckpoint, rkyv::rancor::Error>(data).map_err(
-                |error| {
-                    DbError::Checkpoint(format!(
-                        "temporal join [{}] operator checkpoint: {error}",
-                        self.name
-                    ))
-                },
-            )
-        })?;
         drop(data);
-        if checkpoint.version != OPERATOR_CHECKPOINT_VERSION {
-            return Err(DbError::Checkpoint(format!(
-                "temporal join [{}] unsupported operator checkpoint version {}",
-                self.name, checkpoint.version
-            )));
-        }
         let TemporalJoinOperatorCheckpoint {
             version: _,
             frontiers,

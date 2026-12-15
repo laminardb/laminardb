@@ -238,8 +238,6 @@ pub struct CheckpointCoordinator {
     local_watermark: laminar_core::checkpoint::CheckpointWatermark,
     #[cfg(feature = "cluster")]
     cluster_controller: Option<Arc<laminar_core::cluster::control::ClusterController>>,
-    #[cfg(feature = "cluster")]
-    recovery_graph_payload_limit: usize,
     checkpoints_completed: u64,
     checkpoints_failed: u64,
     last_checkpoint_duration: Option<Duration>,
