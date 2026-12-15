@@ -67,8 +67,11 @@ async fn publish(authority: &LeaderLeaseStore, record: &LeaderAuthorityRecord) {
         .unwrap();
 }
 
-/// Authority whose journal holds `FINISHED_CHANGES` active changes.
-async fn long_lived(authority: &LeaderLeaseStore) -> (Fixture, LeaderAuthorityRecord) {
+/// Authority whose journal holds `changes` active changes.
+async fn long_lived(
+    authority: &LeaderLeaseStore,
+    changes: u64,
+) -> (Fixture, LeaderAuthorityRecord) {
     let fixture = fixture_with_changes(authority, FixtureChange::RemovePipeline).await;
     let (fixture, input) = prepared_fixture(authority, fixture).await;
     commit(authority, &fixture, &input).await.unwrap();
@@ -79,9 +82,9 @@ async fn long_lived(authority: &LeaderLeaseStore) -> (Fixture, LeaderAuthorityRe
     release(authority, &fixture, &input).await.unwrap();
     let released = authority.load_record().await.unwrap().unwrap();
     let mut lease = released.lease.clone();
-    lease.seq *= FINISHED_CHANGES;
+    lease.seq *= changes;
     let mut record = released.preserve_with_lease(lease);
-    while (record.topology_operations.len() as u64) < FINISHED_CHANGES {
+    while (record.topology_operations.len() as u64) < changes {
         let next = next_change(
             record.topology_operations.last().unwrap(),
             released.lease.seq,
@@ -97,11 +100,11 @@ async fn long_lived(authority: &LeaderLeaseStore) -> (Fixture, LeaderAuthorityRe
 #[tokio::test]
 async fn a_long_journal_forgets_its_oldest_finished_changes() {
     let authority = store(30_000);
-    let (fixture, before) = long_lived(&authority).await;
+    let (fixture, before) = long_lived(&authority, FINISHED_CHANGES).await;
     let retired = authority.retired_topology_generations().await.unwrap();
     assert!(!retired.is_empty());
 
-    authority.forget_topology_operations().await.unwrap();
+    authority.forget_topology_operations(None).await.unwrap();
 
     let after = authority.load_record().await.unwrap().unwrap();
     let forgotten = before.topology_operations.len() - after.topology_operations.len();
@@ -136,7 +139,7 @@ async fn a_long_journal_forgets_its_oldest_finished_changes() {
         retired
     );
 
-    authority.forget_topology_operations().await.unwrap();
+    authority.forget_topology_operations(None).await.unwrap();
     assert_eq!(authority.load_record().await.unwrap().unwrap(), after);
     authority
         .renew_exact(&fixture.lease.owner, fixture.lease.token, 1)
@@ -154,10 +157,35 @@ async fn a_long_journal_forgets_its_oldest_finished_changes() {
 }
 
 #[tokio::test]
+async fn a_change_without_room_forgets_finished_changes_below_the_trim_bounds() {
+    let authority = store(30_000);
+    let (_, before) = long_lived(&authority, 4).await;
+    assert!(!before.reaches_topology_trim_bound());
+    let participants = (1..1024)
+        .find(|participants| {
+            before
+                .require_topology_operation_capacity(*participants)
+                .is_err()
+        })
+        .unwrap();
+
+    assert!(authority
+        .forget_topology_operations(Some(participants))
+        .await
+        .unwrap());
+
+    let after = authority.load_record().await.unwrap().unwrap();
+    assert!(after.topology_operations.len() < before.topology_operations.len());
+    after
+        .require_topology_operation_capacity(participants)
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_trim_may_not_change_anything_else() {
     let authority = store(30_000);
-    let (_, before) = long_lived(&authority).await;
-    authority.forget_topology_operations().await.unwrap();
+    let (_, before) = long_lived(&authority, FINISHED_CHANGES).await;
+    authority.forget_topology_operations(None).await.unwrap();
     let trimmed = authority.load_record().await.unwrap().unwrap();
     before.validate_topology_trim(&trimmed).unwrap();
 
@@ -186,7 +214,7 @@ async fn a_trim_may_not_change_anything_else() {
 #[tokio::test]
 async fn a_change_needs_room_for_its_receipts_and_for_recovery() {
     let authority = store(30_000);
-    let (_, record) = long_lived(&authority).await;
+    let (_, record) = long_lived(&authority, FINISHED_CHANGES).await;
     record.require_topology_operation_capacity(3).unwrap();
     let error = record
         .require_topology_operation_capacity(170)

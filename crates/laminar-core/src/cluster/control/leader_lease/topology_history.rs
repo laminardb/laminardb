@@ -14,8 +14,8 @@ use super::{
     TOPOLOGY_HISTORY_RECORD_VERSION,
 };
 use crate::cluster::control::topology::{
-    is_digest, ClusterTopologyObjectTransition, TopologyAdmissionStatus, TopologyError,
-    TopologyOperationId, MAX_TOPOLOGY_OPERATIONS,
+    is_digest, ClusterTopologyObjectTransition, TopologyAdmissionPlan, TopologyAdmissionStatus,
+    TopologyError, TopologyOperationId, MAX_TOPOLOGY_OPERATIONS,
 };
 use crate::cluster::control::{CatalogManifestRef, TopologyVersion};
 
@@ -28,6 +28,13 @@ const TRIM_STOP_BYTES: usize = TRIM_START_BYTES / 2;
 /// Largest encoding of one change from admission to its last receipt.
 const TOPOLOGY_OPERATION_FIXED_BYTES: u64 = 4 * 1024;
 const TOPOLOGY_OPERATION_PARTICIPANT_BYTES: u64 = 1280;
+/// Recovery appends faults while a change is unfinished, so changes leave it that headroom.
+const TOPOLOGY_RECORD_CAPACITY: u64 =
+    MAX_AUTHORITY_RECORD_BYTES - RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES;
+
+fn topology_operation_bytes(participants: usize) -> u64 {
+    TOPOLOGY_OPERATION_FIXED_BYTES + TOPOLOGY_OPERATION_PARTICIPANT_BYTES * participants as u64
+}
 
 const RETIRED_NAMES_PREFIX: &str = "control/topology-retired-names/v1/";
 const MAX_RETIRED_NAMES_BYTES: u64 = 4 * 1024 * 1024;
@@ -101,9 +108,13 @@ impl LeaderAuthorityRecord {
         Ok(())
     }
 
-    /// Oldest finished changes past the trim bounds. The newest commit stays, since startup and
-    /// recovery restore from it, and a change in preparation keeps the journal as it is.
-    fn forgettable_topology_operations(&self) -> Result<Vec<TopologyOperationId>, LeaseError> {
+    /// Oldest finished changes past the trim bounds, or that leave no room for a change on
+    /// `room_for` nodes. The newest commit stays, since startup and recovery restore from it, and a
+    /// change in preparation keeps the journal as it is.
+    fn forgettable_topology_operations(
+        &self,
+        room_for: Option<usize>,
+    ) -> Result<Vec<TopologyOperationId>, LeaseError> {
         let mut forgotten = Vec::new();
         let operations = &self.topology_operations;
         if operations.iter().any(TopologyAdmissionStatus::is_preparing) {
@@ -115,12 +126,18 @@ impl LeaderAuthorityRecord {
             .collect::<Result<Vec<_>, _>>()?;
         let mut count = operations.len();
         let mut bytes = sizes.iter().sum::<usize>();
-        if count < TRIM_START_OPERATIONS && bytes < TRIM_START_BYTES {
+        let mut shortfall = match room_for {
+            Some(participants) => (encode_authority_record(self)?.len() as u64
+                + topology_operation_bytes(participants))
+            .saturating_sub(TOPOLOGY_RECORD_CAPACITY),
+            None => 0,
+        };
+        if count < TRIM_START_OPERATIONS && bytes < TRIM_START_BYTES && shortfall == 0 {
             return Ok(forgotten);
         }
         let newest_commit = self.committed_topology_operation();
         for (operation, size) in operations.iter().zip(sizes) {
-            if count <= TRIM_STOP_OPERATIONS && bytes <= TRIM_STOP_BYTES {
+            if count <= TRIM_STOP_OPERATIONS && bytes <= TRIM_STOP_BYTES && shortfall == 0 {
                 break;
             }
             if operation.blocks_admission() || newest_commit == Some(operation) {
@@ -129,12 +146,13 @@ impl LeaderAuthorityRecord {
             forgotten.push(operation.operation_id);
             count -= 1;
             bytes -= size;
+            shortfall = shortfall.saturating_sub(size as u64);
         }
         Ok(forgotten)
     }
 
     pub(super) fn reaches_topology_trim_bound(&self) -> bool {
-        self.forgettable_topology_operations()
+        self.forgettable_topology_operations(None)
             .map_or(true, |forgotten| !forgotten.is_empty())
     }
 
@@ -177,20 +195,18 @@ impl LeaderAuthorityRecord {
         Ok(())
     }
 
-    /// Reject a change whose receipts could outgrow the record. Recovery appends faults while the
-    /// change is unfinished, so it keeps that headroom too.
+    /// Reject a change whose receipts could outgrow the record.
     pub(super) fn require_topology_operation_capacity(
         &self,
         participants: usize,
     ) -> Result<(), TopologyError> {
         let used = encode_authority_record(self)?.len() as u64;
-        let operation = TOPOLOGY_OPERATION_FIXED_BYTES
-            + TOPOLOGY_OPERATION_PARTICIPANT_BYTES * participants as u64;
-        let capacity = MAX_AUTHORITY_RECORD_BYTES - RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES;
-        if self.topology_operations.len() >= MAX_TOPOLOGY_OPERATIONS || used + operation > capacity
+        let operation = topology_operation_bytes(participants);
+        if self.topology_operations.len() >= MAX_TOPOLOGY_OPERATIONS
+            || used + operation > TOPOLOGY_RECORD_CAPACITY
         {
             return Err(TopologyError::Conflict(format!(
-                "the authority record has no room for another topology change: it uses {used} of {capacity} bytes with {} changes, and a change on {participants} nodes needs up to {operation}; finished changes are trimmed in the background, so retry shortly",
+                "the authority record has no room for another topology change: it uses {used} of {TOPOLOGY_RECORD_CAPACITY} bytes with {} changes, a change on {participants} nodes needs up to {operation}, and no finished change is left to forget",
                 self.topology_operations.len()
             )));
         }
@@ -202,23 +218,44 @@ impl LeaderLeaseStore {
     /// Trim the journal before pruning the records it retains. Failing leaves it as it was, and
     /// the next append tries again.
     pub(super) async fn trim_topology_journal(&self) {
-        match tokio::time::timeout(CONTROL_TIMEOUT, self.forget_topology_operations()).await {
-            Ok(Ok(())) => {}
+        match tokio::time::timeout(CONTROL_TIMEOUT, self.forget_topology_operations(None)).await {
+            Ok(Ok(_)) => {}
             Ok(Err(error)) => tracing::warn!(%error, "topology journal trim failed"),
             Err(_) => tracing::warn!(timeout = ?CONTROL_TIMEOUT, "topology journal trim timed out"),
         }
     }
 
-    /// Forget the oldest finished changes once the journal reaches a trim bound. Any process may
-    /// do it: the append keeps the current lease and is valid only as an exact trim of its
-    /// predecessor. It does not wait for checkpoint cleanup, which a stopped cluster cannot run.
-    pub(super) async fn forget_topology_operations(&self) -> Result<(), TopologyError> {
-        let Some(head) = self.load_record().await? else {
+    /// Refuse a change the record has no room for. Forgetting finished changes may make room, and
+    /// the change is then retried as contended.
+    pub(super) async fn require_topology_change_room(
+        &self,
+        current: &LeaderAuthorityRecord,
+        plan: &TopologyAdmissionPlan,
+    ) -> Result<(), TopologyError> {
+        let participants = plan.assignment.participants.len();
+        let Err(error) = current.require_topology_operation_capacity(participants) else {
             return Ok(());
         };
-        let forgotten = head.forgettable_topology_operations()?;
+        if self.forget_topology_operations(Some(participants)).await? {
+            return Err(TopologyError::Contended);
+        }
+        Err(error)
+    }
+
+    /// Forget the oldest finished changes once the journal reaches a trim bound, or leaves no room
+    /// for a change on `room_for` nodes, and report whether any were. Any process may do it: the
+    /// append keeps the current lease and is valid only as an exact trim of its predecessor. It
+    /// does not wait for checkpoint cleanup, which a stopped cluster cannot run.
+    pub(super) async fn forget_topology_operations(
+        &self,
+        room_for: Option<usize>,
+    ) -> Result<bool, TopologyError> {
+        let Some(head) = self.load_record().await? else {
+            return Ok(false);
+        };
+        let forgotten = head.forgettable_topology_operations(room_for)?;
         if forgotten.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let commits = head
             .topology_operations
@@ -251,7 +288,7 @@ impl LeaderLeaseStore {
                 "trimmed finished topology changes from the authority record"
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Last retired incarnation of each name, from the forgotten and the journaled commits.

@@ -398,7 +398,13 @@ async fn grouped_window_restores_exact_unaligned_vnode_frames_and_frontier() {
         let outcome = frames.iter().try_for_each(|(vnode, state)| {
             limited.restore_vnode(*vnode, u32::from(key_groups()), state)
         });
-        assert_eq!(outcome.is_ok(), fits, "limit {limit}: {outcome:?}");
+        assert!(
+            matches!(
+                (&outcome, fits),
+                (Ok(()), true) | (Err(DbError::ManagedStateBudgetExceeded { .. }), false)
+            ),
+            "limit {limit}: {outcome:?}"
+        );
     }
 
     let expected = original.process(&[vec![]], &[60_000]).await.unwrap();

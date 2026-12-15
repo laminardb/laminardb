@@ -8,7 +8,7 @@ pub mod jsonb_tags;
 
 use arrow::array::ArrayData;
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
-use arrow_array::{make_array, RecordBatch};
+use arrow_array::{make_array, RecordBatch, RecordBatchOptions};
 use arrow_ipc::reader::{StreamDecoder, StreamReader};
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_schema::{ArrowError, Schema};
@@ -156,7 +156,11 @@ pub fn detach_batch(batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
         .iter()
         .map(|column| detach(column.to_data()).map(make_array))
         .collect::<Result<Vec<_>, _>>()?;
-    RecordBatch::try_new(batch.schema(), columns)
+    RecordBatch::try_new_with_options(
+        batch.schema(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
 }
 
 /// Deserializes a single [`RecordBatch`] that stays in memory, with buffers of its own.

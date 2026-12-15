@@ -546,7 +546,8 @@ workload-specific requests and limits. Reducing one budget does not reduce all o
 If a queue or port saturates, inspect source batch size and downstream capacity before raising
 its cap. An oversized graph result after execution faults the pipeline; an oversized checkpoint
 or restored state can fail recovery. Set `checkpoint.max_node_data_bytes` high enough for the
-largest expected participant artifact, then validate with fault/restart testing. Choose
+largest expected participant artifact and, in a cluster, for everything one node reads in one
+recovery or handoff, then validate with fault/restart testing. Choose
 `checkpoint.interval` for acceptable replay work and storage traffic, and keep
 `checkpoint.timeout` above observed checkpoint duration (defaults: 10s and 120s).
 

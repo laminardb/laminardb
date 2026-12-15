@@ -39,9 +39,10 @@
   limited to 256 KiB, so a three-node cluster could take about 45 to 50 changes, not the 64 the
   journal allows. At the limit every node stopped and restarted without end, and from about 44
   changes on a node failure could not be recovered from. Finished changes now leave the record in
-  the background, a cluster already stopped at the limit starts again on this release, and a change
-  the record has no room for is refused. Older releases cannot read a record that forgot a change:
-  after 32 changes, or fewer on large clusters, do not roll back to one.
+  the background, or as soon as a new change needs their room, a cluster already stopped at the limit
+  starts again on this release, and a change the record still has no room for is refused. Older
+  releases cannot read a record that forgot a change: after 18 changes, or fewer on large clusters,
+  do not roll back to one.
 - Cluster: an idle leader reads the object store less. It checked the evidence of every recorded
   topology change again after each lease renewal, which after 15 changes was about 200 requests a
   second. It now checks a change once, and again only when the change has moved on.

@@ -483,7 +483,7 @@ impl LeaderLeaseStore {
                     "recovery, assignment or another topology operation is unresolved".into(),
                 ));
             }
-            current.require_topology_operation_capacity(plan.assignment.participants.len())?;
+            self.require_topology_change_room(&current, plan).await?;
             // A periodic checkpoint or its serialized cleanup can finish without changing the
             // expected parent. Keep its reservation authoritative; the public caller can retry
             // this same immutable plan within its original deadline.

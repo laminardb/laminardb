@@ -3021,7 +3021,13 @@ fn assert_transition_fits_exactly<'a>(
         operator.finish_vnode_transition();
         operator.set_managed_state_budget(limit);
         let prepared = operator.prepare_vnode_transition(transition());
-        assert_eq!(prepared.is_ok(), fits, "limit {limit}: {prepared:?}");
+        assert!(
+            matches!(
+                (&prepared, fits),
+                (Ok(()), true) | (Err(DbError::ManagedStateBudgetExceeded { .. }), false)
+            ),
+            "limit {limit}: {prepared:?}"
+        );
         assert_eq!(operator.prepared_vnode_transition.is_some(), fits);
     }
     operator.abort_vnode_transition();
@@ -3511,7 +3517,13 @@ async fn vnode_capture_is_incremental_and_restores_unaligned_without_whole_state
         let outcome = frames
             .iter()
             .try_for_each(|(vnode, state)| limited.restore_vnode(*vnode, 8, state));
-        assert_eq!(outcome.is_ok(), fits, "limit {limit}: {outcome:?}");
+        assert!(
+            matches!(
+                (&outcome, fits),
+                (Ok(()), true) | (Err(DbError::ManagedStateBudgetExceeded { .. }), false)
+            ),
+            "limit {limit}: {outcome:?}"
+        );
     }
     let expected = donor.process(&[Vec::new()], &[200]).await.unwrap();
     let actual = restored.process(&[Vec::new()], &[200]).await.unwrap();

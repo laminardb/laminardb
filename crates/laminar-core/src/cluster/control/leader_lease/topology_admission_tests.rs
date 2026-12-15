@@ -688,7 +688,7 @@ async fn finished_requests_never_exhaust_the_journal() {
             .unwrap();
         // A change in preparation keeps the journal as it is.
         let retained = authority.topology_journal_usage().await.unwrap().retained;
-        authority.forget_topology_operations().await.unwrap();
+        authority.forget_topology_operations(None).await.unwrap();
         assert_eq!(
             authority.topology_journal_usage().await.unwrap().retained,
             retained
@@ -697,7 +697,7 @@ async fn finished_requests_never_exhaust_the_journal() {
             .abort_topology_plan(&lease.proof(), plan.operation_id, &admitted.plan)
             .await
             .unwrap();
-        authority.forget_topology_operations().await.unwrap();
+        authority.forget_topology_operations(None).await.unwrap();
     }
     let usage = authority.topology_journal_usage().await.unwrap();
     assert!(usage.retained < MAX_TOPOLOGY_OPERATIONS / 2, "{usage:?}");
