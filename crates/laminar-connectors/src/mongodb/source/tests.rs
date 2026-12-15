@@ -2134,7 +2134,7 @@ fn a_resume_token_gives_its_cluster_time_on_mongodb_6_to_8() {
 }
 
 #[test]
-fn the_idle_switch_needs_the_change_time_column_and_runs_outside_a_cluster() {
+fn the_idle_switch_needs_the_change_time_column_and_follows_the_singleton_placement() {
     let mut document = valid_connector_config();
     document.set("output.mode", "document");
     document.set("full.document.mode", "required");
@@ -2168,15 +2168,27 @@ fn the_idle_switch_needs_the_change_time_column_and_runs_outside_a_cluster() {
         source.recovery_identity_options(&document).unwrap(),
         "sources without the switch keep their stored identity"
     );
+    assert!(
+        source
+            .contract(&advancing)
+            .unwrap()
+            .supports_cluster_singleton_placement(),
+        "one node at a time follows the change stream and reports its floor"
+    );
+    let mut copying = advancing.clone();
+    copying.set("snapshot.mode", "initial");
     assert!(source
-        .contract(&document)
+        .contract(&copying)
         .unwrap()
-        .supports_cluster_singleton_placement());
-    let contract = source.contract(&advancing).unwrap();
-    assert!(!contract.supports_cluster_singleton_placement());
-    assert!(contract
         .cluster_singleton_refusal()
-        .is_some_and(|refusal| refusal.contains("change.time.idle.advance")));
+        .is_some());
+    let mut inserting = advancing;
+    inserting.set("output.mode", "insert");
+    assert!(source
+        .contract(&inserting)
+        .unwrap()
+        .cluster_singleton_refusal()
+        .is_some_and(|refusal| refusal.contains("output.mode=insert")));
 }
 
 #[test]

@@ -121,13 +121,7 @@ fn three_node_postgres_temporal_kill9_soak() {
         CHECKPOINTS_COMPLETED,
     );
     let mut heartbeat = spawn_heartbeat(&postgres, &capture.table);
-    latest = warm_up(
-        &mut nodes,
-        &mut heartbeat,
-        &settings,
-        latest,
-        CDC_EVENTS_RECEIVED,
-    );
+    latest = warm_up(&mut nodes, Some(&mut heartbeat), &settings, latest);
     write_rates(&postgres, &capture.table);
     std::thread::sleep(RATES_SETTLE);
     let mut trader = spawn_trader(brokers.clone(), trades.clone(), settings.rps);
@@ -172,7 +166,8 @@ fn three_node_postgres_temporal_kill9_soak() {
         produced,
         duplicates,
         owners,
-    } = priced_trades(&nodes, trader, heartbeat, oracle, &settings);
+    } = priced_trades(&nodes, trader, oracle, &settings);
+    heartbeat.stop();
     let slots = block_on(slots_under(&postgres, &capture.slot));
     assert_eq!(
         slots.len(),
