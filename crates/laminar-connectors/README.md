@@ -351,8 +351,9 @@ FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection
   MongoDB 6.0 to 8.0, a layout verified on replica sets and a sharded cluster; for a token it
   cannot read, it logs a warning once and the change time advances only with changes.
 - It needs `change.time.column`, so `output.mode=document`, or `insert` with
-  `snapshot.mode=never`. Set it when the source is created: a checkpointed pipeline refuses a
-  changed source definition. Embedded and single-node only; a cluster rejects it.
+  `snapshot.mode=never`. In embedded and single-node mode, set it when the source is created: a
+  checkpointed pipeline refuses a changed source definition. A cluster runs it with
+  `output.mode=document` ([Cluster](#cluster)).
 
 A timestamp held in each inserted document, such as a trade's execution time, can advance the
 same way. `event.time.idle.column` names it and `event.time.idle.max.lag.ms` declares the most a
@@ -453,6 +454,8 @@ so no write is counted twice. Only [`change.time.idle.advance` and
   input when its `PRIMARY KEY` holds every join column and the watermarked event-time column
   (such as a `TIMESTAMP` `_id`). The initial copy is rejected in a cluster, so a document joins
   only once a change after the source's start emits it.
+- [`change.time.idle.advance`](#quiet-collections) runs with `output.mode=document`: the node
+  that follows the change stream reports the time.
 - `snapshot.mode=initial` and `output.mode=insert` are rejected in a cluster.
 
 ### PostgreSQL CDC

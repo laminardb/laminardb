@@ -380,8 +380,10 @@ another MongoDB. `output.mode = 'document'` keeps a mirror of each document; the
 `output.mode = 'changelog'` retracts each document's old version and adds the new one, so SQL
 totals, counts and materialized views over the collection stay exact as documents change or are
 deleted. `output.mode = 'insert'` reads a collection of trades, events or logs as an append-only
-stream that windows and joins can read, and `change.time.idle.advance` or `event.time.idle.column`
-keeps their event time moving while the collection is quiet. It runs embedded or on a single-node server.
+stream that windows and joins can read, embedded or on a single-node server.
+`change.time.idle.advance` or `event.time.idle.column` keeps the event time of windows and joins
+over a quiet collection moving without a heartbeat document; `change.time.idle.advance` also does
+so for temporal joins over an `output.mode = 'document'` source in a cluster.
 [Try it locally](crates/laminar-connectors/README.md#try-mongodb-cdc-locally) or read the
 [guide](crates/laminar-connectors/README.md#mongodb-cdc).
 

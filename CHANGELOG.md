@@ -15,8 +15,9 @@
   document. The source reads the server's cluster time from the change stream's resume token, which
   moves on about every 10 s on an idle deployment, and reports its second as the earliest change
   time to come. Each change's time is its wall time lifted to its cluster time's second, so no
-  change falls below a reported time whatever the members' clocks. MongoDB 6.0 to 8.0. Embedded and
-  single-node server; a cluster rejects it.
+  change falls below a reported time whatever the members' clocks. MongoDB 6.0 to 8.0. Embedded,
+  single-node server, and in a cluster with `output.mode=document` and `snapshot.mode=never`, where
+  the node that follows the change stream reports the time.
 - MongoDB CDC: `event.time.idle.column` with `event.time.idle.max.lag.ms` advances a timestamp held
   in each inserted document while the collection is quiet, for `output.mode=insert` with
   `snapshot.mode=never`. The lag declares how far a document's time can trail the server's cluster

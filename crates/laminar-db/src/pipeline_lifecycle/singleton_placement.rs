@@ -617,8 +617,8 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use laminar_connectors::connector::{
-        DeliveryGuarantee, ProcessLeaseCheck, SourceConsistency, SourceInputMode, SourceMutation,
-        SourceRowPositions, SourceTopology,
+        DeliveryGuarantee, EventTimeFloor, ProcessLeaseCheck, SourceConsistency, SourceInputMode,
+        SourceMutation, SourceRowPositions, SourceTopology,
     };
     use parking_lot::Mutex;
 
@@ -847,6 +847,7 @@ mod tests {
                 UInt32Array::from(vec![0, 0]),
             )?;
             SourceBatch::positioned(records, positions)?
+                .with_event_time_floor(EventTimeFloor::new(Arc::from("n"), 7_000))
                 .with_mutations(vec![SourceMutation::Put, SourceMutation::Tombstone])
                 .map(Some)
         }
@@ -1363,18 +1364,24 @@ mod tests {
     }
 
     /// Every owner reports the catalog name as the one channel, so positioned rows carry it as
-    /// their partition; order keys and mutations pass through.
+    /// their partition; order keys, mutations and the event-time floor pass through.
     #[tokio::test]
     async fn positioned_rows_take_the_channel_as_their_partition() {
         let mut node =
             Node::placed(1, Box::new(Positioned), Arc::default(), recorded_schema()).await;
         node.publish(1, 1);
-        let batch = node
+        let mut batch = node
             .source
             .poll_batch(8)
             .await
             .unwrap()
             .expect("the owner reads");
+        assert_eq!(
+            batch
+                .take_event_time_floor()
+                .map(|floor| floor.timestamp_ms()),
+            Some(7_000)
+        );
         let positions = batch.row_positions().expect("positions pass through");
         assert!(positions
             .partition()
