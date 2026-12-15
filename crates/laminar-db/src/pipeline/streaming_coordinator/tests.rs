@@ -1612,7 +1612,6 @@ impl PipelineCallback for MockCallback {
         &mut self,
         _source_name: &str,
         batch: &RecordBatch,
-        _event_time_floor: Option<&laminar_connectors::connector::EventTimeFloor>,
         _admission_floor: i64,
     ) -> Result<(), CycleError> {
         #[cfg(feature = "cluster")]
@@ -11605,10 +11604,20 @@ impl PipelineCallback for HeadroomCallback {
         &mut self,
         s: &str,
         b: &RecordBatch,
+        admission_floor: i64,
+    ) -> Result<(), CycleError> {
+        self.inner.extract_watermark(s, b, admission_floor)
+    }
+
+    fn extract_watermark_with_floor(
+        &mut self,
+        s: &str,
+        b: &RecordBatch,
         floor: Option<&laminar_connectors::connector::EventTimeFloor>,
         admission_floor: i64,
     ) -> Result<(), CycleError> {
-        self.inner.extract_watermark(s, b, floor, admission_floor)
+        self.inner
+            .extract_watermark_with_floor(s, b, floor, admission_floor)
     }
     fn reconcile_source_input_channels(
         &mut self,

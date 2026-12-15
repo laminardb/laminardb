@@ -1,9 +1,9 @@
 //! Change time while the collection is quiet.
 //!
 //! A change stream's post-batch resume token moves on with the server's cluster time when no
-//! change arrives, and no later change has an earlier cluster time. That time less a configured
-//! lag is the earliest change time to come, as long as the server's cluster time leads its wall
-//! clock, which stamps each change, by no more than the lag.
+//! change arrives, and no later change has an earlier cluster time. Each change is stamped with
+//! its wall time lifted to its cluster time's second, so no later change is stamped below the
+//! token's second: that second is the earliest change time to come.
 
 use std::sync::Arc;
 
@@ -16,24 +16,27 @@ use super::buffering::{BufferedMongoEvent, BufferedMongoPayload};
 use super::checkpoint::{resume_token_cluster_time, MongoCheckpointPosition, StreamPosition};
 use super::MongoDbSourceConfig;
 
-/// Reports the change-time floor of a quiet collection and stops at a change below it.
+/// Stamps each change, reports the change-time floor of a quiet collection, and stops at a
+/// change below it.
 pub(super) struct IdleChangeTime {
     namespace: String,
     column: Arc<str>,
-    lag_ms: i64,
     /// The last floor reported, or the restored position's until one is.
     floor_ms: Option<i64>,
     warned_unknown_token: bool,
 }
 
 impl IdleChangeTime {
-    /// `None` unless the configuration sets both the change-time column and the idle lag.
+    /// `None` unless the configuration sets the change-time column and
+    /// `change.time.idle.advance`.
     pub(super) fn new(
         config: &MongoDbSourceConfig,
         restored: &MongoCheckpointPosition,
     ) -> Option<Self> {
+        if !config.change_time_idle_advance {
+            return None;
+        }
         let column = config.change_time_column.as_deref()?;
-        let lag_ms = i64::from(config.change_time_idle_lag_ms?);
         // Every change after a restored position has a cluster time at or after it.
         let restored_at = match restored {
             MongoCheckpointPosition::Stream(
@@ -45,8 +48,7 @@ impl IdleChangeTime {
         Some(Self {
             namespace: super::reader::namespace(config),
             column: Arc::from(column),
-            lag_ms,
-            floor_ms: restored_at.map(|at| floor_ms(at, lag_ms)),
+            floor_ms: restored_at.map(second_ms),
             warned_unknown_token: false,
         })
     }
@@ -59,7 +61,7 @@ impl IdleChangeTime {
                 continue;
             };
             match resume_token_cluster_time(token) {
-                Some(at) => next = next.max(Some(floor_ms(at, self.lag_ms))),
+                Some(at) => next = next.max(Some(second_ms(at))),
                 None => self.warn_unknown_token(),
             }
         }
@@ -72,21 +74,34 @@ impl IdleChangeTime {
         EventTimeFloor::new(Arc::clone(&self.column), floor_ms)
     }
 
-    /// Stops at a change stamped below the floor already reported.
-    pub(super) fn check(&self, changed_at_ms: Option<i64>) -> Result<(), ConnectorError> {
-        match (changed_at_ms, self.floor_ms) {
-            (Some(changed_at), Some(floor)) if changed_at < floor => {
-                Err(ConnectorError::ConfigurationError(format!(
-                    "MongoDB CDC source {} stopped at a change stamped {changed_at} ms after the \
-                     Unix epoch, {} ms below the change time {floor} its quiet collection had \
-                     reached; the server's cluster time led its wall clock by more than \
-                     change.time.idle.lag.ms={}. Raise change.time.idle.lag.ms",
-                    self.namespace,
-                    floor - changed_at,
-                    self.lag_ms
-                )))
-            }
-            _ => Ok(()),
+    /// A change's time: its wall time, lifted to its cluster time's second when the member's
+    /// clock is behind. A change below the floor already reported came after the resume token
+    /// that raised it with an earlier cluster time, and stops the source. A change without a wall
+    /// time is left to the projection, which refuses it.
+    pub(super) fn stamp(
+        &self,
+        cluster_time: Option<Timestamp>,
+        wall_ms: Option<i64>,
+    ) -> Result<Option<i64>, ConnectorError> {
+        let Some(wall_ms) = wall_ms else {
+            return Ok(None);
+        };
+        let Some(at) = cluster_time else {
+            return Err(ConnectorError::SchemaMismatch(format!(
+                "MongoDB CDC source {} read a change without clusterTime, which \
+                 change.time.idle.advance needs",
+                self.namespace
+            )));
+        };
+        let changed_at = wall_ms.max(second_ms(at));
+        match self.floor_ms {
+            Some(floor) if changed_at < floor => Err(ConnectorError::ConfigurationError(format!(
+                "MongoDB CDC source {} stopped at a change with cluster time {}.{}, below the \
+                 change time {floor} its resume token had reached: the change stream \
+                 delivered a change out of cluster-time order",
+                self.namespace, at.time, at.increment
+            ))),
+            _ => Ok(Some(changed_at)),
         }
     }
 
@@ -95,12 +110,13 @@ impl IdleChangeTime {
             tracing::warn!(
                 namespace = %self.namespace,
                 "MongoDB CDC resume token has a layout this version cannot read; \
-                 change.time.idle.lag.ms advances the change time only as changes arrive"
+                 change.time.idle.advance advances the change time only as changes arrive"
             );
         }
     }
 }
 
-fn floor_ms(at: Timestamp, lag_ms: i64) -> i64 {
-    i64::from(at.time) * 1_000 - lag_ms
+/// A cluster time's second in milliseconds after the Unix epoch.
+pub(super) fn second_ms(at: Timestamp) -> i64 {
+    i64::from(at.time) * 1_000
 }

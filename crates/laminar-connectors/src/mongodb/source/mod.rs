@@ -535,9 +535,7 @@ impl MongoDbCdcSource {
                                 document: &record.raw,
                                 // A copied document holds the version current at the snapshot's
                                 // time.
-                                changed_at_ms: pending
-                                    .snapshot_at
-                                    .map(|at| i64::from(at.time) * 1_000),
+                                changed_at_ms: pending.snapshot_at.map(idle_change_time::second_ms),
                             }
                         }
                     });
@@ -591,10 +589,11 @@ impl MongoDbCdcSource {
             }
             return Ok(());
         }
-        let changed_at_ms = change.wall_time_us.map(|micros| micros / 1_000);
-        if let Some(idle) = &self.idle_change_time {
-            idle.check(changed_at_ms)?;
-        }
+        let wall_ms = change.wall_time_us.map(|micros| micros / 1_000);
+        let changed_at_ms = match &self.idle_change_time {
+            Some(idle) => idle.stamp(change.cluster_time, wall_ms)?,
+            None => wall_ms,
+        };
         if self.config.output_mode == SourceOutputMode::Insert {
             let document = self.required_image(&change, change.full_document, "post")?;
             rows.push(DocumentRow::Inserted {

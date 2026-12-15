@@ -4999,6 +4999,15 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
         &mut self,
         source_name: &str,
         batch: &RecordBatch,
+        admission_floor: i64,
+    ) -> Result<(), crate::pipeline::CycleError> {
+        self.extract_watermark_with_floor(source_name, batch, None, admission_floor)
+    }
+
+    fn extract_watermark_with_floor(
+        &mut self,
+        source_name: &str,
+        batch: &RecordBatch,
         event_time_floor: Option<&laminar_connectors::connector::EventTimeFloor>,
         admission_floor: i64,
     ) -> Result<(), crate::pipeline::CycleError> {

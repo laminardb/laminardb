@@ -420,7 +420,7 @@ struct PendingWatermarkBatch {
 impl PendingWatermarkBatch {
     fn observe(self, callback: &mut impl PipelineCallback) -> Result<(), CycleError> {
         callback.reconcile_source_input_channels(&self.source_name, self.input_channels)?;
-        callback.extract_watermark(
+        callback.extract_watermark_with_floor(
             &self.source_name,
             &self.batch.records,
             self.batch.event_time_floor.as_ref(),

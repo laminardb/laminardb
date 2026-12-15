@@ -236,7 +236,8 @@ rows behind.
   column; a document key holds only `_id` and shard-key fields, so that column is, for example, a
   `TIMESTAMP` `_id`. The others would need retractions of rows the engine does not retain.
 - `change.time.column` names a non-key `TIMESTAMP NOT NULL` column that receives each change's
-  server wall time (`wallTime`, MongoDB 6.0 or later), deletes included; copied documents carry
+  server wall time (`wallTime`, MongoDB 6.0 or later; see
+  [`change.time.idle.advance`](#quiet-collections)), deletes included; copied documents carry
   the snapshot's time. With a watermark on it, the source can be the right side of a temporal
   join (`FOR SYSTEM_TIME AS OF`), which needs a non-null event time on every version:
 
@@ -250,7 +251,7 @@ rows behind.
 
   The change time is the server's clock, so a probe's time must come from comparable clocks. A
   quiet rates collection holds trades back until its next change, unless
-  [`change.time.idle.lag.ms`](#quiet-collections) is set.
+  [`change.time.idle.advance`](#quiet-collections) is set.
 
 #### Changelog
 
@@ -322,7 +323,7 @@ GROUP BY symbol, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE;
 #### Quiet collections
 
 A watermark on `change.time.column` moves only when a change arrives, so a window or a temporal
-join over a quiet collection waits for its next write. With `change.time.idle.lag.ms` the change
+join over a quiet collection waits for its next write. With `change.time.idle.advance` the change
 time also advances while the collection is quiet:
 
 ```sql
@@ -330,24 +331,28 @@ CREATE SOURCE trades (_id BIGINT NOT NULL, symbol VARCHAR, changed_at TIMESTAMP 
     WATERMARK FOR changed_at AS changed_at - INTERVAL '1' SECOND)
 FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection' = 'trades',
     'output.mode' = 'insert', 'change.time.column' = 'changed_at',
-    'change.time.idle.lag.ms' = '1000');
+    'change.time.idle.advance' = 'true');
 ```
 
 - With no change to read, the change stream's resume token still moves on with the server's
   cluster time: writes to other collections advance it, and on an idle deployment the server's
   periodic no-op write advances it about every 10 s. No later change has an earlier cluster time,
-  so the source reports the token's time less the lag as the earliest change time to come. The
-  watermark advances as a change at that time would, `WATERMARK` delay included.
-- Changes are stamped with a member's wall clock (`wallTime`) and tokens with the cluster time, a
-  logical clock that can run ahead of a member's wall clock, for example after a failover to a
-  member whose clock is behind. Set the lag to at least the clock difference between members, at
-  most one hour; `0` trusts that they agree. A change stamped below the change time already
-  reported stops the source and names the lag to raise.
+  so the source reports the token's second as the earliest change time to come. The watermark
+  advances as a change at that time would, `WATERMARK` delay included.
+- Each change's time is its wall time (`wallTime`), lifted to its cluster time's second when the
+  member's clock is behind it, for example after a failover to a member whose clock is slow, so
+  no change falls below a time already reported, whatever the members' clocks. A change below
+  one was delivered out of cluster-time order and stops the source.
+- Lifting does not order changes among themselves: after a failover, a lifted change can carry an
+  earlier time than the change before it, by up to about a second where clocks agree. The
+  `WATERMARK` delay must cover that, as it covers any disorder among changes.
+- The watermark must be on `change.time.column`; on another column the option has no effect.
 - MongoDB does not document the token format. The source reads the cluster time from tokens of
   MongoDB 6.0 to 8.0, a layout verified on replica sets and a sharded cluster; for a token it
   cannot read, it logs a warning once and the change time advances only with changes.
 - It needs `change.time.column`, so `output.mode=document`, or `insert` with
-  `snapshot.mode=never`. Embedded and single-node only; a cluster rejects it.
+  `snapshot.mode=never`. Set it when the source is created: a checkpointed pipeline refuses a
+  changed source definition. Embedded and single-node only; a cluster rejects it.
 
 #### Initial snapshot
 
@@ -357,7 +362,7 @@ order with `readConcern: snapshot` at *T*, then streams every change at or after
 holds every write at or before *T* and the stream every change at or after it, so nothing is
 missed. Changes at exactly *T* (whole transactions included) arrive twice; puts, deletes and
 history consumers tolerate that. A `changelog` or `insert` stream starts just after *T* instead,
-so no write is counted twice. Only [`change.time.idle.lag.ms`](#quiet-collections) reads a resume
+so no write is counted twice. Only [`change.time.idle.advance`](#quiet-collections) reads a resume
 token's contents.
 
 - A restart during the copy resumes after the last checkpointed `_id` at the same *T*. A

@@ -640,8 +640,7 @@ pub trait PipelineCallback: Send + 'static {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), CycleError>;
 
-    /// Extract watermark from a batch for a given source, then from the event-time floor its
-    /// connector reported with it: the earliest event time the source's later rows can carry.
+    /// Extract watermark from a batch for a given source.
     ///
     /// # Errors
     ///
@@ -650,9 +649,26 @@ pub trait PipelineCallback: Send + 'static {
         &mut self,
         source_name: &str,
         batch: &RecordBatch,
-        event_time_floor: Option<&EventTimeFloor>,
         admission_floor: i64,
     ) -> Result<(), CycleError>;
+
+    /// Extract watermark from a batch, then from the event-time floor its connector reported with
+    /// it: the earliest event time the source's later rows can carry. The default ignores the
+    /// floor, so a callback that delegates to another must forward this method as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source batch has invalid event-time metadata.
+    fn extract_watermark_with_floor(
+        &mut self,
+        source_name: &str,
+        batch: &RecordBatch,
+        event_time_floor: Option<&EventTimeFloor>,
+        admission_floor: i64,
+    ) -> Result<(), CycleError> {
+        let _ = event_time_floor;
+        self.extract_watermark(source_name, batch, admission_floor)
+    }
 
     /// Install the exact input-channel inventory carried by a source cursor.
     ///

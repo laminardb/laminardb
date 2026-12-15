@@ -218,12 +218,16 @@ fn enqueue(source: &mut MongoDbCdcSource, payload: BufferedMongoPayload) {
         .push_back(BufferedMongoEvent::new(payload, permit));
 }
 
-fn strings<'a>(batch: &'a arrow_array::RecordBatch, column: &str) -> &'a StringArray {
+fn typed_column<'a, T: 'static>(batch: &'a arrow_array::RecordBatch, column: &str) -> &'a T {
     batch
         .column(batch.schema().index_of(column).unwrap())
         .as_any()
-        .downcast_ref::<StringArray>()
+        .downcast_ref::<T>()
         .unwrap()
+}
+
+fn strings<'a>(batch: &'a arrow_array::RecordBatch, column: &str) -> &'a StringArray {
+    typed_column(batch, column)
 }
 
 fn recovery_checkpoint(config: &MongoDbSourceConfig, offsets: &[(&str, &str)]) -> SourceCheckpoint {
@@ -2033,11 +2037,12 @@ const POST_BATCH_TOKEN_8_0: &str = r#"{"_data":"826B204F56000019C02B0429296E1404
 const EVENT_TOKEN_8_0: &str = r#"{"_data":"826B204F67000000012B042C0100296E5A1004DAE39A13C09242178C0A9166E18B53C4463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B65790046645F696400646B204F5835024490B3622702000004"}"#;
 const QUIET_AT: u32 = 1_700_000_010;
 
-/// An insert stream stamping each change's time into `changed_at`, advanced while quiet.
-fn idle_insert_source(lag_ms: Option<u32>) -> MongoDbCdcSource {
+/// An insert stream stamping each change's time into `changed_at`, advanced while quiet when
+/// `idle_advance` is set.
+fn idle_insert_source(idle_advance: bool) -> MongoDbCdcSource {
     let mut config = insert_config();
     config.change_time_column = Some("changed_at".into());
-    config.change_time_idle_lag_ms = lag_ms;
+    config.change_time_idle_advance = idle_advance;
     let schema = Arc::new(Schema::new(vec![
         Field::new("_id", DataType::Utf8, true),
         Field::new("name", DataType::Utf8, true),
@@ -2059,16 +2064,29 @@ fn post_batch(time: u32) -> BufferedMongoPayload {
     }
 }
 
-fn stamped_insert(token: &str, id: &str, changed_at_ms: i64) -> BufferedMongoPayload {
+/// An insert at cluster time `cluster_second` stamped `wall_ms` by the member's clock.
+fn stamped_insert(
+    token: &str,
+    id: &str,
+    cluster_second: u32,
+    wall_ms: i64,
+) -> BufferedMongoPayload {
     change(
         token,
         "insert",
         doc! {
             "documentKey": { "_id": id },
             "fullDocument": { "_id": id, "name": "n" },
-            "wallTime": mongodb::bson::DateTime::from_millis(changed_at_ms),
+            "clusterTime": Timestamp { time: cluster_second, increment: 1 },
+            "wallTime": mongodb::bson::DateTime::from_millis(wall_ms),
         },
     )
+}
+
+fn changed_at(batch: &arrow_array::RecordBatch) -> Vec<i64> {
+    typed_column::<arrow_array::TimestampMillisecondArray>(batch, "changed_at")
+        .values()
+        .to_vec()
 }
 
 #[test]
@@ -2109,53 +2127,60 @@ fn a_resume_token_gives_its_cluster_time_on_mongodb_6_to_8() {
 }
 
 #[test]
-fn the_idle_lag_needs_the_change_time_column_and_runs_outside_a_cluster() {
+fn the_idle_switch_needs_the_change_time_column_and_runs_outside_a_cluster() {
     let mut document = valid_connector_config();
     document.set("output.mode", "document");
     document.set("full.document.mode", "required");
-    let mut lagged = document.clone();
-    lagged.set("change.time.idle.lag.ms", "1000");
-    let error = MongoDbSourceConfig::from_config(&lagged).unwrap_err();
+    let mut advancing = document.clone();
+    advancing.set("change.time.idle.advance", "true");
+    let error = MongoDbSourceConfig::from_config(&advancing).unwrap_err();
     assert!(
         error.to_string().contains("requires change.time.column"),
         "{error}"
     );
 
     document.set("change.time.column", "changed_at");
-    lagged.set("change.time.column", "changed_at");
-    lagged.set("change.time.idle.lag.ms", "3600001");
-    let error = MongoDbSourceConfig::from_config(&lagged).unwrap_err();
-    assert!(error.to_string().contains("at most 3600000"), "{error}");
-
-    lagged.set("change.time.idle.lag.ms", "1000");
-    let config = MongoDbSourceConfig::from_config(&lagged).unwrap();
-    assert_eq!(config.change_time_idle_lag_ms, Some(1_000));
+    advancing.set("change.time.column", "changed_at");
+    let config = MongoDbSourceConfig::from_config(&advancing).unwrap();
     let source = MongoDbCdcSource::new(config, None);
+    let advancing_identity = source
+        .recovery_identity_options(&advancing)
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        source.recovery_identity_options(&lagged).unwrap(),
+        advancing_identity
+            .get("change.time.idle.advance")
+            .map(String::as_str),
+        Some("true"),
+        "lifted change times are part of what a checkpoint replays"
+    );
+    let mut off = document.clone();
+    off.set("change.time.idle.advance", "false");
+    assert_eq!(
+        source.recovery_identity_options(&off).unwrap(),
         source.recovery_identity_options(&document).unwrap(),
-        "the lag paces progress; it changes no row a checkpoint replays"
+        "sources without the switch keep their stored identity"
     );
     assert!(source
         .contract(&document)
         .unwrap()
         .supports_cluster_singleton_placement());
-    let contract = source.contract(&lagged).unwrap();
+    let contract = source.contract(&advancing).unwrap();
     assert!(!contract.supports_cluster_singleton_placement());
     assert!(contract
         .cluster_singleton_refusal()
-        .is_some_and(|refusal| refusal.contains("change.time.idle.lag.ms")));
+        .is_some_and(|refusal| refusal.contains("change.time.idle.advance")));
 }
 
 #[test]
-fn a_quiet_collection_reports_the_resume_token_time_less_the_lag() {
-    let mut source = idle_insert_source(Some(1_000));
+fn a_quiet_collection_reports_the_resume_token_second() {
+    let mut source = idle_insert_source(true);
     enqueue(&mut source, post_batch(QUIET_AT));
     let mut batch = source.drain_to_batch(10).unwrap().unwrap();
     assert_eq!(batch.num_rows(), 0);
     let floor = batch.take_event_time_floor().unwrap();
     assert_eq!(floor.column(), "changed_at");
-    assert_eq!(floor.timestamp_ms(), i64::from(QUIET_AT) * 1_000 - 1_000);
+    assert_eq!(floor.timestamp_ms(), i64::from(QUIET_AT) * 1_000);
     assert!(source
         .checkpoint()
         .get_offset(RESUME_TOKEN_OFFSET)
@@ -2167,26 +2192,29 @@ fn a_quiet_collection_reports_the_resume_token_time_less_the_lag() {
         "a token in the same second raises nothing"
     );
 
-    let changed_at = i64::from(QUIET_AT) * 1_000 + 2_000;
-    enqueue(&mut source, stamped_insert("change", "a", changed_at));
+    let wall_ms = i64::from(QUIET_AT + 2) * 1_000 + 250;
+    enqueue(
+        &mut source,
+        stamped_insert("change", "a", QUIET_AT + 2, wall_ms),
+    );
     enqueue(&mut source, post_batch(QUIET_AT + 10));
     let mut batch = source.drain_to_batch(10).unwrap().unwrap();
-    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(changed_at(&batch.records), [wall_ms]);
     assert_eq!(
         batch
             .take_event_time_floor()
             .map(|floor| floor.timestamp_ms()),
-        Some(i64::from(QUIET_AT + 10) * 1_000 - 1_000)
+        Some(i64::from(QUIET_AT + 10) * 1_000)
     );
 }
 
 #[test]
-fn without_the_lag_or_a_readable_token_a_quiet_collection_moves_only_the_cursor() {
-    let mut source = idle_insert_source(None);
+fn without_the_switch_or_a_readable_token_a_quiet_collection_moves_only_the_cursor() {
+    let mut source = idle_insert_source(false);
     enqueue(&mut source, post_batch(QUIET_AT));
     assert!(source.drain_to_batch(10).unwrap().is_none());
 
-    let mut source = idle_insert_source(Some(0));
+    let mut source = idle_insert_source(true);
     enqueue(
         &mut source,
         BufferedMongoPayload::HighWatermark {
@@ -2202,24 +2230,67 @@ fn without_the_lag_or_a_readable_token_a_quiet_collection_moves_only_the_cursor(
 }
 
 #[test]
-fn a_change_stamped_below_the_reported_floor_stops_the_source() {
-    let mut source = idle_insert_source(Some(1_000));
+fn a_change_is_stamped_at_its_wall_time_lifted_to_its_cluster_second() {
+    let second_ms = i64::from(QUIET_AT) * 1_000;
+    let mut source = idle_insert_source(true);
+    enqueue(
+        &mut source,
+        stamped_insert("ahead", "a", QUIET_AT, second_ms + 640),
+    );
+    enqueue(
+        &mut source,
+        stamped_insert("behind", "b", QUIET_AT, second_ms - 3_000),
+    );
+    let batch = source.drain_to_batch(10).unwrap().unwrap();
+    assert_eq!(
+        changed_at(&batch.records),
+        [second_ms + 640, second_ms],
+        "a slow member's clock is lifted to the cluster second"
+    );
+
+    let mut source = idle_insert_source(false);
+    enqueue(
+        &mut source,
+        stamped_insert("behind", "b", QUIET_AT, second_ms - 3_000),
+    );
+    let batch = source.drain_to_batch(10).unwrap().unwrap();
+    assert_eq!(changed_at(&batch.records), [second_ms - 3_000]);
+
+    let mut source = idle_insert_source(true);
+    let idle = source.idle_change_time.take().unwrap();
+    let error = idle.stamp(None, Some(second_ms)).unwrap_err();
+    assert!(!error.is_transient());
+    assert!(error.to_string().contains("without clusterTime"), "{error}");
+    assert_eq!(
+        idle.stamp(None, None).unwrap(),
+        None,
+        "the projection refuses a change without a wall time"
+    );
+}
+
+#[test]
+fn a_change_behind_its_resume_token_stops_the_source() {
+    let mut source = idle_insert_source(true);
     enqueue(&mut source, post_batch(QUIET_AT));
     source.drain_to_batch(10).unwrap().unwrap();
-    let floor = i64::from(QUIET_AT) * 1_000 - 1_000;
+    let floor = i64::from(QUIET_AT) * 1_000;
 
-    enqueue(&mut source, stamped_insert("at", "a", floor));
-    assert_eq!(source.drain_to_batch(10).unwrap().unwrap().num_rows(), 1);
-    enqueue(&mut source, stamped_insert("below", "b", floor - 1));
-    let error = source.drain_to_batch(10).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("1 ms below the change time 1700000009000"),
-        "{error}"
+    enqueue(
+        &mut source,
+        stamped_insert("lifted", "a", QUIET_AT, floor - 3_000),
     );
+    assert_eq!(
+        changed_at(&source.drain_to_batch(10).unwrap().unwrap().records),
+        [floor]
+    );
+    enqueue(
+        &mut source,
+        stamped_insert("behind", "b", QUIET_AT - 1, floor - 1),
+    );
+    let error = source.drain_to_batch(10).unwrap_err();
+    assert!(!error.is_transient());
     assert!(
-        error.to_string().contains("Raise change.time.idle.lag.ms"),
+        error.to_string().contains("out of cluster-time order"),
         "{error}"
     );
     assert_eq!(source.event_buffer.len(), 1, "the queue stays intact");
@@ -2229,22 +2300,32 @@ fn a_change_stamped_below_the_reported_floor_stops_the_source() {
 fn a_restored_position_bounds_the_changes_after_it() {
     let mut config = insert_config();
     config.change_time_column = Some("changed_at".into());
-    config.change_time_idle_lag_ms = Some(500);
+    config.change_time_idle_advance = true;
     let restored = |position| IdleChangeTime::new(&config, &position).unwrap();
-    let below = |at: u32| Some(i64::from(at) * 1_000 - 501);
+    let before = |second: u32| {
+        (
+            Some(Timestamp {
+                time: second - 1,
+                increment: 1,
+            }),
+            Some(i64::from(second) * 1_000 - 1),
+        )
+    };
 
     let resumed = restored(MongoCheckpointPosition::Stream(
         StreamPosition::ResumeAfter(EVENT_TOKEN_8_0.into()),
     ));
-    assert!(resumed.check(below(0x6B20_4F67)).is_err());
-    assert!(resumed.check(below(0x6B20_4F67).map(|ms| ms + 1)).is_ok());
+    let (at, wall) = before(0x6B20_4F67);
+    assert!(resumed.stamp(at, wall).is_err());
+    assert!(resumed.stamp(at, wall.map(|ms| ms + 1)).is_ok());
     let started = restored(MongoCheckpointPosition::Stream(StreamPosition::StartAt(
         Timestamp {
             time: QUIET_AT,
             increment: 1,
         },
     )));
-    assert!(started.check(below(QUIET_AT)).is_err());
+    let (at, wall) = before(QUIET_AT);
+    assert!(started.stamp(at, wall).is_err());
     for unbounded in [
         MongoCheckpointPosition::Stream(StreamPosition::ResumeAfter(r#"{"_data":"FF00"}"#.into())),
         MongoCheckpointPosition::Snapshot(SnapshotCut {
@@ -2255,7 +2336,9 @@ fn a_restored_position_bounds_the_changes_after_it() {
             after_key: None,
         }),
     ] {
-        assert!(restored(unbounded).check(Some(0)).is_ok());
+        assert!(restored(unbounded).stamp(at, wall).is_ok());
     }
-    assert!(IdleChangeTime::new(&insert_config(), &anchor().position).is_none());
+    let mut column_only = insert_config();
+    column_only.change_time_column = Some("changed_at".into());
+    assert!(IdleChangeTime::new(&column_only, &anchor().position).is_none());
 }

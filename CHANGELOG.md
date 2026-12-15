@@ -10,19 +10,18 @@
   source and names the document. It needs no pre- or post-images, declares no `PRIMARY KEY`, and with
   `snapshot.mode=initial` copies the existing documents once. Embedded and single-node server; a
   cluster rejects it.
-- MongoDB CDC: `change.time.idle.lag.ms` advances `change.time.column` while the collection is
+- MongoDB CDC: `change.time.idle.advance` advances `change.time.column` while the collection is
   quiet, so windows and temporal joins over it no longer wait for the next write or need a heartbeat
-  document. The source reads the server's time from the change stream's resume token, which moves
-  on about every 10 s on an idle deployment, and reports that time less the lag as the earliest
-  change time to come; a change stamped below it stops the source. MongoDB 6.0 to 8.0. Embedded and
+  document. The source reads the server's cluster time from the change stream's resume token, which
+  moves on about every 10 s on an idle deployment, and reports its second as the earliest change
+  time to come. Each change's time is its wall time lifted to its cluster time's second, so no
+  change falls below a reported time whatever the members' clocks. MongoDB 6.0 to 8.0. Embedded and
   single-node server; a cluster rejects it.
-
-### Changed
-
-- `PipelineCallback::extract_watermark` also takes the event-time floor the batch's connector
-  reported (`SourceBatch::with_event_time_floor`): the earliest event time the source's later rows
-  can carry. A connector can report how far its source has progressed without rows; the floor moves
-  the watermark as a row at that time would, when it names the source's watermark column.
+- `PipelineCallback::extract_watermark_with_floor` receives the event-time floor a connector
+  reported with a batch (`SourceBatch::with_event_time_floor`): the earliest event time the
+  source's later rows can carry. The floor moves the watermark as a row at that time would, when it
+  names the source's watermark column. Its default calls `extract_watermark` and ignores the floor,
+  so existing callbacks keep working.
 
 ### Fixed
 

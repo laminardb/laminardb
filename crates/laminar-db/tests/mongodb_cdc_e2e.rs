@@ -2714,7 +2714,7 @@ async fn a_document_source_is_the_right_side_of_a_temporal_join_across_restart()
     kafka::delete_topic(brokers, &topic).await;
 }
 
-/// With `change.time.idle.lag.ms` a rates collection's watermark follows the server's time
+/// With `change.time.idle.advance` a rates collection's watermark follows the server's time
 /// between changes: trades inserted into another collection join without a heartbeat write to the
 /// rates, before and after a restart made while the rates are quiet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2730,7 +2730,7 @@ async fn a_quiet_rates_collection_prices_every_trade_without_a_heartbeat() {
     let trades = source_db.collection::<Document>("trades");
     let output = source_db.collection::<Document>("priced");
     let statements = vec![
-        rates_source(&database, ", 'change.time.idle.lag.ms' = '500'"),
+        rates_source(&database, ", 'change.time.idle.advance' = 'true'"),
         format!(
             "CREATE SOURCE trades (_id BIGINT NOT NULL, key BIGINT NOT NULL, at TIMESTAMP NOT NULL, \
              WATERMARK FOR at AS at - INTERVAL '1' SECOND) FROM \"mongodb-cdc\" (\
@@ -3107,7 +3107,7 @@ async fn windowed_trades(db: &LaminarDB) -> BTreeMap<String, i64> {
 }
 
 /// An insert stream stamped with each insert's server time closes its last window while the
-/// collection is quiet, with `change.time.idle.lag.ms` and no later insert, across a restart.
+/// collection is quiet, with `change.time.idle.advance` and no later insert, across a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_insert_stream_closes_its_last_window_on_a_quiet_collection() {
     let Some(client) = mongo(MONGO_URI).await else {
@@ -3127,7 +3127,7 @@ async fn an_insert_stream_closes_its_last_window_on_a_quiet_collection() {
              WATERMARK FOR changed_at AS changed_at - INTERVAL '1' SECOND) FROM \"mongodb-cdc\" (\
              'connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
              'collection' = 'trades', 'output.mode' = 'insert', \
-             'change.time.column' = 'changed_at', 'change.time.idle.lag.ms' = '500')"
+             'change.time.column' = 'changed_at', 'change.time.idle.advance' = 'true')"
         ),
         "CREATE STREAM per_second AS SELECT symbol, COUNT(*) AS n FROM trades \
          GROUP BY symbol, TUMBLE(changed_at, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
