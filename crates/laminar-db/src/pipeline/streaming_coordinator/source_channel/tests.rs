@@ -12,7 +12,7 @@ fn batch() -> RecordBatch {
 fn message(source_idx: usize) -> SourceMsg {
     SourceMsg::Batch {
         source_idx,
-        batch: batch(),
+        batch: batch().into(),
         cursor: SourceBatchCursor::Complete(SourceCheckpoint::new()),
     }
 }

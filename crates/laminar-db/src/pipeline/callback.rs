@@ -10,7 +10,7 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use laminar_connectors::checkpoint::SourceCheckpoint;
 use laminar_connectors::config::ConnectorConfig;
-use laminar_connectors::connector::{SourceConnector, SourcePosition};
+use laminar_connectors::connector::{EventTimeFloor, SourceConnector, SourcePosition};
 use laminar_core::checkpoint::{CheckpointAttempt, CheckpointAttemptRelation};
 use laminar_core::checkpoint::{CheckpointBarrier, CheckpointBarrierInjector};
 use laminar_core::cluster::control::CheckpointAssignmentFence;
@@ -651,6 +651,24 @@ pub trait PipelineCallback: Send + 'static {
         batch: &RecordBatch,
         admission_floor: i64,
     ) -> Result<(), CycleError>;
+
+    /// Extract watermark from a batch, then from the event-time floor its connector reported with
+    /// it: the earliest event time the source's later rows can carry. The default ignores the
+    /// floor, so a callback that delegates to another must forward this method as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the source batch has invalid event-time metadata.
+    fn extract_watermark_with_floor(
+        &mut self,
+        source_name: &str,
+        batch: &RecordBatch,
+        event_time_floor: Option<&EventTimeFloor>,
+        admission_floor: i64,
+    ) -> Result<(), CycleError> {
+        let _ = event_time_floor;
+        self.extract_watermark(source_name, batch, admission_floor)
+    }
 
     /// Install the exact input-channel inventory carried by a source cursor.
     ///

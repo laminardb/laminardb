@@ -29,7 +29,7 @@ async fn source_queue_charge_follows_parked_and_staged_input_until_admission() {
     .unwrap();
     let message = || SourceMsg::Batch {
         source_idx: 0,
-        batch: batch.clone(),
+        batch: batch.clone().into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     };
     tx.send(message()).await.unwrap();
@@ -201,7 +201,7 @@ async fn source_queue_rejects_oversized_batches() {
     assert!(
         tx.try_send(SourceMsg::Batch {
             source_idx: 0,
-            batch,
+            batch: batch.into(),
             cursor: SourceBatchCursor::Complete(SourceCheckpoint::new()),
         })
         .is_err(),
@@ -288,11 +288,23 @@ fn source_metadata_stays_row_aligned_and_mutations_are_route_admitted() {
     )
     .unwrap();
 
-    assert_eq!(output.schema(), positioned_schema);
-    assert!(output.column_by_name(SOURCE_MUTATION_COLUMN).is_none());
-    assert!(output.column_by_name(SOURCE_PARTITION_COLUMN).is_some());
-    assert!(output.column_by_name(SOURCE_ORDER_KEY_COLUMN).is_some());
-    assert!(output.column_by_name(SOURCE_SUB_OFFSET_COLUMN).is_some());
+    assert_eq!(output.records.schema(), positioned_schema);
+    assert!(output
+        .records
+        .column_by_name(SOURCE_MUTATION_COLUMN)
+        .is_none());
+    assert!(output
+        .records
+        .column_by_name(SOURCE_PARTITION_COLUMN)
+        .is_some());
+    assert!(output
+        .records
+        .column_by_name(SOURCE_ORDER_KEY_COLUMN)
+        .is_some());
+    assert!(output
+        .records
+        .column_by_name(SOURCE_SUB_OFFSET_COLUMN)
+        .is_some());
 
     let (_tx, rx) = test_source_channel(1);
     let (_control_tx, control_rx) = mpsc::bounded_async::<crate::pipeline::ControlMsg>(1);
@@ -309,7 +321,7 @@ fn source_metadata_stays_row_aligned_and_mutations_are_route_admitted() {
     coordinator
         .stage_batch(
             0,
-            &output,
+            output,
             SourceBatchCursor::Complete(checkpoint_at(1)),
             &mut callback,
             &mut events,
@@ -329,10 +341,19 @@ fn source_metadata_stays_row_aligned_and_mutations_are_route_admitted() {
         b"o2"
     );
     assert_eq!(
-        coordinator.pending_watermark_batches[0].batch.schema(),
+        coordinator.pending_watermark_batches[0]
+            .batch
+            .records
+            .schema(),
         positioned_schema
     );
-    assert_eq!(coordinator.pending_watermark_batches[0].batch.num_rows(), 2);
+    assert_eq!(
+        coordinator.pending_watermark_batches[0]
+            .batch
+            .records
+            .num_rows(),
+        2
+    );
     assert_eq!(events, 2);
 
     let mutations = SourceBatch::positioned(records, positions)
@@ -353,7 +374,7 @@ fn source_metadata_stays_row_aligned_and_mutations_are_route_admitted() {
     let error = coordinator
         .stage_batch(
             0,
-            &mutations,
+            mutations.clone(),
             SourceBatchCursor::Complete(checkpoint_at(2)),
             &mut callback,
             &mut events,
@@ -367,7 +388,7 @@ fn source_metadata_stays_row_aligned_and_mutations_are_route_admitted() {
     coordinator
         .stage_batch(
             0,
-            &mutations,
+            mutations,
             SourceBatchCursor::Complete(checkpoint_at(2)),
             &mut callback,
             &mut events,
@@ -417,7 +438,7 @@ fn full_changelog_route_bypasses_generic_late_filtering() {
     coordinator
         .stage_batch(
             0,
-            &batch,
+            batch.into(),
             SourceBatchCursor::Complete(checkpoint_at(1)),
             &mut callback,
             &mut events,
@@ -449,7 +470,7 @@ fn source_preparation_failure_does_not_stage_offset_or_data() {
     let error = coordinator
         .stage_batch(
             0,
-            &int_batch(1),
+            int_batch(1).into(),
             SourceBatchCursor::Complete(checkpoint_at(9)),
             &mut callback,
             &mut events,
@@ -485,7 +506,7 @@ async fn fully_filtered_batch_executes_an_empty_progress_cycle() {
 
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -527,7 +548,7 @@ async fn watermark_extraction_failure_faults_before_cycle_publication() {
     let cycle_input_rows = Arc::clone(&callback.cycle_input_rows);
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -677,7 +698,7 @@ fn stale_cancelled_barrier_does_not_fence_later_source_data() {
         .process_msg(
             SourceMsg::Batch {
                 source_idx: 0,
-                batch: int_batch(11),
+                batch: int_batch(11).into(),
                 cursor: SourceBatchCursor::Complete(checkpoint_at(8)),
             }
             .into(),
@@ -713,7 +734,7 @@ async fn ready_completion_does_not_drop_the_parked_intake_message() {
     coordinator.parked_source_msg = Some(
         SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(42),
+            batch: int_batch(42).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(8)),
         }
         .into(),
@@ -769,7 +790,7 @@ async fn external_commit_pressure_keeps_completion_live_and_source_queued() {
     source_tx
         .send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(42),
+            batch: int_batch(42).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(8)),
         })
         .await
@@ -903,7 +924,7 @@ async fn assert_checkpoint_backpressure_releases_input_with_cut(
     source_tx
         .send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(42),
+            batch: int_batch(42).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(8)),
         })
         .await
@@ -2135,7 +2156,7 @@ async fn checkpoint_control_fault_stops_before_post_fault_batch_executes() {
     source_tx
         .send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(42),
+            batch: int_batch(42).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
         })
         .await
@@ -2281,7 +2302,7 @@ async fn terminal_handoff_capture_fences_post_cut_work_but_intermediate_cut_stay
     source_tx
         .send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(42),
+            batch: int_batch(42).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(2)),
         })
         .await
@@ -2423,7 +2444,7 @@ async fn recovery_intake_gate_blocks_compute_and_discards_shutdown_open_epoch() 
 
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -2443,7 +2464,7 @@ async fn recovery_intake_gate_blocks_compute_and_discards_shutdown_open_epoch() 
     intake_gate.store(true, Ordering::Release);
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(2),
+        batch: int_batch(2).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(2)),
     })
     .await
@@ -2480,7 +2501,7 @@ async fn recovery_intake_reopen_processes_backlog_before_periodic_checkpoint() {
 
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -2636,7 +2657,7 @@ async fn intake_gate_close_after_receive_parks_fifo_message_until_reopen() {
 
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -2649,7 +2670,7 @@ async fn intake_gate_close_after_receive_parks_fifo_message_until_reopen() {
         Duration::from_secs(1),
         tx.send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(2),
+            batch: int_batch(2).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(2)),
         }),
     )
@@ -6344,7 +6365,7 @@ async fn process_lease_loss_wakes_a_source_blocked_on_the_bounded_fifo() {
     let (tx, rx) = test_source_channel(1);
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -6362,7 +6383,7 @@ async fn process_lease_loss_wakes_a_source_blocked_on_the_bounded_fifo() {
         &tx,
         SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(2),
+            batch: int_batch(2).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(2)),
         },
         &shutdown,
@@ -6388,7 +6409,7 @@ async fn shutdown_wakes_a_source_blocked_on_the_bounded_fifo_without_cluster_aut
     let (tx, rx) = test_source_channel(1);
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -6398,7 +6419,7 @@ async fn shutdown_wakes_a_source_blocked_on_the_bounded_fifo_without_cluster_aut
         &tx,
         SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(2),
+            batch: int_batch(2).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(2)),
         },
         &shutdown,
@@ -6451,7 +6472,7 @@ async fn process_lease_loss_between_drain_and_execute_prevents_cycle_publication
     let written_rows = Arc::clone(&callback.written_rows);
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -8455,7 +8476,7 @@ fn incremental_assignment_cursor_preserves_complete_cut_and_rotation_replaces_it
     coordinator
         .stage_batch(
             0,
-            &int_batch(1),
+            int_batch(1).into(),
             SourceBatchCursor::Incremental(delta),
             &mut callback,
             &mut events,
@@ -8505,7 +8526,7 @@ fn incremental_assignment_cursor_preserves_complete_cut_and_rotation_replaces_it
     coordinator
         .stage_batch(
             0,
-            &int_batch(2),
+            int_batch(2).into(),
             SourceBatchCursor::Complete(replacement),
             &mut callback,
             &mut events,
@@ -8531,7 +8552,7 @@ fn incremental_assignment_cursor_preserves_complete_cut_and_rotation_replaces_it
     let error = coordinator
         .stage_batch(
             0,
-            &int_batch(3),
+            int_batch(3).into(),
             SourceBatchCursor::Incremental(stale),
             &mut callback,
             &mut events,
@@ -8548,7 +8569,7 @@ fn incremental_assignment_cursor_preserves_complete_cut_and_rotation_replaces_it
     coordinator
         .stage_batch(
             0,
-            &int_batch(4),
+            int_batch(4).into(),
             SourceBatchCursor::Incremental(rollback),
             &mut callback,
             &mut events,
@@ -9839,7 +9860,7 @@ async fn fatal_cycle_error_faults_exactly_once() {
 
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -9881,7 +9902,7 @@ async fn recovery_cycle_error_faults_best_effort() {
 
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -9924,7 +9945,7 @@ async fn halt_cycle_error_exits_cleanly() {
     callback.halt_at_cycle = Some(1);
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -9953,7 +9974,7 @@ async fn permanent_halt_skips_shutdown_graph_drain_and_beats_existing_fault() {
     coordinator.parked_source_msg = Some(
         SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(7),
+            batch: int_batch(7).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(7)),
         }
         .into(),
@@ -10024,7 +10045,7 @@ async fn publication_failure_does_not_settle_offsets_or_write_sinks_and_faults_a
         let written_rows = Arc::clone(&callback.written_rows);
         tx.send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(1),
+            batch: int_batch(1).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(7)),
         })
         .await
@@ -10120,7 +10141,7 @@ async fn mv_quota_failure_discards_source_cursors_and_faults_every_delivery_mode
 
         tx.send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(1),
+            batch: int_batch(1).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(7)),
         })
         .await
@@ -10182,7 +10203,7 @@ async fn fatal_cycle_error_faults_at_least_once_before_publication() {
 
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -10233,7 +10254,7 @@ fn source_data_after_barrier_returns_invariant_fault() {
         .process_msg(
             SourceMsg::Batch {
                 source_idx: 0,
-                batch: int_batch(99),
+                batch: int_batch(99).into(),
                 cursor: SourceBatchCursor::Complete(checkpoint_at(8)),
             }
             .into(),
@@ -10268,7 +10289,7 @@ async fn exactly_once_sink_fault_faults_pipeline() {
 
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch: int_batch(1),
+        batch: int_batch(1).into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -10354,7 +10375,7 @@ async fn test_coordinator_direct_channel() {
         RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3]))]).unwrap();
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch,
+        batch: batch.into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -10702,7 +10723,7 @@ async fn committed_cut_with_successor_failure_acks_then_faults_before_next_write
     source_tx
         .send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(12),
+            batch: int_batch(12).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(attempt.epoch + 1)),
         })
         .await
@@ -10816,7 +10837,7 @@ async fn shutdown_does_not_synthesize_final_checkpoint() {
     let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
     tx.send(SourceMsg::Batch {
         source_idx: 0,
-        batch,
+        batch: batch.into(),
         cursor: SourceBatchCursor::Complete(checkpoint_at(1)),
     })
     .await
@@ -10900,7 +10921,7 @@ async fn shutdown_drain_ignores_barrier_and_processes_following_batch() {
     source_tx
         .send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(7),
+            batch: int_batch(7).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(attempt.epoch + 1)),
         })
         .await
@@ -11122,7 +11143,7 @@ async fn test_barrier_excludes_post_barrier_data() {
         .process_msg(
             SourceMsg::Batch {
                 source_idx: 0,
-                batch: batch_1,
+                batch: batch_1.into(),
                 cursor: SourceBatchCursor::Complete(checkpoint_at(10)),
             }
             .into(),
@@ -11154,7 +11175,7 @@ async fn test_barrier_excludes_post_barrier_data() {
         .process_msg(
             SourceMsg::Batch {
                 source_idx: 1,
-                batch: batch_s1,
+                batch: batch_s1.into(),
                 cursor: SourceBatchCursor::Complete(checkpoint_at(5)),
             }
             .into(),
@@ -11377,7 +11398,7 @@ async fn quiet_source_deferral_retries_before_reading_another_message() {
     source_tx
         .send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(7),
+            batch: int_batch(7).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(10)),
         })
         .await
@@ -11429,7 +11450,7 @@ async fn deferred_replay_keeps_its_source_frontier_pin_until_settlement() {
     source_tx
         .send(SourceMsg::Batch {
             source_idx: 0,
-            batch: int_batch(7),
+            batch: int_batch(7).into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(10)),
         })
         .await
@@ -11441,7 +11462,7 @@ async fn deferred_replay_keeps_its_source_frontier_pin_until_settlement() {
         source_tx
             .send(SourceMsg::Batch {
                 source_idx: 0,
-                batch: int_batch(8),
+                batch: int_batch(8).into(),
                 cursor: SourceBatchCursor::Complete(checkpoint_at(20)),
             })
             .await
@@ -11498,7 +11519,7 @@ async fn deferred_replay_drains_before_admitting_queued_source_input() {
         source_tx
             .send(SourceMsg::Batch {
                 source_idx: 0,
-                batch: int_batch(8),
+                batch: int_batch(8).into(),
                 cursor: SourceBatchCursor::Complete(checkpoint_at(20)),
             })
             .await
@@ -11586,6 +11607,17 @@ impl PipelineCallback for HeadroomCallback {
         admission_floor: i64,
     ) -> Result<(), CycleError> {
         self.inner.extract_watermark(s, b, admission_floor)
+    }
+
+    fn extract_watermark_with_floor(
+        &mut self,
+        s: &str,
+        b: &RecordBatch,
+        floor: Option<&laminar_connectors::connector::EventTimeFloor>,
+        admission_floor: i64,
+    ) -> Result<(), CycleError> {
+        self.inner
+            .extract_watermark_with_floor(s, b, floor, admission_floor)
     }
     fn reconcile_source_input_channels(
         &mut self,
@@ -11753,7 +11785,7 @@ async fn run_with_source_headroom(headroom: usize) -> (ExitReason, u32, Vec<u64>
         .unwrap();
         tx.send(SourceMsg::Batch {
             source_idx: 0,
-            batch,
+            batch: batch.into(),
             cursor: SourceBatchCursor::Complete(checkpoint_at(u64::try_from(i).unwrap())),
         })
         .await

@@ -636,6 +636,42 @@ pub struct SourceBatch {
     row_positions: Option<SourceRowPositions>,
     mutations: Option<Box<[SourceMutation]>>,
     cursor: Option<SourceBatchCursor>,
+    event_time_floor: Option<EventTimeFloor>,
+}
+
+/// The earliest event time a source's later rows can carry in one column.
+///
+/// A source whose upstream reports progress without new rows, such as a change stream whose
+/// server time moves on while its collection is quiet, reports that time so event time keeps
+/// advancing. The floor covers every input channel of the source. It moves the watermark as a row
+/// at that time would, and only when the column is the source's watermark column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventTimeFloor {
+    column: Arc<str>,
+    timestamp_ms: i64,
+}
+
+impl EventTimeFloor {
+    /// A floor at `timestamp_ms`, in milliseconds since the Unix epoch, for `column`.
+    #[must_use]
+    pub const fn new(column: Arc<str>, timestamp_ms: i64) -> Self {
+        Self {
+            column,
+            timestamp_ms,
+        }
+    }
+
+    /// The event-time column the floor bounds.
+    #[must_use]
+    pub fn column(&self) -> &str {
+        &self.column
+    }
+
+    /// The floor, in milliseconds since the Unix epoch.
+    #[must_use]
+    pub const fn timestamp_ms(&self) -> i64 {
+        self.timestamp_ms
+    }
 }
 
 /// Source progress captured with one emitted batch.
@@ -656,6 +692,7 @@ impl SourceBatch {
             row_positions: None,
             mutations: None,
             cursor: None,
+            event_time_floor: None,
         }
     }
 
@@ -673,6 +710,7 @@ impl SourceBatch {
             row_positions: Some(row_positions),
             mutations: None,
             cursor: None,
+            event_time_floor: None,
         })
     }
 
@@ -721,6 +759,18 @@ impl SourceBatch {
         self.cursor.take()
     }
 
+    /// Report the earliest event time the source's rows after this batch can carry.
+    #[must_use]
+    pub fn with_event_time_floor(mut self, floor: EventTimeFloor) -> Self {
+        self.event_time_floor = Some(floor);
+        self
+    }
+
+    /// Remove the event-time floor reported with this batch, when present.
+    pub fn take_event_time_floor(&mut self) -> Option<EventTimeFloor> {
+        self.event_time_floor.take()
+    }
+
     /// Deterministic row positions, when supplied by the connector.
     #[must_use]
     pub const fn row_positions(&self) -> Option<&SourceRowPositions> {
@@ -761,6 +811,7 @@ impl SourceBatch {
             row_positions,
             mutations,
             cursor: _,
+            event_time_floor: _,
         } = self;
         match (capability, row_positions) {
             (SourceRowPositionCapability::Unavailable, None) if mutations.is_none() => Ok(records),

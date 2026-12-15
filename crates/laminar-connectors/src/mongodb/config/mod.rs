@@ -34,6 +34,7 @@ const SOURCE_CONFIG_KEYS: &[&str] = &[
     "objectid.columns",
     "document.json.column",
     "change.time.column",
+    "change.time.idle.advance",
     "pipeline",
     "max.buffered.bytes",
     "laminar.source.name",
@@ -181,9 +182,15 @@ pub struct MongoDbSourceConfig {
     pub document_json_column: Option<String>,
 
     /// Document-mode `TIMESTAMP NOT NULL` column that receives each change's server wall time,
-    /// deletes included, so a watermark can follow the changes.
+    /// deletes included, so a watermark can follow the changes. See `change_time_idle_advance`.
     #[serde(default)]
     pub change_time_column: Option<String>,
+
+    /// Whether the change-time column advances with the server's cluster time while the
+    /// collection is quiet. Each change's time is then its wall time lifted to its cluster
+    /// time's second.
+    #[serde(default)]
+    pub change_time_idle_advance: bool,
 
     /// Additional `$match` stages applied when the change stream opens.
     #[serde(default)]
@@ -210,6 +217,7 @@ impl Default for MongoDbSourceConfig {
             objectid_columns: Vec::new(),
             document_json_column: None,
             change_time_column: None,
+            change_time_idle_advance: false,
             pipeline: Vec::new(),
             max_buffered_bytes: default_max_buffered_bytes(),
         }
@@ -294,6 +302,13 @@ impl MongoDbSourceConfig {
                     ));
                 }
             }
+        }
+        if self.change_time_idle_advance && self.change_time_column.is_none() {
+            return Err(ConnectorError::ConfigurationError(
+                "MongoDB CDC change.time.idle.advance requires change.time.column: it advances \
+                 that column while the collection is quiet"
+                    .into(),
+            ));
         }
         match self.output_mode {
             SourceOutputMode::History => {
@@ -398,6 +413,9 @@ impl MongoDbSourceConfig {
         cfg.change_time_column = config
             .get("change.time.column")
             .map(|column| column.trim().to_string());
+        cfg.change_time_idle_advance = config
+            .get_parsed::<bool>("change.time.idle.advance")?
+            .unwrap_or(false);
         if let Some(pipeline) = config.get("pipeline") {
             cfg.pipeline = parse_pipeline_property(pipeline)?;
         }

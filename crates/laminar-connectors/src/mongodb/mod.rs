@@ -207,8 +207,14 @@ fn mongodb_cdc_config_keys() -> Vec<ConfigKeySpec> {
         ConfigKeySpec::optional(
             "change.time.column",
             "Document-mode TIMESTAMP NOT NULL column receiving each change's server wall time \
-             (MongoDB 6.0 or later), deletes included",
+             (MongoDB 6.0 or later), deletes included; see change.time.idle.advance",
             "",
+        ),
+        ConfigKeySpec::optional(
+            "change.time.idle.advance",
+            "Advance change.time.column with the server's cluster time while the collection is \
+             quiet; each change's time is then its wall time lifted to its cluster time's second",
+            "false",
         ),
         ConfigKeySpec::optional(
             "pipeline",

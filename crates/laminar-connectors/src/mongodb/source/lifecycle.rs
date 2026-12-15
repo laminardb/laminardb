@@ -164,6 +164,9 @@ impl SourceConnector for MongoDbCdcSource {
         if let Some(column) = parsed.change_time_column {
             identity.insert("change.time.column".into(), column);
         }
+        if parsed.change_time_idle_advance {
+            identity.insert("change.time.idle.advance".into(), "true".into());
+        }
         Ok(Some(identity))
     }
 
@@ -386,6 +389,9 @@ impl SourceConnector for MongoDbCdcSource {
         Ok(match (parsed.output_mode, parsed.snapshot_mode) {
             (SourceOutputMode::Insert, _) => contract.with_cluster_singleton_refusal(
                 "cluster MongoDB CDC sources do not support output.mode=insert; it runs only in embedded and single-node mode",
+            ),
+            _ if parsed.change_time_idle_advance => contract.with_cluster_singleton_refusal(
+                "cluster MongoDB CDC sources do not support change.time.idle.advance; it runs only in embedded and single-node mode",
             ),
             // Any one node may follow the change stream: it resumes after the committed token,
             // the whole cursor (projected updates carry their images).

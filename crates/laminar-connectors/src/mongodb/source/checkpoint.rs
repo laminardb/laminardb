@@ -141,6 +141,21 @@ pub(super) fn decode_resume_token(encoded: &str) -> Result<ResumeToken, Connecto
     mongodb::bson::from_slice(&bytes).map_err(|e| invalid(&e))
 }
 
+/// The cluster time at the head of a resume token, or `None` for a layout this connector does not
+/// know. MongoDB does not document the format; 6.0 to 8.0 begin the hex `_data` with the
+/// key-string timestamp type byte `82` and the big-endian seconds and increment.
+pub(super) fn resume_token_cluster_time(token: &str) -> Option<Timestamp> {
+    let value: serde_json::Value = serde_json::from_str(token).ok()?;
+    let head = value.get("_data")?.as_str()?.get(..18)?;
+    if !head.is_ascii() || !head[..2].eq_ignore_ascii_case("82") {
+        return None;
+    }
+    Some(Timestamp {
+        time: u32::from_str_radix(&head[2..10], 16).ok()?,
+        increment: u32::from_str_radix(&head[10..18], 16).ok()?,
+    })
+}
+
 pub(super) fn canonical_resume_token(token: &str) -> Result<String, ConnectorError> {
     if token.is_empty() || token.len() > MAX_RESUME_TOKEN_BYTES {
         return Err(ConnectorError::ConfigurationError(format!(

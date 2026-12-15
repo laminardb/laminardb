@@ -4,12 +4,11 @@ use super::{
     acknowledge_latest_source_commit, poll_source_once, prepare_encoded_source_batch,
     run_source_operation, send_source_msg, source_operation_deadline_error, spawn_source_actor,
     take_batch_cursor, try_source_checkpoint, wait_source_barrier_release, wait_source_idle, Arc,
-    AtomicBool, CheckpointBarrierInjector, OwnedSourceTasks, PipelineConfig,
-    PreparedSourceGeneration, RecordBatch, SourceBarrierSignal, SourceBatchCursor,
-    SourceCheckpoint, SourceCheckpointUnavailablePolicy, SourceConnectorLifecycle, SourceFault,
-    SourceHandle, SourceInputMode, SourceMsg, SourceMsgTx, SourceOperationOutcome,
-    SourcePollOutcome, SourceTaskExitGuard, SourceTaskLease, TrackedSourceRegistration,
-    SHUTDOWN_DRAIN_BUDGET,
+    AtomicBool, CheckpointBarrierInjector, OwnedSourceTasks, PipelineConfig, PreparedSourceBatch,
+    PreparedSourceGeneration, SourceBarrierSignal, SourceBatchCursor, SourceCheckpoint,
+    SourceCheckpointUnavailablePolicy, SourceConnectorLifecycle, SourceFault, SourceHandle,
+    SourceInputMode, SourceMsg, SourceMsgTx, SourceOperationOutcome, SourcePollOutcome,
+    SourceTaskExitGuard, SourceTaskLease, TrackedSourceRegistration, SHUTDOWN_DRAIN_BUDGET,
 };
 #[cfg(feature = "cluster")]
 use super::{
@@ -173,7 +172,7 @@ impl SourceActorSpawner<'_> {
 
             let mut lifecycle = SourceConnectorLifecycle::default();
             let mut pending_barrier = None;
-            let mut pending_batch: Option<RecordBatch> = None;
+            let mut pending_batch: Option<PreparedSourceBatch> = None;
             #[cfg(feature = "cluster")]
             let mut active_source_drain: Option<ActiveSourceDrain> = None;
 

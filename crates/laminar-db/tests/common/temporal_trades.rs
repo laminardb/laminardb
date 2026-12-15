@@ -1,12 +1,15 @@
-//! Kafka trades for the CDC tests that price them through a temporal join on a rates source.
+//! Trades for the CDC tests that price them through a temporal join on a rates source.
 
 use std::time::Duration;
 
+#[cfg(feature = "kafka")]
 use rdkafka::config::ClientConfig;
+#[cfg(feature = "kafka")]
 use rdkafka::producer::{FutureProducer, FutureRecord};
 
 /// The watermarked `trades` source: JSON objects `{"id", "key", "at"}` on `topic`, `at` in epoch
 /// milliseconds.
+#[cfg(feature = "kafka")]
 pub fn trades_source(brokers: &str, topic: &str) -> String {
     format!(
         "CREATE SOURCE trades (id BIGINT NOT NULL, key BIGINT NOT NULL, at TIMESTAMP NOT NULL, \
@@ -17,6 +20,7 @@ pub fn trades_source(brokers: &str, topic: &str) -> String {
 }
 
 /// Produce `(id, key, at)` trades to `topic`.
+#[cfg(feature = "kafka")]
 pub async fn produce_trades(brokers: &str, topic: &str, trades: &[(i64, i64, i64)]) {
     let producer: FutureProducer = ClientConfig::new()
         .set("bootstrap.servers", brokers)

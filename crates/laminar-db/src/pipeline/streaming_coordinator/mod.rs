@@ -18,7 +18,7 @@ use laminar_connectors::checkpoint::SourceCheckpointDelta;
 use laminar_connectors::connector::{
     schema_with_source_mutations_and_row_positions, schema_with_source_row_positions,
     strip_source_row_positions, ConnectorCancellationPolicy, ConnectorTaskTracker,
-    DeliveryGuarantee, ReplayRequirement, SourceBatch, SourceBatchCursor,
+    DeliveryGuarantee, EventTimeFloor, ReplayRequirement, SourceBatch, SourceBatchCursor,
     SourceCheckpointUnavailablePolicy, SourceConnector, SourceConsistency, SourceContract,
     SourceInputMode, SourcePosition, SourceRowPositionCapability, SourceStart,
     SOURCE_MUTATION_COLUMN,
@@ -331,8 +331,8 @@ fn prepare_encoded_source_batch(
     primary_key: &[String],
     primary_key_indices: &[usize],
     capability: SourceRowPositionCapability,
-    batch: SourceBatch,
-) -> Result<RecordBatch, laminar_core::streaming::StreamingError> {
+    mut batch: SourceBatch,
+) -> Result<PreparedSourceBatch, laminar_core::streaming::StreamingError> {
     validate_source_batch(
         source_name,
         expected_schema,
@@ -340,13 +340,18 @@ fn prepare_encoded_source_batch(
         primary_key_indices,
         &batch.records,
     )?;
-    batch
+    let event_time_floor = batch.take_event_time_floor();
+    let records = batch
         .into_records_with_metadata(capability, positioned_schema, mutation_schema)
         .map_err(|error| {
             laminar_core::streaming::StreamingError::InvalidConfig(format!(
                 "source '{source_name}' emitted invalid source metadata: {error}"
             ))
-        })
+        })?;
+    Ok(PreparedSourceBatch {
+        records,
+        event_time_floor,
+    })
 }
 
 impl std::ops::Deref for TrackedSourceRegistration {
@@ -388,11 +393,40 @@ pub enum ExitReason {
     Fault(String),
 }
 
+/// One source batch as the coordinator stages it: the rows with their hidden source metadata,
+/// and the event-time floor the connector reported with them.
+#[derive(Debug, Clone)]
+pub(super) struct PreparedSourceBatch {
+    records: RecordBatch,
+    event_time_floor: Option<EventTimeFloor>,
+}
+
+impl From<RecordBatch> for PreparedSourceBatch {
+    fn from(records: RecordBatch) -> Self {
+        Self {
+            records,
+            event_time_floor: None,
+        }
+    }
+}
+
 struct PendingWatermarkBatch {
     source_name: Arc<str>,
-    batch: RecordBatch,
+    batch: PreparedSourceBatch,
     admission_floor: i64,
     input_channels: Option<Arc<[Vec<u8>]>>,
+}
+
+impl PendingWatermarkBatch {
+    fn observe(self, callback: &mut impl PipelineCallback) -> Result<(), CycleError> {
+        callback.reconcile_source_input_channels(&self.source_name, self.input_channels)?;
+        callback.extract_watermark_with_floor(
+            &self.source_name,
+            &self.batch.records,
+            self.batch.event_time_floor.as_ref(),
+            self.admission_floor,
+        )
+    }
 }
 
 /// Single-task pipeline coordinator — no core threads.

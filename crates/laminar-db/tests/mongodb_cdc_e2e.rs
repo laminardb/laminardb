@@ -2557,14 +2557,12 @@ async fn history_appends_every_event_to_iceberg() {
 #[path = "common/kafka.rs"]
 mod kafka;
 // Shared with the PostgreSQL CDC tests.
-#[cfg(feature = "kafka")]
 #[path = "common/temporal_trades.rs"]
 mod temporal_trades;
 #[path = "common/view_totals.rs"]
 mod view_totals;
 
 /// Each trade id's joined rate in the output collection; an id seen twice must agree.
-#[cfg(feature = "kafka")]
 async fn priced(collection: &mongodb::Collection<Document>) -> BTreeMap<i64, Option<i64>> {
     let mut priced = BTreeMap::new();
     let rows: Vec<Document> = collection
@@ -2584,6 +2582,65 @@ async fn priced(collection: &mongodb::Collection<Document>) -> BTreeMap<i64, Opt
         );
     }
     priced
+}
+
+/// A rates document source keyed by `_id` whose change time carries its watermark; `options`
+/// appends source options.
+fn rates_source(database: &str, options: &str) -> String {
+    format!(
+        "CREATE SOURCE rates (_id BIGINT NOT NULL, rate BIGINT, changed_at TIMESTAMP NOT NULL, \
+         PRIMARY KEY (_id), WATERMARK FOR changed_at AS changed_at - INTERVAL '1' SECOND) \
+         FROM \"mongodb-cdc\" ('connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
+         'collection' = 'rates', 'output.mode' = 'document', \
+         'full.document.mode' = 'required', 'change.time.column' = 'changed_at'{options})"
+    )
+}
+
+fn priced_sink(database: &str) -> String {
+    format!(
+        "CREATE SINK priced_out FROM priced INTO \"mongodb-sink\" (\
+         'connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
+         'collection' = 'priced', 'write.mode' = 'insert', 'auto.create' = 'true')"
+    )
+}
+
+/// Rates `100 + key` for keys 0 to 3, then key 1 at 500: instants before and after that update.
+async fn seed_rates(rates: &mongodb::Collection<Document>) -> (i64, i64) {
+    for key in 0..4_i64 {
+        rates
+            .insert_one(doc! {"_id": key, "rate": 100 + key})
+            .await
+            .unwrap();
+    }
+    let before_update = temporal_trades::instant_between_changes().await;
+    rates
+        .replace_one(doc! {"_id": 1_i64}, doc! {"rate": 500_i64})
+        .await
+        .unwrap();
+    (
+        before_update,
+        temporal_trades::instant_between_changes().await,
+    )
+}
+
+/// Key 2 moves to 700 and key 3 is deleted while the pipeline is down.
+async fn change_rates_while_down(rates: &mongodb::Collection<Document>) {
+    rates
+        .replace_one(doc! {"_id": 2_i64}, doc! {"rate": 700_i64})
+        .await
+        .unwrap();
+    rates.delete_one(doc! {"_id": 3_i64}).await.unwrap();
+}
+
+/// The rate trade `id` on key `id % 4` joins: trades 0 to 3 precede the update of key 1, trades 4
+/// to 7 follow it, and trades from 8 follow the changes made while the pipeline was down.
+fn joined_rate(id: i64) -> Option<i64> {
+    match id % 4 {
+        2 if id >= 8 => Some(700),
+        3 if id >= 8 => None,
+        1 if id >= 4 => Some(500),
+        key => Some(100 + key),
+    }
 }
 
 /// A document source whose change-time column carries a watermark is an ordered event-time
@@ -2611,22 +2668,12 @@ async fn a_document_source_is_the_right_side_of_a_temporal_join_across_restart()
     let topic = unique("trades");
     kafka::create_topic(brokers, &topic, 1).await;
     let statements = vec![
-        format!(
-            "CREATE SOURCE rates (_id BIGINT NOT NULL, rate BIGINT, changed_at TIMESTAMP NOT NULL, \
-             PRIMARY KEY (_id), WATERMARK FOR changed_at AS changed_at - INTERVAL '1' SECOND) \
-             FROM \"mongodb-cdc\" ('connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
-             'collection' = 'rates', 'output.mode' = 'document', \
-             'full.document.mode' = 'required', 'change.time.column' = 'changed_at')"
-        ),
+        rates_source(&database, ""),
         temporal_trades::trades_source(brokers, &topic),
         "CREATE STREAM priced AS SELECT t.id AS id, r.rate AS rate FROM trades t \
          LEFT JOIN rates FOR SYSTEM_TIME AS OF t.at AS r ON t.key = r._id"
             .to_string(),
-        format!(
-            "CREATE SINK priced_out FROM priced INTO \"mongodb-sink\" (\
-             'connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
-             'collection' = 'priced', 'write.mode' = 'insert', 'auto.create' = 'true')"
-        ),
+        priced_sink(&database),
     ];
     let storage = tempfile::tempdir().unwrap();
     let mut expected = BTreeMap::new();
@@ -2634,18 +2681,7 @@ async fn a_document_source_is_the_right_side_of_a_temporal_join_across_restart()
         let db = open(storage.path()).await;
         execute_all(&db, &statements).await;
         db.start().await.expect("start");
-        for key in 0..4_i64 {
-            rates
-                .insert_one(doc! {"_id": key, "rate": 100 + key})
-                .await
-                .unwrap();
-        }
-        let before_update = temporal_trades::instant_between_changes().await;
-        rates
-            .replace_one(doc! {"_id": 1_i64}, doc! {"rate": 500_i64})
-            .await
-            .unwrap();
-        let after_update = temporal_trades::instant_between_changes().await;
+        let (before_update, after_update) = seed_rates(&rates).await;
         // A later change moves the rates' watermark past every trade.
         rates.insert_one(doc! {"_id": 99_i64}).await.unwrap();
         let trades: Vec<_> = (0..8)
@@ -2655,25 +2691,14 @@ async fn a_document_source_is_the_right_side_of_a_temporal_join_across_restart()
             })
             .collect();
         temporal_trades::produce_trades(brokers, &topic, &trades).await;
-        for (id, key, _) in &trades {
-            let joined = if *key == 1 && *id >= 4 {
-                500
-            } else {
-                100 + key
-            };
-            expected.insert(*id, Some(joined));
-        }
+        expected.extend((0..8).map(|id| (id, joined_rate(id))));
         let observed = eventually(CONVERGE, || priced(&output), |rows| rows == &expected).await;
         assert_eq!(observed, expected, "trades before the restart");
         assert!(db.checkpoint().await.unwrap().success);
         db.shutdown().await.expect("shutdown");
     }
     // Changes while the pipeline is down are replayed from the committed resume token.
-    rates
-        .replace_one(doc! {"_id": 2_i64}, doc! {"rate": 700_i64})
-        .await
-        .unwrap();
-    rates.delete_one(doc! {"_id": 3_i64}).await.unwrap();
+    change_rates_while_down(&rates).await;
     {
         let db = reopen(storage.path(), &statements).await;
         db.start().await.expect("restart");
@@ -2681,15 +2706,7 @@ async fn a_document_source_is_the_right_side_of_a_temporal_join_across_restart()
         rates.insert_one(doc! {"_id": 98_i64}).await.unwrap();
         let trades: Vec<_> = (8..12).map(|id| (id, id % 4, after_changes)).collect();
         temporal_trades::produce_trades(brokers, &topic, &trades).await;
-        for (id, key, _) in &trades {
-            let joined = match key {
-                1 => Some(500),
-                2 => Some(700),
-                3 => None,
-                key => Some(100 + key),
-            };
-            expected.insert(*id, joined);
-        }
+        expected.extend((8..12).map(|id| (id, joined_rate(id))));
         let observed = eventually(CONVERGE, || priced(&output), |rows| rows == &expected).await;
         assert_eq!(observed, expected, "trades after the restart");
         db.shutdown().await.expect("shutdown");
@@ -2697,8 +2714,86 @@ async fn a_document_source_is_the_right_side_of_a_temporal_join_across_restart()
     kafka::delete_topic(brokers, &topic).await;
 }
 
+/// With `change.time.idle.advance` a rates collection's watermark follows the server's time
+/// between changes: trades inserted into another collection join without a heartbeat write to the
+/// rates, before and after a restart made while the rates are quiet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quiet_rates_collection_prices_every_trade_without_a_heartbeat() {
+    let Some(client) = mongo(MONGO_URI).await else {
+        return;
+    };
+    let database = unique("quiet_pricing");
+    let source_db = client.database(&database);
+    collection_with_images(&source_db, "rates").await;
+    source_db.create_collection("trades").await.unwrap();
+    let rates = source_db.collection::<Document>("rates");
+    let trades = source_db.collection::<Document>("trades");
+    let output = source_db.collection::<Document>("priced");
+    let statements = vec![
+        rates_source(&database, ", 'change.time.idle.advance' = 'true'"),
+        format!(
+            "CREATE SOURCE trades (_id BIGINT NOT NULL, key BIGINT NOT NULL, at TIMESTAMP NOT NULL, \
+             WATERMARK FOR at AS at - INTERVAL '1' SECOND) FROM \"mongodb-cdc\" (\
+             'connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
+             'collection' = 'trades', 'output.mode' = 'insert')"
+        ),
+        "CREATE STREAM priced AS SELECT t._id AS id, r.rate AS rate FROM trades t \
+         LEFT JOIN rates FOR SYSTEM_TIME AS OF t.at AS r ON t.key = r._id"
+            .to_string(),
+        priced_sink(&database),
+    ];
+    let insert_trades = async |trades_at: &[(i64, i64)]| {
+        let documents = trades_at.iter().map(|(id, at)| {
+            doc! {
+                "_id": id,
+                "key": id % 4,
+                "at": mongodb::bson::DateTime::from_millis(*at),
+            }
+        });
+        trades.insert_many(documents).await.unwrap();
+    };
+    let storage = tempfile::tempdir().unwrap();
+    let mut expected = BTreeMap::new();
+    {
+        let db = open(storage.path()).await;
+        execute_all(&db, &statements).await;
+        db.start().await.expect("start");
+        let (before_update, after_update) = seed_rates(&rates).await;
+        let trades_at: Vec<_> = (0..8)
+            .map(|id| (id, if id < 4 { before_update } else { after_update }))
+            .collect();
+        insert_trades(&trades_at).await;
+        expected.extend((0..8).map(|id| (id, joined_rate(id))));
+        let observed = eventually(CONVERGE, || priced(&output), |rows| rows == &expected).await;
+        assert_eq!(observed, expected, "trades before the restart");
+        assert!(db.checkpoint().await.unwrap().success);
+        db.shutdown().await.expect("shutdown");
+    }
+    change_rates_while_down(&rates).await;
+    {
+        let db = reopen(storage.path(), &statements).await;
+        db.start().await.expect("restart");
+        let after_changes = temporal_trades::instant_between_changes().await;
+        let trades_at: Vec<_> = (8..12).map(|id| (id, after_changes)).collect();
+        insert_trades(&trades_at).await;
+        expected.extend((8..12).map(|id| (id, joined_rate(id))));
+        // Nothing writes after these trades: only the server's periodic no-op moves time on.
+        let observed = eventually(CONVERGE, || priced(&output), |rows| rows == &expected).await;
+        assert_eq!(observed, expected, "trades after the restart");
+        assert_eq!(db.last_fault(), None);
+        db.shutdown().await.expect("shutdown");
+    }
+}
+
 /// `side -> (SUM(qty), COUNT(*))` of the `totals` view.
 const SIDE_TOTALS: &str = "SELECT side, total, n FROM totals";
+
+/// Totals of the one-second windows `per_second` closes.
+const WINDOWED_VIEW: &str = "CREATE MATERIALIZED VIEW windowed AS SELECT symbol AS side, \
+                             SUM(n) AS total, COUNT(*) AS n FROM per_second GROUP BY symbol";
+
+/// `symbol -> (trades, closed one-second windows)` of the `windowed` view.
+const WINDOWED_TOTALS: &str = "SELECT side, total, n FROM windowed";
 
 /// What a `$group` over the collection holds right now.
 async fn collection_totals(levels: &mongodb::Collection<Document>) -> view_totals::Totals {
@@ -2914,9 +3009,7 @@ async fn an_insert_stream_appends_each_inserted_document_once() {
         "CREATE STREAM per_second AS SELECT symbol, COUNT(*) AS n FROM trades \
          GROUP BY symbol, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
             .to_string(),
-        "CREATE MATERIALIZED VIEW windowed AS SELECT symbol AS side, SUM(n) AS total, \
-         COUNT(*) AS n FROM per_second GROUP BY symbol"
-            .to_string(),
+        WINDOWED_VIEW.to_string(),
     ];
     let converged = async |db: &LaminarDB, expected: view_totals::Totals, context: &str| {
         let observed = eventually(
@@ -2959,7 +3052,7 @@ async fn an_insert_stream_appends_each_inserted_document_once() {
         let expected = closed_window_totals(359);
         let closed = eventually(
             CONVERGE,
-            || view_totals::read(&db, "SELECT side, total, n FROM windowed", CONVERGE),
+            || view_totals::read(&db, WINDOWED_TOTALS, CONVERGE),
             |got| got == &expected,
         )
         .await;
@@ -3001,5 +3094,71 @@ async fn an_insert_stream_appends_each_inserted_document_once() {
             "{fault}"
         );
         let _ = db.shutdown().await;
+    }
+}
+
+/// `symbol -> trades` the one-second windows of the `windowed` view have counted.
+async fn windowed_trades(db: &LaminarDB) -> BTreeMap<String, i64> {
+    view_totals::read(db, WINDOWED_TOTALS, CONVERGE)
+        .await
+        .into_iter()
+        .map(|(symbol, (trades, _windows))| (symbol, trades))
+        .collect()
+}
+
+/// An insert stream stamped with each insert's server time closes its last window while the
+/// collection is quiet, with `change.time.idle.advance` and no later insert, across a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_insert_stream_closes_its_last_window_on_a_quiet_collection() {
+    let Some(client) = mongo(MONGO_URI).await else {
+        return;
+    };
+    let database = unique("quiet_ticks");
+    client
+        .database(&database)
+        .create_collection("trades")
+        .await
+        .unwrap();
+    let trades = client.database(&database).collection::<Document>("trades");
+    let statements = vec![
+        format!(
+            "CREATE SOURCE trades (_id BIGINT NOT NULL, symbol VARCHAR, \
+             changed_at TIMESTAMP NOT NULL, \
+             WATERMARK FOR changed_at AS changed_at - INTERVAL '1' SECOND) FROM \"mongodb-cdc\" (\
+             'connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
+             'collection' = 'trades', 'output.mode' = 'insert', \
+             'change.time.column' = 'changed_at', 'change.time.idle.advance' = 'true')"
+        ),
+        "CREATE STREAM per_second AS SELECT symbol, COUNT(*) AS n FROM trades \
+         GROUP BY symbol, TUMBLE(changed_at, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
+            .to_string(),
+        WINDOWED_VIEW.to_string(),
+    ];
+    let counted =
+        |trades: i64| BTreeMap::from([("BTC".to_string(), trades), ("ETH".to_string(), trades)]);
+    let storage = tempfile::tempdir().unwrap();
+    {
+        let db = open(storage.path()).await;
+        execute_all(&db, &statements).await;
+        db.start().await.expect("start");
+        trades.insert_many((0..20_i64).map(trade)).await.unwrap();
+        let expected = counted(10);
+        let closed = eventually(CONVERGE, || windowed_trades(&db), |got| got == &expected).await;
+        assert_eq!(
+            closed, expected,
+            "the last window closes with no later insert"
+        );
+        assert!(db.checkpoint().await.unwrap().success);
+        db.shutdown().await.expect("shutdown");
+    }
+    trades.insert_many((20..30_i64).map(trade)).await.unwrap();
+    {
+        let db = reopen(storage.path(), &statements).await;
+        db.start().await.expect("restart");
+        let expected = counted(15);
+        let closed = eventually(CONVERGE, || windowed_trades(&db), |got| got == &expected).await;
+        assert_eq!(closed, expected, "inserts made while the pipeline was down");
+        assert_eq!(db.last_fault(), None);
+        db.shutdown().await.expect("shutdown");
     }
 }

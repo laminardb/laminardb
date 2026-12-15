@@ -4,19 +4,20 @@ use super::{
     strip_source_row_positions, AlignedCheckpointContext, Arc, BarrierOutcome, CheckpointAttempt,
     CheckpointBarrier, CheckpointCleanupOwner, CycleError, CycleOutcome, CyclePublicationDurations,
     Duration, FxHashMap, FxHashSet, Instant, PendingWatermarkBatch, PipelineCallback,
-    QueuedSourceMsg, RecordBatch, SourceBatchCursor, SourceCheckpoint, SourceInputMode, SourceMsg,
-    StreamingCoordinator, SOURCE_MUTATION_COLUMN,
+    PreparedSourceBatch, QueuedSourceMsg, SourceBatchCursor, SourceCheckpoint, SourceInputMode,
+    SourceMsg, StreamingCoordinator, SOURCE_MUTATION_COLUMN,
 };
 
 impl StreamingCoordinator {
     pub(super) fn stage_batch(
         &mut self,
         source_idx: usize,
-        batch: &RecordBatch,
+        prepared: PreparedSourceBatch,
         cursor: SourceBatchCursor,
         callback: &mut impl PipelineCallback,
         cycle_events: &mut u64,
     ) -> Result<(), CycleError> {
+        let batch = &prepared.records;
         let name = self.source_names.get(source_idx).cloned().ok_or_else(|| {
             CycleError::Recovery(format!(
                 "source batch referenced unknown runtime index {source_idx}"
@@ -111,7 +112,7 @@ impl StreamingCoordinator {
         }
         self.pending_watermark_batches.push(PendingWatermarkBatch {
             source_name: name,
-            batch: batch.clone(),
+            batch: prepared,
             admission_floor,
             input_channels,
         });
@@ -180,7 +181,7 @@ impl StreamingCoordinator {
                             .map_or("<unknown>", AsRef::as_ref)
                     )));
                 }
-                self.stage_batch(source_idx, &batch, cursor, callback, cycle_events)?;
+                self.stage_batch(source_idx, batch, cursor, callback, cycle_events)?;
             }
             SourceMsg::Barrier {
                 source_idx,
@@ -233,7 +234,7 @@ impl StreamingCoordinator {
                 batch,
                 cursor,
             } => self
-                .stage_batch(source_idx, &batch, cursor, callback, cycle_events)
+                .stage_batch(source_idx, batch, cursor, callback, cycle_events)
                 .err()
                 .map(|error| error.to_string()),
             SourceMsg::Barrier {

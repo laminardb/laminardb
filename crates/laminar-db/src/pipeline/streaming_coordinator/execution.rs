@@ -481,20 +481,10 @@ impl StreamingCoordinator {
             }
 
             let staged_source_progress = !self.pending_watermark_batches.is_empty();
-            let watermark_result =
-                self.pending_watermark_batches
-                    .drain(..)
-                    .try_for_each(|pending| {
-                        callback.reconcile_source_input_channels(
-                            &pending.source_name,
-                            pending.input_channels,
-                        )?;
-                        callback.extract_watermark(
-                            &pending.source_name,
-                            &pending.batch,
-                            pending.admission_floor,
-                        )
-                    });
+            let watermark_result = self
+                .pending_watermark_batches
+                .drain(..)
+                .try_for_each(|pending| pending.observe(&mut callback));
             if let Err(error) = watermark_result {
                 self.discard_pending_offsets();
                 match error {
