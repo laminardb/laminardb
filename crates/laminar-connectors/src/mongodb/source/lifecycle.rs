@@ -75,6 +75,7 @@ pub(super) fn document_projection(
             objectid_columns: &parsed.objectid_columns,
             document_json_column: parsed.document_json_column.as_deref(),
             change_time_column: parsed.change_time_column.as_deref(),
+            event_time_idle_column: parsed.event_time_idle_column(),
         },
     )
     .map(Some)

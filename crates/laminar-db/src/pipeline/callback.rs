@@ -653,8 +653,9 @@ pub trait PipelineCallback: Send + 'static {
     ) -> Result<(), CycleError>;
 
     /// Extract watermark from a batch, then from the event-time floor its connector reported with
-    /// it: the earliest event time the source's later rows can carry. The default ignores the
-    /// floor, so a callback that delegates to another must forward this method as well.
+    /// it: the event time the source declares its later rows will not fall below. The default
+    /// ignores the floor, so a callback that delegates to another must forward this method as
+    /// well.
     ///
     /// # Errors
     ///

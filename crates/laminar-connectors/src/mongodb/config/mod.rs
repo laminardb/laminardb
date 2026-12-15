@@ -35,6 +35,8 @@ const SOURCE_CONFIG_KEYS: &[&str] = &[
     "document.json.column",
     "change.time.column",
     "change.time.idle.advance",
+    "event.time.idle.column",
+    "event.time.idle.max.lag.ms",
     "pipeline",
     "max.buffered.bytes",
     "laminar.source.name",
@@ -192,6 +194,11 @@ pub struct MongoDbSourceConfig {
     #[serde(default)]
     pub change_time_idle_advance: bool,
 
+    /// Insert-mode document timestamp column that advances with the server's cluster time while
+    /// the collection is quiet.
+    #[serde(default)]
+    pub event_time_idle: Option<IdleEventTime>,
+
     /// Additional `$match` stages applied when the change stream opens.
     #[serde(default)]
     pub pipeline: Vec<serde_json::Value>,
@@ -200,6 +207,19 @@ pub struct MongoDbSourceConfig {
     #[serde(default = "default_max_buffered_bytes")]
     pub max_buffered_bytes: usize,
 }
+
+/// A document timestamp column whose event time advances while the collection is quiet.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IdleEventTime {
+    /// Projected `TIMESTAMP` column read from each inserted document.
+    pub column: String,
+    /// The most a document's time trails the server's cluster time when the document is
+    /// written. The cluster time's second, less this lag, is the floor of the times to come; a
+    /// later document below the watermark is late.
+    pub max_lag_ms: u32,
+}
+
+const MAX_EVENT_TIME_IDLE_LAG_MS: u32 = 86_400_000;
 
 fn default_max_buffered_bytes() -> usize {
     DEFAULT_MAX_BUFFERED_BYTES
@@ -218,6 +238,7 @@ impl Default for MongoDbSourceConfig {
             document_json_column: None,
             change_time_column: None,
             change_time_idle_advance: false,
+            event_time_idle: None,
             pipeline: Vec::new(),
             max_buffered_bytes: default_max_buffered_bytes(),
         }
@@ -310,6 +331,9 @@ impl MongoDbSourceConfig {
                     .into(),
             ));
         }
+        if let Some(idle) = &self.event_time_idle {
+            self.validate_event_time_idle(idle)?;
+        }
         match self.output_mode {
             SourceOutputMode::History => {
                 if !self.objectid_columns.is_empty() || self.document_json_column.is_some() {
@@ -354,6 +378,7 @@ impl MongoDbSourceConfig {
                     .iter()
                     .chain(self.document_json_column.iter())
                     .chain(self.change_time_column.iter())
+                    .chain(self.event_time_idle.iter().map(|idle| &idle.column))
                 {
                     if column.trim().is_empty() || !seen.insert(column.as_str()) {
                         return Err(ConnectorError::ConfigurationError(format!(
@@ -362,6 +387,41 @@ impl MongoDbSourceConfig {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The document timestamp column `event.time.idle.column` names, when set.
+    #[must_use]
+    pub(crate) fn event_time_idle_column(&self) -> Option<&str> {
+        self.event_time_idle
+            .as_ref()
+            .map(|idle| idle.column.as_str())
+    }
+
+    fn validate_event_time_idle(&self, idle: &IdleEventTime) -> Result<(), ConnectorError> {
+        if self.output_mode != SourceOutputMode::Insert || self.snapshot_mode != SnapshotMode::Never
+        {
+            return Err(ConnectorError::ConfigurationError(
+                "MongoDB CDC event.time.idle.column requires output.mode=insert with \
+                 snapshot.mode=never: only an insert stream drops late rows, and a copied \
+                 document can carry any earlier time"
+                    .into(),
+            ));
+        }
+        if self.change_time_idle_advance {
+            return Err(ConnectorError::ConfigurationError(
+                "MongoDB CDC event.time.idle.column cannot be combined with \
+                 change.time.idle.advance: a source advances one event-time column"
+                    .into(),
+            ));
+        }
+        if idle.max_lag_ms > MAX_EVENT_TIME_IDLE_LAG_MS {
+            return Err(ConnectorError::ConfigurationError(format!(
+                "MongoDB CDC event.time.idle.max.lag.ms must be at most \
+                 {MAX_EVENT_TIME_IDLE_LAG_MS} (one day), got {}",
+                idle.max_lag_ms
+            )));
         }
         Ok(())
     }
@@ -416,6 +476,22 @@ impl MongoDbSourceConfig {
         cfg.change_time_idle_advance = config
             .get_parsed::<bool>("change.time.idle.advance")?
             .unwrap_or(false);
+        cfg.event_time_idle =
+            match (
+                config.get("event.time.idle.column"),
+                config.get_parsed::<u32>("event.time.idle.max.lag.ms")?,
+            ) {
+                (Some(column), Some(max_lag_ms)) => Some(IdleEventTime {
+                    column: column.trim().to_string(),
+                    max_lag_ms,
+                }),
+                (None, None) => None,
+                _ => return Err(ConnectorError::ConfigurationError(
+                    "MongoDB CDC event.time.idle.column and event.time.idle.max.lag.ms are set \
+                     together: the lag bounds how far that column trails the server's clock"
+                        .into(),
+                )),
+            };
         if let Some(pipeline) = config.get("pipeline") {
             cfg.pipeline = parse_pipeline_property(pipeline)?;
         }

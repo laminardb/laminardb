@@ -453,6 +453,50 @@ fn full_changelog_route_bypasses_generic_late_filtering() {
 }
 
 #[test]
+fn a_batch_floor_applies_only_after_its_drain_is_filtered() {
+    let (_tx, rx) = test_source_channel(1);
+    let (_control_tx, control_rx) = mpsc::bounded_async::<crate::pipeline::ControlMsg>(1);
+    let mut coordinator = test_coordinator(
+        rx,
+        control_rx,
+        Arc::new(tokio::sync::Notify::new()),
+        DeliveryGuarantee::AtLeastOnce,
+        None,
+    );
+    let mut callback = MockCallback::new();
+    let mut events = 0;
+    let floored = PreparedSourceBatch {
+        records: int_batch(1),
+        event_time_floor: Some(laminar_connectors::connector::EventTimeFloor::new(
+            Arc::from("ts"),
+            1_000,
+        )),
+    };
+    for (offset, batch) in [(1, floored), (2, int_batch(2).into())] {
+        coordinator
+            .stage_batch(
+                0,
+                batch,
+                SourceBatchCursor::Complete(checkpoint_at(offset)),
+                &mut callback,
+                &mut events,
+            )
+            .unwrap();
+    }
+    assert!(
+        callback.observed_floors.is_empty(),
+        "rows staged in the floor's own drain are filtered before it applies"
+    );
+
+    coordinator
+        .pending_watermark_batches
+        .drain(..)
+        .try_for_each(|pending| pending.observe(&mut callback))
+        .unwrap();
+    assert_eq!(callback.observed_floors, [1_000]);
+}
+
+#[test]
 fn source_preparation_failure_does_not_stage_offset_or_data() {
     let (_tx, rx) = test_source_channel(1);
     let (_control_tx, control_rx) = mpsc::bounded_async::<crate::pipeline::ControlMsg>(1);
@@ -1072,6 +1116,7 @@ struct MockCallback {
     watermark_error: Option<String>,
     late_filter_error: Option<String>,
     late_filter: MockLateFilter,
+    observed_floors: Vec<i64>,
     /// Halt cleanly on this 1-based cycle number.
     halt_at_cycle: Option<u32>,
     /// Fail on this 1-based cycle number.
@@ -1183,6 +1228,7 @@ impl MockCallback {
             watermark_error: None,
             late_filter_error: None,
             late_filter: MockLateFilter::default(),
+            observed_floors: Vec::new(),
             halt_at_cycle: None,
             fatal_at_cycle: None,
             recovery_at_cycle: None,
@@ -1625,6 +1671,20 @@ impl PipelineCallback for MockCallback {
                 .watermark
                 .saturating_add(i64::try_from(batch.num_rows()).unwrap_or(i64::MAX));
         }
+        Ok(())
+    }
+
+    fn extract_watermark_with_floor(
+        &mut self,
+        source_name: &str,
+        batch: &RecordBatch,
+        event_time_floor: Option<&laminar_connectors::connector::EventTimeFloor>,
+        admission_floor: i64,
+    ) -> Result<(), CycleError> {
+        self.extract_watermark(source_name, batch, admission_floor)?;
+        self.observed_floors.extend(
+            event_time_floor.map(laminar_connectors::connector::EventTimeFloor::timestamp_ms),
+        );
         Ok(())
     }
 

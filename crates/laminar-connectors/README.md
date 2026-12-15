@@ -354,6 +354,34 @@ FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection
   `snapshot.mode=never`. Set it when the source is created: a checkpointed pipeline refuses a
   changed source definition. Embedded and single-node only; a cluster rejects it.
 
+A timestamp held in each inserted document, such as a trade's execution time, can advance the
+same way. `event.time.idle.column` names it and `event.time.idle.max.lag.ms` declares the most a
+document's time trails the server's cluster time when the document is written:
+
+```sql
+CREATE SOURCE trades (_id BIGINT NOT NULL, symbol VARCHAR, ts TIMESTAMP NOT NULL,
+    WATERMARK FOR ts AS ts - INTERVAL '1' SECOND)
+FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection' = 'trades',
+    'output.mode' = 'insert', 'event.time.idle.column' = 'ts',
+    'event.time.idle.max.lag.ms' = '5000');
+```
+
+- The source reports the token's second, less the lag, as the floor of the times to come. The
+  watermark therefore trails the cluster time by the lag plus the `WATERMARK` delay while the
+  collection is quiet.
+- The lag must cover the writing client's clock offset, the delay between stamping a document
+  and writing it, and the duration of a transaction that writes it: a transaction's documents
+  carry its commit's cluster time.
+- A document within the lag is never dropped by the floor. Once the watermark has passed a
+  document's time, the document is dropped as late and counted in `events_dropped_total`; so is
+  a backfill of old documents.
+- `output.mode=insert` with `snapshot.mode=never` only: other modes do not drop late rows, and a
+  copied document can carry any earlier time. Not with `change.time.idle.advance`. The watermark
+  must be on the named column. Embedded and single-node only.
+- Set both options when the source is created, with room in the lag: a checkpointed pipeline
+  refuses a changed source definition, so a lag found too small cannot be raised in place, and
+  documents behind it keep being dropped.
+
 #### Initial snapshot
 
 The server chooses a majority snapshot time *T*. The source checks the change stream can start
@@ -362,8 +390,8 @@ order with `readConcern: snapshot` at *T*, then streams every change at or after
 holds every write at or before *T* and the stream every change at or after it, so nothing is
 missed. Changes at exactly *T* (whole transactions included) arrive twice; puts, deletes and
 history consumers tolerate that. A `changelog` or `insert` stream starts just after *T* instead,
-so no write is counted twice. Only [`change.time.idle.advance`](#quiet-collections) reads a resume
-token's contents.
+so no write is counted twice. Only [`change.time.idle.advance` and
+`event.time.idle.column`](#quiet-collections) read a resume token's contents.
 
 - A restart during the copy resumes after the last checkpointed `_id` at the same *T*. A
   restart before *T* commits copies nothing, so no partial copy can mix two snapshot times.
