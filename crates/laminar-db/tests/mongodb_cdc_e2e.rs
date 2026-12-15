@@ -2789,6 +2789,14 @@ async fn a_quiet_rates_collection_prices_every_trade_without_a_heartbeat() {
 const SIDE_TOTALS: &str = "SELECT side, total, n FROM totals";
 
 /// Totals of the one-second windows `per_second` closes.
+/// Trades per symbol in each one-second window of `time_column`, emitted as the window closes.
+fn per_second_stream(time_column: &str) -> String {
+    format!(
+        "CREATE STREAM per_second AS SELECT symbol, COUNT(*) AS n FROM trades \
+         GROUP BY symbol, TUMBLE({time_column}, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
+    )
+}
+
 const WINDOWED_VIEW: &str = "CREATE MATERIALIZED VIEW windowed AS SELECT symbol AS side, \
                              SUM(n) AS total, COUNT(*) AS n FROM per_second GROUP BY symbol";
 
@@ -2944,11 +2952,15 @@ fn symbol(id: i64) -> &'static str {
 }
 
 fn trade(id: i64) -> Document {
+    trade_at(id, trade_time_ms(id))
+}
+
+fn trade_at(id: i64, ts_ms: i64) -> Document {
     doc! {
         "_id": id,
         "symbol": symbol(id),
         "qty": id,
-        "ts": mongodb::bson::DateTime::from_millis(trade_time_ms(id)),
+        "ts": mongodb::bson::DateTime::from_millis(ts_ms),
     }
 }
 
@@ -3006,9 +3018,7 @@ async fn an_insert_stream_appends_each_inserted_document_once() {
         "CREATE MATERIALIZED VIEW totals AS SELECT symbol AS side, SUM(qty) AS total, \
          COUNT(*) AS n FROM trades GROUP BY symbol"
             .to_string(),
-        "CREATE STREAM per_second AS SELECT symbol, COUNT(*) AS n FROM trades \
-         GROUP BY symbol, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
-            .to_string(),
+        per_second_stream("ts"),
         WINDOWED_VIEW.to_string(),
     ];
     let converged = async |db: &LaminarDB, expected: view_totals::Totals, context: &str| {
@@ -3106,6 +3116,10 @@ async fn windowed_trades(db: &LaminarDB) -> BTreeMap<String, i64> {
         .collect()
 }
 
+fn per_symbol(btc: i64, eth: i64) -> BTreeMap<String, i64> {
+    BTreeMap::from([("BTC".to_string(), btc), ("ETH".to_string(), eth)])
+}
+
 /// An insert stream stamped with each insert's server time closes its last window while the
 /// collection is quiet, with `change.time.idle.advance` and no later insert, across a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3129,20 +3143,16 @@ async fn an_insert_stream_closes_its_last_window_on_a_quiet_collection() {
              'collection' = 'trades', 'output.mode' = 'insert', \
              'change.time.column' = 'changed_at', 'change.time.idle.advance' = 'true')"
         ),
-        "CREATE STREAM per_second AS SELECT symbol, COUNT(*) AS n FROM trades \
-         GROUP BY symbol, TUMBLE(changed_at, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
-            .to_string(),
+        per_second_stream("changed_at"),
         WINDOWED_VIEW.to_string(),
     ];
-    let counted =
-        |trades: i64| BTreeMap::from([("BTC".to_string(), trades), ("ETH".to_string(), trades)]);
     let storage = tempfile::tempdir().unwrap();
     {
         let db = open(storage.path()).await;
         execute_all(&db, &statements).await;
         db.start().await.expect("start");
         trades.insert_many((0..20_i64).map(trade)).await.unwrap();
-        let expected = counted(10);
+        let expected = per_symbol(10, 10);
         let closed = eventually(CONVERGE, || windowed_trades(&db), |got| got == &expected).await;
         assert_eq!(
             closed, expected,
@@ -3155,10 +3165,130 @@ async fn an_insert_stream_closes_its_last_window_on_a_quiet_collection() {
     {
         let db = reopen(storage.path(), &statements).await;
         db.start().await.expect("restart");
-        let expected = counted(15);
+        let expected = per_symbol(15, 15);
         let closed = eventually(CONVERGE, || windowed_trades(&db), |got| got == &expected).await;
         assert_eq!(closed, expected, "inserts made while the pipeline was down");
         assert_eq!(db.last_fault(), None);
         db.shutdown().await.expect("shutdown");
     }
+}
+
+/// An insert stream windowed on each trade's own `ts`, with a declared 2 s lag when `declared`,
+/// after trades 0 to 19 stamped from now a millisecond apart, and the first trade's time.
+async fn document_time_pipeline(
+    client: &mongodb::Client,
+    storage: &Path,
+    declared: bool,
+) -> (
+    std::sync::Arc<LaminarDB>,
+    mongodb::Collection<Document>,
+    i64,
+) {
+    let database = unique("document_time");
+    client
+        .database(&database)
+        .create_collection("trades")
+        .await
+        .unwrap();
+    let trades = client.database(&database).collection::<Document>("trades");
+    let lag = if declared {
+        ", 'event.time.idle.column' = 'ts', 'event.time.idle.max.lag.ms' = '2000'"
+    } else {
+        ""
+    };
+    let statements = [
+        format!(
+            "CREATE SOURCE trades (_id BIGINT NOT NULL, symbol VARCHAR, qty BIGINT, \
+             ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '1' SECOND) \
+             FROM \"mongodb-cdc\" ('connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
+             'collection' = 'trades', 'output.mode' = 'insert'{lag})"
+        ),
+        per_second_stream("ts"),
+        WINDOWED_VIEW.to_string(),
+    ];
+    let db = open(storage).await;
+    execute_all(&db, &statements).await;
+    db.start().await.expect("start");
+    let first_ms = temporal_trades::now_ms();
+    trades
+        .insert_many((0..20_i64).map(|id| trade_at(id, first_ms + id)))
+        .await
+        .unwrap();
+    (db, trades, first_ms)
+}
+
+fn events_dropped(db: &LaminarDB) -> u64 {
+    db.engine_metrics().unwrap().events_dropped.get()
+}
+
+/// With `event.time.idle.column`, a window on a timestamp held in each document closes while the
+/// collection is quiet; a document behind the closed window is then dropped as late and counted,
+/// and a document stamped now is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_document_time_closes_quiet_windows_and_drops_documents_behind_them() {
+    let Some(client) = mongo(MONGO_URI).await else {
+        return;
+    };
+    let storage = tempfile::tempdir().unwrap();
+    let (db, trades, first_ms) = document_time_pipeline(&client, storage.path(), true).await;
+    let expected = per_symbol(10, 10);
+    let closed = eventually(CONVERGE, || windowed_trades(&db), |got| got == &expected).await;
+    assert_eq!(
+        closed, expected,
+        "the last window closes with no later insert"
+    );
+
+    trades
+        .insert_one(trade_at(20, first_ms + 19))
+        .await
+        .unwrap();
+    let dropped = eventually(CONVERGE, || async { events_dropped(&db) }, |n| *n == 1).await;
+    assert_eq!(dropped, 1, "a document behind the closed window is late");
+
+    trades
+        .insert_one(trade_at(21, temporal_trades::now_ms()))
+        .await
+        .unwrap();
+    let expected = per_symbol(10, 11);
+    let closed = eventually(CONVERGE, || windowed_trades(&db), |got| got == &expected).await;
+    assert_eq!(closed, expected, "a document within the lag is kept");
+    assert_eq!(events_dropped(&db), 1);
+    assert_eq!(db.last_fault(), None);
+    db.shutdown().await.expect("shutdown");
+}
+
+/// Without a declared lag the same windows wait for a later insert, and the document behind the
+/// last trade is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_declared_lag_a_document_time_waits_for_the_next_insert() {
+    let Some(client) = mongo(MONGO_URI).await else {
+        return;
+    };
+    let storage = tempfile::tempdir().unwrap();
+    let (db, trades, first_ms) = document_time_pipeline(&client, storage.path(), false).await;
+    // Longer than the server's 10 s no-op cadence that moves a quiet change stream.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(
+        windowed_trades(&db).await,
+        BTreeMap::new(),
+        "no window closes while the collection is quiet"
+    );
+
+    trades
+        .insert_one(trade_at(20, first_ms + 19))
+        .await
+        .unwrap();
+    trades
+        .insert_one(trade_at(21, temporal_trades::now_ms()))
+        .await
+        .unwrap();
+    let expected = per_symbol(11, 10);
+    let closed = eventually(CONVERGE, || windowed_trades(&db), |got| got == &expected).await;
+    assert_eq!(
+        closed, expected,
+        "the later insert closes the windows, the late one admitted"
+    );
+    assert_eq!(events_dropped(&db), 0);
+    assert_eq!(db.last_fault(), None);
+    db.shutdown().await.expect("shutdown");
 }

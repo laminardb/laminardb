@@ -18,6 +18,7 @@ fn document_options<'a>(
         objectid_columns,
         document_json_column,
         change_time_column,
+        event_time_idle_column: None,
     }
 }
 
@@ -26,6 +27,7 @@ const CHANGELOG: ProjectionOptions<'static> = ProjectionOptions {
     objectid_columns: &[],
     document_json_column: None,
     change_time_column: None,
+    event_time_idle_column: None,
 };
 
 fn projection(fields: Vec<Field>, objectid: &[&str], json: Option<&str>) -> DocumentProjection {
@@ -432,7 +434,37 @@ const INSERT: ProjectionOptions<'static> = ProjectionOptions {
     objectid_columns: &[],
     document_json_column: None,
     change_time_column: None,
+    event_time_idle_column: None,
 };
+
+#[test]
+fn the_event_time_idle_column_is_a_declared_timestamp_column() {
+    let fields = || {
+        schema(vec![
+            Field::new("_id", DataType::Utf8, true),
+            Field::new("qty", DataType::Int64, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+        ])
+    };
+    let project = |column| {
+        DocumentProjection::try_new(
+            &fields(),
+            &[],
+            &ProjectionOptions {
+                event_time_idle_column: Some(column),
+                ..INSERT
+            },
+        )
+    };
+    assert!(project("ts").is_ok());
+    for (column, reason) in [
+        ("missing", "not a document column"),
+        ("qty", "must be a TIMESTAMP column"),
+    ] {
+        let error = project(column).unwrap_err();
+        assert!(error.to_string().contains(reason), "{column}: {error}");
+    }
+}
 
 #[test]
 fn an_insert_stream_appends_documents_without_a_key_or_mutations() {

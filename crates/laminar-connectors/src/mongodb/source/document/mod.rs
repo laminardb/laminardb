@@ -92,6 +92,7 @@ pub(super) struct ProjectionOptions<'a> {
     pub(super) objectid_columns: &'a [String],
     pub(super) document_json_column: Option<&'a str>,
     pub(super) change_time_column: Option<&'a str>,
+    pub(super) event_time_idle_column: Option<&'a str>,
 }
 
 /// Validated projection of declared columns onto top-level document fields.
@@ -186,6 +187,7 @@ impl DocumentProjection {
             .map(String::as_str)
             .chain(options.document_json_column)
             .chain(options.change_time_column)
+            .chain(options.event_time_idle_column)
         {
             if !fields.iter().any(|field| field.name() == column) {
                 return Err(projection_error(
@@ -219,6 +221,14 @@ impl DocumentProjection {
             let objectid = options.objectid_columns.iter().any(|column| column == name);
             let kind = column_kind(field.data_type(), objectid, document)
                 .map_err(|reason| projection_error(mode, format!("column '{name}': {reason}")))?;
+            if options.event_time_idle_column == Some(name.as_str())
+                && !matches!(kind, ColumnKind::Timestamp(_))
+            {
+                return Err(projection_error(
+                    mode,
+                    format!("event.time.idle.column '{name}' must be a TIMESTAMP column"),
+                ));
+            }
             if options.change_time_column == Some(name.as_str()) {
                 if is_key || !matches!(kind, ColumnKind::Timestamp(_)) || field.is_nullable() {
                     return Err(projection_error(

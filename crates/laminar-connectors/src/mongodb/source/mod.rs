@@ -45,10 +45,10 @@ const READER_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 mod admission;
 mod buffering;
 mod checkpoint;
+mod cluster_time_floor;
 mod decoding;
 mod document;
 mod history;
-mod idle_change_time;
 mod lifecycle;
 mod reader;
 mod schema_resolution;
@@ -62,10 +62,10 @@ use checkpoint::{
     parse_mongodb_checkpoint, EmittedPosition, MongoCheckpointPosition, MongoDeploymentIdentity,
     ParsedMongoCheckpoint, SnapshotCut, StreamPosition,
 };
+use cluster_time_floor::ClusterTimeFloor;
 use decoding::decode_change;
 use document::{DocumentProjection, DocumentRow, ProjectionOptions};
 use history::{history_batch, id_key, HistoryIdentity};
-use idle_change_time::IdleChangeTime;
 use reader::{run_change_stream_reader, MongoResumePosition, ReaderStart, READER_SHUTDOWN_TIMEOUT};
 
 /// `MongoDB` CDC source connector.
@@ -92,8 +92,8 @@ pub struct MongoDbCdcSource {
     /// Document-mode projection, validated before the reader starts.
     projection: Option<DocumentProjection>,
 
-    /// The change-time floor reported while the collection is quiet, when configured.
-    idle_change_time: Option<IdleChangeTime>,
+    /// The event-time floor reported while the collection is quiet, when configured.
+    cluster_time_floor: Option<ClusterTimeFloor>,
 
     /// Opens the snapshot copy once a checkpoint carrying the fresh snapshot cut is durable.
     snapshot_committed: Option<(Timestamp, tokio::sync::watch::Sender<bool>)>,
@@ -250,7 +250,7 @@ impl MongoDbCdcSource {
             collection_uuid: None,
             deployment_identity: None,
             projection: None,
-            idle_change_time: None,
+            cluster_time_floor: None,
             snapshot_committed: None,
             data_ready: Arc::new(Notify::new()),
             reader_handle: None,
@@ -400,15 +400,16 @@ impl MongoDbCdcSource {
         let Some(pending) = self.plan_batch(max_records)? else {
             return Ok(None);
         };
-        let floor = self
-            .idle_change_time
+        let floor_ms = self
+            .cluster_time_floor
             .as_mut()
-            .and_then(|idle| idle.next_floor(&pending.items));
-        let result = if floor.is_some() || pending.items.iter().any(BufferedMongoEvent::is_record) {
-            self.build_batch(&pending).map(Some)
-        } else {
-            Ok(None)
-        };
+            .and_then(|floor| floor.next_floor(&pending.items));
+        let result =
+            if floor_ms.is_some() || pending.items.iter().any(BufferedMongoEvent::is_record) {
+                self.build_batch(&pending).map(Some)
+            } else {
+                Ok(None)
+            };
         match result {
             Ok(batch) => {
                 for item in &pending.items {
@@ -428,9 +429,9 @@ impl MongoDbCdcSource {
                     .snapshot_in_progress
                     .set(i64::from(pending.next.in_snapshot()));
                 self.emitted = Some(pending.next);
-                Ok(match (batch, floor, self.idle_change_time.as_mut()) {
-                    (Some(batch), Some(floor), Some(idle)) => {
-                        Some(batch.with_event_time_floor(idle.report(floor)))
+                Ok(match (batch, floor_ms, self.cluster_time_floor.as_mut()) {
+                    (Some(batch), Some(floor_ms), Some(floor)) => {
+                        Some(batch.with_event_time_floor(floor.report(floor_ms)))
                     }
                     (batch, _, _) => batch,
                 })
@@ -535,7 +536,9 @@ impl MongoDbCdcSource {
                                 document: &record.raw,
                                 // A copied document holds the version current at the snapshot's
                                 // time.
-                                changed_at_ms: pending.snapshot_at.map(idle_change_time::second_ms),
+                                changed_at_ms: pending
+                                    .snapshot_at
+                                    .map(cluster_time_floor::second_ms),
                             }
                         }
                     });
@@ -590,8 +593,8 @@ impl MongoDbCdcSource {
             return Ok(());
         }
         let wall_ms = change.wall_time_us.map(|micros| micros / 1_000);
-        let changed_at_ms = match &self.idle_change_time {
-            Some(idle) => idle.stamp(change.cluster_time, wall_ms)?,
+        let changed_at_ms = match &self.cluster_time_floor {
+            Some(floor) => floor.change_time(change.cluster_time, wall_ms)?,
             None => wall_ms,
         };
         if self.config.output_mode == SourceOutputMode::Insert {

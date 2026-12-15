@@ -12,7 +12,8 @@ pub mod write_model;
 
 // Re-export primary types at module level.
 pub use config::{
-    FullDocumentMode, MongoDbSinkConfig, MongoDbSourceConfig, SnapshotMode, SourceOutputMode,
+    FullDocumentMode, IdleEventTime, MongoDbSinkConfig, MongoDbSourceConfig, SnapshotMode,
+    SourceOutputMode,
 };
 pub use sink::MongoDbSink;
 pub use source::{
@@ -215,6 +216,18 @@ fn mongodb_cdc_config_keys() -> Vec<ConfigKeySpec> {
             "Advance change.time.column with the server's cluster time while the collection is \
              quiet; each change's time is then its wall time lifted to its cluster time's second",
             "false",
+        ),
+        ConfigKeySpec::optional(
+            "event.time.idle.column",
+            "Insert-mode TIMESTAMP column read from each document that advances with the server's \
+             cluster time while the collection is quiet; needs event.time.idle.max.lag.ms",
+            "",
+        ),
+        ConfigKeySpec::optional(
+            "event.time.idle.max.lag.ms",
+            "The most event.time.idle.column trails the server's cluster time when a document is \
+             written (at most 86400000)",
+            "",
         ),
         ConfigKeySpec::optional(
             "pipeline",

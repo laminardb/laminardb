@@ -17,10 +17,17 @@
   time to come. Each change's time is its wall time lifted to its cluster time's second, so no
   change falls below a reported time whatever the members' clocks. MongoDB 6.0 to 8.0. Embedded and
   single-node server; a cluster rejects it.
+- MongoDB CDC: `event.time.idle.column` with `event.time.idle.max.lag.ms` advances a timestamp held
+  in each inserted document while the collection is quiet, for `output.mode=insert` with
+  `snapshot.mode=never`. The lag declares how far a document's time can trail the server's cluster
+  time when it is written; the cluster time's second, less the lag, is reported as the floor. A
+  document within the lag is never dropped by the floor; once the watermark has passed a
+  document's time, the document is dropped as late and counted in `events_dropped_total`. Embedded
+  and single-node server; a cluster rejects insert mode.
 - `PipelineCallback::extract_watermark_with_floor` receives the event-time floor a connector
-  reported with a batch (`SourceBatch::with_event_time_floor`): the earliest event time the
-  source's later rows can carry. The floor moves the watermark as a row at that time would, when it
-  names the source's watermark column. Its default calls `extract_watermark` and ignores the floor,
+  reported with a batch (`SourceBatch::with_event_time_floor`): the event time the source declares
+  its later rows will not fall below. The floor moves the watermark as a row at that time would,
+  when it names the source's watermark column, so a later row below the watermark is late. Its default calls `extract_watermark` and ignores the floor,
   so existing callbacks keep working.
 
 ### Fixed

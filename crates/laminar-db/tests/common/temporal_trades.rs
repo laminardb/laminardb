@@ -41,17 +41,22 @@ pub async fn produce_trades(brokers: &str, topic: &str, trades: &[(i64, i64, i64
     }
 }
 
-/// A wall-clock instant, in epoch milliseconds, at least 1.5 s after the last change and before
-/// the next one; the fixtures' servers share this host's clock.
-pub async fn instant_between_changes() -> i64 {
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let at = i64::try_from(
+/// The wall clock in epoch milliseconds; the fixtures' servers share this host's clock.
+pub fn now_ms() -> i64 {
+    i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// A wall-clock instant, in epoch milliseconds, at least 1.5 s after the last change and before
+/// the next one.
+pub async fn instant_between_changes() -> i64 {
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let at = now_ms();
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     at
 }

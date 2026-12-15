@@ -639,12 +639,13 @@ pub struct SourceBatch {
     event_time_floor: Option<EventTimeFloor>,
 }
 
-/// The earliest event time a source's later rows can carry in one column.
+/// An event time in one column that a source declares its later rows will not fall below.
 ///
 /// A source whose upstream reports progress without new rows, such as a change stream whose
 /// server time moves on while its collection is quiet, reports that time so event time keeps
 /// advancing. The floor covers every input channel of the source. It moves the watermark as a row
-/// at that time would, and only when the column is the source's watermark column.
+/// at that time would, and only when the column is the source's watermark column: a later row
+/// below the watermark is late, as an out-of-order row is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventTimeFloor {
     column: Arc<str>,
@@ -759,7 +760,7 @@ impl SourceBatch {
         self.cursor.take()
     }
 
-    /// Report the earliest event time the source's rows after this batch can carry.
+    /// Declare the event time the source's rows after this batch will not fall below.
     #[must_use]
     pub fn with_event_time_floor(mut self, floor: EventTimeFloor) -> Self {
         self.event_time_floor = Some(floor);

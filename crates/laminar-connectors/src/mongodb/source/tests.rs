@@ -94,6 +94,7 @@ fn projected_source(config: MongoDbSourceConfig, schema: &SchemaRef) -> MongoDbC
         objectid_columns: &[],
         document_json_column: None,
         change_time_column: config.change_time_column.as_deref(),
+        event_time_idle_column: config.event_time_idle_column(),
     };
     let primary_key = match config.output_mode {
         SourceOutputMode::Insert => vec![],
@@ -2037,24 +2038,30 @@ const POST_BATCH_TOKEN_8_0: &str = r#"{"_data":"826B204F56000019C02B0429296E1404
 const EVENT_TOKEN_8_0: &str = r#"{"_data":"826B204F67000000012B042C0100296E5A1004DAE39A13C09242178C0A9166E18B53C4463C6F7065726174696F6E54797065003C696E736572740046646F63756D656E744B65790046645F696400646B204F5835024490B3622702000004"}"#;
 const QUIET_AT: u32 = 1_700_000_010;
 
+/// An insert stream of `_id`, `name` and the `TIMESTAMP NOT NULL` column `time_column`, with
+/// the floor `config` sets up.
+fn quiet_insert_source(config: MongoDbSourceConfig, time_column: &str) -> MongoDbCdcSource {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Utf8, true),
+        Field::new("name", DataType::Utf8, true),
+        Field::new(
+            time_column,
+            DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
+            false,
+        ),
+    ]));
+    let mut source = projected_source(config, &schema);
+    source.cluster_time_floor = ClusterTimeFloor::new(&source.config, &anchor().position);
+    source
+}
+
 /// An insert stream stamping each change's time into `changed_at`, advanced while quiet when
 /// `idle_advance` is set.
 fn idle_insert_source(idle_advance: bool) -> MongoDbCdcSource {
     let mut config = insert_config();
     config.change_time_column = Some("changed_at".into());
     config.change_time_idle_advance = idle_advance;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("_id", DataType::Utf8, true),
-        Field::new("name", DataType::Utf8, true),
-        Field::new(
-            "changed_at",
-            DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
-            false,
-        ),
-    ]));
-    let mut source = projected_source(config, &schema);
-    source.idle_change_time = IdleChangeTime::new(&source.config, &anchor().position);
-    source
+    quiet_insert_source(config, "changed_at")
 }
 
 fn post_batch(time: u32) -> BufferedMongoPayload {
@@ -2230,6 +2237,102 @@ fn without_the_switch_or_a_readable_token_a_quiet_collection_moves_only_the_curs
 }
 
 #[test]
+fn a_document_time_needs_its_lag_and_a_new_insert_stream() {
+    let mut insert = valid_connector_config();
+    insert.set("output.mode", "insert");
+    let refused = |config: &ConnectorConfig, reason: &str| {
+        let error = MongoDbSourceConfig::from_config(config).unwrap_err();
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+    };
+    let mut column_only = insert.clone();
+    column_only.set("event.time.idle.column", "ts");
+    refused(&column_only, "set together");
+    let mut lag_only = insert.clone();
+    lag_only.set("event.time.idle.max.lag.ms", "5000");
+    refused(&lag_only, "set together");
+
+    let mut declared = column_only.clone();
+    declared.set("event.time.idle.max.lag.ms", "5000");
+    let config = MongoDbSourceConfig::from_config(&declared).unwrap();
+    assert_eq!(
+        config.event_time_idle,
+        Some(crate::mongodb::IdleEventTime {
+            column: "ts".into(),
+            max_lag_ms: 5_000
+        })
+    );
+    let source = MongoDbCdcSource::new(config, None);
+    assert_eq!(
+        source.recovery_identity_options(&declared).unwrap(),
+        source.recovery_identity_options(&insert).unwrap(),
+        "the floor changes neither the rows nor the position a checkpoint replays"
+    );
+    assert!(source
+        .contract(&declared)
+        .unwrap()
+        .cluster_singleton_refusal()
+        .is_some_and(|refusal| refusal.contains("output.mode=insert")));
+
+    let mut copying = declared.clone();
+    copying.set("snapshot.mode", "initial");
+    refused(&copying, "snapshot.mode=never");
+    let mut document = declared.clone();
+    document.set("output.mode", "document");
+    document.set("full.document.mode", "required");
+    refused(&document, "requires output.mode=insert");
+    let mut both = declared.clone();
+    both.set("change.time.column", "changed_at");
+    both.set("change.time.idle.advance", "true");
+    refused(&both, "cannot be combined");
+    let mut shared = declared.clone();
+    shared.set("change.time.column", "ts");
+    refused(&shared, "listed twice");
+    let mut too_long = declared;
+    too_long.set("event.time.idle.max.lag.ms", "86400001");
+    refused(&too_long, "at most 86400000");
+}
+
+#[test]
+fn a_quiet_collection_reports_the_token_second_less_the_declared_lag() {
+    let mut config = insert_config();
+    config.event_time_idle = Some(crate::mongodb::IdleEventTime {
+        column: "ts".into(),
+        max_lag_ms: 5_000,
+    });
+    let mut source = quiet_insert_source(config, "ts");
+    enqueue(&mut source, post_batch(QUIET_AT));
+    let mut batch = source.drain_to_batch(10).unwrap().unwrap();
+    let floor = batch.take_event_time_floor().unwrap();
+    assert_eq!(floor.column(), "ts");
+    assert_eq!(floor.timestamp_ms(), i64::from(QUIET_AT) * 1_000 - 5_000);
+
+    // Behind the floor in cluster time and wall time alike: a stamped change time would stop the
+    // source here, a declared lag leaves the document to the engine's late-row filter.
+    let behind_ms = i64::from(QUIET_AT) * 1_000 - 60_000;
+    enqueue(
+        &mut source,
+        change(
+            "behind",
+            "insert",
+            doc! {
+                "documentKey": { "_id": "old" },
+                "fullDocument": {
+                    "_id": "old",
+                    "ts": mongodb::bson::DateTime::from_millis(behind_ms),
+                },
+                "clusterTime": Timestamp { time: QUIET_AT - 60, increment: 1 },
+                "wallTime": mongodb::bson::DateTime::from_millis(behind_ms),
+            },
+        ),
+    );
+    let batch = source.drain_to_batch(10).unwrap().unwrap();
+    assert_eq!(
+        typed_column::<arrow_array::TimestampMillisecondArray>(&batch.records, "ts").values(),
+        &[behind_ms]
+    );
+}
+
+#[test]
 fn a_change_is_stamped_at_its_wall_time_lifted_to_its_cluster_second() {
     let second_ms = i64::from(QUIET_AT) * 1_000;
     let mut source = idle_insert_source(true);
@@ -2257,12 +2360,12 @@ fn a_change_is_stamped_at_its_wall_time_lifted_to_its_cluster_second() {
     assert_eq!(changed_at(&batch.records), [second_ms - 3_000]);
 
     let mut source = idle_insert_source(true);
-    let idle = source.idle_change_time.take().unwrap();
-    let error = idle.stamp(None, Some(second_ms)).unwrap_err();
+    let floor = source.cluster_time_floor.take().unwrap();
+    let error = floor.stamp(None, Some(second_ms)).unwrap_err();
     assert!(!error.is_transient());
     assert!(error.to_string().contains("without clusterTime"), "{error}");
     assert_eq!(
-        idle.stamp(None, None).unwrap(),
+        floor.stamp(None, None).unwrap(),
         None,
         "the projection refuses a change without a wall time"
     );
@@ -2301,7 +2404,7 @@ fn a_restored_position_bounds_the_changes_after_it() {
     let mut config = insert_config();
     config.change_time_column = Some("changed_at".into());
     config.change_time_idle_advance = true;
-    let restored = |position| IdleChangeTime::new(&config, &position).unwrap();
+    let restored = |position| ClusterTimeFloor::new(&config, &position).unwrap();
     let before = |second: u32| {
         (
             Some(Timestamp {
@@ -2340,5 +2443,5 @@ fn a_restored_position_bounds_the_changes_after_it() {
     }
     let mut column_only = insert_config();
     column_only.change_time_column = Some("changed_at".into());
-    assert!(IdleChangeTime::new(&column_only, &anchor().position).is_none());
+    assert!(ClusterTimeFloor::new(&column_only, &anchor().position).is_none());
 }
