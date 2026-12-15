@@ -3544,11 +3544,11 @@ async fn current_stopped_roster_has_adopted_target(
 /// Return the only assignment fence a fresh generation may use to overwrite this stopped Prepare.
 /// The control slot is never cleared between rounds. Binding the audit to the returned fence keeps
 /// a concurrent assignment advance from turning a safe predecessor retry into an unsafe successor
-/// overwrite. An unchanged predecessor can be retried immediately. Once an adjacent target is
-/// durable, every still-current boot from the old stopped/evidence roster must first publish exact
-/// target topology. Durable process authority, not soft discovery membership, decides whether an
-/// old boot is gone. This keeps the predecessor Prepare available to lagging stopped non-owners as
-/// well as target owners.
+/// overwrite. An unchanged predecessor can be retried immediately. Once the next assignment, or
+/// a recovery any number of assignments later, is durable, every still-current boot from the old
+/// stopped/evidence roster must first publish exact target topology. Durable process authority, not
+/// soft discovery membership, decides whether an old boot is gone. This keeps the predecessor
+/// Prepare available to lagging stopped non-owners as well as target owners.
 pub(crate) async fn recovery_prepare_supersession_fence_after_assignment_settlement(
     db: &Arc<LaminarDB>,
     controller: &ClusterController,
@@ -3566,7 +3566,6 @@ pub(crate) async fn recovery_prepare_supersession_fence_after_assignment_settlem
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "recovery Prepare retirement has no assignment head".to_string())?;
     let predecessor_version = round.assignment_fence.assignment_version;
-    let successor_version = predecessor_version.checked_add(1).unwrap_or(0);
     if !head.draining && head.version == predecessor_version {
         if head.assignment_fence().map_err(|error| error.to_string())? != round.assignment_fence {
             return Err(
@@ -3577,6 +3576,7 @@ pub(crate) async fn recovery_prepare_supersession_fence_after_assignment_settlem
         return Ok(Some(round.assignment_fence.clone()));
     }
     if head.draining {
+        let successor_version = predecessor_version.checked_add(1).unwrap_or(0);
         let exact_transition = head.drain_transition.as_ref().is_some_and(|transition| {
             head.version == successor_version
                 && transition.predecessor == round.assignment_fence
@@ -3585,9 +3585,6 @@ pub(crate) async fn recovery_prepare_supersession_fence_after_assignment_settlem
         if exact_transition {
             return Ok(Some(round.assignment_fence.clone()));
         }
-        return Ok(None);
-    }
-    if head.version != successor_version {
         return Ok(None);
     }
     let audited = tokio::time::timeout_at(
@@ -3600,7 +3597,7 @@ pub(crate) async fn recovery_prepare_supersession_fence_after_assignment_settlem
     )
     .await
     .map_err(|_| "recovery Prepare retirement authority audit timed out".to_string())??;
-    if audited.predecessor() != Some(&round.assignment_fence) {
+    if !audited.replaces(&round.assignment_fence) {
         return Ok(None);
     }
     let target = head.assignment_fence().map_err(|error| error.to_string())?;

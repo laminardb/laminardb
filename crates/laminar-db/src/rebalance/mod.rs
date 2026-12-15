@@ -1486,6 +1486,17 @@ impl AuditedAssignmentAuthority {
         self.predecessor.as_ref()
     }
 
+    /// Whether this assignment replaces `assignment`. A drain replaces only its predecessor.
+    pub(crate) fn replaces(&self, assignment: &CheckpointAssignmentFence) -> bool {
+        self.predecessor.as_ref().is_some_and(|predecessor| {
+            if self.is_recovery() {
+                is_replaced_by_recovery(assignment, predecessor)
+            } else {
+                assignment == predecessor
+            }
+        })
+    }
+
     pub(crate) fn handoff_cut(&self) -> Option<&HandoffCut> {
         self.handoff_cut.as_ref()
     }
