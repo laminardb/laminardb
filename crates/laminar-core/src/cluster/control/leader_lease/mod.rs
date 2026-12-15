@@ -4883,7 +4883,12 @@ impl LeaderLeaseStore {
             }
             self.validate_assignment_topology_settlement(&current, &decision, assignments)
                 .await?;
-            current.reject_assignment_checkpoint_overtake(&decision)?;
+            if self
+                .settle_checkpoint_before_drain(&current, &decision)
+                .await?
+            {
+                continue;
+            }
             if let Some(last) = decisions.last() {
                 if decision.target_version() <= last.target_version() {
                     return Err(DecisionError::Conflict(format!(
