@@ -11,12 +11,12 @@ use datafusion_common::ScalarValue;
 use laminar_core::checkpoint::{
     OutputFrameId, OutputPartitionId, PartitionSequence, StreamGeneration,
 };
-use rustc_hash::FxHashSet;
 
 #[cfg(feature = "cluster")]
 use super::apply_compiled_having;
 #[cfg(feature = "cluster")]
 use super::vnode_state::AggregateVnodeState;
+use super::vnode_state::EmitDirtyKeys;
 use super::{
     build_weighted_batch, ConcreteAggregateState, DbError, GroupKey, IncrementalAggState,
     OutputColumn,
@@ -50,7 +50,7 @@ struct EvaluatedVnodeOutput {
 #[cfg(feature = "cluster")]
 struct PreparedVnodeEmission {
     vnode: u32,
-    dirty: Option<FxHashSet<arrow::row::OwnedRow>>,
+    dirty: Option<EmitDirtyKeys>,
     insertions: Vec<(arrow::row::OwnedRow, Vec<ScalarValue>)>,
     deletions: Vec<arrow::row::OwnedRow>,
     next_output_sequence: u64,
@@ -165,10 +165,10 @@ fn finish_ranges(row_count: usize, chunk_start: usize, ranges: &mut Vec<Range<us
 #[cfg(feature = "cluster")]
 fn evaluate_changelog_vnode(
     state: &AggregateVnodeState,
-    dirty: &FxHashSet<arrow::row::OwnedRow>,
+    dirty: &EmitDirtyKeys,
     grouped: bool,
 ) -> Result<EvaluatedVnodeOutput, DbError> {
-    let mut keys = dirty.iter().collect::<Vec<_>>();
+    let mut keys = dirty.keys(&state.groups).collect::<Vec<_>>();
     keys.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
     let mut changes = Vec::new();
     let mut ranges = Vec::new();
@@ -313,19 +313,19 @@ impl IncrementalAggState {
         }
     }
 
-    fn take_emit_dirty_sets(&mut self) -> Vec<(u32, FxHashSet<arrow::row::OwnedRow>)> {
+    fn take_emit_dirty_sets(&mut self) -> Vec<(u32, EmitDirtyKeys)> {
         self.vnode_states
             .iter_mut()
             .filter_map(|(vnode, state)| {
-                (!state.emit_dirty_keys.is_empty())
-                    .then(|| (vnode, std::mem::take(&mut state.emit_dirty_keys)))
+                let dirty = state.take_emit_dirty_keys()?;
+                Some((vnode, dirty))
             })
             .collect()
     }
 
     fn finish_emit_dirty_sets(
         &mut self,
-        dirty_by_vnode: Vec<(u32, FxHashSet<arrow::row::OwnedRow>)>,
+        dirty_by_vnode: Vec<(u32, EmitDirtyKeys)>,
         emission_succeeded: bool,
     ) {
         for (vnode, dirty) in dirty_by_vnode {
@@ -341,7 +341,7 @@ impl IncrementalAggState {
         &mut self,
         stream_generation: StreamGeneration,
         vnode: u32,
-        dirty: FxHashSet<arrow::row::OwnedRow>,
+        dirty: EmitDirtyKeys,
     ) -> Result<(Vec<PartitionedOutputBatch>, PreparedVnodeEmission), DbError> {
         let prepared = (|| {
             let evaluated = evaluate_changelog_vnode(
@@ -706,7 +706,7 @@ impl IncrementalAggState {
                     .vnode_states
                     .get(*vnode)
                     .expect("dirty aggregate vnode must remain resident during emission");
-                for key in dirty {
+                for key in dirty.keys(&state.groups) {
                     let Some(entry) = state.groups.get(GroupKey::new(key.row())) else {
                         continue;
                     };
@@ -756,7 +756,7 @@ impl IncrementalAggState {
     #[allow(clippy::too_many_arguments)]
     fn finish_legacy_changelog(
         &mut self,
-        dirty_by_vnode: Vec<(u32, FxHashSet<arrow::row::OwnedRow>)>,
+        dirty_by_vnode: Vec<(u32, EmitDirtyKeys)>,
         retract_keys: Vec<arrow::row::OwnedRow>,
         retract_vals: Vec<Vec<ScalarValue>>,
         insert_keys: Vec<arrow::row::OwnedRow>,

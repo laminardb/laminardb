@@ -365,9 +365,7 @@ async fn topology_target_preparation_abort_retains_receipts_and_pruning_pins_eve
             .await
             .unwrap();
     }
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     let aborted = authority
         .topology_operation_status(first.operation().operation_id)
         .await

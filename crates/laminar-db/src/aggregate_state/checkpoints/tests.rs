@@ -339,25 +339,6 @@ fn aggregate_archive_preflight_checks_the_changelog_roster_against_the_groups() 
 }
 
 #[test]
-fn aggregate_archive_preflight_accounts_owned_decode_before_deserialization() {
-    let encoded = encode(&one_group());
-    let preflighted = grouped_profile()
-        .preflight(&encoded, format_args!("owned accounting"))
-        .unwrap();
-    let restore = preflighted.restore_preflight();
-    let owned = preflighted
-        .deserialize(format_args!("owned accounting"))
-        .unwrap();
-
-    assert_eq!(
-        restore.owned_state_bytes(),
-        owned.retained_serialization_bytes().unwrap()
-    );
-    assert!(restore.decode_scratch_bytes() > restore.owned_state_bytes());
-    assert!(restore.final_state_upper_bytes() > 0);
-}
-
-#[test]
 fn aggregate_archive_preflight_rejects_noncanonical_ipc_before_owned_decode() {
     let canonical = one_group();
 
@@ -408,16 +389,11 @@ fn scalar_ipc_preflight_accepts_canonical_view_and_dictionary_layouts() {
     let view = ipc(vec![Arc::new(StringViewArray::from(vec![
         "a View payload longer than twelve bytes",
     ]))]);
-    let view_preflight =
-        preflight_scalar_ipc_restore(&view, 1, 1, 1, format_args!("View")).unwrap();
-    assert!(view_preflight.shared_payload_bytes > 0);
+    preflight_scalar_ipc_restore(&view, 1, 1, 1, format_args!("View")).unwrap();
 
     let dictionary: DictionaryArray<Int32Type> = ["dictionary value"].into_iter().collect();
     let dictionary = ipc(vec![Arc::new(dictionary)]);
-    let dictionary_preflight =
-        preflight_scalar_ipc_restore(&dictionary, 1, 1, 1, format_args!("dictionary")).unwrap();
-    assert_eq!(dictionary_preflight.dictionary_rows, 1);
-    assert!(dictionary_preflight.dictionary_body_bytes > 0);
+    preflight_scalar_ipc_restore(&dictionary, 1, 1, 1, format_args!("dictionary")).unwrap();
 
     let empty_dictionary = DictionaryArray::<Int32Type>::try_new(
         Int32Array::from(vec![None]),
@@ -425,10 +401,8 @@ fn scalar_ipc_preflight_accepts_canonical_view_and_dictionary_layouts() {
     )
     .unwrap();
     let empty_dictionary = ipc(vec![Arc::new(empty_dictionary)]);
-    let empty_preflight =
-        preflight_scalar_ipc_restore(&empty_dictionary, 1, 1, 1, format_args!("empty dictionary"))
-            .unwrap();
-    assert_eq!(empty_preflight.dictionary_rows, 0);
+    preflight_scalar_ipc_restore(&empty_dictionary, 1, 1, 1, format_args!("empty dictionary"))
+        .unwrap();
 
     let preloaded_dictionary = DictionaryArray::<Int32Type>::try_new(
         Int32Array::from(vec![0]),
@@ -436,7 +410,7 @@ fn scalar_ipc_preflight_accepts_canonical_view_and_dictionary_layouts() {
     )
     .unwrap();
     let preloaded_dictionary = ipc(vec![Arc::new(preloaded_dictionary)]);
-    let preloaded_preflight = preflight_scalar_ipc_restore(
+    preflight_scalar_ipc_restore(
         &preloaded_dictionary,
         1,
         1,
@@ -444,7 +418,6 @@ fn scalar_ipc_preflight_accepts_canonical_view_and_dictionary_layouts() {
         format_args!("preloaded dictionary"),
     )
     .unwrap();
-    assert_eq!(preloaded_preflight.dictionary_rows, 2);
 
     let zero_width = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
         std::iter::once(Some(&[] as &[u8])),

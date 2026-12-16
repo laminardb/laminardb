@@ -528,9 +528,7 @@ async fn descriptor_and_certificate_damage_fail_closed_and_pruning_retains_ancho
             .await
             .unwrap();
     }
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     assert_eq!(
         authority
             .topology_operation_status(plan.operation_id)

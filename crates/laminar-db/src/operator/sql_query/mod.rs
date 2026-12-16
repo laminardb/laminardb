@@ -29,14 +29,15 @@ use crate::aggregate_state::{
 };
 #[cfg(feature = "cluster")]
 use crate::aggregate_state::{
-    AggStateRestorePreflight, OwnedAggVnodeRestore, PreparedAggVnodeTransition,
-    PreparedAggregateEmission, RetiredAggVnodeTransition,
+    OwnedAggVnodeRestore, PreparedAggVnodeTransition, PreparedAggregateEmission,
+    RetiredAggVnodeTransition,
 };
 use crate::engine_metrics::EngineMetrics;
 use crate::error::DbError;
 use crate::operator::capability::{OperatorCapability, OperatorImplementation};
 #[cfg(feature = "cluster")]
 use crate::operator::shuffle_send::ShuffleSend;
+use crate::operator::with_aligned_checkpoint_bytes;
 #[cfg(feature = "cluster")]
 use crate::operator_graph::{
     merge_input_frontier_iter, GraphExecutionMode, ManagedVnodeTransition,
@@ -174,55 +175,6 @@ impl std::fmt::Debug for ClusterShuffleConfig {
 
 #[cfg(feature = "cluster")]
 const AGG_OP_CHECKPOINT_VERSION: u8 = 2;
-const AGG_CHECKPOINT_ARCHIVE_ALIGNMENT: usize = rkyv::util::AlignedVec::<16>::ALIGNMENT;
-
-fn aggregate_checkpoint_alignment_copy_bytes(bytes: &[u8]) -> usize {
-    if bytes
-        .as_ptr()
-        .align_offset(AGG_CHECKPOINT_ARCHIVE_ALIGNMENT)
-        == 0
-    {
-        0
-    } else {
-        bytes.len()
-    }
-}
-
-fn with_aligned_aggregate_checkpoint_bytes<T>(
-    bytes: &[u8],
-    decode: impl FnOnce(&[u8]) -> Result<T, DbError>,
-) -> Result<T, DbError> {
-    let aligned;
-    let bytes = if aggregate_checkpoint_alignment_copy_bytes(bytes) == 0 {
-        bytes
-    } else {
-        let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-        copy.extend_from_slice(bytes);
-        aligned = copy;
-        &aligned
-    };
-    decode(bytes)
-}
-
-#[cfg(feature = "cluster")]
-fn aggregate_transition_roster_scratch_bytes(
-    donor_capacity: usize,
-    preflight_capacity: usize,
-    lower_bound_capacity: usize,
-) -> Option<usize> {
-    donor_capacity
-        .checked_mul(std::mem::size_of::<u64>())
-        .and_then(|bytes| {
-            preflight_capacity
-                .checked_mul(std::mem::size_of::<(u32, &[u8], AggStateRestorePreflight)>())
-                .and_then(|preflight| bytes.checked_add(preflight))
-        })
-        .and_then(|bytes| {
-            lower_bound_capacity
-                .checked_mul(std::mem::size_of::<(u32, usize)>())
-                .and_then(|lower_bounds| bytes.checked_add(lower_bounds))
-        })
-}
 
 #[cfg(feature = "cluster")]
 #[derive(Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -1218,7 +1170,7 @@ impl SqlQueryOperator {
         let predecessor_participants = &transition.predecessor.participants;
         let mut common = None;
         for restore in transition.whole_restores {
-            let cut = with_aligned_aggregate_checkpoint_bytes(restore.state, |state| {
+            let cut = with_aligned_checkpoint_bytes(restore.state, |state| {
                 let checkpoint = rkyv::access::<ArchivedAggOpCheckpoint, rkyv::rancor::Error>(
                     state,
                 )
@@ -2602,23 +2554,7 @@ impl GraphOperator for SqlQueryOperator {
                 )));
             }
             let OperatorCheckpoint { data } = checkpoint;
-            let restore_bytes = data
-                .len()
-                .checked_add(aggregate_checkpoint_alignment_copy_bytes(&data))
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "aggregate '{}' channel checkpoint restore accounting overflow",
-                        self.op_name
-                    ))
-                })?;
-            if restore_bytes > self.max_managed_state_bytes {
-                return Err(DbError::ManagedStateBudgetExceeded {
-                    context: format!("aggregate '{}' channel checkpoint restore", self.op_name),
-                    accounted_bytes: restore_bytes,
-                    limit_bytes: self.max_managed_state_bytes,
-                });
-            }
-            let checkpoint = with_aligned_aggregate_checkpoint_bytes(&data, |data| {
+            let checkpoint = with_aligned_checkpoint_bytes(&data, |data| {
                 rkyv::from_bytes::<AggOpCheckpoint, rkyv::rancor::Error>(data).map_err(|error| {
                     DbError::Checkpoint(format!(
                         "checkpoint deserialization for '{}': {error}",
@@ -2726,13 +2662,14 @@ impl GraphOperator for SqlQueryOperator {
                                 )));
                             }
                             previous_recovery = Some(recovery_gen);
-                            let batch = laminar_core::serialization::deserialize_batch_stream(&ipc)
-                                .map_err(|error| {
-                                    DbError::Checkpoint(format!(
-                                        "aggregate '{}' channel restore IPC: {error}",
-                                        self.op_name
-                                    ))
-                                })?;
+                            let batch =
+                                laminar_core::serialization::deserialize_detached_batch(&ipc)
+                                    .map_err(|error| {
+                                        DbError::Checkpoint(format!(
+                                            "aggregate '{}' channel restore IPC: {error}",
+                                            self.op_name
+                                        ))
+                                    })?;
                             let retained = crate::operator::RetainedBatch::restored_channel(
                                 batch,
                                 channel.peer,
@@ -3101,22 +3038,6 @@ impl GraphOperator for SqlQueryOperator {
         #[cfg(feature = "cluster")]
         self.require_vnode_state_boundary("restore vnode state")?;
         self.invalidate_local_aggregate_output_cache();
-        let restore_bytes = state
-            .len()
-            .checked_add(aggregate_checkpoint_alignment_copy_bytes(state))
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "aggregate '{}' vnode {vnode} restore accounting overflow",
-                    self.op_name
-                ))
-            })?;
-        if restore_bytes > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("aggregate '{}' vnode {vnode} restore", self.op_name),
-                accounted_bytes: restore_bytes,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
         let QueryState::Agg(aggregate) = &self.state else {
             return Err(DbError::Checkpoint(format!(
                 "aggregate '{}' vnode restore requires initialized managed state",
@@ -3124,38 +3045,7 @@ impl GraphOperator for SqlQueryOperator {
             )));
         };
         let profile = aggregate.vnode_archive_restore_profile();
-        #[cfg(feature = "cluster")]
-        let live_bytes = self.checked_live_state_bytes()?;
-        #[cfg(not(feature = "cluster"))]
-        let live_bytes = aggregate.accounted_state_bytes();
-        let transition_roster_bytes = aggregate.vnode_transition_restore_roster_bytes(1, 0)?;
-        let restore_preflight = with_aligned_aggregate_checkpoint_bytes(state, |state| {
-            profile
-                .preflight(
-                    state,
-                    format_args!("aggregate '{}' vnode {vnode}", self.op_name),
-                )
-                .map(|archive| archive.restore_preflight())
-                .map_err(|error| DbError::Checkpoint(error.to_string()))
-        })?;
-        let accounted_bytes = live_bytes
-            .checked_add(restore_bytes)
-            .and_then(|bytes| bytes.checked_add(transition_roster_bytes))
-            .and_then(|bytes| restore_preflight.decode_peak_bytes(bytes))
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "aggregate '{}' vnode {vnode} restore accounting overflow",
-                    self.op_name
-                ))
-            })?;
-        if accounted_bytes > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("aggregate '{}' vnode {vnode} restore decode", self.op_name),
-                accounted_bytes,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-        let checkpoint = with_aligned_aggregate_checkpoint_bytes(state, |state| {
+        let checkpoint = with_aligned_checkpoint_bytes(state, |state| {
             profile
                 .preflight(
                     state,
@@ -3176,7 +3066,16 @@ impl GraphOperator for SqlQueryOperator {
                     "aggregate '{}' vnode {vnode} restore: {error}",
                     self.op_name
                 ))
-            })
+            })?;
+        let accounted_bytes = aggregate.accounted_state_bytes();
+        if accounted_bytes > self.max_managed_state_bytes {
+            return Err(DbError::ManagedStateBudgetExceeded {
+                context: format!("aggregate '{}' vnode {vnode} restore", self.op_name),
+                accounted_bytes,
+                limit_bytes: self.max_managed_state_bytes,
+            });
+        }
+        Ok(())
     }
 
     #[cfg(feature = "cluster")]
@@ -3310,58 +3209,7 @@ impl GraphOperator for SqlQueryOperator {
                 .predecessor
                 .participant_incarnation(config.self_id.0)
                 == Some(config.sender.incarnation());
-        let payload_bytes = transition
-            .restores
-            .iter()
-            .map(|restore| restore.state.len())
-            .chain(
-                transition
-                    .whole_restores
-                    .iter()
-                    .map(|restore| restore.state.len()),
-            )
-            .try_fold(0usize, usize::checked_add)
-            .ok_or_else(|| self.accounting_error())?;
-        let alignment_copy_bytes = transition
-            .restores
-            .iter()
-            .map(|restore| aggregate_checkpoint_alignment_copy_bytes(restore.state))
-            .chain(
-                transition
-                    .whole_restores
-                    .iter()
-                    .map(|restore| aggregate_checkpoint_alignment_copy_bytes(restore.state)),
-            )
-            .max()
-            .unwrap_or(0);
-        let minimum_roster_scratch_bytes = aggregate_transition_roster_scratch_bytes(
-            transition.predecessor.participants.len(),
-            transition.restores.len(),
-            transition.restores.len(),
-        )
-        .ok_or_else(|| self.accounting_error())?;
-        let minimum_payload_phase_bytes = payload_bytes
-            .checked_add(alignment_copy_bytes)
-            .and_then(|bytes| bytes.checked_add(minimum_roster_scratch_bytes))
-            .ok_or_else(|| self.accounting_error())?;
-        if minimum_payload_phase_bytes > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("aggregate '{}' transition payload", self.op_name),
-                accounted_bytes: minimum_payload_phase_bytes,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
         let live_bytes = self.checked_live_state_bytes()?;
-        let minimum_transport_peak = live_bytes
-            .checked_add(minimum_payload_phase_bytes)
-            .ok_or_else(|| self.accounting_error())?;
-        if minimum_transport_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("aggregate '{}' transition transport", self.op_name),
-                accounted_bytes: minimum_transport_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
 
         let mut expected_donors = Vec::new();
         expected_donors
@@ -3396,15 +3244,6 @@ impl GraphOperator for SqlQueryOperator {
         }
         let fresh_acquirer = target_contains_self && !predecessor_retained;
 
-        let mut preflighted = Vec::new();
-        preflighted
-            .try_reserve_exact(transition.restores.len())
-            .map_err(|_| {
-                DbError::Checkpoint(format!(
-                    "aggregate '{}' could not reserve archive preflight metadata",
-                    self.op_name
-                ))
-            })?;
         let mut restored_lower_bounds = Vec::new();
         restored_lower_bounds
             .try_reserve_exact(transition.restores.len())
@@ -3414,34 +3253,6 @@ impl GraphOperator for SqlQueryOperator {
                     self.op_name
                 ))
             })?;
-        let roster_scratch_bytes = aggregate_transition_roster_scratch_bytes(
-            expected_donors.capacity(),
-            preflighted.capacity(),
-            restored_lower_bounds.capacity(),
-        )
-        .ok_or_else(|| self.accounting_error())?;
-        let payload_phase_bytes = payload_bytes
-            .checked_add(alignment_copy_bytes)
-            .and_then(|bytes| bytes.checked_add(roster_scratch_bytes))
-            .ok_or_else(|| self.accounting_error())?;
-        if payload_phase_bytes > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("aggregate '{}' transition payload", self.op_name),
-                accounted_bytes: payload_phase_bytes,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-        let transport_peak = live_bytes
-            .checked_add(payload_phase_bytes)
-            .ok_or_else(|| self.accounting_error())?;
-        if transport_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("aggregate '{}' transition transport", self.op_name),
-                accounted_bytes: transport_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-
         let handoff_cut = self.portable_handoff_cut(&transition, &expected_donors)?;
         if !fresh_acquirer
             && handoff_cut.is_some_and(|frontier| frontier != self.effective_frontier)
@@ -3464,20 +3275,18 @@ impl GraphOperator for SqlQueryOperator {
 
         let archive_profile = aggregate.vnode_archive_restore_profile();
         for restore in transition.restores {
-            let restore_preflight =
-                with_aligned_aggregate_checkpoint_bytes(restore.state, |state| {
-                    archive_profile
-                        .preflight(
-                            state,
-                            format_args!(
-                                "per-vnode state for '{}' vnode {}",
-                                self.op_name, restore.vnode
-                            ),
-                        )
-                        .map(|archive| archive.restore_preflight())
-                })?;
-            restored_lower_bounds.push((restore.vnode, restore_preflight.group_count()));
-            preflighted.push((restore.vnode, restore.state, restore_preflight));
+            let groups = with_aligned_checkpoint_bytes(restore.state, |state| {
+                archive_profile
+                    .preflight(
+                        state,
+                        format_args!(
+                            "per-vnode state for '{}' vnode {}",
+                            self.op_name, restore.vnode
+                        ),
+                    )
+                    .map(|archive| archive.group_count())
+            })?;
+            restored_lower_bounds.push((restore.vnode, groups));
         }
         aggregate.preflight_vnode_transition_cardinality(
             transition.target.vnode_count,
@@ -3485,69 +3294,22 @@ impl GraphOperator for SqlQueryOperator {
             transition.revoked,
         )?;
 
-        let internal_roster_bytes = aggregate.vnode_transition_restore_roster_bytes(
-            transition.restores.len(),
-            transition.revoked.len(),
-        )?;
-        let target_peer_count = transition
-            .target
-            .participants
-            .iter()
-            .filter(|participant| participant.node_id != config.self_id.0)
-            .count();
-        let topology_upper_bytes = assignment
-            .owners()
-            .len()
-            .checked_mul(std::mem::size_of::<NodeId>() + std::mem::size_of::<u64>())
-            .and_then(|bytes| {
-                target_peer_count
-                    .checked_mul(std::mem::size_of::<u64>())
-                    .and_then(|peers| bytes.checked_add(peers))
-            })
-            .and_then(|bytes| {
-                target_peer_count
-                    .checked_mul(
-                        std::mem::size_of::<(u64, AggPeerChannel)>()
-                            + AGG_PEER_CHANNEL_ENTRY_CHARGE,
-                    )
-                    .and_then(|channels| bytes.checked_add(channels))
-            })
-            .ok_or_else(|| self.accounting_error())?;
-        let decode_base_bytes = live_bytes
-            .checked_add(payload_phase_bytes)
-            .and_then(|bytes| bytes.checked_add(internal_roster_bytes))
-            .and_then(|bytes| bytes.checked_add(topology_upper_bytes))
-            .ok_or_else(|| self.accounting_error())?;
-        if decode_base_bytes > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("aggregate '{}' transition decode", self.op_name),
-                accounted_bytes: decode_base_bytes,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-
-        let replaced_bytes = std::cell::Cell::new(0_usize);
-        let owned_restores = preflighted.into_iter().map(|(vnode, bytes, preflight)| {
-            let decode_peak_bytes = preflight
-                .decode_peak_bytes(decode_base_bytes.saturating_add(replaced_bytes.get()))
-                .ok_or_else(|| self.accounting_error())?;
-            if decode_peak_bytes > self.max_managed_state_bytes {
+        let restored_bytes = std::cell::Cell::new(0_usize);
+        let owned_restores = transition.restores.iter().map(|restore| {
+            let accounted_bytes = live_bytes.saturating_add(restored_bytes.get());
+            if accounted_bytes > self.max_managed_state_bytes {
                 return Err(DbError::ManagedStateBudgetExceeded {
-                    context: format!("aggregate '{}' transition decode", self.op_name),
-                    accounted_bytes: decode_peak_bytes,
+                    context: format!("aggregate '{}' transition restore", self.op_name),
+                    accounted_bytes,
                     limit_bytes: self.max_managed_state_bytes,
                 });
             }
-            let state = with_aligned_aggregate_checkpoint_bytes(bytes, |bytes| {
-                let archive = archive_profile.preflight(
-                    bytes,
-                    format_args!("per-vnode state for '{}' vnode {vnode}", self.op_name),
-                )?;
-                debug_assert_eq!(archive.restore_preflight(), preflight);
-                archive.deserialize(format_args!(
-                    "per-vnode state for '{}' vnode {vnode}",
-                    self.op_name
-                ))
+            let vnode = restore.vnode;
+            let state = with_aligned_checkpoint_bytes(restore.state, |state| {
+                let context = format_args!("per-vnode state for '{}' vnode {vnode}", self.op_name);
+                archive_profile
+                    .preflight(state, context)?
+                    .deserialize(context)
             })?;
             Ok(OwnedAggVnodeRestore { vnode, state })
         });
@@ -3555,7 +3317,7 @@ impl GraphOperator for SqlQueryOperator {
             transition.target.vnode_count,
             owned_restores,
             transition.revoked,
-            |bytes| replaced_bytes.set(replaced_bytes.get().saturating_add(bytes)),
+            |bytes| restored_bytes.set(restored_bytes.get().saturating_add(bytes)),
         )?;
         let target_peers = Self::remote_owner_peers(&assignment, config.self_id);
         let mut channels = BTreeMap::new();
@@ -3617,7 +3379,6 @@ impl GraphOperator for SqlQueryOperator {
         let prepared_bytes = aggregate
             .accounted_state_bytes()
             .checked_add(topology.accounted_state_bytes())
-            .and_then(|bytes| bytes.checked_add(payload_phase_bytes))
             .and_then(|bytes| bytes.checked_add(live_bytes))
             .ok_or_else(|| self.accounting_error())?;
         if prepared_bytes > self.max_managed_state_bytes {

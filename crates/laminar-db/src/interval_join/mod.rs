@@ -49,17 +49,10 @@ const HASH_BUCKET_CHARGE: usize = 128;
 const BTREE_TIMESTAMP_CHARGE: usize = 512;
 const BATCH_METADATA_CHARGE: usize = 256;
 const ARRAY_METADATA_CHARGE: usize = 128;
-// A restored row can be the first position for a unique timestamp and hash. `HashMap`'s smallest
-// table has three usable buckets, so three charged buckets per row also covers every growth step.
-// `Vec::push` currently reserves four position slots for the first element. This intentionally
-// rejects a checkpoint unless its worst supported index shape fits before index construction.
 const WORST_CASE_ROW_NON_HASH_CHARGE: usize = std::mem::size_of::<usize>()
     + BTREE_TIMESTAMP_CHARGE
     + HEAP_ALLOCATION_CHARGE
     + 4 * std::mem::size_of::<(usize, usize)>();
-const RESTORE_WORST_CASE_ROW_CHARGE: usize =
-    WORST_CASE_ROW_NON_HASH_CHARGE + 3 * HASH_BUCKET_CHARGE;
-
 const fn charged_allocation(bytes: usize) -> usize {
     bytes.saturating_add(if bytes == 0 {
         0
@@ -2593,8 +2586,6 @@ impl IntervalJoinState {
             track_matches: bool,
             weighted: bool,
             expected_rows: usize,
-            decoded_charge: &mut usize,
-            max_state_bytes: usize,
         ) -> Result<Vec<RecordBatch>, DbError> {
             let mut decoded = Vec::new();
             decoded.try_reserve_exact(ipc_batches.len()).map_err(|_| {
@@ -2602,32 +2593,11 @@ impl IntervalJoinState {
                     "interval join {side} checkpoint batch roster cannot be reserved"
                 ))
             })?;
-            *decoded_charge = decoded_charge
-                .checked_add(charged_allocation(
-                    decoded
-                        .capacity()
-                        .checked_mul(std::mem::size_of::<RecordBatch>())
-                        .ok_or_else(|| {
-                            DbError::Checkpoint(format!(
-                                "interval join {side} decoded roster accounting overflow"
-                            ))
-                        })?,
-                ))
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "interval join {side} decoded roster accounting overflow"
-                    ))
-                })?;
-            if *decoded_charge > max_state_bytes {
-                return Err(DbError::Checkpoint(format!(
-                    "interval join cumulative decoded state exceeds the {max_state_bytes}-byte restore limit before batch decode"
-                )));
-            }
             let mut rows = 0usize;
             let mut schema: Option<SchemaRef> = None;
             for (batch_index, ipc_bytes) in ipc_batches.iter().enumerate() {
                 let row_weights = weighted.then(|| &row_weights[batch_index]);
-                let batch = laminar_core::serialization::deserialize_batch_stream(ipc_bytes)
+                let batch = laminar_core::serialization::deserialize_detached_batch(ipc_bytes)
                     .map_err(|error| {
                         DbError::Checkpoint(format!(
                             "interval join {side} batch deserialization: {error}"
@@ -2664,45 +2634,6 @@ impl IntervalJoinState {
                 if rows > expected_rows {
                     return Err(DbError::Checkpoint(format!(
                         "interval join {side} checkpoint decoded more than its {expected_rows} declared rows"
-                    )));
-                }
-                let row_charge = batch
-                    .num_rows()
-                    .checked_mul(RESTORE_WORST_CASE_ROW_CHARGE)
-                    .ok_or_else(|| {
-                        DbError::Checkpoint(format!(
-                            "interval join {side} decoded row accounting overflow"
-                        ))
-                    })?;
-                *decoded_charge = decoded_charge
-                    .checked_add(batch.get_array_memory_size())
-                    .and_then(|bytes| bytes.checked_add(batch_metadata_charge(&batch)))
-                    .and_then(|bytes| bytes.checked_add(row_charge))
-                    .and_then(|bytes| {
-                        bytes.checked_add(charged_allocation(
-                            row_weights
-                                .map_or(0, Vec::len)
-                                .checked_mul(std::mem::size_of::<i64>())?,
-                        ))
-                    })
-                    .and_then(|bytes| {
-                        bytes.checked_add(charged_allocation(
-                            match_weights
-                                .map_or(0, Vec::len)
-                                .checked_mul(std::mem::size_of::<i64>())?,
-                        ))
-                    })
-                    .and_then(|bytes| {
-                        bytes.checked_add(charged_allocation(match_flags.map_or(0, Vec::len)))
-                    })
-                    .ok_or_else(|| {
-                        DbError::Checkpoint(
-                            "interval join cumulative decoded byte accounting overflow".into(),
-                        )
-                    })?;
-                if *decoded_charge > max_state_bytes {
-                    return Err(DbError::Checkpoint(format!(
-                        "interval join cumulative decoded state exceeds the {max_state_bytes}-byte restore limit before index reconstruction"
                     )));
                 }
                 decoded.push(batch);
@@ -2752,9 +2683,6 @@ impl IntervalJoinState {
         let expected_right = usize::try_from(cp.right_buffer_rows).map_err(|_| {
             DbError::Checkpoint("interval join right row count does not fit usize".into())
         })?;
-        let expected_rows = expected_left.checked_add(expected_right).ok_or_else(|| {
-            DbError::Checkpoint("interval join checkpoint row-count overflow".into())
-        })?;
         preflight_side_metadata(
             "left",
             cp.left_batches.len(),
@@ -2775,36 +2703,6 @@ impl IntervalJoinState {
             tracks_right_matches(config.join_type),
             execution_mode.is_weighted(),
         )?;
-        let retained_checkpoint_bytes = cp.retained_ipc_bytes()?;
-        if retained_checkpoint_bytes > max_state_bytes {
-            return Err(DbError::Checkpoint(format!(
-                "interval join checkpoint retains {retained_checkpoint_bytes} bytes before decode; restore limit is {max_state_bytes} bytes"
-            )));
-        }
-        let worst_case_row_bytes = expected_rows
-            .checked_mul(RESTORE_WORST_CASE_ROW_CHARGE)
-            .ok_or_else(|| {
-                DbError::Checkpoint(
-                    "interval join checkpoint worst-case row accounting overflow".into(),
-                )
-            })?;
-        let predecode_projection = std::mem::size_of::<Self>()
-            .checked_add(retained_checkpoint_bytes)
-            .and_then(|bytes| bytes.checked_add(worst_case_row_bytes))
-            .ok_or_else(|| {
-                DbError::Checkpoint("interval join checkpoint restore projection overflow".into())
-            })?;
-        if predecode_projection > max_state_bytes {
-            return Err(DbError::Checkpoint(format!(
-                "interval join checkpoint declares {expected_rows} rows whose retained checkpoint plus worst-case decoded index charge is {predecode_projection} bytes; restore limit is {max_state_bytes} bytes"
-            )));
-        }
-        let mut decoded_charge = std::mem::size_of::<Self>();
-        if decoded_charge > max_state_bytes {
-            return Err(DbError::Checkpoint(format!(
-                "interval join state header exceeds the {max_state_bytes}-byte restore limit"
-            )));
-        }
         let left_batches = decode_side(
             "left",
             &cp.left_batches,
@@ -2814,8 +2712,6 @@ impl IntervalJoinState {
             tracks_left_matches(config.join_type),
             execution_mode.is_weighted(),
             expected_left,
-            &mut decoded_charge,
-            max_state_bytes,
         )?;
         let right_batches = decode_side(
             "right",
@@ -2826,8 +2722,6 @@ impl IntervalJoinState {
             tracks_right_matches(config.join_type),
             execution_mode.is_weighted(),
             expected_right,
-            &mut decoded_charge,
-            max_state_bytes,
         )?;
 
         let mut state = Self::new_with_mode(execution_mode);

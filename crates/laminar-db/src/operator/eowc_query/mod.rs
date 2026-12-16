@@ -37,6 +37,7 @@ use crate::operator::capability::{ManagedStateContract, OperatorCapability};
 use crate::operator::shuffle_send::ShuffleSend;
 #[cfg(feature = "cluster")]
 use crate::operator::sql_query::ClusterShuffleConfig;
+use crate::operator::with_aligned_checkpoint_bytes;
 #[cfg(feature = "cluster")]
 use crate::operator_graph::merge_input_frontier_iter;
 use crate::operator_graph::{
@@ -83,33 +84,8 @@ enum CoreWindowTransitionCleanup {
 
 const OPERATOR_CHECKPOINT_VERSION: u8 = 2;
 const OPERATOR_CHECKPOINT_BASE_SCRATCH: usize = 512;
-const CHECKPOINT_ARCHIVE_ALIGNMENT: usize = rkyv::util::AlignedVec::<16>::ALIGNMENT;
 #[cfg(feature = "cluster")]
 const OPERATOR_CAPTURE_ALLOCATION_CHARGE: usize = 32;
-
-fn checkpoint_alignment_copy_bytes(bytes: &[u8]) -> usize {
-    if bytes.as_ptr().align_offset(CHECKPOINT_ARCHIVE_ALIGNMENT) == 0 {
-        0
-    } else {
-        bytes.len()
-    }
-}
-
-fn with_aligned_checkpoint_bytes<T>(
-    bytes: &[u8],
-    decode: impl FnOnce(&[u8]) -> Result<T, DbError>,
-) -> Result<T, DbError> {
-    let aligned;
-    let bytes = if checkpoint_alignment_copy_bytes(bytes) == 0 {
-        bytes
-    } else {
-        let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-        copy.extend_from_slice(bytes);
-        aligned = copy;
-        &aligned
-    };
-    decode(bytes)
-}
 
 #[derive(Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct EowcCheckpointFrontier {
@@ -2145,7 +2121,7 @@ impl EowcQueryOperator {
                             )));
                         }
                         previous_recovery = Some(recovery_gen);
-                        let batch = match reader.as_mut().and_then(Iterator::next) {
+                        let batch = match crate::operator::next_channel_batch(&mut reader) {
                             Some(Ok(batch)) => batch,
                             Some(Err(error)) => {
                                 return Err(DbError::Checkpoint(format!(
@@ -2361,9 +2337,7 @@ impl EowcQueryOperator {
         let mut whole_donors = BTreeSet::new();
         let mut common = None;
         for restore in transition.whole_restores {
-            if !whole_donors.insert(restore.participant_id)
-                || restore.state.len() > self.max_managed_state_bytes
-            {
+            if !whole_donors.insert(restore.participant_id) {
                 return Err(DbError::Checkpoint(format!(
                     "managed CoreWindow '{}' has an invalid whole frame for donor {}",
                     self.op_name, restore.participant_id
@@ -2624,40 +2598,6 @@ impl EowcQueryOperator {
             )));
         }
 
-        let payload_bytes = transition
-            .restores
-            .iter()
-            .map(|restore| restore.state.len())
-            .chain(
-                transition
-                    .whole_restores
-                    .iter()
-                    .map(|restore| restore.state.len()),
-            )
-            .try_fold(0usize, usize::checked_add)
-            .ok_or_else(|| self.accounting_error())?;
-        let alignment_copy_bytes = transition
-            .restores
-            .iter()
-            .map(|restore| checkpoint_alignment_copy_bytes(restore.state))
-            .chain(
-                transition
-                    .whole_restores
-                    .iter()
-                    .map(|restore| checkpoint_alignment_copy_bytes(restore.state)),
-            )
-            .max()
-            .unwrap_or(0);
-        let payload_phase_bytes = payload_bytes
-            .checked_add(alignment_copy_bytes)
-            .ok_or_else(|| self.accounting_error())?;
-        if payload_phase_bytes > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("managed CoreWindow '{}' transition payload", self.op_name),
-                accounted_bytes: payload_phase_bytes,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
         let fresh_acquirer =
             !target_owned.is_empty() && (checkpoint_bootstrap || predecessor_owned.is_empty());
         let handoff_cut = self.portable_handoff_cut(transition)?;
@@ -2681,25 +2621,9 @@ impl EowcQueryOperator {
         };
         let final_frontier_ms = Self::frontier_watermark(transition_frontier);
 
-        let mut preflighted = Vec::new();
-        preflighted
-            .try_reserve_exact(transition.restores.len())
-            .map_err(|error| {
-                DbError::Checkpoint(format!(
-                    "CoreWindow '{}' could not reserve vnode restore metadata: {error}",
-                    self.op_name
-                ))
-            })?;
-        for restore in transition.restores {
-            with_aligned_checkpoint_bytes(restore.state, |state| {
-                window
-                    .preflight_vnode_bytes(restore.vnode, transition.target.vnode_count, state)
-                    .map(|_| ())
-            })?;
-            preflighted.push((restore.vnode, restore.state));
-        }
-        let owned_restores = preflighted.into_iter().map(|(vnode, bytes)| {
-            let state = with_aligned_checkpoint_bytes(bytes, |state| {
+        let owned_restores = transition.restores.iter().map(|restore| {
+            let vnode = restore.vnode;
+            let state = with_aligned_checkpoint_bytes(restore.state, |state| {
                 let state =
                     window.preflight_vnode_bytes(vnode, transition.target.vnode_count, state)?;
                 rkyv::deserialize::<CoreWindowVnodeCheckpoint, rkyv::rancor::Error>(
@@ -2798,8 +2722,7 @@ impl EowcQueryOperator {
         };
         let accounted = self
             .checked_live_state_bytes()?
-            .checked_add(payload_bytes)
-            .and_then(|bytes| bytes.checked_add(prepared.accounted_state_bytes()))
+            .checked_add(prepared.accounted_state_bytes())
             .ok_or_else(|| self.accounting_error())?;
         if accounted > self.max_managed_state_bytes {
             return Err(DbError::ManagedStateBudgetExceeded {
@@ -2979,21 +2902,6 @@ impl GraphOperator for EowcQueryOperator {
             )));
         }
         let OperatorCheckpoint { data } = checkpoint;
-        let restore_bytes = data
-            .len()
-            .checked_add(checkpoint_alignment_copy_bytes(&data))
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "EOWC whole checkpoint for '{}' exceeds its restore limit",
-                    self.op_name
-                ))
-            })?;
-        if restore_bytes > self.max_managed_state_bytes {
-            return Err(DbError::Checkpoint(format!(
-                "EOWC whole checkpoint for '{}' exceeds its restore limit",
-                self.op_name
-            )));
-        }
         let checkpoint = with_aligned_checkpoint_bytes(&data, |data| {
             rkyv::from_bytes::<EowcOperatorCheckpoint, rkyv::rancor::Error>(data).map_err(|error| {
                 DbError::Checkpoint(format!(
@@ -3269,25 +3177,6 @@ impl GraphOperator for EowcQueryOperator {
                 self.op_name
             ))
         })?;
-        let restore_bytes = state
-            .len()
-            .checked_add(checkpoint_alignment_copy_bytes(state))
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "CoreWindow '{}' vnode {vnode} restore accounting overflow",
-                    self.op_name
-                ))
-            })?;
-        if restore_bytes > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "managed CoreWindow '{}' vnode {vnode} restore",
-                    self.op_name
-                ),
-                accounted_bytes: restore_bytes,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
         let checkpoint = with_aligned_checkpoint_bytes(state, |state| {
             let checkpoint = window.preflight_vnode_bytes(vnode, vnode_count, state)?;
             rkyv::deserialize::<CoreWindowVnodeCheckpoint, rkyv::rancor::Error>(
@@ -3320,7 +3209,19 @@ impl GraphOperator for EowcQueryOperator {
                     "CoreWindow '{}' vnode {vnode} frontier validation: {error}",
                     self.op_name
                 ))
-            })
+            })?;
+        let accounted_bytes = window.accounted_state_bytes();
+        if accounted_bytes > self.max_managed_state_bytes {
+            return Err(DbError::ManagedStateBudgetExceeded {
+                context: format!(
+                    "managed CoreWindow '{}' vnode {vnode} restore",
+                    self.op_name
+                ),
+                accounted_bytes,
+                limit_bytes: self.max_managed_state_bytes,
+            });
+        }
+        Ok(())
     }
 
     #[cfg(feature = "cluster")]

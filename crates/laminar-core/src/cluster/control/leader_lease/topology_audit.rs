@@ -15,8 +15,7 @@ use crate::cluster::control::topology::{
     TopologyMigrationRoot, TOPOLOGY_SUBMISSION_PROTOCOL_VERSION,
 };
 
-/// Journaled operations audited at once. The journal keeps every operation, so auditing it one at a
-/// time costs more with each migration until it no longer fits a control budget.
+/// Journaled operations audited at once.
 pub(super) const JOURNAL_AUDIT_CONCURRENCY: usize = 8;
 
 /// Catalogs an admitted plan binds, and the descriptor that certifies the change between them.
@@ -139,20 +138,23 @@ impl LeaderLeaseStore {
         })
     }
 
-    /// Audit each operation and keep what `select` takes from its evidence, in journal order.
-    pub(super) async fn audit_topology_journal<T>(
+    /// Audit the operations that changed since this process last found the journal intact.
+    pub(super) async fn audit_changed_topology_operations(
         &self,
-        operations: impl Iterator<Item = &TopologyAdmissionStatus>,
-        select: impl Fn(AuditedTopologyOperation) -> T,
-    ) -> Result<Vec<T>, LeaseError> {
+        operations: &[TopologyAdmissionStatus],
+    ) -> Result<(), LeaseError> {
+        let audited = self.audited_topology_operations.lock().clone();
         let audits = operations
+            .iter()
+            .filter(|operation| !audited.contains(operation))
             .map(|operation| self.audit_topology_operation(operation))
             .collect::<Vec<_>>();
         stream::iter(audits)
-            .buffered(JOURNAL_AUDIT_CONCURRENCY)
-            .map_ok(select)
-            .try_collect()
-            .await
+            .buffer_unordered(JOURNAL_AUDIT_CONCURRENCY)
+            .try_for_each(|_| std::future::ready(Ok(())))
+            .await?;
+        *self.audited_topology_operations.lock() = operations.to_vec();
+        Ok(())
     }
 
     async fn audit_topology_anchor(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::control::MAX_TOPOLOGY_OPERATIONS;
 
 impl LeaderAuthorityRecord {
     pub(in crate::cluster::control::leader_lease) fn validate_topology_admission(

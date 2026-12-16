@@ -138,6 +138,34 @@ impl std::ops::Deref for RetainedBatch {
     }
 }
 
+pub(crate) const CHECKPOINT_ARCHIVE_ALIGNMENT: usize = rkyv::util::AlignedVec::<16>::ALIGNMENT;
+
+/// Decodes a checkpoint archive from a copy when its bytes are not aligned for reading in place.
+pub(crate) fn with_aligned_checkpoint_bytes<T>(
+    bytes: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let aligned;
+    let bytes = if bytes.as_ptr().align_offset(CHECKPOINT_ARCHIVE_ALIGNMENT) == 0 {
+        bytes
+    } else {
+        let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+        copy.extend_from_slice(bytes);
+        aligned = copy;
+        &aligned
+    };
+    decode(bytes)
+}
+
+/// Reads the next batch of a checkpointed channel into buffers of its own.
+#[cfg(feature = "cluster")]
+pub(crate) fn next_channel_batch<R: std::io::Read>(
+    reader: &mut Option<arrow::ipc::reader::StreamReader<R>>,
+) -> Option<Result<RecordBatch, arrow::error::ArrowError>> {
+    let batch = reader.as_mut()?.next()?;
+    Some(batch.and_then(|batch| laminar_core::serialization::detach_batch(&batch)))
+}
+
 #[cfg(feature = "cluster")]
 pub(crate) fn shuffle_routing_error(
     context: &str,

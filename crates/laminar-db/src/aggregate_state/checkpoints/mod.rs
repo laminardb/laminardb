@@ -11,22 +11,12 @@ mod columnar;
 mod ipc;
 
 pub(crate) use archive::AggStateArchiveRestoreProfile;
-#[cfg(feature = "cluster")]
-pub(crate) use archive::AggStateRestorePreflight;
 pub(crate) use columnar::{
     arrays_to_ipc_bounded, encode_accumulator_states, encode_group_keys, EncodeBudget,
 };
 #[cfg(all(test, feature = "cluster"))]
 use ipc::preflight_scalar_ipc_restore;
 
-// Restore accounting follows the same deterministic charged-byte contract as resident aggregate
-// state: allocator metadata and fragmentation are excluded, while every requested payload and
-// inline element is included. The expansion factors deliberately dominate Arrow array creation,
-// row conversion, scalar extraction, and concrete-state construction for the scalar-only schemas
-// admitted below.
-const RESTORE_IPC_EXPANSION_FACTOR: usize = 8;
-const RESTORE_ROW_SCRATCH_CHARGE: usize = 2_048;
-const RESTORE_CELL_SCRATCH_CHARGE: usize = 64;
 const MAX_ACCUMULATOR_STATE_COLUMNS: usize = 2;
 
 /// Columnar running-aggregate state: all keys in one IPC batch, each accumulator's
@@ -78,15 +68,6 @@ impl AggStateCheckpoint {
         add(&mut bytes, self.emitted_values_ipc.capacity())?;
         Ok(bytes)
     }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct IpcRestorePreflight {
-    rows: usize,
-    columns: usize,
-    dictionary_rows: usize,
-    dictionary_body_bytes: usize,
-    shared_payload_bytes: usize,
 }
 
 /// Stable hash of the state-producing SQL and output schema; invalidates state on query change.

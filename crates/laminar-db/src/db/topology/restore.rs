@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use laminar_core::checkpoint::{CheckpointAttempt, CheckpointScope, ObjectStoreCheckpointStore};
+use laminar_core::checkpoint::{
+    CheckpointAttempt, CheckpointScope, CheckpointStore, ObjectStoreCheckpointStore,
+};
 use laminar_core::cluster::control::{
     RecoveryAnnouncement, TopologyError, TopologyMigrationRoot, TopologyOperationId,
     TopologyRecoveryCut, TopologyRecoveryInput, TopologyRestoreInput, TopologyVersion,
@@ -398,9 +400,6 @@ impl LaminarDB {
                 let (mut description, graph) = candidate.compile_topology_restore_graph(&input, scope).await?;
                 ensure_certified_objects(&candidate, &input, &identities, &mut description)?;
                 drop(description);
-                let budget = self.config.pipeline_max_managed_state_bytes.ok_or_else(|| {
-                    TopologyError::Invalid("restore has no managed-state budget".into())
-                })?;
                 let objects = self.checkpoint_object_store()?.ok_or_else(|| {
                     TopologyError::Protocol("restore requires configured checkpoint storage".into())
                 })?;
@@ -418,10 +417,12 @@ impl LaminarDB {
                     &store, selected_pipeline,
                     &input.descriptor().deployment_id, CheckpointScope::Cluster,
                 );
+                let max_payload_bytes =
+                    usize::try_from(store.max_node_data_bytes()).unwrap_or(usize::MAX);
                 let mut recovered = if let Some(selection) = &recovery {
-                    reader.recover_topology_selection(selection, budget).await?
+                    reader.recover_topology_selection(selection, max_payload_bytes).await?
                 } else {
-                    reader.recover_topology_root(&input, budget).await?
+                    reader.recover_topology_root(&input, max_payload_bytes).await?
                 };
                 let (graph, restored_frames) = graph.restore_topology_state_frames(&recovered, &input)?;
                 if recovery.as_ref().is_some_and(|selection| selection.cut() == TopologyRecoveryCut::TargetCheckpoint) {

@@ -392,10 +392,13 @@ A topology request is admitted between two checkpoints. While the leader admits 
 its next periodic checkpoint (manual checkpoints are not delayed) until the request is admitted
 or fails, for at most the 45 s submission deadline.
 
-The topology request journal keeps every admitted request identity, including finished ones, so
-a retried request returns its original outcome. It holds 64 requests and does not compact yet.
-`GET /api/v1/cluster/topology` reports `journal.retained` and `journal.capacity`. Once it is full,
-new topology requests are rejected; retries of existing identities still work.
+The topology request journal keeps admitted request identities, including finished ones, so a
+retried request returns its original outcome. It holds up to 64 requests and drops the oldest
+finished ones in the background from 32 requests on, or earlier on clusters with many nodes. A
+request retried after its identity was dropped is judged as a new one, and is refused when its
+expected parent version has passed. A view subscription cannot start at a checkpoint older than a
+dropped topology change. `GET /api/v1/cluster/topology` reports `journal.retained` and
+`journal.capacity`.
 
 ### Reading skew
 
@@ -502,9 +505,11 @@ startup, restore or during a cycle; its accounting is a lower bound and is not R
 fails it, or that would give an aggregate or window more than 1,000,000 groups, halts the
 pipeline with LDB-4008 instead of recovering, since replay would rebuild the same state. In a cluster,
 each node charges only the vnodes it owns, so rescaling changes per-node state but a single hot
-key still lands on one owner. Recovery and reassignment stage restored frames against the same
-budget, so leave headroom for restore. Shuffle queues have fixed per-peer and per-node byte
-budgets that are not configurable. Reference tables are local only; cluster plans requiring
+key still lands on one owner. State that fits the budget while the pipeline runs also fits when it
+restarts or changes owner; the checkpoint bytes being decoded are not charged, so leave process
+memory for them. In a cluster a node reads at most `checkpoint.max_node_data_bytes` of them in one
+recovery or handoff. Shuffle queues have fixed per-peer and per-node byte budgets that are not
+configurable. Reference tables are local only; cluster plans requiring
 them remain rejected.
 
 For a production deployment, start with a representative peak workload and a durable checkpoint
@@ -541,7 +546,8 @@ workload-specific requests and limits. Reducing one budget does not reduce all o
 If a queue or port saturates, inspect source batch size and downstream capacity before raising
 its cap. An oversized graph result after execution faults the pipeline; an oversized checkpoint
 or restored state can fail recovery. Set `checkpoint.max_node_data_bytes` high enough for the
-largest expected participant artifact, then validate with fault/restart testing. Choose
+largest expected participant artifact and, in a cluster, for everything one node reads in one
+recovery or handoff, then validate with fault/restart testing. Choose
 `checkpoint.interval` for acceptable replay work and storage traffic, and keep
 `checkpoint.timeout` above observed checkpoint duration (defaults: 10s and 120s).
 

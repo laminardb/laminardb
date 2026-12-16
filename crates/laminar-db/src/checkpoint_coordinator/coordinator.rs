@@ -35,9 +35,6 @@ impl CheckpointCoordinator {
             ));
         }
         let vnode_count = store.key_group_count().get();
-        #[cfg(feature = "cluster")]
-        let recovery_graph_payload_limit =
-            usize::try_from(config.max_node_data_bytes).unwrap_or(usize::MAX);
         let store: Arc<dyn CheckpointStore> = Arc::from(store);
         let (gc_requests, gc_receiver) = tokio::sync::watch::channel(None);
         let read_pins = Arc::<super::committed_reads::ReadPins>::default();
@@ -71,8 +68,6 @@ impl CheckpointCoordinator {
             local_watermark: laminar_core::checkpoint::CheckpointWatermark::Uninitialized,
             #[cfg(feature = "cluster")]
             cluster_controller: None,
-            #[cfg(feature = "cluster")]
-            recovery_graph_payload_limit,
             checkpoints_completed: 0,
             checkpoints_failed: 0,
             last_checkpoint_duration: None,

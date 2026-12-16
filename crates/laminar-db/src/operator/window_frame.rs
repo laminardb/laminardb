@@ -12,7 +12,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use async_trait::async_trait;
 use datafusion::prelude::SessionContext;
 
-use laminar_core::serialization::{deserialize_batch_stream, serialize_batch_stream};
+use laminar_core::serialization::{deserialize_detached_batch, serialize_batch_stream};
 
 use crate::error::DbError;
 use crate::operator::ProjectingJoinState;
@@ -214,7 +214,7 @@ impl GraphOperator for WindowFrameOperator {
     }
 
     fn restore(&mut self, checkpoint: OperatorCheckpoint) -> Result<(), DbError> {
-        let batch = deserialize_batch_stream(&checkpoint.data)
+        let batch = deserialize_detached_batch(&checkpoint.data)
             .map_err(|e| DbError::Checkpoint(format!("window frame: restore: {e}")))?;
         self.history_bytes = batch.get_array_memory_size();
         self.history = Some(batch);

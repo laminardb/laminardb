@@ -436,11 +436,6 @@ struct NormalizerEncodePreflight {
     keyed_scratch_bytes: usize,
 }
 
-pub(super) struct NormalizerIpcRestorePreflight {
-    pub(super) rows: usize,
-    pub(super) body_bytes: usize,
-}
-
 fn checkpoint_allocation(bytes: usize) -> Result<usize, DbError> {
     bytes
         .checked_add(usize::from(bytes != 0) * HEAP_ALLOCATION_CHARGE)
@@ -1260,266 +1255,6 @@ impl BoundedJoinInputNormalizer {
         })
     }
 
-    fn checkpoint_restore_preflight_bytes(
-        checkpoint: &BoundedJoinInputCheckpoint,
-        input_schema: &Schema,
-        config: &BoundedJoinInputConfig,
-    ) -> Result<usize, DbError> {
-        let mut logical_bytes = 0usize;
-        let mut previous_partition: Option<&[u8]> = None;
-        for captured in &checkpoint.replay_frontiers {
-            if previous_partition.is_some_and(|previous| previous >= captured.partition.as_slice())
-            {
-                return Err(DbError::Checkpoint(
-                    "normalizer replay checkpoint is not strictly sorted".into(),
-                ));
-            }
-            let operation_matches = match (&config.mode, &captured.operation) {
-                (BoundedJoinInputMode::AppendOnly, CheckpointReplayOperation::Append)
-                | (
-                    BoundedJoinInputMode::KeyedUpsert { .. },
-                    CheckpointReplayOperation::Put | CheckpointReplayOperation::Tombstone,
-                ) => true,
-                (
-                    BoundedJoinInputMode::FullChangelog,
-                    CheckpointReplayOperation::Weight(weight),
-                ) => *weight != 0,
-                _ => false,
-            };
-            if !operation_matches {
-                return Err(DbError::Checkpoint(
-                    "normalizer replay operation disagrees with its mode".into(),
-                ));
-            }
-            logical_bytes = logical_bytes
-                .checked_add(FRONTIER_ENTRY_CHARGE)
-                .and_then(|bytes| bytes.checked_add(captured.partition.len()))
-                .and_then(|bytes| bytes.checked_add(captured.order.len()))
-                .and_then(|bytes| bytes.checked_add(captured.row.len()))
-                .ok_or_else(|| {
-                    DbError::Checkpoint("normalizer restore logical accounting overflow".into())
-                })?;
-            previous_partition = Some(captured.partition.as_slice());
-        }
-
-        let frontier_capacity =
-            predicted_capacity(0, 0, checkpoint.replay_frontiers.len(), config.vnode)?;
-        let (slot_capacity, batch_capacity, gc_capacity, scratch_bytes) =
-            match (&config.mode, &checkpoint.mode) {
-                (BoundedJoinInputMode::AppendOnly, BoundedJoinInputModeCheckpoint::AppendOnly) => {
-                    (0, 0, 0, 0)
-                }
-                (
-                    BoundedJoinInputMode::KeyedUpsert { .. },
-                    BoundedJoinInputModeCheckpoint::Keyed {
-                        next_batch_id,
-                        slots,
-                        compacted_rows_ipc,
-                    },
-                ) => {
-                    let live_rows = slots
-                        .iter()
-                        .filter(|slot| slot.compacted_row.is_some())
-                        .count();
-                    if (*next_batch_id == 0 || (*next_batch_id == 1 && live_rows != 0))
-                        || (live_rows == 0) != compacted_rows_ipc.is_empty()
-                    {
-                        return Err(DbError::Checkpoint(
-                            "normalizer keyed checkpoint batch metadata is invalid".into(),
-                        ));
-                    }
-                    let mut previous_key: Option<&[u8]> = None;
-                    let mut expected_row = 0usize;
-                    for captured in slots {
-                        if previous_key.is_some_and(|previous| previous >= captured.key.as_slice())
-                            || captured.event_time < checkpoint.closed_cutoff
-                        {
-                            return Err(DbError::Checkpoint(
-                                "normalizer keyed slots are non-canonical or below cutoff".into(),
-                            ));
-                        }
-                        if let Some(compacted_row) = captured.compacted_row {
-                            if compacted_row as usize != expected_row {
-                                return Err(DbError::Checkpoint(
-                                    "normalizer compacted row references are non-canonical".into(),
-                                ));
-                            }
-                            expected_row = expected_row.checked_add(1).ok_or_else(|| {
-                                DbError::Checkpoint(
-                                    "normalizer compacted row count overflow".into(),
-                                )
-                            })?;
-                        }
-                        logical_bytes = logical_bytes
-                            .checked_add(SLOT_ENTRY_CHARGE)
-                            .and_then(|bytes| bytes.checked_add(captured.key.len()))
-                            .and_then(|bytes| bytes.checked_add(captured.partition.len()))
-                            .ok_or_else(|| {
-                                DbError::Checkpoint(
-                                    "normalizer keyed restore accounting overflow".into(),
-                                )
-                            })?;
-                        previous_key = Some(captured.key.as_slice());
-                    }
-                    if expected_row != live_rows {
-                        return Err(DbError::Checkpoint(
-                            "normalizer compacted row count is inconsistent".into(),
-                        ));
-                    }
-                    let ipc_preflight = if live_rows == 0 {
-                        NormalizerIpcRestorePreflight {
-                            rows: 0,
-                            body_bytes: 0,
-                        }
-                    } else {
-                        preflight_normalizer_ipc_restore(compacted_rows_ipc)?
-                    };
-                    if ipc_preflight.rows != live_rows
-                        || ipc_preflight.body_bytes > compacted_rows_ipc.len()
-                    {
-                        return Err(DbError::Checkpoint(
-                            "normalizer current-image IPC row or body accounting is invalid".into(),
-                        ));
-                    }
-                    let decoded_payload_bound =
-                        compacted_rows_ipc.len().checked_mul(4).ok_or_else(|| {
-                            DbError::Checkpoint(
-                                "normalizer current-image decode accounting overflow".into(),
-                            )
-                        })?;
-                    let cell_count = live_rows
-                        .checked_mul(input_schema.fields().len())
-                        .ok_or_else(|| {
-                            DbError::Checkpoint(
-                                "normalizer current-image cell accounting overflow".into(),
-                            )
-                        })?;
-                    let identity_bound = cell_count
-                        .checked_mul(64)
-                        .and_then(|bytes| bytes.checked_add(decoded_payload_bound))
-                        .ok_or_else(|| {
-                            DbError::Checkpoint(
-                                "normalizer current-image identity accounting overflow".into(),
-                            )
-                        })?;
-                    logical_bytes = logical_bytes.checked_add(identity_bound).ok_or_else(|| {
-                        DbError::Checkpoint(
-                            "normalizer current-image identity accounting overflow".into(),
-                        )
-                    })?;
-                    if live_rows != 0 {
-                        logical_bytes = logical_bytes
-                            .checked_add(RETAINED_BATCH_CHARGE)
-                            .and_then(|bytes| bytes.checked_add(decoded_payload_bound))
-                            .and_then(|bytes| {
-                                input_schema
-                                    .fields()
-                                    .len()
-                                    .checked_mul(std::mem::size_of::<ArrayRef>())
-                                    .and_then(|columns| bytes.checked_add(columns))
-                            })
-                            .ok_or_else(|| {
-                                DbError::Checkpoint(
-                                    "normalizer current-image batch accounting overflow".into(),
-                                )
-                            })?;
-                    }
-                    let row_scratch = live_rows
-                        .checked_mul(NORMALIZATION_ROW_SCRATCH_CHARGE)
-                        .and_then(|bytes| {
-                            cell_count
-                                .checked_mul(NORMALIZATION_CELL_SCRATCH_CHARGE)
-                                .and_then(|cells| bytes.checked_add(cells))
-                        })
-                        .ok_or_else(|| {
-                            DbError::Checkpoint(
-                                "normalizer current-image row scratch overflow".into(),
-                            )
-                        })?;
-                    let column_scratch = input_schema
-                        .fields()
-                        .len()
-                        .checked_mul(std::mem::size_of::<ArrayRef>())
-                        .and_then(|bytes| bytes.checked_add(HEAP_ALLOCATION_CHARGE))
-                        .ok_or_else(|| {
-                            DbError::Checkpoint(
-                                "normalizer current-image column scratch overflow".into(),
-                            )
-                        })?;
-                    let scratch = decoded_payload_bound
-                        .checked_add(row_scratch)
-                        .and_then(|bytes| bytes.checked_add(column_scratch))
-                        .ok_or_else(|| {
-                            DbError::Checkpoint(
-                                "normalizer current-image scratch accounting overflow".into(),
-                            )
-                        })?;
-                    (
-                        predicted_capacity(0, 0, slots.len(), config.vnode)?,
-                        predicted_capacity(0, 0, usize::from(live_rows != 0), config.vnode)?,
-                        predicted_vec_capacity(0, 0, slots.len(), config.vnode)?,
-                        scratch,
-                    )
-                }
-                (
-                    BoundedJoinInputMode::FullChangelog,
-                    BoundedJoinInputModeCheckpoint::Full { slots },
-                ) => {
-                    let mut previous_row: Option<&[u8]> = None;
-                    for captured in slots {
-                        if previous_row.is_some_and(|previous| previous >= captured.row.as_slice())
-                            || captured.event_time < checkpoint.closed_cutoff
-                            || captured.multiplicity < 0
-                        {
-                            return Err(DbError::Checkpoint(
-                                "normalizer full slots are non-canonical or invalid".into(),
-                            ));
-                        }
-                        logical_bytes = logical_bytes
-                            .checked_add(SLOT_ENTRY_CHARGE)
-                            .and_then(|bytes| bytes.checked_add(captured.row.len()))
-                            .and_then(|bytes| bytes.checked_add(captured.partition.len()))
-                            .ok_or_else(|| {
-                                DbError::Checkpoint(
-                                    "normalizer full restore accounting overflow".into(),
-                                )
-                            })?;
-                        previous_row = Some(captured.row.as_slice());
-                    }
-                    (
-                        predicted_capacity(0, 0, slots.len(), config.vnode)?,
-                        0,
-                        predicted_vec_capacity(0, 0, slots.len(), config.vnode)?,
-                        0,
-                    )
-                }
-                _ => {
-                    return Err(DbError::Checkpoint(
-                        "bounded join input checkpoint mode changed".into(),
-                    ));
-                }
-            };
-        let base_bytes = Self::construction_preflight_bytes(
-            input_schema,
-            config.event_time_index,
-            &config.mode,
-        )?;
-        let capacity_bytes = capacity_charge(
-            frontier_capacity,
-            slot_capacity,
-            batch_capacity,
-            gc_capacity,
-            config.vnode,
-        )?;
-        base_bytes
-            .checked_add(logical_bytes)
-            .and_then(|bytes| bytes.checked_add(capacity_bytes))
-            .and_then(|bytes| bytes.checked_add(scratch_bytes))
-            .ok_or_else(|| {
-                DbError::Checkpoint("normalizer restore peak accounting overflow".into())
-            })
-    }
-
     pub(crate) fn from_checkpoint(
         checkpoint: &BoundedJoinInputCheckpoint,
         input_schema: SchemaRef,
@@ -1533,18 +1268,6 @@ impl BoundedJoinInputNormalizer {
             )));
         }
         let effective_limit = config.max_retained_bytes.min(dynamic_remaining_budget);
-        let restore_peak =
-            Self::checkpoint_restore_preflight_bytes(checkpoint, input_schema.as_ref(), &config)?;
-        if restore_peak > effective_limit {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "bounded join input vnode {} checkpoint restore peak",
-                    config.vnode
-                ),
-                accounted_bytes: restore_peak,
-                limit_bytes: effective_limit,
-            });
-        }
         let expected_fingerprint = normalizer_config_fingerprint(
             input_schema.as_ref(),
             config.event_time_index,
@@ -1555,15 +1278,8 @@ impl BoundedJoinInputNormalizer {
                 "bounded join input checkpoint configuration fingerprint changed".into(),
             ));
         }
-        // The caller owns and accounts the decoded checkpoint separately from this component's
-        // remaining restore headroom. Still validate its internal capacity arithmetic here.
-        checkpoint.retained_bytes()?;
-        let mut state = Self::try_new_at_cutoff(
-            input_schema,
-            config,
-            checkpoint.closed_cutoff,
-            effective_limit,
-        )?;
+        let mut state =
+            Self::try_new_at_cutoff(input_schema, config, checkpoint.closed_cutoff, usize::MAX)?;
         state
             .replay_frontiers
             .try_reserve(checkpoint.replay_frontiers.len())
@@ -1634,13 +1350,18 @@ impl BoundedJoinInputNormalizer {
                 let compacted = if live_rows == 0 {
                     None
                 } else {
+                    preflight_single_batch_ipc_restore(
+                        compacted_rows_ipc,
+                        false,
+                        "normalizer current-image",
+                    )?;
                     let decoded =
-                        laminar_core::serialization::deserialize_batch_stream(compacted_rows_ipc)
+                        laminar_core::serialization::deserialize_detached_batch(compacted_rows_ipc)
                             .map_err(|error| {
-                            DbError::Checkpoint(format!(
-                                "normalizer current-image batch decode: {error}"
-                            ))
-                        })?;
+                                DbError::Checkpoint(format!(
+                                    "normalizer current-image batch decode: {error}"
+                                ))
+                            })?;
                     if decoded.num_rows() != live_rows
                         || decoded.schema().as_ref() != state.visible_schema.as_ref()
                     {
@@ -3657,16 +3378,8 @@ fn keyed_promotion_scratch_bytes(
         .ok_or_else(|| terminal(vnode, "source mutation promotion scratch overflow"))
 }
 
-pub(super) fn preflight_normalizer_ipc_restore(
-    bytes: &[u8],
-) -> Result<NormalizerIpcRestorePreflight, DbError> {
-    preflight_single_batch_ipc_restore(bytes, false, "normalizer current-image")
-}
-
 #[cfg(feature = "cluster")]
-pub(super) fn preflight_queued_batch_ipc_restore(
-    bytes: &[u8],
-) -> Result<NormalizerIpcRestorePreflight, DbError> {
+pub(super) fn preflight_queued_batch_ipc_restore(bytes: &[u8]) -> Result<usize, DbError> {
     preflight_single_batch_ipc_restore(bytes, true, "interval join queued-data")
 }
 
@@ -3674,13 +3387,12 @@ fn preflight_single_batch_ipc_restore(
     bytes: &[u8],
     allow_dictionary_batches: bool,
     context: &'static str,
-) -> Result<NormalizerIpcRestorePreflight, DbError> {
+) -> Result<usize, DbError> {
     const CONTINUATION: u32 = u32::MAX;
 
     let mut offset = 0usize;
     let mut saw_schema = false;
     let mut rows = None;
-    let mut body_bytes = 0usize;
     loop {
         let prefix_end = offset
             .checked_add(4)
@@ -3734,9 +3446,6 @@ fn preflight_single_batch_ipc_restore(
                 "{context} IPC body is truncated"
             )));
         }
-        body_bytes = body_bytes.checked_add(body_len).ok_or_else(|| {
-            DbError::Checkpoint(format!("{context} IPC body accounting overflow"))
-        })?;
         match message.header_type() {
             arrow_ipc::MessageHeader::Schema if !saw_schema && rows.is_none() => {
                 saw_schema = true;
@@ -3790,10 +3499,7 @@ fn preflight_single_batch_ipc_restore(
         }
         offset = body_end;
     }
-    Ok(NormalizerIpcRestorePreflight {
-        rows: rows.expect("canonical stream has one record batch"),
-        body_bytes,
-    })
+    Ok(rows.expect("canonical stream has one record batch"))
 }
 
 fn canonicalize_batch_schema(

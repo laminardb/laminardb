@@ -74,7 +74,7 @@ impl GatewayCursor {
             .cluster_outcome_retention_boundary()
             .await
             .map_err(map_authority_error)?;
-        if epoch < boundary.artifact_before_epoch {
+        if epoch < boundary.replay_before_epoch {
             return Err(ClusterSubscriptionError::ReplayPruned { requested: epoch }.into());
         }
         let Some((outcome, index)) = authority
@@ -186,9 +186,20 @@ async fn validate_index_chain(
     for index in indexes {
         match predecessor {
             Some(previous) => {
-                Box::pin(authority.validate_cluster_checkpoint_predecessor(index, previous))
-                    .await
-                    .map_err(map_authority_error)?;
+                if let Err(error) =
+                    Box::pin(authority.validate_cluster_checkpoint_predecessor(index, previous))
+                        .await
+                {
+                    let boundary = authority
+                        .cluster_outcome_retention_boundary()
+                        .await
+                        .map_err(map_authority_error)?;
+                    return Err(if previous.epoch < boundary.replay_before_epoch {
+                        ClusterSubscriptionError::RetentionLost.into()
+                    } else {
+                        map_authority_error(error)
+                    });
+                }
             }
             None if index.predecessor.is_none() => {}
             None => return Err(ClusterSubscriptionError::RetentionLost.into()),

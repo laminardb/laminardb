@@ -3267,10 +3267,6 @@ impl LaminarDB {
                     snapshot.version
                 ))
                 })?;
-                let max_payload_bytes = self
-                    .config
-                    .pipeline_max_managed_state_bytes
-                    .unwrap_or(crate::config::DEFAULT_MAX_MANAGED_STATE_BYTES);
                 tokio::select! {
                     biased;
                     () = self.assignment_restore_shutdown.cancelled() => {
@@ -3287,7 +3283,6 @@ impl LaminarDB {
                         // Portable whole cuts carry donor-global channel/frontier state. They are
                         // required even when this process retains other vnodes (notably aggregates).
                         true,
-                        max_payload_bytes,
                         deadline,
                     ) => result?,
                 }

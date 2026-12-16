@@ -1,52 +1,43 @@
 //! Read exact retained root metadata without reviving ordinary expired checkpoint authority.
 
-use futures::{stream, StreamExt, TryFutureExt, TryStreamExt};
+use futures::TryFutureExt;
 
 use super::topology_admission::{topology_checkpoint_error, CONTROL_TIMEOUT};
-use super::topology_audit::JOURNAL_AUDIT_CONCURRENCY;
 use super::{read_authority_record, CheckpointDecisionStore, LeaderLeaseStore};
 use crate::checkpoint::{CommittedCheckpointIndex, CommittedCheckpointRef};
 use crate::checkpoint_decision::CheckpointOutcome;
 use crate::cluster::control::{TopologyAdmissionStatus, TopologyError};
 
 impl LeaderLeaseStore {
-    /// Return the exact checkpoint roots still pinned by irreversible topology decisions.
-    /// The operation journal bounds this inventory. These references protect state and replay;
-    /// they grant neither assignment authority, actor installation nor input Release.
+    /// Return the checkpoint that the newest committed topology change started from. A cluster
+    /// that has not checkpointed its target yet recovers from it, so cleanup keeps it. It grants
+    /// neither assignment authority, actor installation nor input Release.
     ///
     /// # Errors
     /// Rejects missing/corrupt retained evidence, a changed topology/proof or the 15-second budget.
-    pub async fn retained_topology_checkpoints(
+    pub async fn topology_migration_checkpoint(
         &self,
-    ) -> Result<Vec<CommittedCheckpointRef>, TopologyError> {
+    ) -> Result<Option<CommittedCheckpointRef>, TopologyError> {
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             let before = self.load_record().await?.ok_or(TopologyError::Fenced)?;
-            let retained = before
-                .topology_operations
-                .iter()
-                .filter(|operation| operation.has_target_commit())
-                .map(|operation| async move {
-                    let (_, (outcome, _)) = tokio::try_join!(
-                        self.audit_topology_operation(operation)
-                            .err_into::<TopologyError>(),
-                        self.load_retained_topology_root_checkpoint(operation),
-                    )?;
-                    outcome.committed_checkpoint.ok_or(TopologyError::Fenced)
-                })
-                .collect::<Vec<_>>();
-            let mut roots = stream::iter(retained)
-                .buffered(JOURNAL_AUDIT_CONCURRENCY)
-                .try_collect::<Vec<_>>()
-                .await?;
+            let Some(operation) = before.committed_topology_operation() else {
+                return Ok(None);
+            };
+            let (_, (outcome, _)) = tokio::try_join!(
+                self.audit_topology_operation(operation)
+                    .err_into::<TopologyError>(),
+                self.load_retained_topology_root_checkpoint(operation),
+            )?;
             let after = self.load_record().await?.ok_or(TopologyError::Fenced)?;
             if before.lease.proof() != after.lease.proof()
-                || before.topology_operations != after.topology_operations
+                || !before.keeps_committed_topology(&after)
             {
                 return Err(TopologyError::Fenced);
             }
-            roots.sort_by_key(|reference| (reference.epoch, reference.checkpoint_id));
-            roots.dedup();
-            Ok(roots)
+            outcome
+                .committed_checkpoint
+                .map(Some)
+                .ok_or(TopologyError::Fenced)
         })
         .await
         .map_err(|_| TopologyError::ReadTimedOut)?
@@ -101,7 +92,7 @@ impl LeaderLeaseStore {
             self.audit_topology_baseline(baseline).await?;
             retained.insert(baseline.authority_sequence);
         }
-        self.audit_topology_journal(head.topology_operations.iter(), drop)
+        self.audit_changed_topology_operations(&head.topology_operations)
             .await?;
         for operation in &head.topology_operations {
             retained.insert(operation.admitted_sequence);
@@ -170,14 +161,5 @@ impl super::LeaderAuthorityRecord {
             return true;
         }
         false
-    }
-}
-
-impl LeaderLeaseStore {
-    pub(super) async fn audit_topology_cleanup_roots(&self) -> Result<(), super::DecisionError> {
-        Box::pin(self.retained_topology_checkpoints())
-            .await
-            .map_err(|error| super::DecisionError::Conflict(error.to_string()))?;
-        Ok(())
     }
 }

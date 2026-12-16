@@ -157,9 +157,8 @@ impl CheckpointCoordinator {
     }
 
     #[cfg(feature = "cluster")]
-    pub(crate) fn set_recovery_graph_payload_limit(&mut self, bytes: usize) {
-        debug_assert_ne!(bytes, 0);
-        self.recovery_graph_payload_limit = bytes;
+    pub(super) fn recovery_graph_payload_limit(&self) -> usize {
+        usize::try_from(self.config.max_node_data_bytes).unwrap_or(usize::MAX)
     }
 
     fn recovery_scope(&self) -> CheckpointScope {
@@ -200,7 +199,7 @@ impl CheckpointCoordinator {
             return Ok(Some(ClusterRecoveryTarget {
                 assignment,
                 owned_vnodes: self.owned_vnodes.clone(),
-                max_graph_payload_bytes: self.recovery_graph_payload_limit,
+                max_graph_payload_bytes: self.recovery_graph_payload_limit(),
             }));
         }
         Ok(None)

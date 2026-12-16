@@ -381,17 +381,17 @@ pub(super) async fn cluster_subscription_retention_reference(
     let Some(latest) = latest else {
         return Ok(None);
     };
-    let artifact_floor_epoch = authority
+    let replay_floor_epoch = authority
         .cluster_outcome_retention_boundary()
         .await
         .map_err(|error| DbError::Checkpoint(format!("load cluster retention boundary: {error}")))?
-        .artifact_before_epoch;
+        .replay_before_epoch;
     let horizon = cluster_subscription_retention_horizon(
         store,
         decisions,
         authority,
         latest,
-        artifact_floor_epoch,
+        replay_floor_epoch,
     )
     .await?;
     let selected_epoch = authority

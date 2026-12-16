@@ -7,8 +7,7 @@ use super::*;
 use crate::checkpoint::CheckpointAttempt;
 use crate::cluster::control::topology::{
     TopologyAbortReason, TopologyAdmissionPhase, TopologyAdmissionPlan, TopologyAdmissionStatus,
-    TopologyError, TopologyOperationId, TopologyPlanRef, MAX_TOPOLOGY_OPERATIONS,
-    MAX_TOPOLOGY_PLAN_BYTES,
+    TopologyError, TopologyOperationId, TopologyPlanRef, MAX_TOPOLOGY_PLAN_BYTES,
 };
 
 pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -142,12 +141,15 @@ impl LeaderAuthorityRecord {
         &self,
         next: &Self,
     ) -> Result<(), LeaseError> {
-        if next.version < self.version
+        if next.version < self.version {
+            return Err(LeaseError::Invalid(
+                "authority cannot downgrade its record format".into(),
+            ));
+        }
+        if next.topology_history != self.topology_history
             || next.topology_operations.len() < self.topology_operations.len()
         {
-            return Err(LeaseError::Invalid(
-                "authority cannot downgrade or forget topology requests".into(),
-            ));
+            return self.validate_topology_trim(next);
         }
         for (prior, after) in self
             .topology_operations
@@ -467,9 +469,6 @@ impl LeaderLeaseStore {
             self.audit_topology_baseline(baseline).await?;
             self.require_topology_deployment(&baseline.deployment_id)
                 .await?;
-            if current.topology_operations.len() >= MAX_TOPOLOGY_OPERATIONS {
-                return Err(TopologyError::Conflict("topology journal is full; retention is required before admitting further requests".into()));
-            }
             if current
                 .topology_operations
                 .iter()
@@ -484,6 +483,8 @@ impl LeaderLeaseStore {
                     "recovery, assignment or another topology operation is unresolved".into(),
                 ));
             }
+            self.require_topology_change_room(&current, &plan.assignment)
+                .await?;
             // A periodic checkpoint or its serialized cleanup can finish without changing the
             // expected parent. Keep its reservation authoritative; the public caller can retry
             // this same immutable plan within its original deadline.
@@ -586,7 +587,7 @@ impl LeaderLeaseStore {
                 "removal requires an explicit certified compatibility mapping".into(),
             ));
         }
-        self.validate_recreated_catalog_names(plan, parent, target, &current.topology_operations)
+        self.validate_recreated_catalog_names(plan, parent, target, current)
             .await?;
         Ok(())
     }

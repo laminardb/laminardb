@@ -3,6 +3,8 @@
 use super::*;
 use crate::cluster::control::TOPOLOGY_INSTALLATION_PROTOCOL_VERSION;
 
+#[path = "topology_history_tests.rs"]
+mod history;
 #[path = "topology_recovery_tests.rs"]
 mod recovery;
 
@@ -404,9 +406,7 @@ async fn topology_activation_pruning_retains_installation_and_release_anchors() 
             .await
             .unwrap();
     }
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     assert_eq!(
         authority
             .topology_operation_status(active.operation_id)

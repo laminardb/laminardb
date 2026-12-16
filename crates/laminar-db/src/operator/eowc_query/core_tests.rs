@@ -1,4 +1,5 @@
 use super::*;
+use crate::operator::CHECKPOINT_ARCHIVE_ALIGNMENT;
 use arrow::array::{Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::MemTable;
@@ -363,6 +364,7 @@ async fn grouped_window_restores_exact_unaligned_vnode_frames_and_frontier() {
         .unwrap_err()
         .to_string()
         .contains("whole watermark frame"));
+    let whole_data = whole.data.clone();
     restored.restore(whole).unwrap();
     #[cfg(feature = "cluster")]
     assert_eq!(restored.restored_output_frontier(), None);
@@ -374,6 +376,35 @@ async fn grouped_window_restores_exact_unaligned_vnode_frames_and_frontier() {
         restored
             .restore_vnode(*vnode, u32::from(key_groups()), state)
             .unwrap();
+    }
+    let restored_bytes = restored.state.as_ref().unwrap().accounted_state_bytes();
+    for (limit, fits) in [(restored_bytes, true), (restored_bytes - 1, false)] {
+        let mut limited = EowcQueryOperator::new(
+            "managed_window",
+            AGG_SQL,
+            Some(EmitClause::OnWindowClose),
+            Some(test_window_config()),
+            aggregate_context(),
+            key_groups(),
+            None,
+        );
+        limited.initialize_managed_state().await.unwrap();
+        limited.set_managed_state_budget(limit);
+        limited
+            .restore(OperatorCheckpoint {
+                data: whole_data.clone(),
+            })
+            .unwrap();
+        let outcome = frames.iter().try_for_each(|(vnode, state)| {
+            limited.restore_vnode(*vnode, u32::from(key_groups()), state)
+        });
+        assert!(
+            matches!(
+                (&outcome, fits),
+                (Ok(()), true) | (Err(DbError::ManagedStateBudgetExceeded { .. }), false)
+            ),
+            "limit {limit}: {outcome:?}"
+        );
     }
 
     let expected = original.process(&[vec![]], &[60_000]).await.unwrap();

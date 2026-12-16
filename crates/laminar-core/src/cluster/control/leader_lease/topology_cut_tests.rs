@@ -741,9 +741,7 @@ async fn cut_roots_and_admission_anchors_survive_bounded_pruning() {
             .await
             .unwrap();
     }
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     for sequence in [
         prepared.admitted_sequence,
         prepared.status_sequence,
@@ -778,9 +776,8 @@ async fn cut_roots_and_admission_anchors_survive_bounded_pruning() {
         .topology_operation_status(bound.operation_id)
         .await
         .is_err());
-    assert!(LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .is_err());
+    let restarted = LeaderLeaseStore::new(Arc::clone(&authority.store), 30_000);
+    assert!(restarted.prune_history(0).await.is_err());
 }
 
 #[tokio::test]

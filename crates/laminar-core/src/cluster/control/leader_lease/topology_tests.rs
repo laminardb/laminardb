@@ -311,9 +311,7 @@ async fn topology_baseline_record_is_retained_and_format_cannot_downgrade() {
             .await,
         Err(LeaseError::Invalid(_))
     ));
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     assert!(
         read_authority_record(authority.store.as_ref(), baseline.authority_sequence)
             .await

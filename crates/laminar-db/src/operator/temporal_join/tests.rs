@@ -1,4 +1,5 @@
 use super::*;
+use crate::operator::CHECKPOINT_ARCHIVE_ALIGNMENT;
 use arrow::array::{
     Array, BinaryArray, Int64Array, StringArray, TimestampMillisecondArray, UInt32Array,
 };
@@ -279,56 +280,14 @@ fn whole_checkpoint_preflight_bounds_unaligned_owned_vectors() {
     };
     let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&checkpoint).unwrap();
     let encoded = unaligned_temporal_archive_transport(&encoded, 0);
-    assert_eq!(checkpoint_alignment_copy_bytes(&encoded), encoded.len());
 
     let (operator, _, _) = operator(8);
-    let preflight = operator
-        .preflight_whole_checkpoint_archive(&encoded, "test checkpoint", |_| Ok(()))
+    operator
+        .decode_whole_checkpoint_archive(&encoded, |_| Ok(()))
         .unwrap();
-    let decoded = with_aligned_checkpoint_bytes(&encoded, |bytes| {
-        rkyv::from_bytes::<TemporalJoinOperatorCheckpoint, rkyv::rancor::Error>(bytes)
-            .map_err(|error| DbError::Checkpoint(error.to_string()))
-    })
-    .unwrap();
-    assert!(
-        ManagedTemporalJoinOperator::decoded_whole_checkpoint_bytes(&decoded).unwrap()
-            <= preflight.decoded_checkpoint
-    );
     assert!(operator
-        .preflight_whole_checkpoint_archive(&[0xff, 0xfe, 0xfd], "malformed", |_| Ok(()))
+        .decode_whole_checkpoint_archive(&[0xff, 0xfe, 0xfd], |_| Ok(()))
         .is_err());
-}
-
-#[test]
-fn whole_restore_rejects_preflight_peak_one_byte_over_budget() {
-    let (mut donor, _, _) = operator(8);
-    donor.frontiers = frontier(10);
-    let checkpoint = donor.checkpoint().unwrap().unwrap();
-    let (mut restored, _, _) = operator(8);
-    let restore_preflight = restored
-        .preflight_whole_checkpoint_archive(&checkpoint.data, "test checkpoint", |archived| {
-            if archived.cluster.is_some() {
-                return Err(DbError::Checkpoint("unexpected cluster checkpoint".into()));
-            }
-            Ok(())
-        })
-        .unwrap();
-    let required = restored
-        .checked_accounted_state_bytes()
-        .unwrap()
-        .checked_add(checkpoint_allocation_bytes(checkpoint.data.capacity()).unwrap())
-        .and_then(|bytes| {
-            bytes.checked_add(checkpoint_alignment_copy_charge(&checkpoint.data).unwrap())
-        })
-        .and_then(|bytes| bytes.checked_add(restore_preflight.decoded_checkpoint))
-        .unwrap();
-    restored.set_managed_state_budget(required - 1);
-
-    assert!(matches!(
-        restored.restore(checkpoint),
-        Err(DbError::ManagedStateBudgetExceeded { .. })
-    ));
-    assert_eq!(restored.frontiers, [InputFrontier::default(); 2]);
 }
 
 #[tokio::test]
@@ -783,28 +742,18 @@ async fn vnode_capture_is_full_then_sparse_and_forceable() {
         .restore_vnode(0, 2, captured[0].1.as_deref().unwrap())
         .unwrap();
     let present = unaligned_temporal_archive_transport(captured[1].1.as_deref().unwrap(), 1);
-    assert_eq!(
-        vnode_checkpoint_alignment_copy_bytes(&present),
-        present.len() - 1
-    );
-    let restore_transport_peak = restored
-        .checked_accounted_state_bytes()
-        .unwrap()
-        .checked_add(present.len())
-        .and_then(|bytes| {
-            bytes.checked_add(vnode_checkpoint_alignment_copy_charge(&present).unwrap())
-        })
-        .unwrap();
-    restored.set_managed_state_budget(restore_transport_peak - 1);
+    restored.restore_vnode(1, 2, &present).unwrap();
+    assert!(restored.vnode_states[0].is_none());
+    assert!(restored.vnode_states[1].is_some());
+    let restored_bytes = restored.checked_accounted_state_bytes().unwrap();
+    restored.set_managed_state_budget(restored_bytes - 1);
     assert!(matches!(
         restored.restore_vnode(1, 2, &present),
         Err(DbError::ManagedStateBudgetExceeded { .. })
     ));
-    assert!(restored.vnode_states[1].is_none());
-    restored.set_managed_state_budget(usize::MAX);
+    restored.set_managed_state_budget(restored_bytes);
     restored.restore_vnode(1, 2, &present).unwrap();
-    assert!(restored.vnode_states[0].is_none());
-    assert!(restored.vnode_states[1].is_some());
+    restored.set_managed_state_budget(usize::MAX);
     restored.force_full_vnode_capture();
     let recaptured = restored
         .checkpoint_vnodes(&[0, 1], 2, u64::MAX)
@@ -1119,26 +1068,20 @@ async fn fresh_owner_installs_portable_cut_and_bootstrap_topology() {
         participant_id: 2,
         state: &whole_frame,
     }];
-    let decoded_bound = target
-        .preflight_whole_checkpoint_archive(&whole_frame, "test donor", |_| Ok(()))
-        .unwrap()
-        .decoded_checkpoint;
-    let raw_restore_bytes = vnode_frame.len().checked_add(whole_frame.len()).unwrap();
-    let sequential_peak = vnode_checkpoint_alignment_copy_charge(&vnode_frame)
-        .unwrap()
-        .max(
-            checkpoint_alignment_copy_charge(&whole_frame)
-                .unwrap()
-                .checked_add(decoded_bound)
-                .unwrap(),
-        );
-    let restore_peak = target
-        .checked_accounted_state_bytes()
-        .unwrap()
-        .checked_add(raw_restore_bytes)
-        .and_then(|bytes| bytes.checked_add(sequential_peak))
+    target
+        .prepare_vnode_transition(ManagedVnodeTransition {
+            predecessor: &predecessor,
+            target: &target_fence,
+            revoked: &rustc_hash::FxHashSet::default(),
+            restores: &restores,
+            whole_restores: &whole_restores,
+            mode: ManagedVnodeTransitionMode::Live,
+        })
         .unwrap();
-    target.set_managed_state_budget(restore_peak - 1);
+    let accounting = target.managed_state_accounting().unwrap();
+    target.abort_vnode_transition();
+    target.finish_vnode_transition();
+    target.set_managed_state_budget(accounting.live + accounting.prepared - 1);
     assert!(matches!(
         target.prepare_vnode_transition(ManagedVnodeTransition {
             predecessor: &predecessor,
@@ -1151,7 +1094,7 @@ async fn fresh_owner_installs_portable_cut_and_bootstrap_topology() {
         Err(DbError::ManagedStateBudgetExceeded { .. })
     ));
     assert!(target.prepared_vnode_transition.is_none());
-    target.set_managed_state_budget(usize::MAX);
+    target.set_managed_state_budget(accounting.live + accounting.prepared);
     target
         .prepare_vnode_transition(ManagedVnodeTransition {
             predecessor: &predecessor,
@@ -2087,18 +2030,14 @@ fn assert_cluster_restore_pristine(operator: &ManagedTemporalJoinOperator) {
 async fn cluster_channel_checkpoint_round_trip_preserves_order_and_replay() {
     let (checkpoint, scope) = queued_cluster_checkpoint().await;
     let checkpoint_data = checkpoint.data.clone();
+    scope.sender.set_recovery_gen(1);
+    scope.receiver.set_recovery_gen(1);
+    let (mut restored, _, _) = operator(8);
+    restored.attach_cluster_shuffle(scope.clone());
+    restored.restore(checkpoint).unwrap();
     let (mut tight, _, _) = operator(8);
     tight.attach_cluster_shuffle(scope.clone());
-    let preflight = tight
-        .preflight_whole_checkpoint_archive(&checkpoint_data, "tight queued checkpoint", |_| Ok(()))
-        .unwrap();
-    assert!(preflight.runtime_scratch > 0);
-    let live_bytes = tight.checked_accounted_state_bytes().unwrap();
-    let runtime_peak = live_bytes
-        .checked_add(preflight.decoded_checkpoint)
-        .and_then(|bytes| bytes.checked_add(preflight.runtime_scratch))
-        .unwrap();
-    tight.set_managed_state_budget(runtime_peak - 1);
+    tight.set_managed_state_budget(restored.checked_accounted_state_bytes().unwrap() - 1);
     assert!(matches!(
         tight.restore(OperatorCheckpoint {
             data: checkpoint_data.clone(),
@@ -2106,12 +2045,6 @@ async fn cluster_channel_checkpoint_round_trip_preserves_order_and_replay() {
         Err(DbError::ManagedStateBudgetExceeded { .. })
     ));
     assert_cluster_restore_pristine(&tight);
-
-    scope.sender.set_recovery_gen(1);
-    scope.receiver.set_recovery_gen(1);
-    let (mut restored, _, _) = operator(8);
-    restored.attach_cluster_shuffle(scope.clone());
-    restored.restore(checkpoint).unwrap();
 
     assert_eq!(restored.queued_remote_events, 6);
     assert_eq!(restored.remote_peer_cursors, [Some(2); 2]);

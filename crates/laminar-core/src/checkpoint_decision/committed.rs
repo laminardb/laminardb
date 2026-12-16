@@ -3,8 +3,8 @@
 use super::{
     AbortedCommittedCheckpointSeal, Bytes, CheckpointDecisionStore, CheckpointOutcome,
     CommittedCheckpointIndex, CommittedCheckpointRef, DecisionError, ObjectStore, ObjectStoreExt,
-    PutMode, PutOptions, PutPayload, ABORTED_COMMITTED_CHECKPOINT_SEAL_VERSION,
-    MAX_COMMITTED_CHECKPOINT_INDEX_BYTES,
+    OsPath, PutMode, PutOptions, PutPayload, StreamExt, ABORTED_COMMITTED_CHECKPOINT_SEAL_VERSION,
+    COMMITTED_CHECKPOINT_PREFIX, MAX_COMMITTED_CHECKPOINT_INDEX_BYTES,
 };
 
 impl CheckpointDecisionStore {
@@ -116,7 +116,17 @@ impl CheckpointDecisionStore {
         else {
             return Ok(None);
         };
-        let index: CommittedCheckpointIndex = serde_json::from_slice(&bytes).map_err(|error| {
+        self.verify_committed_checkpoint(reference, &bytes)
+            .await
+            .map(Some)
+    }
+
+    async fn verify_committed_checkpoint(
+        &self,
+        reference: &CommittedCheckpointRef,
+        bytes: &[u8],
+    ) -> Result<CommittedCheckpointIndex, DecisionError> {
+        let index: CommittedCheckpointIndex = serde_json::from_slice(bytes).map_err(|error| {
             DecisionError::Conflict(format!(
                 "committed checkpoint '{}': {error}",
                 reference.sha256
@@ -125,7 +135,7 @@ impl CheckpointDecisionStore {
         let (canonical, actual_reference) = index
             .encode_and_reference()
             .map_err(DecisionError::Conflict)?;
-        if actual_reference != *reference || canonical.as_slice() != bytes.as_ref() {
+        if actual_reference != *reference || canonical.as_slice() != bytes {
             return Err(DecisionError::Conflict(format!(
                 "committed checkpoint '{}' does not match its content-addressed reference",
                 reference.sha256
@@ -143,7 +153,7 @@ impl CheckpointDecisionStore {
                 index.deployment_id
             )));
         }
-        Ok(Some(index))
+        Ok(index)
     }
 
     /// Permanently seal the exact content-addressed candidate for an aborted attempt.
@@ -170,8 +180,8 @@ impl CheckpointDecisionStore {
         }
         let seal_bytes = crate::checkpoint::canonical_json_bytes(&AbortedCommittedCheckpointSeal {
             version: ABORTED_COMMITTED_CHECKPOINT_SEAL_VERSION,
-            deployment_id: &deployment_id,
-            candidate: &reference,
+            deployment_id,
+            candidate: reference.clone(),
         })
         .map_err(|error| DecisionError::Conflict(error.to_string()))?;
         let path = Self::committed_checkpoint_path(&reference);
@@ -252,7 +262,55 @@ impl CheckpointDecisionStore {
         )))
     }
 
-    /// Delete one exact committed index after validating any extant body.
+    /// List at most `limit` stored indexes and abort seals of epochs before `before_epoch`.
+    ///
+    /// # Errors
+    /// Object-store I/O, or an object whose path is not an index path.
+    pub async fn stored_checkpoints_before(
+        &self,
+        before_epoch: u64,
+        limit: usize,
+    ) -> Result<Vec<CommittedCheckpointRef>, DecisionError> {
+        let prefix = OsPath::from(COMMITTED_CHECKPOINT_PREFIX);
+        let mut listed = self.store.list(Some(&prefix));
+        let mut stored = Vec::new();
+        while stored.len() < limit {
+            let Some(object) = listed.next().await else {
+                break;
+            };
+            let object = object.map_err(|error| DecisionError::Io(error.to_string()))?;
+            let reference = Self::committed_checkpoint_from_path(&object.location, object.size)?;
+            if reference.epoch < before_epoch {
+                stored.push(reference);
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Load a stored index that retention may delete, or `None` for an abort seal or a deleted
+    /// index.
+    ///
+    /// # Errors
+    /// Object-store I/O, malformed content, or any reference mismatch.
+    pub async fn load_stored_checkpoint(
+        &self,
+        stored: &CommittedCheckpointRef,
+    ) -> Result<Option<CommittedCheckpointIndex>, DecisionError> {
+        let Some(bytes) = self.load_committed_checkpoint_bytes(stored, None).await? else {
+            return Ok(None);
+        };
+        let seals = serde_json::from_slice::<AbortedCommittedCheckpointSeal>(&bytes)
+            .is_ok_and(|seal| seal.candidate.sha256 == stored.sha256);
+        if seals {
+            return Ok(None);
+        }
+        self.verify_committed_checkpoint(stored, &bytes)
+            .await
+            .map(Some)
+    }
+
+    /// Delete one exact committed index or the abort seal in its place, after validating any
+    /// extant body.
     ///
     /// Missing objects and ambiguous deletes that removed the object are successful retries.
     ///
@@ -263,13 +321,7 @@ impl CheckpointDecisionStore {
         reference: &CommittedCheckpointRef,
     ) -> Result<(), DecisionError> {
         reference.validate().map_err(DecisionError::Conflict)?;
-        if self
-            .load_committed_checkpoint_optional(reference)
-            .await?
-            .is_none()
-        {
-            return Ok(());
-        }
+        self.load_stored_checkpoint(reference).await?;
         let path = Self::committed_checkpoint_path(reference);
         match self.store.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),

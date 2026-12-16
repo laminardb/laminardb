@@ -37,7 +37,7 @@ use crate::operator::capability::OperatorCapability;
 use crate::operator::shuffle_send::ShuffleSend;
 #[cfg(feature = "cluster")]
 use crate::operator::sql_query::ClusterShuffleConfig;
-use crate::operator::ProjectingJoinState;
+use crate::operator::{with_aligned_checkpoint_bytes, ProjectingJoinState};
 #[cfg(feature = "cluster")]
 use crate::operator_graph::merge_input_frontier_iter;
 use crate::operator_graph::{
@@ -54,9 +54,9 @@ use crate::temporal_join_state::{
 const ABSENT_VNODE: u8 = 0;
 const PRESENT_VNODE: u8 = 1;
 const OPERATOR_CHECKPOINT_VERSION: u8 = 2;
+#[cfg(feature = "cluster")]
 const OPERATOR_CAPTURE_ALLOCATION_CHARGE: usize = 32;
 const OPERATOR_CHECKPOINT_BASE_SCRATCH: usize = 512;
-const CHECKPOINT_ARCHIVE_ALIGNMENT: usize = rkyv::util::AlignedVec::<16>::ALIGNMENT;
 const PENDING_HOLD_ENTRY_CHARGE: usize = 64;
 const TEMPORAL_TMP_TABLE: &str = "__temporal_tmp";
 const MAX_PENDING_PROBES_PER_VNODE: usize = 1_000_000;
@@ -74,88 +74,19 @@ const RETAINED_BATCH_ARC_CHARGE: usize =
 const REMOTE_DRAIN_BYTE_BUDGET_PER_SIDE: usize = laminar_core::shuffle::ROUTE_MAX_BATCH_BYTES * 2;
 #[cfg(feature = "cluster")]
 const REMOTE_DRAIN_ROW_BUDGET_PER_SIDE: usize = laminar_core::shuffle::ROUTE_MAX_BATCH_ROWS * 2;
-#[cfg(feature = "cluster")]
-const WHOLE_RESTORE_IPC_EXPANSION_FACTOR: usize = 8;
-#[cfg(feature = "cluster")]
-const WHOLE_RESTORE_ROW_SCRATCH_CHARGE: usize = 2_048;
-
-fn checkpoint_allocation_bytes(payload: usize) -> Result<usize, DbError> {
-    payload
-        .checked_add(usize::from(payload != 0) * OPERATOR_CAPTURE_ALLOCATION_CHARGE)
-        .ok_or_else(|| {
-            DbError::Checkpoint("temporal whole-checkpoint allocation accounting overflow".into())
-        })
-}
-
-fn checkpoint_roster_bytes(count: usize, item_bytes: usize) -> Result<usize, DbError> {
-    count
-        .checked_mul(item_bytes)
-        .ok_or_else(|| {
-            DbError::Checkpoint("temporal whole-checkpoint roster accounting overflow".into())
-        })
-        .and_then(checkpoint_allocation_bytes)
-}
-
-fn checkpoint_alignment_copy_bytes(bytes: &[u8]) -> usize {
-    if bytes.as_ptr().align_offset(CHECKPOINT_ARCHIVE_ALIGNMENT) == 0 {
-        0
-    } else {
-        bytes.len()
-    }
-}
-
-fn checkpoint_alignment_copy_charge(bytes: &[u8]) -> Result<usize, DbError> {
-    checkpoint_allocation_bytes(checkpoint_alignment_copy_bytes(bytes))
-}
-
-fn vnode_checkpoint_alignment_copy_bytes(bytes: &[u8]) -> usize {
-    bytes.get(1..).map_or(0, checkpoint_alignment_copy_bytes)
-}
-
-fn vnode_checkpoint_alignment_copy_charge(bytes: &[u8]) -> Result<usize, DbError> {
-    checkpoint_allocation_bytes(vnode_checkpoint_alignment_copy_bytes(bytes))
-}
-
-fn with_aligned_checkpoint_bytes<T>(
-    bytes: &[u8],
-    decode: impl FnOnce(&[u8]) -> Result<T, DbError>,
-) -> Result<T, DbError> {
-    let aligned;
-    let bytes = if checkpoint_alignment_copy_bytes(bytes) == 0 {
-        bytes
-    } else {
-        let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-        copy.extend_from_slice(bytes);
-        aligned = copy;
-        &aligned
-    };
-    decode(bytes)
-}
-
-#[cfg(feature = "cluster")]
-#[derive(Clone, Copy)]
-struct TemporalIpcRestorePreflight {
-    rows: usize,
-    scratch_rows: usize,
-    body_bytes: usize,
-}
 
 #[cfg(feature = "cluster")]
 fn preflight_temporal_channel_ipc_restore(
     bytes: &[u8],
     expected_rows: impl IntoIterator<Item = u64>,
     context: &str,
-) -> Result<TemporalIpcRestorePreflight, DbError> {
+) -> Result<usize, DbError> {
     const CONTINUATION: u32 = u32::MAX;
 
     let mut expected_rows = expected_rows.into_iter();
     let Some(first_expected) = expected_rows.next() else {
         if bytes.is_empty() {
-            return Ok(TemporalIpcRestorePreflight {
-                rows: 0,
-                scratch_rows: 0,
-                body_bytes: 0,
-            });
+            return Ok(0);
         }
         return Err(DbError::Checkpoint(format!(
             "{context} IPC exists without queued data events"
@@ -165,8 +96,6 @@ fn preflight_temporal_channel_ipc_restore(
     let mut offset = 0usize;
     let mut saw_schema = false;
     let mut rows = 0usize;
-    let mut scratch_rows = 0usize;
-    let mut body_bytes = 0usize;
     loop {
         let prefix_end = offset
             .checked_add(4)
@@ -220,9 +149,6 @@ fn preflight_temporal_channel_ipc_restore(
                 "{context} IPC body is truncated"
             )));
         }
-        body_bytes = body_bytes.checked_add(body_len).ok_or_else(|| {
-            DbError::Checkpoint(format!("{context} IPC body accounting overflow"))
-        })?;
         match message.header_type() {
             arrow_ipc::MessageHeader::Schema if !saw_schema && rows == 0 => {
                 saw_schema = true;
@@ -233,14 +159,6 @@ fn preflight_temporal_channel_ipc_restore(
                 })?;
                 let data = dictionary.data().ok_or_else(|| {
                     DbError::Checkpoint(format!("{context} IPC dictionary-batch data is missing"))
-                })?;
-                let dictionary_rows = usize::try_from(data.length()).map_err(|_| {
-                    DbError::Checkpoint(format!(
-                        "{context} IPC dictionary-batch length is negative or too large"
-                    ))
-                })?;
-                scratch_rows = scratch_rows.checked_add(dictionary_rows).ok_or_else(|| {
-                    DbError::Checkpoint(format!("{context} IPC dictionary row accounting overflow"))
                 })?;
                 if data.compression().is_some() {
                     return Err(DbError::Checkpoint(format!(
@@ -275,9 +193,6 @@ fn preflight_temporal_channel_ipc_restore(
                 rows = rows.checked_add(batch_rows).ok_or_else(|| {
                     DbError::Checkpoint(format!("{context} IPC row accounting overflow"))
                 })?;
-                scratch_rows = scratch_rows.checked_add(batch_rows).ok_or_else(|| {
-                    DbError::Checkpoint(format!("{context} IPC row accounting overflow"))
-                })?;
                 next_expected = expected_rows.next();
             }
             _ => {
@@ -288,11 +203,7 @@ fn preflight_temporal_channel_ipc_restore(
         }
         offset = body_end;
     }
-    Ok(TemporalIpcRestorePreflight {
-        rows,
-        scratch_rows,
-        body_bytes,
-    })
+    Ok(rows)
 }
 
 #[derive(Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -400,11 +311,6 @@ struct TemporalJoinOperatorCheckpointCapture {
     #[cfg(feature = "cluster")]
     cluster: Option<CapturedTemporalClusterCheckpoint>,
     retained_bytes: usize,
-}
-
-struct TemporalWholeRestorePreflight {
-    decoded_checkpoint: usize,
-    runtime_scratch: usize,
 }
 
 impl TemporalJoinOperatorCheckpointCapture {
@@ -1516,26 +1422,6 @@ impl ManagedTemporalJoinOperator {
     }
 
     #[cfg(feature = "cluster")]
-    fn decoded_cluster_runtime_bytes(
-        &self,
-        cluster: &DecodedTemporalCluster,
-    ) -> Result<usize, DbError> {
-        cluster
-            .peer_channels
-            .iter()
-            .map(BTreeMap::len)
-            .sum::<usize>()
-            .checked_mul(
-                std::mem::size_of::<(u64, TemporalPeerChannel)>()
-                    .checked_add(PENDING_HOLD_ENTRY_CHARGE)
-                    .ok_or_else(|| self.accounting_error())?,
-            )
-            .and_then(|bytes| bytes.checked_add(cluster.queued_event_capacity_bytes))
-            .and_then(|bytes| bytes.checked_add(cluster.queued_shuffle_bytes))
-            .ok_or_else(|| self.accounting_error())
-    }
-
-    #[cfg(feature = "cluster")]
     fn checkpoint_stream_reader<'a>(
         &self,
         side: TemporalInputSide,
@@ -1570,7 +1456,6 @@ impl ManagedTemporalJoinOperator {
         &self,
         checkpoint: TemporalClusterCheckpoint,
         saved_frontiers: [InputFrontier; 2],
-        restore_scratch_bytes: usize,
     ) -> Result<DecodedTemporalCluster, DbError> {
         let (config, assignment, peers) = self.active_cluster_scope()?;
         let expected_peers = Self::remote_owner_peers(&assignment, config.self_id);
@@ -1612,10 +1497,7 @@ impl ManagedTemporalJoinOperator {
         let mut queued_shuffle_bytes = 0usize;
         let mut queued_remote_events = 0usize;
         let mut queued_event_capacity_bytes = 0usize;
-        let restore_base = self
-            .checked_accounted_state_bytes()?
-            .checked_add(restore_scratch_bytes)
-            .ok_or_else(|| self.accounting_error())?;
+        let restore_base = self.checked_accounted_state_bytes()?;
         self.ensure_cluster_restore_budget(restore_base, 0, 0)?;
         for (port, archived_channels) in checkpoint.channels.into_iter().enumerate() {
             let side = if port == 0 {
@@ -1768,7 +1650,7 @@ impl ManagedTemporalJoinOperator {
                             } else {
                                 &mut positioned_reader
                             };
-                            let batch = match reader.as_mut().and_then(Iterator::next) {
+                            let batch = match crate::operator::next_channel_batch(reader) {
                                 Some(Ok(batch)) => batch,
                                 Some(Err(error)) => {
                                     return Err(DbError::Checkpoint(format!(
@@ -2026,87 +1908,33 @@ impl ManagedTemporalJoinOperator {
         ]
     }
 
-    fn preflight_whole_checkpoint_archive(
+    fn decode_whole_checkpoint_archive(
         &self,
         bytes: &[u8],
-        context: &str,
         validate: impl FnOnce(&ArchivedTemporalJoinOperatorCheckpoint) -> Result<(), DbError>,
-    ) -> Result<TemporalWholeRestorePreflight, DbError> {
+    ) -> Result<TemporalJoinOperatorCheckpoint, DbError> {
         with_aligned_checkpoint_bytes(bytes, |bytes| {
             let archived =
                 rkyv::access::<ArchivedTemporalJoinOperatorCheckpoint, rkyv::rancor::Error>(bytes)
                     .map_err(|error| {
                         DbError::Checkpoint(format!(
-                            "temporal join [{}] {context} archive validation: {error}",
+                            "temporal join [{}] operator checkpoint archive validation: {error}",
                             self.name
                         ))
                     })?;
             if archived.version != OPERATOR_CHECKPOINT_VERSION {
                 return Err(DbError::Checkpoint(format!(
-                    "temporal join [{}] {context} uses unsupported checkpoint version {}",
+                    "temporal join [{}] operator checkpoint uses unsupported version {}",
                     self.name, archived.version
                 )));
             }
             validate(archived)?;
 
-            let mut decoded_bytes = std::mem::size_of::<TemporalJoinOperatorCheckpoint>();
-            let mut add = |charge: usize| -> Result<(), DbError> {
-                decoded_bytes = decoded_bytes.checked_add(charge).ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "temporal join [{}] {context} decoded-checkpoint accounting overflow",
-                        self.name
-                    ))
-                })?;
-                Ok(())
-            };
-            #[cfg(feature = "cluster")]
-            let mut runtime_scratch = 0usize;
-            #[cfg(not(feature = "cluster"))]
-            let runtime_scratch = 0usize;
-            #[cfg(feature = "cluster")]
-            let mut add_runtime = |charge: usize| -> Result<(), DbError> {
-                runtime_scratch = runtime_scratch.checked_add(charge).ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "temporal join [{}] {context} runtime-scratch accounting overflow",
-                        self.name
-                    ))
-                })?;
-                Ok(())
-            };
             if let Some(cluster) = archived.cluster.as_ref() {
                 for (port, channels) in cluster.channels.iter().enumerate() {
-                    add(checkpoint_roster_bytes(
-                        channels.len(),
-                        std::mem::size_of::<TemporalCheckpointChannel>(),
-                    )?)?;
-                    #[cfg(feature = "cluster")]
-                    add_runtime(
-                        channels
-                            .len()
-                            .checked_mul(
-                                std::mem::size_of::<(u64, TemporalPeerChannel)>()
-                                    .checked_add(PENDING_HOLD_ENTRY_CHARGE)
-                                    .ok_or_else(|| self.accounting_error())?,
-                            )
-                            .ok_or_else(|| self.accounting_error())?,
-                    )?;
                     for channel in channels.iter() {
-                        add(checkpoint_roster_bytes(
-                            channel.events.len(),
-                            std::mem::size_of::<TemporalCheckpointEvent>(),
-                        )?)?;
-                        add(checkpoint_allocation_bytes(channel.positioned_ipc.len())?)?;
-                        add(checkpoint_allocation_bytes(channel.mutation_ipc.len())?)?;
                         #[cfg(feature = "cluster")]
-                        add_runtime(checkpoint_allocation_bytes(
-                            channel
-                                .events
-                                .len()
-                                .checked_mul(REMOTE_EVENT_CHARGE)
-                                .ok_or_else(|| self.accounting_error())?,
-                        )?)?;
-                        #[cfg(feature = "cluster")]
-                        let positioned_preflight = preflight_temporal_channel_ipc_restore(
+                        preflight_temporal_channel_ipc_restore(
                             channel.positioned_ipc.as_slice(),
                             channel.events.iter().filter_map(|event| match event {
                                 ArchivedTemporalCheckpointEvent::Data {
@@ -2125,7 +1953,7 @@ impl ManagedTemporalJoinOperator {
                             ),
                         )?;
                         #[cfg(feature = "cluster")]
-                        let mutation_preflight = preflight_temporal_channel_ipc_restore(
+                        let mutation_rows = preflight_temporal_channel_ipc_restore(
                             channel.mutation_ipc.as_slice(),
                             channel.events.iter().filter_map(|event| match event {
                                 ArchivedTemporalCheckpointEvent::Data {
@@ -2144,48 +1972,11 @@ impl ManagedTemporalJoinOperator {
                             ),
                         )?;
                         #[cfg(feature = "cluster")]
-                        {
-                            if port == 0 && mutation_preflight.rows != 0 {
-                                return Err(DbError::Checkpoint(format!(
-                                    "temporal join [{}] left peer {} uses a mutation stream",
-                                    self.name, channel.peer
-                                )));
-                            }
-                            let ipc_bytes = channel
-                                .positioned_ipc
-                                .len()
-                                .checked_add(channel.mutation_ipc.len())
-                                .and_then(|bytes| {
-                                    bytes.checked_mul(WHOLE_RESTORE_IPC_EXPANSION_FACTOR)
-                                })
-                                .ok_or_else(|| self.accounting_error())?;
-                            let decoded_rows = positioned_preflight
-                                .scratch_rows
-                                .checked_add(mutation_preflight.scratch_rows)
-                                .ok_or_else(|| self.accounting_error())?;
-                            let row_scratch = decoded_rows
-                                .checked_mul(WHOLE_RESTORE_ROW_SCRATCH_CHARGE)
-                                .ok_or_else(|| self.accounting_error())?;
-                            let body_bytes = positioned_preflight
-                                .body_bytes
-                                .checked_add(mutation_preflight.body_bytes)
-                                .ok_or_else(|| self.accounting_error())?;
-                            if body_bytes
-                                > channel
-                                    .positioned_ipc
-                                    .len()
-                                    .saturating_add(channel.mutation_ipc.len())
-                            {
-                                return Err(DbError::Checkpoint(format!(
-                                    "temporal join [{}] peer {} IPC body accounting is invalid",
-                                    self.name, channel.peer
-                                )));
-                            }
-                            add_runtime(
-                                ipc_bytes
-                                    .checked_add(row_scratch)
-                                    .ok_or_else(|| self.accounting_error())?,
-                            )?;
+                        if port == 0 && mutation_rows != 0 {
+                            return Err(DbError::Checkpoint(format!(
+                                "temporal join [{}] left peer {} uses a mutation stream",
+                                self.name, channel.peer
+                            )));
                         }
                         for event in channel.events.iter() {
                             if let ArchivedTemporalCheckpointEvent::Data {
@@ -2198,7 +1989,7 @@ impl ManagedTemporalJoinOperator {
                                 let row_count =
                                     usize::try_from(row_count.to_native()).map_err(|_| {
                                         DbError::Checkpoint(format!(
-                                            "temporal join [{}] {context} row count exceeds usize",
+                                            "temporal join [{}] operator checkpoint row count exceeds usize",
                                             self.name
                                         ))
                                     })?;
@@ -2215,100 +2006,23 @@ impl ManagedTemporalJoinOperator {
                                     || (port == 0 && *mutation_stream)
                                 {
                                     return Err(DbError::Checkpoint(format!(
-                                        "temporal join [{}] {context} queued data shape is invalid",
+                                        "temporal join [{}] operator checkpoint queued data shape is invalid",
                                         self.name
                                     )));
-                                }
-                                add(checkpoint_roster_bytes(
-                                    routed_vnodes.len(),
-                                    std::mem::size_of::<u32>(),
-                                )?)?;
-                                #[cfg(feature = "cluster")]
-                                {
-                                    let key_columns = if port == 0 {
-                                        self.left_key_indices.len()
-                                    } else {
-                                        self.right_key_indices.len()
-                                    };
-                                    let route_scratch = routed_vnodes
-                                        .len()
-                                        .checked_add(
-                                            row_count
-                                                .checked_mul(2)
-                                                .ok_or_else(|| self.accounting_error())?,
-                                        )
-                                        .and_then(|count| {
-                                            count.checked_mul(std::mem::size_of::<u32>())
-                                        })
-                                        .and_then(|bytes| {
-                                            key_columns
-                                                .checked_mul(std::mem::size_of::<
-                                                    Arc<dyn arrow::array::Array>,
-                                                >(
-                                                ))
-                                                .and_then(|columns| bytes.checked_add(columns))
-                                        })
-                                        .and_then(|bytes| {
-                                            bytes.checked_add(RETAINED_BATCH_ARC_CHARGE)
-                                        })
-                                        .and_then(|bytes| {
-                                            bytes
-                                                .checked_add(6 * OPERATOR_CAPTURE_ALLOCATION_CHARGE)
-                                        })
-                                        .ok_or_else(|| self.accounting_error())?;
-                                    add_runtime(route_scratch)?;
                                 }
                             }
                         }
                     }
                 }
             }
-            Ok(TemporalWholeRestorePreflight {
-                decoded_checkpoint: decoded_bytes,
-                runtime_scratch,
-            })
+            rkyv::deserialize::<TemporalJoinOperatorCheckpoint, rkyv::rancor::Error>(archived)
+                .map_err(|error| {
+                    DbError::Checkpoint(format!(
+                        "temporal join [{}] operator checkpoint: {error}",
+                        self.name
+                    ))
+                })
         })
-    }
-
-    fn decoded_whole_checkpoint_bytes(
-        checkpoint: &TemporalJoinOperatorCheckpoint,
-    ) -> Result<usize, DbError> {
-        let mut decoded_bytes = std::mem::size_of::<TemporalJoinOperatorCheckpoint>();
-        let mut add = |charge: usize| -> Result<(), DbError> {
-            decoded_bytes = decoded_bytes.checked_add(charge).ok_or_else(|| {
-                DbError::Checkpoint("temporal decoded whole-checkpoint accounting overflow".into())
-            })?;
-            Ok(())
-        };
-        if let Some(cluster) = &checkpoint.cluster {
-            for channels in &cluster.channels {
-                add(checkpoint_roster_bytes(
-                    channels.capacity(),
-                    std::mem::size_of::<TemporalCheckpointChannel>(),
-                )?)?;
-                for channel in channels {
-                    add(checkpoint_roster_bytes(
-                        channel.events.capacity(),
-                        std::mem::size_of::<TemporalCheckpointEvent>(),
-                    )?)?;
-                    add(checkpoint_allocation_bytes(
-                        channel.positioned_ipc.capacity(),
-                    )?)?;
-                    add(checkpoint_allocation_bytes(
-                        channel.mutation_ipc.capacity(),
-                    )?)?;
-                    for event in &channel.events {
-                        if let TemporalCheckpointEvent::Data { routed_vnodes, .. } = event {
-                            add(checkpoint_roster_bytes(
-                                routed_vnodes.capacity(),
-                                std::mem::size_of::<u32>(),
-                            )?)?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(decoded_bytes)
     }
 
     fn decode_vnode_frame(
@@ -4496,19 +4210,12 @@ impl ManagedTemporalJoinOperator {
         let mut published_watermark = None;
         let mut published_uninitialized = false;
         for restore in transition.whole_restores {
-            if !whole_donors.insert(restore.participant_id)
-                || restore.state.len() > self.max_managed_state_bytes
-            {
+            if !whole_donors.insert(restore.participant_id) {
                 return Err(DbError::Checkpoint(format!(
                     "temporal join [{}] has an invalid whole frame for donor {}",
                     self.name, restore.participant_id
                 )));
             }
-            let preflight = self.preflight_whole_checkpoint_archive(
-                restore.state,
-                &format!("donor {} whole checkpoint", restore.participant_id),
-                |_| Ok(()),
-            )?;
             let checkpoint = with_aligned_checkpoint_bytes(restore.state, |state| {
                 rkyv::from_bytes::<TemporalJoinOperatorCheckpoint, rkyv::rancor::Error>(state)
                     .map_err(|error| {
@@ -4518,13 +4225,6 @@ impl ManagedTemporalJoinOperator {
                         ))
                     })
             })?;
-            let decoded_bytes = Self::decoded_whole_checkpoint_bytes(&checkpoint)?;
-            if decoded_bytes > preflight.decoded_checkpoint {
-                return Err(DbError::Checkpoint(format!(
-                    "temporal join [{}] donor {} decoded whole checkpoint exceeds its preflighted transition headroom",
-                    self.name, restore.participant_id
-                )));
-            }
             if checkpoint.version != OPERATOR_CHECKPOINT_VERSION {
                 return Err(DbError::Checkpoint(format!(
                     "temporal join [{}] donor {} uses unsupported checkpoint version {}",
@@ -4908,117 +4608,6 @@ impl ManagedTemporalJoinOperator {
                 limit_bytes: self.max_managed_state_bytes,
             });
         }
-        let raw_restore_bytes = transition
-            .restores
-            .iter()
-            .map(|restore| restore.state.len())
-            .chain(
-                transition
-                    .whole_restores
-                    .iter()
-                    .map(|restore| restore.state.len()),
-            )
-            .try_fold(0usize, usize::checked_add)
-            .ok_or_else(|| self.accounting_error())?;
-        let vnode_alignment_peak = transition
-            .restores
-            .iter()
-            .map(|restore| vnode_checkpoint_alignment_copy_charge(restore.state))
-            .try_fold(0usize, |peak, charge| charge.map(|charge| peak.max(charge)))?;
-        let whole_alignment_peak = transition
-            .whole_restores
-            .iter()
-            .map(|restore| checkpoint_alignment_copy_charge(restore.state))
-            .try_fold(0usize, |peak, charge| charge.map(|charge| peak.max(charge)))?;
-        let transport_phase_bytes = raw_restore_bytes
-            .checked_add(vnode_alignment_peak.max(whole_alignment_peak))
-            .ok_or_else(|| self.accounting_error())?;
-        let transport_peak = live_bytes
-            .checked_add(transport_phase_bytes)
-            .ok_or_else(|| self.accounting_error())?;
-        if transport_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("temporal join [{}] transition restore payload", self.name),
-                accounted_bytes: transport_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-
-        let predecessor_participants = transition.predecessor.participant_ids();
-        let mut sequential_restore_peak = vnode_alignment_peak;
-        if fresh_acquirer {
-            for restore in transition.whole_restores {
-                let decoded_bytes = self
-                    .preflight_whole_checkpoint_archive(
-                    restore.state,
-                    &format!("donor {} whole checkpoint", restore.participant_id),
-                    |archived| {
-                        let cluster = archived.cluster.as_ref().ok_or_else(|| {
-                            DbError::Checkpoint(format!(
-                                "temporal join [{}] donor {} whole checkpoint is not from cluster mode",
-                                self.name, restore.participant_id
-                            ))
-                        })?;
-                        if cluster.assignment_version
-                            != transition.predecessor.assignment_version
-                            || cluster.owner_map_digest
-                                != transition.predecessor.assignment_digest
-                            || cluster.self_id != restore.participant_id
-                        {
-                            return Err(DbError::Checkpoint(format!(
-                                "temporal join [{}] donor {} whole checkpoint is outside the predecessor assignment",
-                                self.name, restore.participant_id
-                            )));
-                        }
-                        for channels in &cluster.channels {
-                            let expected_peers = predecessor_participants
-                                .iter()
-                                .copied()
-                                .filter(|peer| *peer != restore.participant_id);
-                            if channels.len()
-                                != predecessor_participants
-                                    .len()
-                                    .saturating_sub(1)
-                                || !channels
-                                    .iter()
-                                    .map(|channel| channel.peer)
-                                    .eq(expected_peers)
-                                || channels.iter().any(|channel| {
-                                    !channel.events.is_empty()
-                                        || !channel.positioned_ipc.is_empty()
-                                        || !channel.mutation_ipc.is_empty()
-                                })
-                            {
-                                return Err(DbError::Checkpoint(format!(
-                                    "temporal join [{}] donor {} has an invalid archived peer cut",
-                                    self.name, restore.participant_id
-                                )));
-                            }
-                        }
-                        Ok(())
-                    },
-                )?
-                    .decoded_checkpoint;
-                let decode_peak = checkpoint_alignment_copy_charge(restore.state)?
-                    .checked_add(decoded_bytes)
-                    .ok_or_else(|| self.accounting_error())?;
-                sequential_restore_peak = sequential_restore_peak.max(decode_peak);
-            }
-        }
-        let restore_phase_bytes = raw_restore_bytes
-            .checked_add(sequential_restore_peak)
-            .ok_or_else(|| self.accounting_error())?;
-        let restore_peak = live_bytes
-            .checked_add(restore_phase_bytes)
-            .ok_or_else(|| self.accounting_error())?;
-        if restore_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!("temporal join [{}] transition restore preflight", self.name),
-                accounted_bytes: restore_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-
         let mut handoff_cut = self.portable_handoff_cut(transition, fresh_acquirer)?;
         let transition_frontiers = handoff_cut.map_or(self.frontiers, |cut| cut.frontiers);
         let mut published_output_frontier = handoff_cut
@@ -5035,9 +4624,7 @@ impl ManagedTemporalJoinOperator {
             let limit = if restore.state.first() == Some(&PRESENT_VNODE) {
                 self.max_managed_state_bytes
                     .checked_sub(live_bytes)
-                    .and_then(|bytes| bytes.checked_sub(restore_phase_bytes))
                     .and_then(|bytes| bytes.checked_sub(restored_state_bytes))
-                    .and_then(|bytes| bytes.checked_sub(PENDING_HOLD_ENTRY_CHARGE))
                     .filter(|bytes| *bytes != 0)
                     .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
                         context: format!(
@@ -5160,8 +4747,7 @@ impl ManagedTemporalJoinOperator {
             handoff_cut,
         };
         let total = live_bytes
-            .checked_add(restore_phase_bytes)
-            .and_then(|bytes| bytes.checked_add(Self::transition_accounted_bytes(&prepared)))
+            .checked_add(Self::transition_accounted_bytes(&prepared))
             .ok_or_else(|| self.accounting_error())?;
         if total > self.max_managed_state_bytes {
             return Err(DbError::ManagedStateBudgetExceeded {
@@ -5334,27 +4920,8 @@ impl GraphOperator for ManagedTemporalJoinOperator {
             )));
         }
         let OperatorCheckpoint { data } = checkpoint;
-        let live_bytes = self.checked_accounted_state_bytes()?;
-        let encoded_frame_bytes = checkpoint_allocation_bytes(data.capacity())?
-            .checked_add(checkpoint_alignment_copy_charge(&data)?)
-            .ok_or_else(|| self.accounting_error())?;
-        let encoded_peak = live_bytes
-            .checked_add(encoded_frame_bytes)
-            .ok_or_else(|| self.accounting_error())?;
-        if encoded_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "temporal join [{}] operator checkpoint restore payload",
-                    self.name
-                ),
-                accounted_bytes: encoded_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-
-        let restore_preflight = self.preflight_whole_checkpoint_archive(
+        let checkpoint = self.decode_whole_checkpoint_archive(
             &data,
-            "operator checkpoint",
             |archived| {
                 #[cfg(feature = "cluster")]
                 match (self.cluster_shuffle.as_ref(), archived.cluster.as_ref()) {
@@ -5401,57 +4968,7 @@ impl GraphOperator for ManagedTemporalJoinOperator {
                 Ok(())
             },
         )?;
-        let preflight_peak = encoded_peak
-            .checked_add(restore_preflight.decoded_checkpoint)
-            .ok_or_else(|| self.accounting_error())?;
-        if preflight_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "temporal join [{}] operator checkpoint restore preflight",
-                    self.name
-                ),
-                accounted_bytes: preflight_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-        let runtime_peak = live_bytes
-            .checked_add(restore_preflight.decoded_checkpoint)
-            .and_then(|bytes| bytes.checked_add(restore_preflight.runtime_scratch))
-            .ok_or_else(|| self.accounting_error())?;
-        if runtime_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "temporal join [{}] cluster checkpoint restore preflight",
-                    self.name
-                ),
-                accounted_bytes: runtime_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-        let checkpoint = with_aligned_checkpoint_bytes(&data, |data| {
-            rkyv::from_bytes::<TemporalJoinOperatorCheckpoint, rkyv::rancor::Error>(data).map_err(
-                |error| {
-                    DbError::Checkpoint(format!(
-                        "temporal join [{}] operator checkpoint: {error}",
-                        self.name
-                    ))
-                },
-            )
-        })?;
-        let decoded_checkpoint_bytes = Self::decoded_whole_checkpoint_bytes(&checkpoint)?;
-        if decoded_checkpoint_bytes > restore_preflight.decoded_checkpoint {
-            return Err(DbError::Checkpoint(format!(
-                "temporal join [{}] decoded operator checkpoint exceeds its preflighted bound",
-                self.name
-            )));
-        }
         drop(data);
-        if checkpoint.version != OPERATOR_CHECKPOINT_VERSION {
-            return Err(DbError::Checkpoint(format!(
-                "temporal join [{}] unsupported operator checkpoint version {}",
-                self.name, checkpoint.version
-            )));
-        }
         let TemporalJoinOperatorCheckpoint {
             version: _,
             frontiers,
@@ -5513,11 +5030,7 @@ impl GraphOperator for ManagedTemporalJoinOperator {
 
         #[cfg(feature = "cluster")]
         let decoded_cluster = match (self.cluster_shuffle.is_some(), cluster) {
-            (true, Some(cluster)) => Some(self.decode_cluster_checkpoint(
-                cluster,
-                frontiers,
-                decoded_checkpoint_bytes,
-            )?),
+            (true, Some(cluster)) => Some(self.decode_cluster_checkpoint(cluster, frontiers)?),
             (false, None) => None,
             _ => {
                 return Err(DbError::Checkpoint(format!(
@@ -5532,31 +5045,6 @@ impl GraphOperator for ManagedTemporalJoinOperator {
                 "temporal join [{}] checkpoint contains cluster channel state",
                 self.name
             )));
-        }
-
-        #[cfg(feature = "cluster")]
-        if let Some(cluster) = decoded_cluster.as_ref() {
-            let restored_cluster_bytes = self.decoded_cluster_runtime_bytes(cluster)?;
-            if restored_cluster_bytes > restore_preflight.runtime_scratch {
-                return Err(DbError::Checkpoint(format!(
-                    "temporal join [{}] restored cluster state exceeds its preflighted bound",
-                    self.name
-                )));
-            }
-            let restored_peak = live_bytes
-                .checked_add(decoded_checkpoint_bytes)
-                .and_then(|bytes| bytes.checked_add(restored_cluster_bytes))
-                .ok_or_else(|| self.accounting_error())?;
-            if restored_peak > self.max_managed_state_bytes {
-                return Err(DbError::ManagedStateBudgetExceeded {
-                    context: format!(
-                        "temporal join [{}] cluster checkpoint restore peak",
-                        self.name
-                    ),
-                    accounted_bytes: restored_peak,
-                    limit_bytes: self.max_managed_state_bytes,
-                });
-            }
         }
 
         self.frontiers = frontiers;
@@ -5852,32 +5340,13 @@ impl GraphOperator for ManagedTemporalJoinOperator {
         let other_bytes = total
             .checked_sub(current_bytes)
             .ok_or_else(|| self.accounting_error())?;
-        let restore_frame_bytes = bytes
-            .len()
-            .checked_add(vnode_checkpoint_alignment_copy_charge(bytes)?)
-            .ok_or_else(|| self.accounting_error())?;
-        let transport_peak = other_bytes
-            .checked_add(restore_frame_bytes)
-            .ok_or_else(|| self.accounting_error())?;
-        if transport_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "temporal join [{}] vnode {vnode} restore payload",
-                    self.name
-                ),
-                accounted_bytes: transport_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
         let limit = if bytes.first() == Some(&PRESENT_VNODE) {
             self.max_managed_state_bytes
                 .checked_sub(other_bytes)
-                .and_then(|limit| limit.checked_sub(restore_frame_bytes))
-                .and_then(|limit| limit.checked_sub(PENDING_HOLD_ENTRY_CHARGE))
                 .filter(|limit| *limit != 0)
                 .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
                     context: format!("temporal join [{}] vnode {vnode} restore", self.name),
-                    accounted_bytes: transport_peak.saturating_add(PENDING_HOLD_ENTRY_CHARGE),
+                    accounted_bytes: other_bytes,
                     limit_bytes: self.max_managed_state_bytes,
                 })?
         } else {

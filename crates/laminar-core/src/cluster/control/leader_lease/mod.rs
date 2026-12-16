@@ -13,6 +13,7 @@ mod topology_checkpoint;
 mod topology_commit;
 mod topology_committed_restore;
 mod topology_cut;
+mod topology_history;
 mod topology_migration_root;
 mod topology_preparation;
 mod topology_recovery;
@@ -89,6 +90,7 @@ const TOPOLOGY_COMMIT_RECORD_VERSION: u32 = 20;
 const TOPOLOGY_INSTALLATION_RECORD_VERSION: u32 = 21;
 const TOPOLOGY_RECOVERY_RECORD_VERSION: u32 = 22;
 const TOPOLOGY_SUBMISSION_RECORD_VERSION: u32 = 23;
+const TOPOLOGY_HISTORY_RECORD_VERSION: u32 = 24;
 const AUTHORITY_HEAD_VERSION: u32 = 1;
 const MAX_AUTHORITY_RECORD_BYTES: u64 = 256 * 1024;
 const MAX_AUTHORITY_HEAD_BYTES: u64 = 128;
@@ -97,6 +99,9 @@ const MAX_AUTHORITY_HEAD_DISCOVERY_RECORDS: usize = MAX_LIVE_AUTHORITY_LINKS * 3
     + 2;
 const MAX_RECOVERY_FAULT_SLOTS: usize = MAX_CHECKPOINT_PARTICIPANTS * 4;
 const RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES: u64 = 32 * 1024;
+/// Size the record may reach outside the headroom recovery keeps for appending faults.
+const AUTHORITY_RECORD_CAPACITY: u64 =
+    MAX_AUTHORITY_RECORD_BYTES - RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES;
 const MAX_RECOVERY_RELEASE_TERMINAL_BYTES: u64 = MAX_RECOVERY_ANNOUNCEMENT_BYTES as u64;
 const MAX_LEASE_HEAD_READ_ATTEMPTS: usize = 4;
 const MAX_LIVE_AUTHORITY_LINKS: usize = 4096;
@@ -353,12 +358,9 @@ fn encode_authority_record(record: &LeaderAuthorityRecord) -> Result<Bytes, Leas
 }
 
 fn ensure_recovery_fault_authority_headroom(encoded_len: u64) -> Result<(), LeaseError> {
-    let limit = MAX_AUTHORITY_RECORD_BYTES
-        .checked_sub(RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES)
-        .expect("recovery fault headroom must fit the authority record");
-    if encoded_len > limit {
+    if encoded_len > AUTHORITY_RECORD_CAPACITY {
         return Err(LeaseError::Invalid(format!(
-            "recovery fault inventory leaves {RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES} bytes of mandatory authority headroom only up to {limit} bytes; candidate is {encoded_len} bytes"
+            "recovery fault inventory leaves {RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES} bytes of mandatory authority headroom only up to {AUTHORITY_RECORD_CAPACITY} bytes; candidate is {encoded_len} bytes"
         )));
     }
     Ok(())
@@ -1097,6 +1099,10 @@ struct LeaderAuthorityRecord {
     /// Bounded payload-bound pre-cut request journal, preserved by every authority append.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     topology_operations: Vec<super::topology::TopologyAdmissionStatus>,
+    /// What the finished changes trimmed from `topology_operations` leave behind. Boxed because
+    /// lease futures hold several records, and inline it pushed them past a worker stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    topology_history: Option<Box<topology_history::TopologyHistory>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1311,6 +1317,7 @@ impl LeaderAuthorityRecord {
             topology_baseline: None,
             assignment_drain_reservation: None,
             topology_operations: Vec::new(),
+            topology_history: None,
         }
     }
 
@@ -1343,6 +1350,7 @@ impl LeaderAuthorityRecord {
             topology_baseline: self.topology_baseline.clone(),
             assignment_drain_reservation: self.assignment_drain_reservation.clone(),
             topology_operations: self.topology_operations.clone(),
+            topology_history: self.topology_history.clone(),
         };
         if leader_changed {
             preserved
@@ -1352,19 +1360,7 @@ impl LeaderAuthorityRecord {
     }
 
     fn validate(&self) -> Result<(), LeaseError> {
-        if self.version != AUTHORITY_RECORD_VERSION
-            && self.version != TOPOLOGY_AUTHORITY_RECORD_VERSION
-            && self.version != TOPOLOGY_ADMISSION_RECORD_VERSION
-            && self.version != TOPOLOGY_CUT_RECORD_VERSION
-            && self.version != TOPOLOGY_PREPARATION_RECORD_VERSION
-            && self.version != TOPOLOGY_MIGRATION_ROOT_RECORD_VERSION
-            && self.version != TOPOLOGY_SOURCE_ROOT_RECORD_VERSION
-            && self.version != TOPOLOGY_TARGET_PREPARATION_RECORD_VERSION
-            && self.version != TOPOLOGY_COMMIT_RECORD_VERSION
-            && self.version != TOPOLOGY_INSTALLATION_RECORD_VERSION
-            && self.version != TOPOLOGY_RECOVERY_RECORD_VERSION
-            && self.version != TOPOLOGY_SUBMISSION_RECORD_VERSION
-        {
+        if !(AUTHORITY_RECORD_VERSION..=TOPOLOGY_HISTORY_RECORD_VERSION).contains(&self.version) {
             return Err(LeaseError::Invalid(format!(
                 "authority record version {} is unsupported",
                 self.version
@@ -1372,6 +1368,7 @@ impl LeaderAuthorityRecord {
         }
         self.lease.validate()?;
         self.validate_topology_baseline()?;
+        self.validate_topology_history()?;
         self.validate_topology_admission()?;
         for link in [
             self.previous_outcome,
@@ -1981,30 +1978,37 @@ pub enum ClusterCheckpointAuthorityError {
 pub struct ClusterOutcomeRetentionBoundary {
     /// Checkpoint artifacts below this epoch are eligible for garbage collection.
     pub artifact_before_epoch: u64,
+    /// Checkpoints below this epoch cannot be replayed: their artifacts are eligible for garbage
+    /// collection, or a forgotten topology change separates them from later ones.
+    pub replay_before_epoch: u64,
     /// Terminal outcome links below this epoch have been compacted.
     pub terminal_before_epoch: u64,
     /// Greatest committed outcome below the artifact-retention horizon.
     pub committed_anchor: Option<CheckpointOutcome>,
     /// Greatest terminal outcome compacted from the authority chain, including aborts.
     pub terminal_anchor: Option<CheckpointOutcome>,
+    /// Checkpoint the newest committed topology change started from, kept below the horizon.
+    pub migration_checkpoint: Option<CommittedCheckpointRef>,
 }
 
 impl ClusterOutcomeRetentionBoundary {
-    fn from_floor(floor: Option<&AuthorityOutcomeFloor>) -> Self {
-        floor.map_or(
-            Self {
-                artifact_before_epoch: 0,
-                terminal_before_epoch: 0,
-                committed_anchor: None,
-                terminal_anchor: None,
-            },
-            |floor| Self {
-                artifact_before_epoch: floor.artifact_before_epoch,
-                terminal_before_epoch: floor.authority_before_epoch,
-                committed_anchor: floor.committed_anchor.clone(),
-                terminal_anchor: floor.terminal_anchor.clone(),
-            },
-        )
+    fn of(head: Option<&LeaderAuthorityRecord>) -> Self {
+        let floor = head.and_then(|head| head.outcome_floor.as_ref());
+        let history = head.and_then(|head| head.topology_history.as_deref());
+        let artifact_before_epoch = floor.map_or(0, |floor| floor.artifact_before_epoch);
+        Self {
+            artifact_before_epoch,
+            replay_before_epoch: history.map_or(artifact_before_epoch, |history| {
+                history.replay_before_epoch.max(artifact_before_epoch)
+            }),
+            terminal_before_epoch: floor.map_or(0, |floor| floor.authority_before_epoch),
+            committed_anchor: floor.and_then(|floor| floor.committed_anchor.clone()),
+            terminal_anchor: floor.and_then(|floor| floor.terminal_anchor.clone()),
+            migration_checkpoint: head
+                .and_then(LeaderAuthorityRecord::committed_topology_operation)
+                .and_then(super::topology::TopologyAdmissionStatus::committed_cut)
+                .map(|cut| cut.checkpoint.clone()),
+        }
     }
 }
 
@@ -2022,6 +2026,8 @@ pub struct LeaderLeaseStore {
     store: Arc<dyn ObjectStore>,
     ttl_ms: i64,
     prune_running: Arc<AtomicBool>,
+    /// Topology changes whose evidence the last prune found intact. Evidence is immutable.
+    audited_topology_operations: Arc<Mutex<Vec<super::topology::TopologyAdmissionStatus>>>,
     outcome_audit_cache: Mutex<Option<ClusterOutcomeAuditCache>>,
     outcome_audit_flights: Mutex<Vec<ClusterOutcomeAuditFlight>>,
 }
@@ -2079,6 +2085,7 @@ impl LeaderLeaseStore {
             store,
             ttl_ms,
             prune_running: Arc::new(AtomicBool::new(false)),
+            audited_topology_operations: Arc::default(),
             outcome_audit_cache: Mutex::new(None),
             outcome_audit_flights: Mutex::new(Vec::new()),
         }
@@ -2688,7 +2695,9 @@ impl LeaderLeaseStore {
         Ok(sequences)
     }
 
-    fn schedule_history_prune(&self) {
+    /// Prune history in the background, trimming the journal first when `head` has changes to
+    /// forget.
+    fn schedule_history_prune(&self, head: &LeaderAuthorityRecord) {
         if self
             .prune_running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2700,14 +2709,23 @@ impl LeaderLeaseStore {
             self.prune_running.store(false, Ordering::Release);
             return;
         };
-        let store = Arc::clone(&self.store);
-        let prune_running = Arc::clone(&self.prune_running);
+        let latch = PruneLatchGuard(Arc::clone(&self.prune_running));
+        // Shares the latch, so the trim's own append starts no second prune.
+        let authority = Self {
+            prune_running: Arc::clone(&self.prune_running),
+            audited_topology_operations: Arc::clone(&self.audited_topology_operations),
+            ..Self::new(Arc::clone(&self.store), self.ttl_ms)
+        };
         let grace_ms = self.ttl_ms.saturating_mul(2).max(1);
+        let trims_journal = head.reaches_topology_trim_bound();
         runtime.spawn(async move {
-            let _latch = PruneLatchGuard(prune_running);
+            let _latch = latch;
+            if trims_journal {
+                authority.trim_topology_journal().await;
+            }
             match tokio::time::timeout(
                 LEADER_LEASE_PRUNE_TIMEOUT,
-                Self::prune_history(&store, grace_ms),
+                authority.prune_history(grace_ms),
             )
             .await
             {
@@ -2725,16 +2743,14 @@ impl LeaderLeaseStore {
         });
     }
 
-    async fn prune_history(store: &Arc<dyn ObjectStore>, grace_ms: i64) -> Result<(), LeaseError> {
-        let authority = Self::new(Arc::clone(store), 1);
-        let Some(head) = authority.load_record().await? else {
+    async fn prune_history(&self, grace_ms: i64) -> Result<(), LeaseError> {
+        let store = &self.store;
+        let Some(head) = self.load_record().await? else {
             return Ok(());
         };
         let head_sequence = head.lease.seq;
         let mut retained = BTreeSet::from([head_sequence]);
-        authority
-            .retain_topology_history(&head, &mut retained)
-            .await?;
+        self.retain_topology_history(&head, &mut retained).await?;
         if let Some(reservation) = &head.assignment_drain_reservation {
             retained.insert(reservation.authority_sequence);
         }
@@ -2928,7 +2944,7 @@ impl LeaderLeaseStore {
                             .into(),
                     ));
                 }
-                let terminal = authority
+                let terminal = self
                     .load_recovery_release_terminal(&link.terminal)
                     .await
                     .map_err(|error| LeaseError::Invalid(error.to_string()))?;
@@ -2986,7 +3002,7 @@ impl LeaderLeaseStore {
                         .min(reservation.proposal.version)
                 },
             );
-            authority.prune_drain_proposals(before).await?;
+            self.prune_drain_proposals(before).await?;
         }
         Ok(())
     }
@@ -3541,7 +3557,7 @@ impl LeaderLeaseStore {
             .await?;
         if published_sequence > candidate.lease.seq {
             if created {
-                self.schedule_history_prune();
+                self.schedule_history_prune(candidate);
             }
             let winner = self
                 .load_record()
@@ -3549,7 +3565,7 @@ impl LeaderLeaseStore {
                 .ok_or_else(|| LeaseError::Io("newer published authority head vanished".into()))?;
             return Ok(AuthorityCreateOutcome::Contended(Box::new(winner)));
         }
-        self.schedule_history_prune();
+        self.schedule_history_prune(candidate);
         if created {
             Ok(AuthorityCreateOutcome::Created)
         } else {
@@ -5198,7 +5214,7 @@ impl LeaderLeaseStore {
             }
             if let Some(floor) = current.assignment_decision_floor.as_ref() {
                 if floor.before_target_version >= before_target_version {
-                    self.schedule_history_prune();
+                    self.schedule_history_prune(current);
                     return Ok(floor.before_target_version);
                 }
             }
@@ -5251,7 +5267,7 @@ impl LeaderLeaseStore {
                 AuthorityCreateOutcome::Contended(winner) => {
                     if let Some(winner_floor) = winner.assignment_decision_floor.as_ref() {
                         if winner_floor.before_target_version >= before_target_version {
-                            self.schedule_history_prune();
+                            self.schedule_history_prune(&winner);
                             return Ok(winner_floor.before_target_version);
                         }
                     }
@@ -5567,15 +5583,14 @@ impl LeaderLeaseStore {
         head: Option<&LeaderAuthorityRecord>,
         outcomes: &[CheckpointOutcome],
     ) -> ClusterOutcomeInventory {
-        let floor = head.and_then(|head| head.outcome_floor.as_ref());
-        let artifact_before_epoch = floor.map_or(0, |floor| floor.artifact_before_epoch);
+        let retention_boundary = ClusterOutcomeRetentionBoundary::of(head);
         ClusterOutcomeInventory {
             outcomes: outcomes
                 .iter()
-                .filter(|outcome| outcome.epoch >= artifact_before_epoch)
+                .filter(|outcome| outcome.epoch >= retention_boundary.artifact_before_epoch)
                 .cloned()
                 .collect(),
-            retention_boundary: ClusterOutcomeRetentionBoundary::from_floor(floor),
+            retention_boundary,
         }
     }
 
@@ -5752,14 +5767,14 @@ impl LeaderLeaseStore {
                 return Ok(None);
             };
             let stop_before = Self::cleanup_stop_before(current);
-            if stop_before
-                .as_ref()
-                .is_some_and(|stop| expired.epoch <= stop.epoch)
-            {
+            if matches!(&stop_before, Some(stop) if expired.epoch <= stop.epoch) {
                 return Ok(None);
             }
-            // Retained roots remain metadata/state pins, even after ordinary target cuts expire.
-            self.audit_topology_cleanup_roots().await?;
+            // The newest migration's checkpoint stays a pin: refuse to delete while its evidence
+            // is damaged.
+            Box::pin(self.topology_migration_checkpoint())
+                .await
+                .map_err(|error| DecisionError::Conflict(error.to_string()))?;
             let expired_index = decisions.load_committed_checkpoint(&expired).await?;
             protected_index
                 .validate_predecessor_index(&expired_index)
@@ -6035,9 +6050,7 @@ impl LeaderLeaseStore {
         &self,
     ) -> Result<ClusterOutcomeRetentionBoundary, ClusterCheckpointAuthorityError> {
         let head = self.load_record().await?;
-        Ok(ClusterOutcomeRetentionBoundary::from_floor(
-            head.as_ref().and_then(|head| head.outcome_floor.as_ref()),
-        ))
+        Ok(ClusterOutcomeRetentionBoundary::of(head.as_ref()))
     }
 
     /// Acquire an empty authority as a new term, or rotate the fencing token when this exact

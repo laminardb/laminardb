@@ -36,6 +36,28 @@
 - Every mode: a source with a watermark no longer faults when it emits a batch without rows to
   advance its position. Before, the pipeline restarted with "Cannot extract timestamp from empty
   batch".
+- Cluster: topology changes no longer run out. Every change stayed in the control record, which is
+  limited to 256 KiB, so a three-node cluster could take about 45 to 50 changes, not the 64 the
+  journal allows. At the limit every node stopped and restarted without end, and from about 44
+  changes on a node failure could not be recovered from. Finished changes now leave the record in
+  the background, or as soon as a new change needs their room, a cluster already stopped at the limit
+  starts again on this release, and a change the record still has no room for is refused. Older
+  releases cannot read a record that forgot a change: after 18 changes, or fewer on large clusters,
+  do not roll back to one.
+- Cluster: an idle leader reads the object store less. It checked the evidence of every recorded
+  topology change again after each lease renewal, which after 15 changes was about 200 requests a
+  second. It now checks a change once, and again only when the change has moved on.
+- Cluster: the checkpoints that topology changes started from are deleted once nothing needs them.
+  Each change kept its checkpoint, and every checkpoint before it that the cleanup had not reached
+  yet, for good. The first cleanup on this release also deletes those left by earlier releases.
+- State that fits `pipeline_max_managed_state_bytes` while a pipeline runs also fits when it
+  restarts, recovers or changes owner, in every mode. Restoring charged an estimate of the decoded
+  state, several times its real size, and the checkpoint bytes as well, so a pipeline well inside
+  its limit could stop with `LDB-4008` on its next start. Only the restored state is charged now.
+  The memory used to decode a checkpoint comes on top of the limit.
+- Cluster: after a topology change, a recovery could need several rounds of about seven seconds
+  each. A node that was slower than the leader to consume a committed recovery Release found the
+  leader's announcement already cleared, rejected the Release and asked for another round.
 
 ## [0.46.0]
 

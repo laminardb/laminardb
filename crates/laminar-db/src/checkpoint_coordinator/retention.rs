@@ -18,6 +18,10 @@ use crate::error::DbError;
 mod inventory;
 pub(super) use inventory::live_chunk_inventory;
 pub(crate) use inventory::load_index_manifests;
+#[cfg(feature = "cluster")]
+mod superseded;
+#[cfg(feature = "cluster")]
+pub(super) use superseded::delete_superseded_checkpoints;
 
 const RETENTION_RETRY_DELAY: Duration = Duration::from_secs(30);
 #[cfg(feature = "cluster")]
@@ -165,67 +169,20 @@ pub(super) async fn load_protected_checkpoint(
     Ok(ProtectedCheckpoint { index, live })
 }
 
+/// Load the protected cut together with the checkpoint of the newest topology migration, which
+/// stays live beside it.
 #[cfg(feature = "cluster")]
-pub(super) async fn load_protected_checkpoint_with_roots(
+pub(super) async fn load_protected_checkpoint_with_migration(
     store: &dyn CheckpointStore,
     decisions: &laminar_core::checkpoint_decision::CheckpointDecisionStore,
     reference: &CommittedCheckpointRef,
-    roots: &[CommittedCheckpointRef],
+    migration: Option<&CommittedCheckpointRef>,
 ) -> Result<ProtectedCheckpoint, DbError> {
-    if roots.len() > laminar_core::cluster::control::MAX_TOPOLOGY_OPERATIONS {
-        return Err(DbError::Checkpoint(
-            "retained topology root inventory exceeds its bound".into(),
-        ));
-    }
     tokio::time::timeout(Duration::from_secs(15), async {
-        let index = decisions
-            .load_committed_checkpoint(reference)
-            .await
-            .map_err(|error| DbError::Checkpoint(format!("load retained checkpoint: {error}")))?;
-        let mut metadata_bytes = index
-            .participants
-            .iter()
-            .try_fold(0_u64, |total, participant| {
-                total.checked_add(participant.manifest_len)
-            });
-        if metadata_bytes.is_none_or(|bytes| bytes > MAX_RETAINED_MANIFEST_BYTES) {
-            return Err(DbError::Checkpoint(
-                "retained root/target manifest metadata exceeds 16 MiB; artifacts retained".into(),
-            ));
-        }
-        let mut manifests = load_index_manifests(store, &index).await?;
-        for root in roots.iter().filter(|root| *root != reference) {
-            let pinned = decisions
-                .load_committed_checkpoint(root)
-                .await
-                .map_err(|error| {
-                    DbError::Checkpoint(format!("load pinned topology root: {error}"))
-                })?;
-            if pinned.deployment_id != index.deployment_id
-                || pinned.scope != index.scope
-                || pinned.vnode_count != index.vnode_count
-                || pinned.epoch >= index.epoch
-            {
-                return Err(DbError::Checkpoint(
-                    "pinned topology root differs from its retained deployment/cut".into(),
-                ));
-            }
-            metadata_bytes = pinned
-                .participants
-                .iter()
-                .try_fold(metadata_bytes.unwrap_or(u64::MAX), |total, participant| {
-                    total.checked_add(participant.manifest_len)
-                });
-            if metadata_bytes.is_none_or(|bytes| bytes > MAX_RETAINED_MANIFEST_BYTES) {
-                return Err(DbError::Checkpoint(
-                    "retained root/target manifest metadata exceeds 16 MiB; artifacts retained"
-                        .into(),
-                ));
-            }
-            manifests.extend(load_index_manifests(store, &pinned).await?);
-        }
-        // A target's incremental closure alone need not include every historical root chunk or
-        // output segment. Keep the whole audited root closure live and validate all state bytes.
+        let (index, manifests) =
+            load_live_manifests(store, decisions, reference, migration).await?;
+        // The protected cut's incremental closure need not include every chunk or output segment
+        // of the migration checkpoint, so both closures stay live and all their bytes are checked.
         super::retention_state::validate_retained_state(store, &manifests).await?;
         Ok(ProtectedCheckpoint {
             index,
@@ -234,8 +191,59 @@ pub(super) async fn load_protected_checkpoint_with_roots(
     })
     .await
     .map_err(|_| {
-        DbError::Checkpoint("retained root/target preflight timed out; artifacts retained".into())
+        DbError::Checkpoint("retained checkpoint preflight timed out; artifacts retained".into())
     })?
+}
+
+/// Load the protected index, and the manifests of the protected and the migration checkpoint.
+#[cfg(feature = "cluster")]
+async fn load_live_manifests(
+    store: &dyn CheckpointStore,
+    decisions: &laminar_core::checkpoint_decision::CheckpointDecisionStore,
+    reference: &CommittedCheckpointRef,
+    migration: Option<&CommittedCheckpointRef>,
+) -> Result<(CommittedCheckpointIndex, Vec<CheckpointManifest>), DbError> {
+    let index = decisions
+        .load_committed_checkpoint(reference)
+        .await
+        .map_err(|error| DbError::Checkpoint(format!("load retained checkpoint: {error}")))?;
+    let pinned = match migration.filter(|migration| *migration != reference) {
+        Some(migration) => Some(
+            decisions
+                .load_committed_checkpoint(migration)
+                .await
+                .map_err(|error| {
+                    DbError::Checkpoint(format!("load pinned migration checkpoint: {error}"))
+                })?,
+        ),
+        None => None,
+    };
+    if pinned.as_ref().is_some_and(|pinned| {
+        pinned.deployment_id != index.deployment_id
+            || pinned.scope != index.scope
+            || pinned.vnode_count != index.vnode_count
+            || pinned.epoch >= index.epoch
+    }) {
+        return Err(DbError::Checkpoint(
+            "pinned migration checkpoint differs from its retained deployment/cut".into(),
+        ));
+    }
+    let metadata_bytes = std::iter::once(&index)
+        .chain(&pinned)
+        .flat_map(|index| &index.participants)
+        .try_fold(0_u64, |total, participant| {
+            total.checked_add(participant.manifest_len)
+        });
+    if metadata_bytes.is_none_or(|bytes| bytes > MAX_RETAINED_MANIFEST_BYTES) {
+        return Err(DbError::Checkpoint(
+            "retained checkpoint manifests exceed 16 MiB; artifacts retained".into(),
+        ));
+    }
+    let mut manifests = load_index_manifests(store, &index).await?;
+    if let Some(pinned) = &pinned {
+        manifests.extend(load_index_manifests(store, pinned).await?);
+    }
+    Ok((index, manifests))
 }
 
 pub(super) async fn load_cleanup_target(
@@ -418,14 +426,14 @@ async fn begin_cluster_cleanup(
                     .committed_checkpoint
                     .as_ref()
                     .ok_or_else(|| "retained Commit has no checkpoint index".to_owned())?;
-                let roots = Box::pin(authority.retained_topology_checkpoints())
+                let migration = Box::pin(authority.topology_migration_checkpoint())
                     .await
                     .map_err(|error| error.to_string())?;
-                Box::pin(load_protected_checkpoint_with_roots(
+                Box::pin(load_protected_checkpoint_with_migration(
                     store.as_ref(),
                     decisions.as_ref(),
                     reference,
-                    &roots,
+                    migration.as_ref(),
                 ))
                 .await
                 .map(|_| ())
@@ -474,16 +482,16 @@ async fn run_cluster_gc_protocol(
                     .as_ref()
                     .is_none_or(|(reference, _)| reference != &current.protected)
                 {
-                    let roots = Box::pin(authority.retained_topology_checkpoints())
+                    let migration = Box::pin(authority.topology_migration_checkpoint())
                         .await
                         .map_err(|error| DbError::Checkpoint(error.to_string()))?;
                     protected = Some((
                         current.protected.clone(),
-                        Box::pin(load_protected_checkpoint_with_roots(
+                        Box::pin(load_protected_checkpoint_with_migration(
                             store.as_ref(),
                             request.decision_store.as_ref(),
                             &current.protected,
-                            &roots,
+                            migration.as_ref(),
                         ))
                         .await?,
                     ));
@@ -584,6 +592,21 @@ async fn run_cluster_gc_request(
         subscription_output::record_subscription_cleanup(request.metrics.as_deref(), None);
         return Ok(());
     };
+    let boundary = authority
+        .cluster_outcome_retention_boundary()
+        .await
+        .map_err(|error| DbError::Checkpoint(format!("load cluster retention floor: {error}")))?;
+    // Below the durable floor only the newest migration's checkpoint stays live, and both only
+    // move up, so a deposed leader deletes nothing that its successor needs.
+    if boundary.artifact_before_epoch == horizon.epoch {
+        delete_superseded_checkpoints(
+            store.as_ref(),
+            request.decision_store.as_ref(),
+            horizon,
+            boundary.migration_checkpoint.as_ref(),
+        )
+        .await?;
+    }
     let grace_ms =
         i64::try_from(std::time::Duration::from_secs(60 * 60).as_millis()).unwrap_or(i64::MAX);
     let now_ms = std::time::SystemTime::now()

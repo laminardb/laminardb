@@ -405,12 +405,6 @@ impl LaminarDB {
                 self.validate_fresh_cluster_vnode_start()?;
             }
             if let Some(ref mut coord) = *guard {
-                #[cfg(feature = "cluster")]
-                coord.set_recovery_graph_payload_limit(
-                    self.config
-                        .pipeline_max_managed_state_bytes
-                        .expect("managed-state budget is resolved at database construction"),
-                );
                 // Restore to the cluster-agreed epoch if one was armed, else the local
                 // latest. Take it owned first so the guard isn't held across the await.
                 #[cfg(feature = "cluster")]

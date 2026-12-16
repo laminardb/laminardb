@@ -900,9 +900,7 @@ async fn topology_root_pins_retention_and_survives_abort_pruning_but_damage_fail
             .await
             .unwrap();
     }
-    LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .unwrap();
+    authority.prune_history(0).await.unwrap();
     assert_eq!(
         authority
             .topology_operation_status(staged.operation_id)
@@ -932,9 +930,8 @@ async fn topology_root_pins_retention_and_survives_abort_pruning_but_damage_fail
         .topology_operation_status(staged.operation_id)
         .await
         .is_err());
-    assert!(LeaderLeaseStore::prune_history(&authority.store, 0)
-        .await
-        .is_err());
+    let restarted = LeaderLeaseStore::new(Arc::clone(&authority.store), 30_000);
+    assert!(restarted.prune_history(0).await.is_err());
     authority
         .store
         .put(&path, PutPayload::from(original))

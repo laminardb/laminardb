@@ -37,7 +37,7 @@ use crate::operator::interval_join_input::{
     normalizer_config_fingerprint, BoundedJoinInputCheckpoint, BoundedJoinInputCheckpointCapture,
     BoundedJoinInputConfig, BoundedJoinInputMode, BoundedJoinInputNormalizer,
 };
-use crate::operator::ProjectingJoinState;
+use crate::operator::{with_aligned_checkpoint_bytes, ProjectingJoinState};
 #[cfg(feature = "cluster")]
 use crate::operator_graph::merge_input_frontier_iter;
 use crate::operator_graph::{
@@ -57,9 +57,6 @@ const ABSENT_VNODE: u8 = 0;
 const PRESENT_VNODE: u8 = 1;
 const VNODE_FRAME_VERSION: u8 = 2;
 const VNODE_FRAME_HEADER_LEN: usize = std::mem::align_of::<ArchivedIntervalVnodeCheckpoint>();
-const CHECKPOINT_ARCHIVE_ALIGNMENT: usize = rkyv::util::AlignedVec::<16>::ALIGNMENT;
-#[cfg(feature = "cluster")]
-const WHOLE_RESTORE_ROW_SCRATCH_CHARGE: usize = 2_048;
 const fn vnode_frame_header(tag: u8) -> [u8; VNODE_FRAME_HEADER_LEN] {
     let mut header = [0_u8; VNODE_FRAME_HEADER_LEN];
     header[0] = tag;
@@ -78,36 +75,6 @@ const RETAINED_BATCH_ARC_CHARGE: usize =
     std::mem::size_of::<crate::operator::RetainedBatch>() + 2 * std::mem::size_of::<usize>();
 #[cfg(feature = "cluster")]
 const ROW_VNODE_ARC_CHARGE: usize = 2 * std::mem::size_of::<usize>();
-
-fn checkpoint_alignment_copy_bytes(bytes: &[u8]) -> usize {
-    if bytes.is_empty() || bytes.as_ptr().align_offset(CHECKPOINT_ARCHIVE_ALIGNMENT) == 0 {
-        0
-    } else {
-        bytes.len().saturating_add(HEAP_ALLOCATION_CHARGE)
-    }
-}
-
-fn vnode_checkpoint_alignment_copy_bytes(bytes: &[u8]) -> usize {
-    bytes
-        .get(VNODE_FRAME_HEADER_LEN..)
-        .map_or(0, checkpoint_alignment_copy_bytes)
-}
-
-fn with_aligned_checkpoint_bytes<T>(
-    bytes: &[u8],
-    decode: impl FnOnce(&[u8]) -> Result<T, DbError>,
-) -> Result<T, DbError> {
-    let aligned;
-    let bytes = if checkpoint_alignment_copy_bytes(bytes) == 0 {
-        bytes
-    } else {
-        let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-        copy.extend_from_slice(bytes);
-        aligned = copy;
-        &aligned
-    };
-    decode(bytes)
-}
 
 #[derive(Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 enum JoinInputSide {
@@ -330,12 +297,6 @@ struct IntervalJoinOperatorCheckpointCapture {
     #[cfg(feature = "cluster")]
     cluster: Option<CapturedIntervalCluster>,
     retained_bytes: u64,
-}
-
-struct IntervalWholeRestorePreflight {
-    decoded_checkpoint: usize,
-    runtime_scratch: usize,
-    encoded_frame: usize,
 }
 
 impl IntervalJoinOperatorCheckpointCapture {
@@ -1959,67 +1920,26 @@ impl IntervalJoinOperator {
         absolute_state_cap: usize,
         cut: Option<IntervalHandoffCut>,
     ) -> Result<IntervalJoinVnodeState, DbError> {
-        let aligned;
-        let bytes = if checkpoint_alignment_copy_bytes(bytes) == 0 {
-            bytes
-        } else {
-            let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-            copy.extend_from_slice(bytes);
-            aligned = copy;
-            &aligned
-        };
-        let archived = rkyv::access::<ArchivedIntervalVnodeCheckpoint, rkyv::rancor::Error>(bytes)
-            .map_err(|error| DbError::Checkpoint(format!("{context}: {error}")))?;
-        if archived.left_normalizer.is_some() != ordered_spec.is_some()
-            || archived.right_normalizer.is_some() != ordered_spec.is_some()
-            || archived.core.weighted != ordered_spec.is_some()
-        {
-            return Err(DbError::Checkpoint(format!(
-                "{context}: archived vnode execution contract changed"
-            )));
-        }
-        let deep_decode_preflight = bytes
-            .len()
-            .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(4 * HEAP_ALLOCATION_CHARGE))
-            .ok_or_else(|| DbError::Checkpoint(format!("{context}: decode accounting overflow")))?;
-        if deep_decode_preflight > max_state_bytes {
-            return Err(DbError::Checkpoint(format!(
-                "{context}: archived vnode needs {deep_decode_preflight} bytes of deep-decode headroom; remaining limit is {max_state_bytes} bytes"
-            )));
-        }
-        let checkpoint = rkyv::from_bytes::<IntervalVnodeCheckpoint, rkyv::rancor::Error>(bytes)
-            .map_err(|error| DbError::Checkpoint(format!("{context}: {error}")))?;
-        let core_checkpoint_bytes = checkpoint.core.retained_ipc_bytes()?;
-        let left_checkpoint_bytes = checkpoint
-            .left_normalizer
-            .as_ref()
-            .map_or(Ok(0), BoundedJoinInputCheckpoint::retained_bytes)?;
-        let right_checkpoint_bytes = checkpoint
-            .right_normalizer
-            .as_ref()
-            .map_or(Ok(0), BoundedJoinInputCheckpoint::retained_bytes)?;
-        let decoded_checkpoint_bytes = core_checkpoint_bytes
-            .checked_add(left_checkpoint_bytes)
-            .and_then(|bytes| bytes.checked_add(right_checkpoint_bytes))
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<IntervalVnodeCheckpoint>()))
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!("{context}: decoded checkpoint accounting overflow"))
-            })?;
-        if decoded_checkpoint_bytes > deep_decode_preflight
-            || decoded_checkpoint_bytes > max_state_bytes
-        {
-            return Err(DbError::Checkpoint(format!(
-                "{context}: decoded vnode checkpoint exceeds its preflighted restore headroom"
-            )));
-        }
-        let wrapper_charge = usize::from(ordered_spec.is_some()) * HEAP_ALLOCATION_CHARGE;
+        let checkpoint = with_aligned_checkpoint_bytes(bytes, |bytes| {
+            let archived =
+                rkyv::access::<ArchivedIntervalVnodeCheckpoint, rkyv::rancor::Error>(bytes)
+                    .map_err(|error| DbError::Checkpoint(format!("{context}: {error}")))?;
+            if archived.left_normalizer.is_some() != ordered_spec.is_some()
+                || archived.right_normalizer.is_some() != ordered_spec.is_some()
+                || archived.core.weighted != ordered_spec.is_some()
+            {
+                return Err(DbError::Checkpoint(format!(
+                    "{context}: archived vnode execution contract changed"
+                )));
+            }
+            rkyv::from_bytes::<IntervalVnodeCheckpoint, rkyv::rancor::Error>(bytes)
+                .map_err(|error| DbError::Checkpoint(format!("{context}: {error}")))
+        })?;
         let mut remaining = max_state_bytes
-            .checked_sub(decoded_checkpoint_bytes)
-            .and_then(|bytes| bytes.checked_sub(wrapper_charge))
+            .checked_sub(usize::from(ordered_spec.is_some()) * HEAP_ALLOCATION_CHARGE)
             .ok_or_else(|| {
                 DbError::Checkpoint(format!(
-                    "{context}: decoded checkpoint and vnode wrapper exceed the restore limit"
+                    "{context}: vnode wrapper exceeds the restore limit"
                 ))
             })?;
         let mut core = if ordered_spec.is_some() {
@@ -2170,45 +2090,7 @@ impl IntervalJoinOperator {
         }
     }
 
-    fn preflight_whole_restore_archive(
-        &self,
-        bytes: &Vec<u8>,
-    ) -> Result<IntervalWholeRestorePreflight, DbError> {
-        let alignment_copy_bytes = checkpoint_alignment_copy_bytes(bytes);
-        let encoded_bytes = bytes
-            .capacity()
-            .checked_add(usize::from(bytes.capacity() != 0) * HEAP_ALLOCATION_CHARGE)
-            .and_then(|bytes| bytes.checked_add(alignment_copy_bytes))
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] whole restore accounting overflow",
-                    self.projection.op_name
-                ))
-            })?;
-        let encoded_peak = self
-            .accounted_state_bytes()
-            .checked_add(encoded_bytes)
-            .ok_or_else(|| self.accounting_error())?;
-        if encoded_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "interval join [{}] whole checkpoint restore payload",
-                    self.projection.op_name
-                ),
-                accounted_bytes: encoded_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-
-        let aligned;
-        let bytes = if alignment_copy_bytes == 0 {
-            bytes.as_slice()
-        } else {
-            let mut copy = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-            copy.extend_from_slice(bytes);
-            aligned = copy;
-            &aligned
-        };
+    fn validate_whole_restore_archive(&self, bytes: &[u8]) -> Result<(), DbError> {
         let archived =
             rkyv::access::<ArchivedIntervalJoinOperatorCheckpoint, rkyv::rancor::Error>(bytes)
                 .map_err(|error| {
@@ -2219,62 +2101,6 @@ impl IntervalJoinOperator {
                 })?;
         self.validate_archived_checkpoint_config(archived)?;
 
-        let allocation = |payload: usize| {
-            payload
-                .checked_add(usize::from(payload != 0) * HEAP_ALLOCATION_CHARGE)
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "interval join [{}] whole restore accounting overflow",
-                        self.projection.op_name
-                    ))
-                })
-        };
-        let roster = |count: usize, item_bytes: usize| {
-            count
-                .checked_mul(item_bytes)
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "interval join [{}] whole restore roster overflow",
-                        self.projection.op_name
-                    ))
-                })
-                .and_then(allocation)
-        };
-        let add = |total: &mut usize, charge: usize| {
-            *total = total.checked_add(charge).ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] whole restore accounting overflow",
-                    self.projection.op_name
-                ))
-            })?;
-            Ok::<(), DbError>(())
-        };
-
-        let mut decoded_checkpoint_bytes = std::mem::size_of::<IntervalJoinOperatorCheckpoint>();
-        add(
-            &mut decoded_checkpoint_bytes,
-            roster(archived.left_keys.len(), std::mem::size_of::<String>())?,
-        )?;
-        add(
-            &mut decoded_checkpoint_bytes,
-            roster(archived.right_keys.len(), std::mem::size_of::<String>())?,
-        )?;
-        for key in archived.left_keys.iter().chain(archived.right_keys.iter()) {
-            add(&mut decoded_checkpoint_bytes, allocation(key.len())?)?;
-        }
-        for value in [
-            &archived.left_time_column,
-            &archived.right_time_column,
-            &archived.left_table,
-            &archived.right_table,
-        ] {
-            add(&mut decoded_checkpoint_bytes, allocation(value.len())?)?;
-        }
-
-        #[cfg(feature = "cluster")]
-        let mut runtime_bytes = 0usize;
-        #[cfg(not(feature = "cluster"))]
-        let runtime_bytes = 0usize;
         #[cfg(feature = "cluster")]
         match (self.cluster_shuffle.as_ref(), archived.cluster.as_ref()) {
             (Some(config), Some(cluster)) => {
@@ -2307,33 +2133,7 @@ impl IntervalJoinOperator {
                             self.projection.op_name
                         )));
                     }
-                    add(
-                        &mut decoded_checkpoint_bytes,
-                        roster(
-                            channels.len(),
-                            std::mem::size_of::<IntervalCheckpointChannel>(),
-                        )?,
-                    )?;
-                    add(
-                        &mut runtime_bytes,
-                        roster(
-                            channels.len(),
-                            std::mem::size_of::<(u64, IntervalPeerChannel)>()
-                                .saturating_add(PEER_CHANNEL_ENTRY_CHARGE),
-                        )?,
-                    )?;
                     for channel in channels.iter() {
-                        add(
-                            &mut decoded_checkpoint_bytes,
-                            roster(
-                                channel.events.len(),
-                                std::mem::size_of::<IntervalCheckpointEvent>(),
-                            )?,
-                        )?;
-                        add(
-                            &mut runtime_bytes,
-                            roster(channel.events.len(), REMOTE_EVENT_CHARGE)?,
-                        )?;
                         for event in channel.events.iter() {
                             if let ArchivedIntervalCheckpointEvent::Data {
                                 routed_vnodes,
@@ -2360,43 +2160,13 @@ impl IntervalJoinOperator {
                                         self.projection.op_name
                                     )));
                                 }
-                                let ipc_preflight =
-                                    preflight_queued_batch_ipc_restore(ipc.as_slice())?;
-                                if ipc_preflight.rows == 0
-                                    || routes.len() > ipc_preflight.rows
-                                    || ipc_preflight.body_bytes > ipc.len()
-                                {
+                                let rows = preflight_queued_batch_ipc_restore(ipc.as_slice())?;
+                                if rows == 0 || routes.len() > rows {
                                     return Err(DbError::Checkpoint(format!(
                                         "interval join [{}] archived queued-data IPC shape is invalid",
                                         self.projection.op_name
                                     )));
                                 }
-                                add(
-                                    &mut decoded_checkpoint_bytes,
-                                    roster(routes.len(), std::mem::size_of::<u32>())?,
-                                )?;
-                                add(&mut decoded_checkpoint_bytes, allocation(ipc.len())?)?;
-
-                                let decoded_payload = ipc
-                                    .len()
-                                    .checked_mul(8)
-                                    .ok_or_else(|| self.accounting_error())?;
-                                let row_scratch = ipc_preflight
-                                    .rows
-                                    .checked_mul(WHOLE_RESTORE_ROW_SCRATCH_CHARGE)
-                                    .ok_or_else(|| self.accounting_error())?;
-                                let route_scratch = routes
-                                    .len()
-                                    .checked_add(ipc_preflight.rows)
-                                    .and_then(|count| count.checked_mul(std::mem::size_of::<u32>()))
-                                    .and_then(|bytes| bytes.checked_add(2 * ROW_VNODE_ARC_CHARGE))
-                                    .ok_or_else(|| self.accounting_error())?;
-                                let event_runtime = decoded_payload
-                                    .checked_add(row_scratch)
-                                    .and_then(|bytes| bytes.checked_add(route_scratch))
-                                    .and_then(|bytes| bytes.checked_add(4 * HEAP_ALLOCATION_CHARGE))
-                                    .ok_or_else(|| self.accounting_error())?;
-                                add(&mut runtime_bytes, event_runtime)?;
                             }
                         }
                     }
@@ -2418,138 +2188,7 @@ impl IntervalJoinOperator {
             )));
         }
 
-        let generic_decode_bound = bytes
-            .len()
-            .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(8 * HEAP_ALLOCATION_CHARGE))
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] whole restore decode accounting overflow",
-                    self.projection.op_name
-                ))
-            })?;
-        decoded_checkpoint_bytes = decoded_checkpoint_bytes.max(generic_decode_bound);
-        let restore_peak = self
-            .accounted_state_bytes()
-            .checked_add(encoded_bytes)
-            .and_then(|bytes| bytes.checked_add(decoded_checkpoint_bytes))
-            .and_then(|bytes| bytes.checked_add(runtime_bytes))
-            .ok_or_else(|| self.accounting_error())?;
-        if restore_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "interval join [{}] whole checkpoint restore preflight",
-                    self.projection.op_name
-                ),
-                accounted_bytes: restore_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
-        Ok(IntervalWholeRestorePreflight {
-            decoded_checkpoint: decoded_checkpoint_bytes,
-            runtime_scratch: runtime_bytes,
-            encoded_frame: encoded_bytes,
-        })
-    }
-
-    fn decoded_whole_checkpoint_bytes(
-        checkpoint: &IntervalJoinOperatorCheckpoint,
-    ) -> Result<usize, DbError> {
-        let allocation = |bytes: usize| {
-            bytes
-                .checked_add(usize::from(bytes != 0) * HEAP_ALLOCATION_CHARGE)
-                .ok_or_else(|| {
-                    DbError::Checkpoint(
-                        "interval join decoded whole-checkpoint accounting overflow".into(),
-                    )
-                })
-        };
-        let roster = |capacity: usize, item_bytes: usize| {
-            capacity
-                .checked_mul(item_bytes)
-                .ok_or_else(|| {
-                    DbError::Checkpoint(
-                        "interval join decoded whole-checkpoint roster overflow".into(),
-                    )
-                })
-                .and_then(allocation)
-        };
-        let mut bytes = std::mem::size_of::<IntervalJoinOperatorCheckpoint>();
-        for charge in [
-            roster(
-                checkpoint.left_keys.capacity(),
-                std::mem::size_of::<String>(),
-            )?,
-            roster(
-                checkpoint.right_keys.capacity(),
-                std::mem::size_of::<String>(),
-            )?,
-            allocation(checkpoint.left_time_column.capacity())?,
-            allocation(checkpoint.right_time_column.capacity())?,
-            allocation(checkpoint.left_table.capacity())?,
-            allocation(checkpoint.right_table.capacity())?,
-        ] {
-            bytes = bytes.checked_add(charge).ok_or_else(|| {
-                DbError::Checkpoint(
-                    "interval join decoded whole-checkpoint accounting overflow".into(),
-                )
-            })?;
-        }
-        for key in checkpoint.left_keys.iter().chain(&checkpoint.right_keys) {
-            bytes = bytes
-                .checked_add(allocation(key.capacity())?)
-                .ok_or_else(|| {
-                    DbError::Checkpoint(
-                        "interval join decoded whole-checkpoint accounting overflow".into(),
-                    )
-                })?;
-        }
-        if let Some(cluster) = &checkpoint.cluster {
-            for channels in &cluster.channels {
-                bytes = bytes
-                    .checked_add(roster(
-                        channels.capacity(),
-                        std::mem::size_of::<IntervalCheckpointChannel>(),
-                    )?)
-                    .ok_or_else(|| {
-                        DbError::Checkpoint(
-                            "interval join decoded whole-checkpoint accounting overflow".into(),
-                        )
-                    })?;
-                for channel in channels {
-                    bytes = bytes
-                        .checked_add(roster(
-                            channel.events.capacity(),
-                            std::mem::size_of::<IntervalCheckpointEvent>(),
-                        )?)
-                        .ok_or_else(|| {
-                            DbError::Checkpoint(
-                                "interval join decoded whole-checkpoint accounting overflow".into(),
-                            )
-                        })?;
-                    for event in &channel.events {
-                        if let IntervalCheckpointEvent::Data {
-                            routed_vnodes, ipc, ..
-                        } = event
-                        {
-                            let route_charge =
-                                roster(routed_vnodes.capacity(), std::mem::size_of::<u32>())?;
-                            let ipc_charge = allocation(ipc.capacity())?;
-                            bytes = bytes
-                                .checked_add(route_charge)
-                                .and_then(|bytes| bytes.checked_add(ipc_charge))
-                                .ok_or_else(|| {
-                                    DbError::Checkpoint(
-                                        "interval join decoded whole-checkpoint accounting overflow"
-                                            .into(),
-                                    )
-                                })?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(bytes)
+        Ok(())
     }
 
     #[cfg(feature = "cluster")]
@@ -2637,7 +2276,6 @@ impl IntervalJoinOperator {
         &self,
         transition: &ManagedVnodeTransition<'_>,
         requires_handoff_cut: bool,
-        max_decode_bytes: usize,
     ) -> Result<Option<IntervalHandoffCut>, DbError> {
         if !requires_handoff_cut {
             return Ok(None);
@@ -2683,38 +2321,9 @@ impl IntervalJoinOperator {
         let mut whole_donors = std::collections::BTreeSet::new();
         let mut common: Option<IntervalHandoffCut> = None;
         for restore in transition.whole_restores {
-            if !whole_donors.insert(restore.participant_id)
-                || restore.state.len() > self.max_managed_state_bytes
-            {
+            if !whole_donors.insert(restore.participant_id) {
                 return Err(DbError::Checkpoint(format!(
                     "interval join [{}] has an invalid whole frame for donor {}",
-                    self.projection.op_name, restore.participant_id
-                )));
-            }
-            with_aligned_checkpoint_bytes(restore.state, |state| {
-                rkyv::access::<ArchivedIntervalJoinOperatorCheckpoint, rkyv::rancor::Error>(state)
-                    .map(|_| ())
-                    .map_err(|error| {
-                        DbError::Checkpoint(format!(
-                            "interval join [{}] donor {} whole checkpoint archive: {error}",
-                            self.projection.op_name, restore.participant_id
-                        ))
-                    })
-            })?;
-            let decode_preflight = restore
-                .state
-                .len()
-                .checked_mul(4)
-                .and_then(|bytes| bytes.checked_add(8 * HEAP_ALLOCATION_CHARGE))
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "interval join [{}] donor {} whole decode accounting overflow",
-                        self.projection.op_name, restore.participant_id
-                    ))
-                })?;
-            if decode_preflight > max_decode_bytes {
-                return Err(DbError::Checkpoint(format!(
-                    "interval join [{}] donor {} whole checkpoint needs {decode_preflight} bytes of decode headroom; remaining transition headroom is {max_decode_bytes} bytes",
                     self.projection.op_name, restore.participant_id
                 )));
             }
@@ -2727,13 +2336,6 @@ impl IntervalJoinOperator {
                         ))
                     })
             })?;
-            let decoded_bytes = Self::decoded_whole_checkpoint_bytes(&checkpoint)?;
-            if decoded_bytes > decode_preflight || decoded_bytes > max_decode_bytes {
-                return Err(DbError::Checkpoint(format!(
-                    "interval join [{}] donor {} decoded whole checkpoint exceeds its preflighted transition headroom",
-                    self.projection.op_name, restore.participant_id
-                )));
-            }
             self.validate_checkpoint_config(&checkpoint)?;
             let Some(cluster) = checkpoint.cluster.as_ref() else {
                 return Err(DbError::Checkpoint(format!(
@@ -3823,6 +3425,7 @@ impl IntervalJoinOperator {
         Ok(bytes)
     }
 
+    #[cfg(feature = "cluster")]
     fn accounting_error(&self) -> DbError {
         DbError::Pipeline(format!(
             "interval join [{}] managed-state accounting overflow",
@@ -4449,16 +4052,8 @@ impl GraphOperator for IntervalJoinOperator {
             )));
         }
         let OperatorCheckpoint { data } = checkpoint;
-        if data.len() > self.max_managed_state_bytes {
-            return Err(DbError::Checkpoint(format!(
-                "interval join [{}] checkpoint payload is {} bytes; restore limit is {} bytes",
-                self.projection.op_name,
-                data.len(),
-                self.max_managed_state_bytes
-            )));
-        }
-        let restore_preflight = self.preflight_whole_restore_archive(&data)?;
         let checkpoint = with_aligned_checkpoint_bytes(&data, |data| {
+            self.validate_whole_restore_archive(data)?;
             rkyv::from_bytes::<IntervalJoinOperatorCheckpoint, rkyv::rancor::Error>(data).map_err(
                 |error| {
                     DbError::Checkpoint(format!(
@@ -4469,29 +4064,6 @@ impl GraphOperator for IntervalJoinOperator {
             )
         })?;
         drop(data);
-        let decoded_checkpoint_bytes = Self::decoded_whole_checkpoint_bytes(&checkpoint)?;
-        if decoded_checkpoint_bytes > restore_preflight.decoded_checkpoint {
-            return Err(DbError::Checkpoint(format!(
-                "interval join [{}] decoded whole checkpoint exceeds its preflighted bound",
-                self.projection.op_name
-            )));
-        }
-        let decoded_peak = self
-            .accounted_state_bytes()
-            .checked_add(restore_preflight.encoded_frame)
-            .and_then(|bytes| bytes.checked_add(decoded_checkpoint_bytes))
-            .and_then(|bytes| bytes.checked_add(restore_preflight.runtime_scratch))
-            .ok_or_else(|| self.accounting_error())?;
-        if decoded_peak > self.max_managed_state_bytes {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "interval join [{}] decoded whole checkpoint restore",
-                    self.projection.op_name
-                ),
-                accounted_bytes: decoded_peak,
-                limit_bytes: self.max_managed_state_bytes,
-            });
-        }
         self.validate_checkpoint_config(&checkpoint)?;
         #[cfg(feature = "cluster")]
         let decoded_cluster = match (self.cluster_shuffle.clone(), checkpoint.cluster) {
@@ -4590,8 +4162,7 @@ impl GraphOperator for IntervalJoinOperator {
                                             self.projection.op_name, channel.peer
                                         )));
                                     }
-                                    let batch = laminar_core::serialization::deserialize_batch_stream(ipc)
-                                        .map_err(|error| DbError::Checkpoint(format!(
+                                    let batch = laminar_core::serialization::deserialize_detached_batch(ipc).map_err(|error| DbError::Checkpoint(format!(
                                             "interval join [{}] peer {} queued data restore: {error}",
                                             self.projection.op_name, channel.peer
                                         )))?;
@@ -4768,28 +4339,6 @@ impl GraphOperator for IntervalJoinOperator {
                 .and_then(|bytes| bytes.checked_add(*capacity_bytes))
                 .and_then(|bytes| bytes.checked_add(*queued_bytes))
                 .ok_or_else(|| self.accounting_error())?;
-            if restored_cluster > restore_preflight.runtime_scratch {
-                return Err(DbError::Checkpoint(format!(
-                    "interval join [{}] restored cluster state exceeds its preflighted bound",
-                    self.projection.op_name
-                )));
-            }
-            let restore_peak = self
-                .accounted_state_bytes()
-                .checked_add(restore_preflight.encoded_frame)
-                .and_then(|bytes| bytes.checked_add(decoded_checkpoint_bytes))
-                .and_then(|bytes| bytes.checked_add(restored_cluster))
-                .ok_or_else(|| self.accounting_error())?;
-            if restore_peak > self.max_managed_state_bytes {
-                return Err(DbError::ManagedStateBudgetExceeded {
-                    context: format!(
-                        "interval join [{}] cluster checkpoint restore peak",
-                        self.projection.op_name
-                    ),
-                    accounted_bytes: restore_peak,
-                    limit_bytes: self.max_managed_state_bytes,
-                });
-            }
             let projected_accounted = self
                 .accounted_state_bytes()
                 .checked_sub(self.cluster_accounted_bytes())
@@ -5152,11 +4701,9 @@ impl GraphOperator for IntervalJoinOperator {
         let remaining = self
             .max_managed_state_bytes
             .checked_sub(other_bytes)
-            .and_then(|bytes| bytes.checked_sub(state.len()))
-            .and_then(|bytes| bytes.checked_sub(vnode_checkpoint_alignment_copy_bytes(state)))
             .ok_or_else(|| {
                 DbError::Checkpoint(format!(
-                    "interval join [{}] live state plus encoded vnode and alignment copy exceed its {}-byte restore limit",
+                    "interval join [{}] live state exceeds its {}-byte restore limit",
                     self.projection.op_name, self.max_managed_state_bytes
                 ))
             })?;
@@ -5236,57 +4783,7 @@ impl GraphOperator for IntervalJoinOperator {
             ))
         })?;
         let assignment = config.topology_snapshot()?;
-        let allocation = |bytes: usize| {
-            bytes
-                .checked_add(usize::from(bytes != 0) * HEAP_ALLOCATION_CHARGE)
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "interval join [{}] transition allocation accounting overflow",
-                        self.projection.op_name
-                    ))
-                })
-        };
-        let roster = |capacity: usize, item_bytes: usize| {
-            capacity
-                .checked_mul(item_bytes)
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "interval join [{}] transition roster accounting overflow",
-                        self.projection.op_name
-                    ))
-                })
-                .and_then(allocation)
-        };
         let live_bytes = self.accounted_state_bytes();
-        let transition_payload_bytes = transition
-            .restores
-            .iter()
-            .map(|restore| restore.state.len())
-            .chain(
-                transition
-                    .whole_restores
-                    .iter()
-                    .map(|restore| restore.state.len()),
-            )
-            .try_fold(0usize, usize::checked_add)
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] transition payload accounting overflow",
-                    self.projection.op_name
-                ))
-            })?;
-        let alignment_copy_bytes = transition
-            .restores
-            .iter()
-            .map(|restore| vnode_checkpoint_alignment_copy_bytes(restore.state))
-            .chain(
-                transition
-                    .whole_restores
-                    .iter()
-                    .map(|restore| checkpoint_alignment_copy_bytes(restore.state)),
-            )
-            .max()
-            .unwrap_or(0);
         let replacement_capacity = transition
             .revoked
             .len()
@@ -5307,170 +4804,6 @@ impl GraphOperator for IntervalJoinOperator {
                     self.projection.op_name
                 ))
             })?;
-        let target_peer_capacity = assignment.owners().len();
-        let owner_roster_capacity = assignment
-            .owners()
-            .len()
-            .max(self.local_assignment.owners().len());
-        let owner_roster_charge = roster(owner_roster_capacity, std::mem::size_of::<u64>())?;
-        let replacement_item_bytes =
-            std::mem::size_of::<(u32, Option<Box<IntervalJoinVnodeState>>)>();
-        let replacement_tree_payload = replacement_capacity
-            .checked_mul(
-                replacement_item_bytes
-                    .checked_add(PEER_CHANNEL_ENTRY_CHARGE)
-                    .ok_or_else(|| {
-                        DbError::Checkpoint(format!(
-                            "interval join [{}] transition replacement accounting overflow",
-                            self.projection.op_name
-                        ))
-                    })?,
-            )
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] transition replacement accounting overflow",
-                    self.projection.op_name
-                ))
-            })?;
-        let replacement_tree_charge = allocation(replacement_tree_payload)?;
-        let peer_channel_payload = target_peer_capacity
-            .checked_mul(2)
-            .and_then(|entries| {
-                entries.checked_mul(
-                    std::mem::size_of::<(u64, IntervalPeerChannel)>()
-                        .checked_add(PEER_CHANNEL_ENTRY_CHARGE)?,
-                )
-            })
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] transition channel accounting overflow",
-                    self.projection.op_name
-                ))
-            })?;
-        let peer_channel_charge = allocation(peer_channel_payload)?;
-        let owner_peer_roster_charge = roster(owner_roster_capacity, std::mem::size_of::<u64>())?;
-        let target_peer_roster_charge = roster(target_peer_capacity, std::mem::size_of::<u64>())?;
-        let replacement_roster_charge = roster(replacement_capacity, replacement_item_bytes)?;
-        let resident_roster_charge = roster(target_resident_capacity, std::mem::size_of::<u32>())?;
-        let owner_tree_charge = allocation(
-            owner_roster_capacity
-                .checked_mul(
-                    std::mem::size_of::<u64>()
-                        .checked_add(PEER_CHANNEL_ENTRY_CHARGE)
-                        .ok_or_else(|| {
-                            DbError::Checkpoint(format!(
-                                "interval join [{}] owner-tree accounting overflow",
-                                self.projection.op_name
-                            ))
-                        })?,
-                )
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "interval join [{}] owner-tree accounting overflow",
-                        self.projection.op_name
-                    ))
-                })?,
-        )?;
-        let donor_tree_charge = allocation(
-            transition
-                .restores
-                .len()
-                .checked_add(transition.whole_restores.len())
-                .and_then(|entries| {
-                    entries.checked_mul(
-                        std::mem::size_of::<u64>().checked_add(PEER_CHANNEL_ENTRY_CHARGE)?,
-                    )
-                })
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "interval join [{}] donor-tree accounting overflow",
-                        self.projection.op_name
-                    ))
-                })?,
-        )?;
-        let mut scaffold_bytes = std::mem::size_of::<PreparedIntervalJoinTransition>();
-        for charge in [
-            std::mem::size_of::<VnodeAssignmentSnapshot>(),
-            32,
-            // Target, installed, optional bootstrap, and one internal owner-map roster may
-            // overlap while assignment fences are validated.
-            owner_roster_charge.checked_mul(4).ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] transition scaffold accounting overflow",
-                    self.projection.op_name
-                ))
-            })?,
-            owner_tree_charge,
-            donor_tree_charge,
-            // Predecessor/target peer scratch and the final Arc allocation may overlap.
-            owner_peer_roster_charge.checked_mul(2).ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] transition scaffold accounting overflow",
-                    self.projection.op_name
-                ))
-            })?,
-            target_peer_roster_charge.checked_mul(2).ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] transition scaffold accounting overflow",
-                    self.projection.op_name
-                ))
-            })?,
-            replacement_tree_charge,
-            replacement_roster_charge,
-            resident_roster_charge,
-            peer_channel_charge,
-            512,
-        ] {
-            scaffold_bytes = scaffold_bytes.checked_add(charge).ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] transition scaffold accounting overflow",
-                    self.projection.op_name
-                ))
-            })?;
-        }
-        let largest_whole_decode = transition
-            .whole_restores
-            .iter()
-            .try_fold(0usize, |largest, restore| {
-                restore
-                    .state
-                    .len()
-                    .checked_mul(4)
-                    .and_then(|bytes| bytes.checked_add(8 * HEAP_ALLOCATION_CHARGE))
-                    .map(|bytes| largest.max(bytes))
-            })
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] whole-checkpoint decode accounting overflow",
-                    self.projection.op_name
-                ))
-            })?;
-        let fixed_transition_bytes = live_bytes
-            .checked_add(transition_payload_bytes)
-            .and_then(|bytes| bytes.checked_add(alignment_copy_bytes))
-            .and_then(|bytes| bytes.checked_add(scaffold_bytes))
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] transition accounting overflow",
-                    self.projection.op_name
-                ))
-            })?;
-        let whole_decode_headroom = self
-            .max_managed_state_bytes
-            .checked_sub(fixed_transition_bytes)
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] transition live state, payload, alignment copy, and scaffolding exceed its {}-byte limit",
-                    self.projection.op_name, self.max_managed_state_bytes
-                ))
-            })?;
-        if largest_whole_decode > whole_decode_headroom {
-            return Err(DbError::Checkpoint(format!(
-                "interval join [{}] transition whole decode needs {largest_whole_decode} bytes; remaining headroom is {whole_decode_headroom} bytes",
-                self.projection.op_name
-            )));
-        }
-
         let mut owners = Vec::new();
         owners
             .try_reserve_exact(assignment.owners().len())
@@ -5628,8 +4961,7 @@ impl GraphOperator for IntervalJoinOperator {
             && self.queued_remote_events == 0
             && self.pending_cluster_input.is_none();
         let requires_handoff_cut = fresh_acquirer || pristine_restore_target;
-        let mut handoff_cut =
-            self.portable_handoff_cut(&transition, requires_handoff_cut, whole_decode_headroom)?;
+        let mut handoff_cut = self.portable_handoff_cut(&transition, requires_handoff_cut)?;
         let derive_handoff_cut = requires_handoff_cut && handoff_cut.is_none();
         let restore_cut = if transition.restores.is_empty() || derive_handoff_cut {
             None
@@ -5685,7 +5017,7 @@ impl GraphOperator for IntervalJoinOperator {
         for restore in transition.restores {
             let remaining = self
                 .max_managed_state_bytes
-                .checked_sub(fixed_transition_bytes)
+                .checked_sub(live_bytes)
                 .and_then(|bytes| bytes.checked_sub(restored_bytes))
                 .ok_or_else(|| {
                     DbError::Checkpoint(format!(
@@ -5888,8 +5220,7 @@ impl GraphOperator for IntervalJoinOperator {
             handoff_cut,
         };
         let total_bytes = live_bytes
-            .checked_add(transition_payload_bytes)
-            .and_then(|bytes| bytes.checked_add(Self::transition_accounted_bytes(&prepared)))
+            .checked_add(Self::transition_accounted_bytes(&prepared))
             .ok_or_else(|| {
                 DbError::Checkpoint(format!(
                     "interval join [{}] prepared transition accounting overflow",

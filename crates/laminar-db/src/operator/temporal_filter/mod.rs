@@ -675,7 +675,7 @@ impl GraphOperator for TemporalFilterOperator {
                 self.op_name
             )));
         }
-        let batch = laminar_core::serialization::deserialize_batch_stream(&env.batch_ipc)
+        let batch = laminar_core::serialization::deserialize_detached_batch(&env.batch_ipc)
             .map_err(|e| DbError::Checkpoint(format!("temporal filter restore IPC: {e}")))?;
         let total = batch.num_columns();
         if total < 4 {

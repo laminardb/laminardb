@@ -771,44 +771,6 @@ fn post_cut_support_mutation_preserves_captured_support() {
 }
 
 #[test]
-fn restore_cardinality_preflight_precedes_ipc_decode() {
-    let checkpoint = JoinStateCheckpoint {
-        weighted: false,
-        join_type: join_type_tag(JoinType::Inner),
-        left_keys: vec!["id".into()],
-        right_keys: vec!["id".into()],
-        left_time_column: "ts".into(),
-        right_time_column: "ts".into(),
-        left_table: "left_stream".into(),
-        right_table: "right_stream".into(),
-        bound_ms: 100,
-        left_buffer_rows: 2,
-        right_buffer_rows: 0,
-        left_batches: vec![vec![0xff]],
-        right_batches: Vec::new(),
-        left_evicted_cutoff: i64::MIN,
-        right_evicted_cutoff: i64::MIN,
-        left_row_weights: Vec::new(),
-        right_row_weights: Vec::new(),
-        left_match_flags: Vec::new(),
-        right_match_flags: Vec::new(),
-        left_match_weights: Vec::new(),
-        right_match_weights: Vec::new(),
-    };
-    let error = IntervalJoinState::from_checkpoint(
-        &checkpoint,
-        &make_config(),
-        RESTORE_WORST_CASE_ROW_CHARGE,
-    )
-    .err()
-    .expect("oversized restore cardinality must fail before IPC decode");
-    assert!(error
-        .to_string()
-        .contains("worst-case decoded index charge"));
-    assert!(!error.to_string().contains("deserialization"));
-}
-
-#[test]
 fn input_growth_preflight_rejects_before_mutation() {
     let state = IntervalJoinState::new();
     let error = state

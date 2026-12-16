@@ -133,3 +133,14 @@ fn bounded_lz4_stream_is_deterministic_compact_and_round_trips() {
             .unwrap_err();
     assert!(error.to_string().contains("configured bound"));
 }
+
+#[test]
+fn detaching_a_batch_without_columns_keeps_its_rows() {
+    let batch = RecordBatch::try_new_with_options(
+        Arc::new(Schema::empty()),
+        Vec::new(),
+        &RecordBatchOptions::new().with_row_count(Some(3)),
+    )
+    .unwrap();
+    assert_eq!(detach_batch(&batch).unwrap().num_rows(), 3);
+}

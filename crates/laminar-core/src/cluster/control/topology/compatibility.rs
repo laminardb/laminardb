@@ -220,7 +220,7 @@ pub struct TopologyCompatibilityRef {
     pub encoded_len: u64,
 }
 
-pub(super) fn is_digest(value: &str) -> bool {
+pub(in crate::cluster::control) fn is_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

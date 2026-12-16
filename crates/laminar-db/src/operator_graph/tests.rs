@@ -944,7 +944,7 @@ async fn record_processing_evicts_optional_graph_state_before_budget_failure() {
 
 #[cfg(feature = "cluster")]
 #[test]
-fn transition_budget_evicts_optional_state_and_recounts_staged_payload() {
+fn transition_budget_evicts_optional_state_and_recounts() {
     let first = Arc::new(parking_lot::Mutex::new(OptionalManagedStateProbeState {
         required_bytes: 40,
         optional_bytes: 0,
@@ -962,7 +962,7 @@ fn transition_budget_evicts_optional_state_and_recounts_staged_payload() {
         reported_evicted_bytes: 0,
     }));
     let mut graph = test_graph();
-    graph.set_max_managed_state_bytes(85);
+    graph.set_max_managed_state_bytes(80);
     graph.push_test_node(
         "transition-required-a",
         Box::new(OptionalManagedStateProbe(Arc::clone(&first))),
@@ -973,8 +973,8 @@ fn transition_budget_evicts_optional_state_and_recounts_staged_payload() {
     );
 
     graph
-        .validate_transition_state_budget(5, "test transition payload")
-        .expect("optional state must be evicted before transition payload admission fails");
+        .validate_managed_state_budget("test transition")
+        .expect("optional state must be evicted before a transition is refused");
     {
         let first = first.lock();
         let second = second.lock();
@@ -988,17 +988,17 @@ fn transition_budget_evicts_optional_state_and_recounts_staged_payload() {
         assert_eq!(second.reported_evicted_bytes, 20);
     }
 
-    graph.set_max_managed_state_bytes(84);
+    graph.set_max_managed_state_bytes(79);
     let error = graph
-        .validate_transition_state_budget(5, "test transition payload")
-        .expect_err("required managed state plus staged payload must still obey the cap");
+        .validate_managed_state_budget("test transition")
+        .expect_err("required managed state must still obey the cap");
     assert!(matches!(
         error,
         DbError::ManagedStateBudgetExceeded {
             ref context,
-            accounted_bytes: 85,
-            limit_bytes: 84,
-        } if context == "test transition payload"
+            accounted_bytes: 80,
+            limit_bytes: 79,
+        } if context == "test transition"
     ));
     let first = first.lock();
     let second = second.lock();

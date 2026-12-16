@@ -41,8 +41,6 @@ mod pre_aggregate_plan;
 mod seeding;
 mod vnode_state;
 pub(crate) use checkpoints::AggStateArchiveRestoreProfile;
-#[cfg(feature = "cluster")]
-pub(crate) use checkpoints::AggStateRestorePreflight;
 pub(crate) use checkpoints::{
     arrays_to_ipc_bounded, encode_accumulator_states, encode_group_keys, query_fingerprint,
     query_fingerprint_with_config, AggStateCheckpoint, EncodeBudget,
@@ -667,35 +665,6 @@ impl IncrementalAggState {
         self.admit_group_count(final_lower_bound, || {
             format!("aggregate vnode transition preflight (retained={retained_group_count}, replacement_lower_bound={replacement_lower_bound})")
         })
-    }
-
-    /// Deterministic inline roster bytes allocated while one all-vnode replacement is prepared.
-    pub(crate) fn vnode_transition_restore_roster_bytes(
-        &self,
-        restore_count: usize,
-        revoked_count: usize,
-    ) -> Result<usize, DbError> {
-        let transitioned = checked_vnode_transition_capacity(restore_count, revoked_count)?;
-        transitioned
-            .checked_mul(std::mem::size_of::<u32>())
-            .and_then(|bytes| {
-                restore_count
-                    .checked_mul(std::mem::size_of::<(u32, Box<AggregateVnodeState>)>())
-                    .and_then(|restores| bytes.checked_add(restores))
-            })
-            .and_then(|bytes| {
-                transitioned
-                    .checked_mul(std::mem::size_of::<(u32, Option<Box<AggregateVnodeState>>)>())
-                    .and_then(|replacements| bytes.checked_add(replacements))
-            })
-            .and_then(|bytes| {
-                usize::from(self.key_group_count.get())
-                    .checked_mul(std::mem::size_of::<u32>())
-                    .and_then(|active| bytes.checked_add(active))
-            })
-            .ok_or_else(|| {
-                DbError::Pipeline("aggregate vnode transition roster accounting overflow".into())
-            })
     }
 
     #[cfg(test)]
@@ -2012,13 +1981,12 @@ impl IncrementalAggState {
             self.admit_group_count(replacement_group_count, || {
                 "aggregate vnode transition replacement".into()
             })?;
-            let replacement = AggregateVnodeState::try_from_recovered(
+            let replacement = AggregateVnodeState::from_recovered(
                 staged.groups,
                 staged.last_emitted,
                 next_output_sequence,
                 self.emit_changelog,
-            )
-            .map_err(|(component, error)| reserve_error(component, error))?;
+            );
             replaced(replacement.usage().accounted_bytes());
             // Ownership lives in the graph, not in this sparse working set. An authoritative EMPTY
             // image therefore clears any old slot without adding an inert active-roster entry.

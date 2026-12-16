@@ -3297,9 +3297,7 @@ async fn pruning_lists_once_and_preserves_pointer_and_recent_records() {
     }
     raw.clear_authority_io_counts();
 
-    LeaderLeaseStore::prune_history(&store.store, 0)
-        .await
-        .unwrap();
+    store.prune_history(0).await.unwrap();
     assert_eq!(raw.list_count(), 1);
     assert!(raw.inner.get(&authority_head_path()).await.is_ok());
     assert!(raw.inner.get(&lease_path(4)).await.is_ok());
@@ -3636,9 +3634,7 @@ async fn pruning_retains_latest_release_admission_and_collects_orphan_blobs() {
         ));
     }
 
-    LeaderLeaseStore::prune_history(&object_store, 0)
-        .await
-        .unwrap();
+    store.prune_history(0).await.unwrap();
     let sequences = store.list_seqs().await.unwrap();
     assert!(sequences.contains(&3), "{sequences:?}");
     assert!(raw
@@ -6197,9 +6193,7 @@ async fn all_abort_history_compacts_without_advancing_artifact_retention() {
     let terminal_anchor = boundary.terminal_anchor.unwrap();
     assert!(!terminal_anchor.is_commit());
     assert_eq!(terminal_anchor.epoch + 1, boundary.terminal_before_epoch);
-    LeaderLeaseStore::prune_history(&store.store, 0)
-        .await
-        .unwrap();
+    store.prune_history(0).await.unwrap();
     let restarted = LeaderLeaseStore::new(Arc::clone(&store.store), 1_000);
     assert!(restarted
         .highest_cluster_committed_outcome()
@@ -6268,9 +6262,7 @@ async fn history_compaction_retains_lagged_commit_inventory() {
     assert!(boundary.terminal_before_epoch > 1);
     assert!(boundary.committed_anchor.is_none());
     assert!(boundary.terminal_anchor.as_ref().unwrap().epoch > 1);
-    LeaderLeaseStore::prune_history(&store.store, 0)
-        .await
-        .unwrap();
+    store.prune_history(0).await.unwrap();
     let restarted = LeaderLeaseStore::new(Arc::clone(&store.store), 1_000);
     assert_eq!(
         restarted

@@ -83,7 +83,7 @@ pub(crate) async fn cluster_subscription_retention_horizon(
     decisions: &laminar_core::checkpoint_decision::CheckpointDecisionStore,
     authority: &laminar_core::cluster::control::LeaderLeaseStore,
     latest: &CommittedCheckpointIndex,
-    artifact_floor_epoch: u64,
+    replay_floor_epoch: u64,
 ) -> Result<CommittedCheckpointIndex, DbError> {
     let latest_manifests =
         crate::checkpoint_coordinator::retention::load_index_manifests(store, latest).await?;
@@ -110,13 +110,13 @@ pub(crate) async fn cluster_subscription_retention_horizon(
     let mut current = latest.clone();
     let mut horizon = latest.clone();
     for _ in 0..MAX_RETAINED_SUBSCRIPTION_INTERVALS {
-        if current.epoch <= artifact_floor_epoch || !retention_caps_fit(&retained_bytes, &caps) {
+        if current.epoch <= replay_floor_epoch || !retention_caps_fit(&retained_bytes, &caps) {
             break;
         }
         let Some(predecessor_ref) = current.predecessor.as_ref() else {
             break;
         };
-        if predecessor_ref.epoch < artifact_floor_epoch {
+        if predecessor_ref.epoch < replay_floor_epoch {
             break;
         }
         let predecessor = decisions

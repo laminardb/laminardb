@@ -72,6 +72,31 @@ pub(crate) async fn load_index_manifests(
         .collect())
 }
 
+/// Load the manifests that an interrupted deletion of `index` has not reached. Data goes before
+/// any manifest, so a missing manifest leaves none behind.
+#[cfg(feature = "cluster")]
+pub(super) async fn load_remaining_manifests(
+    store: &dyn CheckpointStore,
+    index: &CommittedCheckpointIndex,
+) -> Result<Vec<CheckpointManifest>, DbError> {
+    let checkpoint_id = index.checkpoint_id;
+    let remaining = futures::stream::iter(index.participants.clone())
+        .map(|participant| async move {
+            store
+                .load_manifest_verified(
+                    participant.participant_id,
+                    checkpoint_id,
+                    participant.manifest_len,
+                    &participant.manifest_sha256,
+                )
+                .await
+        })
+        .buffer_unordered(MAX_RETENTION_IO_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok(remaining.into_iter().flatten().collect())
+}
+
 pub(in crate::checkpoint_coordinator) fn live_chunk_inventory(
     manifests: &[CheckpointManifest],
 ) -> LiveChunkInventory {

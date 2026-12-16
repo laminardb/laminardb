@@ -1,4 +1,5 @@
 use super::*;
+use crate::operator::CHECKPOINT_ARCHIVE_ALIGNMENT;
 use arrow::array::{
     BinaryArray, Float64Array, StringArray, TimestampMillisecondArray, UInt32Array,
 };
@@ -36,11 +37,6 @@ fn unaligned_checkpoint_transport(
             .as_ptr()
             .align_offset(archive_alignment),
         0
-    );
-    let archive = &bytes[archive_offset..];
-    assert_eq!(
-        checkpoint_alignment_copy_bytes(archive),
-        archive.len().saturating_add(HEAP_ALLOCATION_CHARGE)
     );
     bytes
 }
@@ -1150,35 +1146,6 @@ async fn ordered_channel_checkpoint_restores_scope_and_rejects_idle_data() {
         .is_some());
     let checkpoint = operator.checkpoint().unwrap().unwrap();
     let checkpoint_data = checkpoint.data.clone();
-    let mut tight_restore = IntervalJoinOperator::new(
-        "channel_interval",
-        test_config(),
-        None,
-        laminar_sql::create_session_context(),
-    );
-    tight_restore.attach_cluster_shuffle(scope.clone());
-    let restore_preflight = tight_restore
-        .preflight_whole_restore_archive(&checkpoint_data)
-        .unwrap();
-    assert!(restore_preflight.decoded_checkpoint > checkpoint_data.len());
-    let exact_restore_peak = tight_restore
-        .accounted_state_bytes()
-        .checked_add(restore_preflight.encoded_frame)
-        .and_then(|bytes| bytes.checked_add(restore_preflight.decoded_checkpoint))
-        .and_then(|bytes| bytes.checked_add(restore_preflight.runtime_scratch))
-        .unwrap();
-    tight_restore.set_managed_state_budget(exact_restore_peak - 1);
-    assert!(matches!(
-        tight_restore.restore(OperatorCheckpoint {
-            data: checkpoint_data.clone(),
-        }),
-        Err(DbError::ManagedStateBudgetExceeded { .. })
-    ));
-    assert_eq!(tight_restore.applied_left_watermark, i64::MIN);
-    assert_eq!(tight_restore.applied_right_watermark, i64::MIN);
-    assert_eq!(tight_restore.queued_remote_events, 0);
-    assert!(tight_restore.vnode_states.iter().all(Option::is_none));
-
     let active_recovery = recovery_gen + 1;
     scope.sender.set_recovery_gen(active_recovery);
     scope.receiver.set_recovery_gen(active_recovery);
@@ -1226,11 +1193,10 @@ async fn ordered_channel_checkpoint_restores_scope_and_rejects_idle_data() {
         laminar_sql::create_session_context(),
     );
     rejected.attach_cluster_shuffle(scope.clone());
-    let prior_key = "p".repeat(checkpoint_data.len().saturating_mul(2).max(1));
     let mut prior_state = IntervalJoinState::new();
     execute_interval_join_cycle(
         &mut prior_state,
-        &[left_batch(&[prior_key.as_str()], &[90], &[1.0])],
+        &[left_batch(&["prior"], &[90], &[1.0])],
         &[],
         &rejected.config,
         i64::MIN,
@@ -1265,7 +1231,6 @@ async fn ordered_channel_checkpoint_restores_scope_and_rejects_idle_data() {
     rejected.remote_peer_cursors = [Some(2), Some(2)];
     let prior_state_ptr = std::ptr::from_ref(rejected.vnode_states[0].as_deref().unwrap());
     let baseline = rejected.accounted_state_bytes();
-    assert!(checkpoint_data.len() <= baseline);
     rejected.set_managed_state_budget(baseline);
     let error = rejected
         .restore(OperatorCheckpoint {
@@ -1278,9 +1243,9 @@ async fn ordered_channel_checkpoint_restores_scope_and_rejects_idle_data() {
         limit_bytes,
     } = error
     else {
-        panic!("cluster restore did not reject its raw-plus-live state budget");
+        panic!("cluster restore did not reject its state budget");
     };
-    assert!(context.contains("whole checkpoint restore payload"));
+    assert!(context.contains("cluster checkpoint restore"));
     assert_eq!(limit_bytes, baseline);
     assert!(accounted_bytes > baseline);
     assert_eq!(
@@ -2067,7 +2032,7 @@ fn deferred_vnode_frames_share_the_operator_checkpoint_budget() {
 }
 
 #[tokio::test]
-async fn vnode_restore_preserves_sparse_state_from_unaligned_frame_and_budgets_copy() {
+async fn vnode_restore_preserves_sparse_state_from_unaligned_frame_within_its_exact_size() {
     let key_group_count = KeyGroupCount::try_from(2_u16).unwrap();
     let key = key_for_vnode(1, 2);
     let mut donor = IntervalJoinOperator::new_with_key_groups(
@@ -2104,11 +2069,7 @@ async fn vnode_restore_preserves_sparse_state_from_unaligned_frame_and_budgets_c
         laminar_sql::create_session_context(),
         key_group_count,
     );
-    let present = frames
-        .iter()
-        .find(|(vnode, _)| *vnode == 1)
-        .map(|(_, state)| state.clone())
-        .unwrap();
+    let mut present = bytes::Bytes::new();
     for (vnode, state) in frames {
         let state = if vnode == 1 {
             unaligned_checkpoint_transport(&state, VNODE_FRAME_HEADER_LEN, VNODE_FRAME_HEADER_LEN)
@@ -2116,29 +2077,75 @@ async fn vnode_restore_preserves_sparse_state_from_unaligned_frame_and_budgets_c
             state
         };
         restored.restore_vnode(vnode, 2, &state).unwrap();
+        present = state;
     }
 
     assert!(restored.vnode_states[0].is_none() && restored.vnode_states[1].is_some());
 
-    let present =
-        unaligned_checkpoint_transport(&present, VNODE_FRAME_HEADER_LEN, VNODE_FRAME_HEADER_LEN);
-    let mut tight = IntervalJoinOperator::new_with_key_groups(
-        "sparse_interval",
-        test_config(),
-        None,
-        laminar_sql::create_session_context(),
-        key_group_count,
-    );
-    let tight_limit = tight
-        .accounted_state_bytes()
-        .checked_add(present.len())
-        .and_then(|bytes| bytes.checked_add(vnode_checkpoint_alignment_copy_bytes(&present)))
+    let restored_bytes = restored.accounted_state_bytes();
+    for (limit, fits) in [(restored_bytes, true), (restored_bytes - 1, false)] {
+        let mut limited = IntervalJoinOperator::new_with_key_groups(
+            "sparse_interval",
+            test_config(),
+            None,
+            laminar_sql::create_session_context(),
+            key_group_count,
+        );
+        limited.set_managed_state_budget(limit);
+        assert_eq!(limited.restore_vnode(1, 2, &present).is_ok(), fits);
+        assert_eq!(limited.vnode_states[1].is_some(), fits);
+    }
+}
+
+#[tokio::test]
+async fn join_state_that_fits_live_restores_under_the_same_limit() {
+    let key_groups = KeyGroupCount::try_from(8_u16).unwrap();
+    let vnodes = (0..8).collect::<Vec<_>>();
+    let operator = || {
+        IntervalJoinOperator::new_with_key_groups(
+            "live_interval",
+            test_config(),
+            None,
+            laminar_sql::create_session_context(),
+            key_groups,
+        )
+    };
+    let mut live = operator();
+    for cycle in 0..40_i64 {
+        let ids = (0..50)
+            .map(|key| format!("instrument-{}", (cycle * 7 + key) % 300))
+            .collect::<Vec<_>>();
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let timestamps = vec![1_000 + cycle * 1_000; ids.len()];
+        let values = vec![1.0; ids.len()];
+        live.process(
+            &[
+                vec![left_batch(&ids, &timestamps, &values)],
+                vec![right_batch(&ids, &timestamps, &values)],
+            ],
+            &[0, 0],
+        )
+        .await
+        .unwrap();
+    }
+    let frames = live
+        .checkpoint_vnodes(&vnodes, 8, u64::MAX)
         .unwrap()
-        - 1;
-    tight.set_managed_state_budget(tight_limit);
-    let error = tight.restore_vnode(1, 2, &present).unwrap_err();
-    assert!(error.to_string().contains("alignment copy"), "{error}");
-    assert!(tight.vnode_states.iter().all(Option::is_none));
+        .unwrap()
+        .into_iter()
+        .map(|frame| {
+            (
+                frame.vnode,
+                materialize_capture(frame.state.unwrap()).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let mut limited = operator();
+    limited.set_managed_state_budget(live.accounted_state_bytes());
+    for (vnode, state) in &frames {
+        limited.restore_vnode(*vnode, 8, state).unwrap();
+    }
 }
 
 #[cfg(feature = "cluster")]

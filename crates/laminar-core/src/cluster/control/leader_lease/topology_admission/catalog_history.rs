@@ -2,11 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::{CatalogManifest, CatalogManifestRef, LeaderLeaseStore};
+use super::super::{CatalogManifest, CatalogManifestRef, LeaderAuthorityRecord, LeaderLeaseStore};
 use super::CONTROL_TIMEOUT;
-use crate::cluster::control::topology::{
-    ClusterTopologyObjectTransition, TopologyAdmissionStatus, TopologyCatalogState, TopologyError,
-};
+use crate::cluster::control::topology::{TopologyCatalogState, TopologyError};
 
 impl LeaderLeaseStore {
     /// Load the exact parent catalog of the current committed migration.
@@ -72,8 +70,8 @@ impl LeaderLeaseStore {
         .map_err(|_| TopologyError::ReadTimedOut)?
     }
 
-    /// Read names retired by committed migrations. The existing journal retains at most 64
-    /// operations and forbids pruning them. Historical identities remain distinct after recreation.
+    /// Read names retired by committed migrations. Historical identities remain distinct after
+    /// recreation.
     ///
     /// # Errors
     /// Rejects corrupt retained evidence, a changed committed topology or the bounded deadline.
@@ -83,7 +81,7 @@ impl LeaderLeaseStore {
             .map(|generations| generations.into_keys().collect())
     }
 
-    /// Read the latest retired incarnation of each name from the retained committed journal.
+    /// Read the latest retired incarnation of each name.
     ///
     /// # Errors
     /// Rejects corrupt retained evidence, changed committed authority or the bounded deadline.
@@ -92,9 +90,7 @@ impl LeaderLeaseStore {
     ) -> Result<BTreeMap<String, u64>, TopologyError> {
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             let before = self.load_record().await?.ok_or(TopologyError::Fenced)?;
-            let names = self
-                .retired_generations_from_operations(&before.topology_operations)
-                .await?;
+            let names = self.retired_names_from(&before).await?;
             let after = self.load_record().await?.ok_or(TopologyError::Fenced)?;
             if before.committed_topology_identity() != after.committed_topology_identity() {
                 return Err(TopologyError::Conflict(
@@ -106,35 +102,6 @@ impl LeaderLeaseStore {
         .await
         .map_err(|_| TopologyError::ReadTimedOut)?
     }
-
-    pub(super) async fn retired_generations_from_operations(
-        &self,
-        operations: &[TopologyAdmissionStatus],
-    ) -> Result<BTreeMap<String, u64>, TopologyError> {
-        let descriptors = self
-            .audit_topology_journal(
-                operations
-                    .iter()
-                    .filter(|operation| operation.commit.is_some()),
-                |audited| audited.catalogs.descriptor,
-            )
-            .await?;
-        let mut generations = BTreeMap::<String, u64>::new();
-        for descriptor in descriptors {
-            let descriptor = descriptor.ok_or_else(|| {
-                TopologyError::Protocol("committed topology has no compatibility mapping".into())
-            })?;
-            for object in descriptor
-                .objects
-                .into_iter()
-                .filter(|object| object.transition == ClusterTopologyObjectTransition::Remove)
-            {
-                let generation = generations.entry(object.name).or_default();
-                *generation = (*generation).max(object.catalog_generation);
-            }
-        }
-        Ok(generations)
-    }
 }
 
 impl LeaderLeaseStore {
@@ -143,9 +110,9 @@ impl LeaderLeaseStore {
         plan: &crate::cluster::control::TopologyAdmissionPlan,
         parent: &CatalogManifest,
         target: &CatalogManifest,
-        operations: &[TopologyAdmissionStatus],
+        current: &LeaderAuthorityRecord,
     ) -> Result<(), TopologyError> {
-        let retired = self.retired_generations_from_operations(operations).await?;
+        let retired = self.retired_names_from(current).await?;
         if target.entries.iter().any(|entry| {
             !parent
                 .entries
