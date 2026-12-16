@@ -63,6 +63,9 @@ replace one node at a time.
   state, several times its real size, and the checkpoint bytes as well, so a pipeline well inside
   its limit could stop with `LDB-4008` on its next start. Only the restored state is charged now.
   The memory used to decode a checkpoint comes on top of the limit.
+- Every mode: an interval join whose restored state is above `pipeline_max_managed_state_bytes` now
+  stops the pipeline with `LDB-4008`, as aggregates and the temporal join do. It reported a checkpoint
+  error, so cluster recovery retried the restore instead of stopping.
 - Cluster: after a topology change, a recovery could need several rounds of about seven seconds
   each. A node that was slower than the leader to consume a committed recovery Release found the
   leader's announcement already cleared, rejected the Release and asked for another round.

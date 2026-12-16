@@ -2092,7 +2092,14 @@ async fn vnode_restore_preserves_sparse_state_from_unaligned_frame_within_its_ex
             key_group_count,
         );
         limited.set_managed_state_budget(limit);
-        assert_eq!(limited.restore_vnode(1, 2, &present).is_ok(), fits);
+        let outcome = limited.restore_vnode(1, 2, &present);
+        assert!(
+            matches!(
+                (&outcome, fits),
+                (Ok(()), true) | (Err(DbError::ManagedStateBudgetExceeded { .. }), false)
+            ),
+            "{outcome:?}"
+        );
         assert_eq!(limited.vnode_states[1].is_some(), fits);
     }
 }
@@ -2146,6 +2153,14 @@ async fn join_state_that_fits_live_restores_under_the_same_limit() {
     for (vnode, state) in &frames {
         limited.restore_vnode(*vnode, 8, state).unwrap();
     }
+
+    let mut short = operator();
+    short.set_managed_state_budget(limited.accounted_state_bytes() - 1);
+    let error = frames
+        .iter()
+        .find_map(|(vnode, state)| short.restore_vnode(*vnode, 8, state).err())
+        .expect("a budget one byte below the restored state must refuse its restore");
+    assert!(error.requires_pipeline_halt(), "{error}");
 }
 
 #[cfg(feature = "cluster")]

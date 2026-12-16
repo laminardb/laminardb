@@ -1840,6 +1840,18 @@ impl IntervalJoinState {
         }
     }
 
+    fn require_restored_within(&self, max_state_bytes: usize) -> Result<(), DbError> {
+        let accounted_bytes = self.accounted_state_bytes();
+        if accounted_bytes > max_state_bytes {
+            return Err(DbError::ManagedStateBudgetExceeded {
+                context: "interval join restore".into(),
+                accounted_bytes,
+                limit_bytes: max_state_bytes,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn accounted_state_bytes(&self) -> usize {
         let schema_bytes = |schema: &SchemaRef| {
             BATCH_METADATA_CHARGE.saturating_add(schema.fields().iter().fold(
@@ -2647,9 +2659,11 @@ impl IntervalJoinState {
         }
 
         if max_state_bytes == 0 {
-            return Err(DbError::Checkpoint(
-                "interval join restore state limit must be greater than zero".into(),
-            ));
+            return Err(DbError::ManagedStateBudgetExceeded {
+                context: "interval join restore".into(),
+                accounted_bytes: 0,
+                limit_bytes: 0,
+            });
         }
         if cp.weighted != execution_mode.is_weighted() {
             return Err(DbError::Checkpoint(
@@ -2766,11 +2780,7 @@ impl IntervalJoinState {
                 }
             }
             state.left_schema = Some(batch.schema());
-            if state.accounted_state_bytes() > max_state_bytes {
-                return Err(DbError::Checkpoint(format!(
-                    "interval join restored state exceeds the {max_state_bytes}-byte limit while rebuilding the left index"
-                )));
-            }
+            state.require_restored_within(max_state_bytes)?;
         }
 
         for (batch_index, batch) in right_batches.into_iter().enumerate() {
@@ -2811,11 +2821,7 @@ impl IntervalJoinState {
                 }
             }
             state.right_schema = Some(batch.schema());
-            if state.accounted_state_bytes() > max_state_bytes {
-                return Err(DbError::Checkpoint(format!(
-                    "interval join restored state exceeds the {max_state_bytes}-byte limit while rebuilding the right index"
-                )));
-            }
+            state.require_restored_within(max_state_bytes)?;
         }
 
         let left_rows = u64::try_from(state.left.row_count).map_err(|_| {
@@ -2831,12 +2837,7 @@ impl IntervalJoinState {
             )));
         }
 
-        if state.accounted_state_bytes() > max_state_bytes {
-            return Err(DbError::Checkpoint(format!(
-                "interval join restored state exceeds the {max_state_bytes}-byte limit"
-            )));
-        }
-
+        state.require_restored_within(max_state_bytes)?;
         Ok(state)
     }
 }
