@@ -1,6 +1,5 @@
-use sha2::{Digest as _, Sha256};
-
 use super::*;
+use crate::checkpoint::checkpoint_sha256;
 
 #[test]
 fn test_node_id_display() {
@@ -105,21 +104,23 @@ fn names_a_format(name: &str) -> bool {
     let suffixed = ["VERSION", "_ABI", "MAGIC", "_FORMAT"]
         .iter()
         .any(|suffix| name.ends_with(suffix));
-    (numbered || suffixed)
-        && name != "CLUSTER_PROTOCOL_VERSION"
-        && !EXTERNAL_FORMATS.contains(&name)
+    (numbered || suffixed) && !EXTERNAL_FORMATS.contains(&name)
 }
 
 /// Digests of the messages that the nodes of a cluster send each other.
 fn wire_schemas() -> Vec<String> {
-    ["barrier", "shuffle"]
-        .iter()
-        .map(|name| {
-            let path = format!("{}/proto/{name}.proto", env!("CARGO_MANIFEST_DIR"));
-            let schema = std::fs::read_to_string(path).unwrap().replace('\r', "");
-            format!("{name}.proto sha256 {:x}", Sha256::digest(schema))
-        })
-        .collect()
+    [
+        ("barrier", include_str!("../../../proto/barrier.proto")),
+        ("shuffle", include_str!("../../../proto/shuffle.proto")),
+    ]
+    .map(|(name, schema)| {
+        let schema = schema.replace('\r', "");
+        format!(
+            "{name}.proto sha256 {}",
+            checkpoint_sha256(schema.as_bytes())
+        )
+    })
+    .to_vec()
 }
 
 /// Format versions declared in the crates whose bytes the nodes of a cluster share.
@@ -170,7 +171,7 @@ fn declared_format_versions() -> Vec<String> {
 fn changed_formats_are_weighed_against_the_cluster_protocol_version() {
     let recorded = include_str!("shared_formats.txt").replace('\r', "");
     let current = format!(
-        "cluster protocol {CLUSTER_PROTOCOL_VERSION}\n{}\n{}\n",
+        "{}\n{}\n",
         wire_schemas().join("\n"),
         declared_format_versions().join("\n")
     );

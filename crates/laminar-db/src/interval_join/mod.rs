@@ -2658,13 +2658,6 @@ impl IntervalJoinState {
             Ok(decoded)
         }
 
-        if max_state_bytes == 0 {
-            return Err(DbError::ManagedStateBudgetExceeded {
-                context: "interval join restore".into(),
-                accounted_bytes: 0,
-                limit_bytes: 0,
-            });
-        }
         if cp.weighted != execution_mode.is_weighted() {
             return Err(DbError::Checkpoint(
                 "interval join checkpoint execution mode does not match the restored operator"

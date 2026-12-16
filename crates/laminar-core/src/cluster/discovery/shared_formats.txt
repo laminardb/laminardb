@@ -1,4 +1,3 @@
-cluster protocol 3
 barrier.proto sha256 3287aee88a54a3f39e09beaf101761cfd3dca8c70184d52e7f895bd78d7f6e29
 shuffle.proto sha256 699503a4b346d8d4a46b55825075945d68a365689fb9dd5c5c298e8e897a9a7f
 laminar-connectors/src/files/ingestion_position.rs FILE_CHECKPOINT_VERSION = "1"
@@ -80,6 +79,7 @@ laminar-core/src/cluster/control/topology/recovery.rs TOPOLOGY_RECOVERY_PROTOCOL
 laminar-core/src/cluster/control/topology/target_preparation.rs TOPOLOGY_TARGET_PREPARATION_PROTOCOL_VERSION = 3
 laminar-core/src/cluster/discovery/gossip_discovery/mod.rs NODE_VERSION = "node:version"
 laminar-core/src/cluster/discovery/gossip_discovery/mod.rs PROTOCOL_VERSION = "node:discovery_protocol"
+laminar-core/src/cluster/discovery/mod.rs CLUSTER_PROTOCOL_VERSION = 3
 laminar-core/src/schema_binding/mod.rs SCHEMA_BINDING_VERSION = 1
 laminar-core/src/state/partition_key_schema.rs MAGIC = b"LDBPKS\0\0"
 laminar-core/src/state/partition_key_schema.rs PARTITION_KEY_SCHEMA_VERSION = 1

@@ -92,10 +92,6 @@ fn test_parse_node_info_rejects_invalid_current_identity() {
     let mut kvs = current_node_kvs(1);
     kvs.insert(keys::LOAD_MEMORY.into(), "unknown".into());
     assert!(GossipDiscovery::parse_node_info("node-1", &kvs).is_none());
-
-    let mut kvs = current_node_kvs(1);
-    kvs.insert(keys::NODE_VERSION.into(), String::new());
-    assert!(GossipDiscovery::parse_node_info("node-1", &kvs).is_none());
 }
 
 #[test]
@@ -153,7 +149,7 @@ fn test_local_kvs() {
     );
 
     let mut invalid = info;
-    invalid.metadata.version.clear();
+    invalid.name.clear();
     assert!(GossipDiscovery::local_kvs(&invalid).is_err());
 }
 
@@ -490,7 +486,7 @@ async fn local_node_watch_follows_announcements_as_peers_parse_them() {
     assert_eq!(*local_node.borrow(), draining);
 
     let mut rejected = draining.clone();
-    rejected.metadata.version.clear();
+    rejected.name.clear();
     assert!(discovery.announce(rejected).await.is_err());
     assert_eq!(*local_node.borrow(), draining);
 

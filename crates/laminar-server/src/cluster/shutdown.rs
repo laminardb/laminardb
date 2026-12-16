@@ -290,15 +290,13 @@ impl ClusterHandle {
 
         let mut drain_incomplete = None;
         if !authority_lost {
-            match drain_local_vnodes(&mut self, &terminal).await {
-                DrainOutcome::Drained => {}
-                DrainOutcome::AuthorityLost => authority_lost = true,
-                outcome @ (DrainOutcome::Incomplete | DrainOutcome::NoSuccessor) => {
-                    // Still-owned vnodes must not publish from a node that is leaving. Exit
-                    // fenced; the expiring process lease drives failed-owner recovery.
-                    drain_incomplete = Some(outcome);
-                    self.db.revoke_cluster_authority();
-                }
+            let outcome = drain_local_vnodes(&mut self, &terminal).await;
+            authority_lost = outcome == DrainOutcome::AuthorityLost;
+            drain_incomplete = outcome.incomplete_reason(self.drain_timeout);
+            if drain_incomplete.is_some() {
+                // Still-owned vnodes must not publish from a node that is leaving. Exit
+                // fenced; the expiring process lease drives failed-owner recovery.
+                self.db.revoke_cluster_authority();
             }
         }
         authority_lost |= terminal.is_cancelled();
@@ -340,18 +338,10 @@ impl ClusterHandle {
             Err(ClusterStartupError::AuthorityLost(
                 "stable node identity lease expired or was superseded".into(),
             ))
-        } else if let Some(outcome) = drain_incomplete {
+        } else if let Some(reason) = drain_incomplete {
             if let Err(error) = &shutdown_result {
                 warn!(%error, "Database shutdown after an incomplete drain failed");
             }
-            let reason = if outcome == DrainOutcome::NoSuccessor {
-                "no other node is left to take the owned vnodes".into()
-            } else {
-                format!(
-                    "owned vnodes were not reassigned within {:?}",
-                    self.drain_timeout
-                )
-            };
             Err(ClusterStartupError::DrainIncomplete(format!(
                 "{reason}; exited fenced for failed-owner recovery"
             )))
@@ -382,6 +372,19 @@ pub(super) enum DrainOutcome {
     AuthorityLost,
 }
 
+impl DrainOutcome {
+    /// Why a drain that ended this way leaves this node's vnodes owned, if it does.
+    fn incomplete_reason(self, drain_timeout: Duration) -> Option<String> {
+        match self {
+            Self::Drained | Self::AuthorityLost => None,
+            Self::Incomplete => Some(format!(
+                "owned vnodes were not reassigned within {drain_timeout:?}"
+            )),
+            Self::NoSuccessor => Some("no other node is left to take the owned vnodes".to_owned()),
+        }
+    }
+}
+
 /// Completes once no peer could have taken vnodes for [`NO_SUCCESSOR_GRACE`], as when every node
 /// stops at once. A drain already in flight cannot finish without one; the next start rolls it back.
 /// Never completes when membership is no longer observed.
@@ -391,7 +394,9 @@ pub(super) async fn wait_until_no_successor(
 ) {
     let has_successor = |members: &[NodeInfo]| {
         members.iter().any(|peer| {
-            peer.id != me && matches!(peer.state, NodeState::Active | NodeState::Joining)
+            peer.id != me
+                && !peer.id.is_unassigned()
+                && matches!(peer.state, NodeState::Active | NodeState::Joining)
         })
     };
     while members

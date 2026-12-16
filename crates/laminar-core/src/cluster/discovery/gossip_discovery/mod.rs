@@ -277,10 +277,7 @@ impl GossipDiscovery {
         let cores: u32 = kvs.get(keys::LOAD_CORES)?.parse().ok()?;
         let memory_bytes: u64 = kvs.get(keys::LOAD_MEMORY)?.parse().ok()?;
         let failure_domain = kvs.get(keys::FAILURE_DOMAIN).cloned();
-        let version = kvs
-            .get(keys::NODE_VERSION)
-            .filter(|version| !version.is_empty())?
-            .clone();
+        let version = kvs.get(keys::NODE_VERSION)?.clone();
         kvs.get(keys::PROTOCOL_VERSION)
             .filter(|version| version.parse() == Ok(CLUSTER_PROTOCOL_VERSION))?;
         let tags: HashMap<String, String> = {
@@ -356,9 +353,9 @@ impl GossipDiscovery {
 
     /// Build the chitchat key-value set for the local node.
     fn local_kvs(info: &NodeInfo) -> Result<Vec<(String, String)>, DiscoveryError> {
-        if info.name.is_empty() || info.metadata.version.is_empty() {
+        if info.name.is_empty() {
             return Err(DiscoveryError::Serialization(
-                "gossip node name and version must be nonempty".into(),
+                "gossip node name must be nonempty".into(),
             ));
         }
         Self::validate_metadata_tags(&info.metadata.tags, 0)?;

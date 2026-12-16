@@ -4704,14 +4704,15 @@ impl GraphOperator for IntervalJoinOperator {
             .as_ref()
             .map_or(0, |state| state.accounted_state_bytes());
         let other_bytes = self.accounted_state_bytes().saturating_sub(current_bytes);
+        let context = format!(
+            "interval join [{}] vnode {vnode} restore",
+            self.projection.op_name
+        );
         let remaining = self
             .max_managed_state_bytes
             .checked_sub(other_bytes)
             .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
-                context: format!(
-                    "interval join [{}] vnode {vnode} restore",
-                    self.projection.op_name
-                ),
+                context: context.clone(),
                 accounted_bytes: other_bytes,
                 limit_bytes: self.max_managed_state_bytes,
             })?;
@@ -4731,10 +4732,7 @@ impl GraphOperator for IntervalJoinOperator {
             vnode,
             &self.config,
             self.ordered_input_spec.as_ref(),
-            &format!(
-                "interval join [{}] vnode {vnode} restore",
-                self.projection.op_name
-            ),
+            &context,
             remaining,
             self.max_managed_state_bytes,
             ordered_cut,
@@ -5023,22 +5021,19 @@ impl GraphOperator for IntervalJoinOperator {
         let mut restored_bytes = 0usize;
         let mut recovered_cut: Option<IntervalHandoffCut> = None;
         for restore in transition.restores {
+            let context = format!(
+                "interval join [{}] vnode {} restore",
+                self.projection.op_name, restore.vnode
+            );
             let remaining = self
                 .max_managed_state_bytes
                 .checked_sub(live_bytes)
                 .and_then(|bytes| bytes.checked_sub(restored_bytes))
                 .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
-                    context: format!(
-                        "interval join [{}] transition restore",
-                        self.projection.op_name
-                    ),
+                    context: context.clone(),
                     accounted_bytes: live_bytes.saturating_add(restored_bytes),
                     limit_bytes: self.max_managed_state_bytes,
                 })?;
-            let context = format!(
-                "interval join [{}] vnode {} restore",
-                self.projection.op_name, restore.vnode
-            );
             let Some(mut state) = Self::decode_vnode_frame(
                 restore.state,
                 restore.vnode,
