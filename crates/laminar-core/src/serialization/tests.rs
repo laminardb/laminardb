@@ -137,7 +137,7 @@ fn bounded_lz4_stream_is_deterministic_compact_and_round_trips() {
 #[test]
 fn detaching_a_batch_without_columns_keeps_its_rows() {
     let batch = RecordBatch::try_new_with_options(
-        Arc::new(arrow_schema::Schema::empty()),
+        Arc::new(Schema::empty()),
         Vec::new(),
         &RecordBatchOptions::new().with_row_count(Some(3)),
     )

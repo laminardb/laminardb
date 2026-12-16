@@ -99,6 +99,9 @@ const MAX_AUTHORITY_HEAD_DISCOVERY_RECORDS: usize = MAX_LIVE_AUTHORITY_LINKS * 3
     + 2;
 const MAX_RECOVERY_FAULT_SLOTS: usize = MAX_CHECKPOINT_PARTICIPANTS * 4;
 const RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES: u64 = 32 * 1024;
+/// Size the record may reach outside the headroom recovery keeps for appending faults.
+const AUTHORITY_RECORD_CAPACITY: u64 =
+    MAX_AUTHORITY_RECORD_BYTES - RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES;
 const MAX_RECOVERY_RELEASE_TERMINAL_BYTES: u64 = MAX_RECOVERY_ANNOUNCEMENT_BYTES as u64;
 const MAX_LEASE_HEAD_READ_ATTEMPTS: usize = 4;
 const MAX_LIVE_AUTHORITY_LINKS: usize = 4096;
@@ -355,12 +358,9 @@ fn encode_authority_record(record: &LeaderAuthorityRecord) -> Result<Bytes, Leas
 }
 
 fn ensure_recovery_fault_authority_headroom(encoded_len: u64) -> Result<(), LeaseError> {
-    let limit = MAX_AUTHORITY_RECORD_BYTES
-        .checked_sub(RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES)
-        .expect("recovery fault headroom must fit the authority record");
-    if encoded_len > limit {
+    if encoded_len > AUTHORITY_RECORD_CAPACITY {
         return Err(LeaseError::Invalid(format!(
-            "recovery fault inventory leaves {RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES} bytes of mandatory authority headroom only up to {limit} bytes; candidate is {encoded_len} bytes"
+            "recovery fault inventory leaves {RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES} bytes of mandatory authority headroom only up to {AUTHORITY_RECORD_CAPACITY} bytes; candidate is {encoded_len} bytes"
         )));
     }
     Ok(())
@@ -1099,9 +1099,10 @@ struct LeaderAuthorityRecord {
     /// Bounded payload-bound pre-cut request journal, preserved by every authority append.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     topology_operations: Vec<super::topology::TopologyAdmissionStatus>,
-    /// What the finished changes trimmed from `topology_operations` leave behind.
+    /// What the finished changes trimmed from `topology_operations` leave behind. Boxed because
+    /// lease futures hold several records, and inline it pushed them past a worker stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    topology_history: Option<topology_history::TopologyHistory>,
+    topology_history: Option<Box<topology_history::TopologyHistory>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1993,7 +1994,7 @@ pub struct ClusterOutcomeRetentionBoundary {
 impl ClusterOutcomeRetentionBoundary {
     fn of(head: Option<&LeaderAuthorityRecord>) -> Self {
         let floor = head.and_then(|head| head.outcome_floor.as_ref());
-        let history = head.and_then(|head| head.topology_history.as_ref());
+        let history = head.and_then(|head| head.topology_history.as_deref());
         let artifact_before_epoch = floor.map_or(0, |floor| floor.artifact_before_epoch);
         Self {
             artifact_before_epoch,

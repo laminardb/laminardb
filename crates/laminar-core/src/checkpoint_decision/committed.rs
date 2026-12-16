@@ -271,20 +271,17 @@ impl CheckpointDecisionStore {
         before_epoch: u64,
         limit: usize,
     ) -> Result<Vec<CommittedCheckpointRef>, DecisionError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
         let prefix = OsPath::from(COMMITTED_CHECKPOINT_PREFIX);
         let mut listed = self.store.list(Some(&prefix));
         let mut stored = Vec::new();
-        while let Some(object) = listed.next().await {
+        while stored.len() < limit {
+            let Some(object) = listed.next().await else {
+                break;
+            };
             let object = object.map_err(|error| DecisionError::Io(error.to_string()))?;
             let reference = Self::committed_checkpoint_from_path(&object.location, object.size)?;
             if reference.epoch < before_epoch {
                 stored.push(reference);
-                if stored.len() == limit {
-                    break;
-                }
             }
         }
         Ok(stored)

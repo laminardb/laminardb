@@ -10,12 +10,12 @@ use super::topology_admission::CONTROL_TIMEOUT;
 use super::topology_audit::read_roster;
 use super::{
     encode_authority_record, LeaderAuthorityRecord, LeaderLeaseStore, LeaseError,
-    MAX_AUTHORITY_RECORD_BYTES, RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES,
-    TOPOLOGY_HISTORY_RECORD_VERSION,
+    AUTHORITY_RECORD_CAPACITY, TOPOLOGY_HISTORY_RECORD_VERSION,
 };
+use crate::checkpoint::CheckpointAssignmentFence;
 use crate::cluster::control::topology::{
-    is_digest, ClusterTopologyObjectTransition, TopologyAdmissionPlan, TopologyAdmissionStatus,
-    TopologyError, TopologyOperationId, MAX_TOPOLOGY_OPERATIONS,
+    is_digest, ClusterTopologyObjectTransition, TopologyAdmissionStatus, TopologyError,
+    TopologyOperationId, MAX_TOPOLOGY_OPERATIONS,
 };
 use crate::cluster::control::{CatalogManifestRef, TopologyVersion};
 
@@ -28,9 +28,6 @@ const TRIM_STOP_BYTES: usize = TRIM_START_BYTES / 2;
 /// Largest encoding of one change from admission to its last receipt.
 const TOPOLOGY_OPERATION_FIXED_BYTES: u64 = 4 * 1024;
 const TOPOLOGY_OPERATION_PARTICIPANT_BYTES: u64 = 1280;
-/// Recovery appends faults while a change is unfinished, so changes leave it that headroom.
-const TOPOLOGY_RECORD_CAPACITY: u64 =
-    MAX_AUTHORITY_RECORD_BYTES - RECOVERY_FAULT_AUTHORITY_HEADROOM_BYTES;
 
 fn topology_operation_bytes(participants: usize) -> u64 {
     TOPOLOGY_OPERATION_FIXED_BYTES + TOPOLOGY_OPERATION_PARTICIPANT_BYTES * participants as u64
@@ -126,18 +123,20 @@ impl LeaderAuthorityRecord {
             .collect::<Result<Vec<_>, _>>()?;
         let mut count = operations.len();
         let mut bytes = sizes.iter().sum::<usize>();
-        let mut shortfall = match room_for {
-            Some(participants) => (encode_authority_record(self)?.len() as u64
-                + topology_operation_bytes(participants))
-            .saturating_sub(TOPOLOGY_RECORD_CAPACITY),
-            None => 0,
+        let room_bytes = match room_for {
+            Some(participants) => {
+                let excess = self.topology_change_excess(participants)?;
+                bytes.saturating_sub(usize::try_from(excess).unwrap_or(usize::MAX))
+            }
+            None => bytes,
         };
-        if count < TRIM_START_OPERATIONS && bytes < TRIM_START_BYTES && shortfall == 0 {
+        if count < TRIM_START_OPERATIONS && bytes < TRIM_START_BYTES && bytes <= room_bytes {
             return Ok(forgotten);
         }
+        let stop_bytes = TRIM_STOP_BYTES.min(room_bytes);
         let newest_commit = self.committed_topology_operation();
         for (operation, size) in operations.iter().zip(sizes) {
-            if count <= TRIM_STOP_OPERATIONS && bytes <= TRIM_STOP_BYTES && shortfall == 0 {
+            if count <= TRIM_STOP_OPERATIONS && bytes <= stop_bytes {
                 break;
             }
             if operation.blocks_admission() || newest_commit == Some(operation) {
@@ -146,7 +145,6 @@ impl LeaderAuthorityRecord {
             forgotten.push(operation.operation_id);
             count -= 1;
             bytes -= size;
-            shortfall = shortfall.saturating_sub(size as u64);
         }
         Ok(forgotten)
     }
@@ -171,7 +169,7 @@ impl LeaderAuthorityRecord {
             (None, history) => *history == self.topology_history,
             (Some(operation), Some(history)) => {
                 TopologyHistory::ending_at(operation, history.retired_names.clone()).as_ref()
-                    == Some(history)
+                    == Some(history.as_ref())
             }
             (Some(_), None) => false,
         };
@@ -195,19 +193,23 @@ impl LeaderAuthorityRecord {
         Ok(())
     }
 
+    /// Bytes a change on `participants` nodes could need beyond the record's capacity.
+    fn topology_change_excess(&self, participants: usize) -> Result<u64, LeaseError> {
+        let used = encode_authority_record(self)?.len() as u64;
+        Ok((used + topology_operation_bytes(participants))
+            .saturating_sub(AUTHORITY_RECORD_CAPACITY))
+    }
+
     /// Reject a change whose receipts could outgrow the record.
     pub(super) fn require_topology_operation_capacity(
         &self,
         participants: usize,
     ) -> Result<(), TopologyError> {
-        let used = encode_authority_record(self)?.len() as u64;
-        let operation = topology_operation_bytes(participants);
-        if self.topology_operations.len() >= MAX_TOPOLOGY_OPERATIONS
-            || used + operation > TOPOLOGY_RECORD_CAPACITY
-        {
+        let excess = self.topology_change_excess(participants)?;
+        let changes = self.topology_operations.len();
+        if changes >= MAX_TOPOLOGY_OPERATIONS || excess > 0 {
             return Err(TopologyError::Conflict(format!(
-                "the authority record has no room for another topology change: it uses {used} of {TOPOLOGY_RECORD_CAPACITY} bytes with {} changes, a change on {participants} nodes needs up to {operation}, and no finished change is left to forget",
-                self.topology_operations.len()
+                "the authority record has no room for another topology change on {participants} nodes: it keeps {changes} changes, and the change could need {excess} bytes more than its {AUTHORITY_RECORD_CAPACITY} bytes allow"
             )));
         }
         Ok(())
@@ -230,13 +232,14 @@ impl LeaderLeaseStore {
     pub(super) async fn require_topology_change_room(
         &self,
         current: &LeaderAuthorityRecord,
-        plan: &TopologyAdmissionPlan,
+        assignment: &CheckpointAssignmentFence,
     ) -> Result<(), TopologyError> {
-        let participants = plan.assignment.participants.len();
+        let participants = assignment.participants.len();
         let Err(error) = current.require_topology_operation_capacity(participants) else {
             return Ok(());
         };
-        if self.forget_topology_operations(Some(participants)).await? {
+        // Boxed so the rare trim does not grow the admission future every change polls.
+        if Box::pin(self.forget_topology_operations(Some(participants))).await? {
             return Err(TopologyError::Contended);
         }
         Err(error)
@@ -269,7 +272,7 @@ impl LeaderLeaseStore {
             Some(newest) => {
                 let names = self.retired_names_through(&head, &commits).await?;
                 let retired_names = self.store_retired_names(&names).await?;
-                TopologyHistory::ending_at(newest, retired_names)
+                TopologyHistory::ending_at(newest, retired_names).map(Box::new)
             }
         };
         let trimmed = self
