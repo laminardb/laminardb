@@ -63,9 +63,9 @@ Stop the feeder, then compare the view with the same aggregation run inside Mong
 ```
 
 ```
-BTCUSDT best_bid=49657.21  best_ask=49657.22  bid_qty=2789.74406  ask_qty=524.0046  levels=2389
+BTCUSDT best_bid=45963.59  best_ask=45963.6  bid_qty=4074.93169  ask_qty=764.02309  levels=2364
 ...
-view equals the collection (6565 levels)
+equal to the collection (6570 levels): top_of_book
 ```
 
 Prices and quantities are stored as `Decimal128` and read as `DECIMAL(18, 8)`, so the comparison
@@ -75,11 +75,37 @@ To test recovery, kill the server (`kill -9`) while the feeder is running and st
 the same config. It restores the last checkpoint, resumes the change stream from that checkpoint's
 resume token, and `check.py` still reports equality.
 
-To start over, stop the server and delete `/tmp/laminardb-order-book` before
-`feeder.py --reset`. `--reset` drops the collection, and a source resuming a checkpoint of a dropped
-collection stops instead of guessing what changed. Changing the SQL in `config.toml` after the
-first checkpoint also needs that directory deleted: the server refuses to resume a checkpoint
-taken by a different pipeline.
+## Add a view while it runs
+
+With the server and the feeder running, add this view to the `sql` in `config.toml`, before the
+closing `"""`, and save the file:
+
+```sql
+CREATE MATERIALIZED VIEW spreads AS
+SELECT symbol, (best_bid + best_ask) / 2 AS mid, best_ask - best_bid AS spread
+FROM top_of_book;
+```
+
+The server sees the change, takes a checkpoint and restarts the pipeline from it with the new view.
+`spreads` starts from the rows `top_of_book` held at that checkpoint and then follows its changes.
+`top_of_book` keeps its state and nothing is copied again. `check.py` compares `spreads` with
+MongoDB too once it exists.
+
+```bash
+psql postgresql://laminar@127.0.0.1:5433/laminar -c "SELECT * FROM spreads"
+```
+
+A new view must read `top_of_book`, not `book`. `book` is a changelog source and keeps no rows of
+its own, so a new view over it would miss the levels already in the collection, and the server
+refuses it. It also refuses a change to an existing view, such as a new column in `top_of_book`.
+A refused save changes nothing, and the server keeps running what it ran before; a restart with
+such a file is refused too. To make either change, start over.
+
+## Start over
+
+Stop the server and delete `/tmp/laminardb-order-book`; the next start copies the collection again.
+Delete it before `feeder.py --reset` too: `--reset` drops the collection, and a source resuming a
+checkpoint of a dropped collection stops instead of guessing what changed.
 
 ## Measured
 
@@ -88,9 +114,11 @@ feeder on BTCUSDT, ETHUSDT and SOLUSDT, and a `kill -9` and restart partway thro
 
 | | |
 |---|---|
-| Document changes from Binance | about 950/s (peak 1,170/s), 67,605 in total, about 6,200 live levels |
-| MongoDB write acknowledged → visible in `top_of_book` | p50 7 ms, p95 11 ms, over 150 single-level probes (insert, update, delete) |
-| View after the feeder stops | equal to MongoDB's `$group`, every column, every symbol |
+| Document changes from Binance, which follow the market | about 500/s (peak 1,170/s) after the feeder's REST snapshots, about 6,500 live levels |
+| Server noticing the saved `config.toml` → `spreads` added | 0.23 s, `top_of_book` kept |
+| Restart after `kill -9` → change stream resumed from the checkpoint | 0.06 s after the process started |
+| MongoDB write acknowledged → visible in `top_of_book` | p50 9 ms, p95 10 ms, over 150 single-level probes (insert, update, delete) after the restart |
+| Views after the feeder stops | `top_of_book` equal to MongoDB's `$group` in every column for every symbol, `spreads` equal to its mid and spread |
 
 ## Notes
 
@@ -98,8 +126,8 @@ feeder on BTCUSDT, ETHUSDT and SOLUSDT, and a `kill -9` and restart partway thro
   the source stops; it never treats the missing image as a delete. See `expireAfterSeconds` in
   the server's `changeStreamOptions`.
 - Changelog mode runs in embedded and single-node server mode, at least once.
-- A pipeline created over HTTP (`POST /api/v1/sql`) on a single-node server is not kept across
-  restarts. Put the SQL in the config file, as here.
+- A view created over HTTP (`POST /api/v1/sql`) instead of in `config.toml` is also kept across
+  restarts once a checkpoint has committed.
 - The feeder follows Binance's diff-depth protocol (REST snapshot, then diffs in update-id order)
   and resyncs on a gap. Levels deeper than the 1,000-level snapshot appear once Binance updates
   them.
