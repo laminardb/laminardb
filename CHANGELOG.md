@@ -9,9 +9,9 @@ replace one node at a time.
 
 - Cluster: nodes of different releases form one cluster while they speak the same cluster protocol,
   so an upgrade can replace one node at a time, and topology changes keep working meanwhile; one
-  submitted while a node rejoins is refused with `LDB-6061` for up to about 25 s and can be retried.
-  Nodes only accepted peers of their own version. A release that changes the protocol says so here
-  and still needs a full stop.
+  submitted while a node rejoins is refused with `LDB-6061` until the checkpoint that hands the node
+  its vnodes commits, and can then be retried. Nodes only accepted peers of their own version. A
+  release that changes the protocol says so here and still needs a full stop.
 - MongoDB CDC: `output.mode = 'insert'` reads a collection whose documents are only inserted, such
   as trades or events, as an append-only stream of typed columns, so windows, joins and append-only
   sinks can read it. A delete, such as a TTL expiry, is skipped; an update or replace stops the
@@ -75,7 +75,8 @@ replace one node at a time.
   drains.
 - Cluster: stopping every node at once took the whole `drain_timeout` (150 s by default), because
   each node waited for another one to take its vnodes. A node now stops waiting after it has seen no
-  other node for 5 s, and still exits with `graceful drain incomplete`.
+  other node for 5 s, and exits with `graceful drain incomplete`. A drain that ran out of time, or
+  found no other node, used to report the stable node identity lease as lost instead.
 
 ## [0.46.0]
 

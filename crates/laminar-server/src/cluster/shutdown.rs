@@ -302,13 +302,12 @@ impl ClusterHandle {
         authority_lost |= terminal.is_cancelled();
         self.leader_lease.cancel();
 
-        let (shutdown_result, runtime_tasks_clean, mut authority_lost) =
-            teardown_runtime_and_database(
-                &mut self,
-                &terminal,
-                authority_lost || drain_incomplete.is_some(),
-            )
-            .await;
+        let (shutdown_result, runtime_tasks_clean) = teardown_runtime_and_database(
+            &mut self,
+            &terminal,
+            authority_lost || drain_incomplete.is_some(),
+        )
+        .await;
 
         authority_lost |= terminal.is_cancelled();
         authority_lost |= !self.process_lease.disarm_for_shutdown();
@@ -328,6 +327,15 @@ impl ClusterHandle {
                 Err(cleanup) => format!("{runtime_failure}; cleanup: {cleanup}"),
             };
             Err(ClusterStartupError::EngineShutdown(message))
+        } else if let Some(reason) = drain_incomplete {
+            // Revoking authority for the incomplete drain fenced the process lease, which reads
+            // as lease loss from then on; the lease was still held when the drain ended.
+            if let Err(error) = &shutdown_result {
+                warn!(%error, "Database shutdown after an incomplete drain failed");
+            }
+            Err(ClusterStartupError::DrainIncomplete(format!(
+                "{reason}; exited fenced for failed-owner recovery"
+            )))
         } else if authority_lost {
             if let Err(error) = &shutdown_result {
                 warn!(%error, "Database shutdown after authority loss failed");
@@ -338,13 +346,6 @@ impl ClusterHandle {
             Err(ClusterStartupError::AuthorityLost(
                 "stable node identity lease expired or was superseded".into(),
             ))
-        } else if let Some(reason) = drain_incomplete {
-            if let Err(error) = &shutdown_result {
-                warn!(%error, "Database shutdown after an incomplete drain failed");
-            }
-            Err(ClusterStartupError::DrainIncomplete(format!(
-                "{reason}; exited fenced for failed-owner recovery"
-            )))
         } else {
             shutdown_result
                 .map_err(|error| ClusterStartupError::EngineShutdown(error.to_string()))?;
@@ -500,17 +501,17 @@ pub(super) async fn drain_local_vnodes(
 /// Tear down advertisement, rebalance, leader lease, and the database in the
 /// fixed order, re-checking the process terminal token between every stage.
 /// A graceful stop lets checkpoint tails settle before withdrawing discovery;
-/// terminal lease loss stops external admission and advertisement first.
-/// Returns the database shutdown result, whether every runtime task stopped
-/// cleanly, and whether authority was lost along the way.
+/// a fenced one, after lease loss or an incomplete drain, stops external
+/// admission and advertisement first. Returns the database shutdown result and
+/// whether every runtime task stopped cleanly.
 async fn teardown_runtime_and_database(
     handle: &mut ClusterHandle,
     terminal: &tokio_util::sync::CancellationToken,
-    mut authority_lost: bool,
-) -> (Result<(), laminar_db::DbError>, bool, bool) {
+    mut fenced: bool,
+) -> (Result<(), laminar_db::DbError>, bool) {
     let mut external_runtime_stopped = false;
     let mut runtime_tasks_clean = true;
-    if authority_lost {
+    if fenced {
         runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
             &mut handle.discovery,
             &mut handle.membership_handle,
@@ -524,8 +525,8 @@ async fn teardown_runtime_and_database(
     runtime_tasks_clean &=
         stop_rebalance_tasks(&mut handle.rebalance_tasks, &handle.rebalance_shutdown).await;
 
-    authority_lost |= terminal.is_cancelled();
-    if authority_lost && !external_runtime_stopped {
+    fenced |= terminal.is_cancelled();
+    if fenced && !external_runtime_stopped {
         runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
             &mut handle.discovery,
             &mut handle.membership_handle,
@@ -538,16 +539,16 @@ async fn teardown_runtime_and_database(
 
     let stop = handle.leader_lease.stop();
     tokio::pin!(stop);
-    if authority_lost {
+    if fenced {
         stop.await;
     } else {
         let mut leader_stopped = false;
         tokio::select! {
             biased;
-            () = terminal.cancelled() => authority_lost = true,
+            () = terminal.cancelled() => fenced = true,
             () = &mut stop => leader_stopped = true,
         }
-        if authority_lost {
+        if fenced {
             runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
                 &mut handle.discovery,
                 &mut handle.membership_handle,
@@ -562,9 +563,9 @@ async fn teardown_runtime_and_database(
         }
     }
 
-    authority_lost |= terminal.is_cancelled();
+    fenced |= terminal.is_cancelled();
 
-    if authority_lost && !external_runtime_stopped {
+    if fenced && !external_runtime_stopped {
         runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
             &mut handle.discovery,
             &mut handle.membership_handle,
@@ -578,15 +579,15 @@ async fn teardown_runtime_and_database(
     let shutdown = handle.db.shutdown();
     tokio::pin!(shutdown);
     let mut shutdown_result = None;
-    if !authority_lost {
+    if !fenced {
         tokio::select! {
             biased;
-            () = terminal.cancelled() => authority_lost = true,
+            () = terminal.cancelled() => fenced = true,
             result = &mut shutdown => shutdown_result = Some(result),
         }
     }
 
-    if authority_lost && !external_runtime_stopped {
+    if fenced && !external_runtime_stopped {
         runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
             &mut handle.discovery,
             &mut handle.membership_handle,
@@ -627,7 +628,7 @@ async fn teardown_runtime_and_database(
         )
         .await;
     }
-    (shutdown_result, runtime_tasks_clean, authority_lost)
+    (shutdown_result, runtime_tasks_clean)
 }
 
 impl Drop for ClusterHandle {
