@@ -76,7 +76,7 @@ impl TopologyDriver {
             .map_err(|error| TopologyError::Protocol(error.to_string()))?;
         // Finish this process's prior held boundary even if the leader has admitted the next
         // request after Release/abort. The latest journal entry alone is insufficient here.
-        let installed = Self::held_runtime_operation(db);
+        let installed = db.held_topology_runtime_operation();
         let retained = installed
             .or_else(|| {
                 self.image
@@ -317,7 +317,7 @@ impl TopologyDriver {
                 // post-Release failure from the parent root or reuse another runtime's receipt.
                 db.apply_cluster_topology_release(operation).await?;
             }
-        } else if Self::held_runtime_operation(db) == Some(operation) {
+        } else if db.held_topology_runtime_operation() == Some(operation) {
             // The target checkpoint settled this operation before the local runtime applied its
             // Release, which is no longer admissible; reopen intake through ordinary recovery.
             self.request_recovery(db, controller);
@@ -328,22 +328,6 @@ impl TopologyDriver {
         self.image = None;
         self.completed = Some((operation, status.status_sequence));
         Ok(())
-    }
-
-    /// Operation whose installed runtime still holds intake: never released, or recovered but
-    /// not yet released.
-    fn held_runtime_operation(db: &LaminarDB) -> Option<TopologyOperationId> {
-        db.installed_topology_runtime
-            .lock()
-            .as_ref()
-            .filter(|binding| {
-                binding.released_sequence.is_none()
-                    && binding
-                        .recovery
-                        .as_ref()
-                        .is_none_or(|recovery| !recovery.released)
-            })
-            .map(|binding| binding.input.operation().operation_id)
     }
 }
 

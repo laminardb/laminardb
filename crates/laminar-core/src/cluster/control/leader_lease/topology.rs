@@ -14,8 +14,9 @@ use super::{
 };
 use crate::cluster::control::catalog_manifest::CatalogSealOutcome;
 use crate::cluster::control::topology::{
-    TopologyBaseline, TopologyCatalogState, TopologyCommit, TopologyError, TopologyJournalUsage,
-    TopologyOperationId, TopologyVersion, MAX_TOPOLOGY_OPERATIONS, TOPOLOGY_PROTOCOL_VERSION,
+    TopologyAdmissionStatus, TopologyBaseline, TopologyCatalogState, TopologyCommit, TopologyError,
+    TopologyJournalUsage, TopologyOperationId, TopologyVersion, MAX_TOPOLOGY_OPERATIONS,
+    TOPOLOGY_PROTOCOL_VERSION,
 };
 
 const TOPOLOGY_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -112,6 +113,26 @@ impl LeaderLeaseStore {
             };
             self.audit_topology_operation(operation).await?;
             Ok(operation.commit.clone())
+        })
+        .await
+        .map_err(|_| TopologyError::ReadTimedOut)?
+    }
+
+    /// Whether a topology change keeps the leader from publishing an assignment drain: it is being
+    /// prepared, or it committed and its target has not committed a checkpoint. Reads the head
+    /// only, without auditing the change's evidence. It blocks for every live migration, where
+    /// `publish_assignment_drain` still accepts a drain that keeps the migration's owner map.
+    ///
+    /// # Errors
+    /// Fails closed on a malformed authority record or the bounded read deadline.
+    pub async fn topology_change_blocks_drain(&self) -> Result<bool, TopologyError> {
+        tokio::time::timeout(TOPOLOGY_READ_TIMEOUT, async {
+            Ok(self.load_record().await?.is_some_and(|head| {
+                head.topology_operations
+                    .iter()
+                    .any(TopologyAdmissionStatus::blocks_admission)
+                    || head.live_topology_migration().is_some()
+            }))
         })
         .await
         .map_err(|_| TopologyError::ReadTimedOut)?

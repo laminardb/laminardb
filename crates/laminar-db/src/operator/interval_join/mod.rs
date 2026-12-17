@@ -1935,19 +1935,27 @@ impl IntervalJoinOperator {
             rkyv::from_bytes::<IntervalVnodeCheckpoint, rkyv::rancor::Error>(bytes)
                 .map_err(|error| DbError::Checkpoint(format!("{context}: {error}")))
         })?;
+        let wrapper_bytes = usize::from(ordered_spec.is_some()) * HEAP_ALLOCATION_CHARGE;
+        let budget_exceeded = |vnode_bytes: usize| DbError::ManagedStateBudgetExceeded {
+            context: context.to_owned(),
+            accounted_bytes: (absolute_state_cap.saturating_sub(max_state_bytes))
+                .saturating_add(vnode_bytes),
+            limit_bytes: absolute_state_cap,
+        };
         let mut remaining = max_state_bytes
-            .checked_sub(usize::from(ordered_spec.is_some()) * HEAP_ALLOCATION_CHARGE)
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "{context}: vnode wrapper exceeds the restore limit"
-                ))
-            })?;
+            .checked_sub(wrapper_bytes)
+            .ok_or_else(|| budget_exceeded(wrapper_bytes))?;
         let mut core = if ordered_spec.is_some() {
             IntervalJoinState::from_weighted_checkpoint(&checkpoint.core, config, remaining)
         } else {
             IntervalJoinState::from_checkpoint(&checkpoint.core, config, remaining)
         }
-        .map_err(|error| DbError::Checkpoint(format!("{context}: {error}")))?;
+        .map_err(|error| match error {
+            DbError::ManagedStateBudgetExceeded {
+                accounted_bytes, ..
+            } => budget_exceeded(wrapper_bytes.saturating_add(accounted_bytes)),
+            error => DbError::Checkpoint(format!("{context}: {error}")),
+        })?;
         remaining = remaining
             .checked_sub(core.accounted_state_bytes())
             .ok_or_else(|| DbError::Checkpoint(format!("{context}: core restore overflow")))?;
@@ -2030,9 +2038,7 @@ impl IntervalJoinOperator {
             )?;
         }
         if state.accounted_state_bytes() > max_state_bytes {
-            return Err(DbError::Checkpoint(format!(
-                "{context}: combined vnode state exceeds its {max_state_bytes}-byte restore limit"
-            )));
+            return Err(budget_exceeded(state.accounted_state_bytes()));
         }
         Ok(state)
     }
@@ -4698,14 +4704,17 @@ impl GraphOperator for IntervalJoinOperator {
             .as_ref()
             .map_or(0, |state| state.accounted_state_bytes());
         let other_bytes = self.accounted_state_bytes().saturating_sub(current_bytes);
+        let context = format!(
+            "interval join [{}] vnode {vnode} restore",
+            self.projection.op_name
+        );
         let remaining = self
             .max_managed_state_bytes
             .checked_sub(other_bytes)
-            .ok_or_else(|| {
-                DbError::Checkpoint(format!(
-                    "interval join [{}] live state exceeds its {}-byte restore limit",
-                    self.projection.op_name, self.max_managed_state_bytes
-                ))
+            .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
+                context: context.clone(),
+                accounted_bytes: other_bytes,
+                limit_bytes: self.max_managed_state_bytes,
             })?;
         let ordered_cut = self
             .ordered_input_spec
@@ -4723,10 +4732,7 @@ impl GraphOperator for IntervalJoinOperator {
             vnode,
             &self.config,
             self.ordered_input_spec.as_ref(),
-            &format!(
-                "interval join [{}] vnode {vnode} restore",
-                self.projection.op_name
-            ),
+            &context,
             remaining,
             self.max_managed_state_bytes,
             ordered_cut,
@@ -5015,20 +5021,19 @@ impl GraphOperator for IntervalJoinOperator {
         let mut restored_bytes = 0usize;
         let mut recovered_cut: Option<IntervalHandoffCut> = None;
         for restore in transition.restores {
-            let remaining = self
-                .max_managed_state_bytes
-                .checked_sub(live_bytes)
-                .and_then(|bytes| bytes.checked_sub(restored_bytes))
-                .ok_or_else(|| {
-                    DbError::Checkpoint(format!(
-                        "interval join [{}] transition state exceeds its {}-byte limit",
-                        self.projection.op_name, self.max_managed_state_bytes
-                    ))
-                })?;
             let context = format!(
                 "interval join [{}] vnode {} restore",
                 self.projection.op_name, restore.vnode
             );
+            let remaining = self
+                .max_managed_state_bytes
+                .checked_sub(live_bytes)
+                .and_then(|bytes| bytes.checked_sub(restored_bytes))
+                .ok_or_else(|| DbError::ManagedStateBudgetExceeded {
+                    context: context.clone(),
+                    accounted_bytes: live_bytes.saturating_add(restored_bytes),
+                    limit_bytes: self.max_managed_state_bytes,
+                })?;
             let Some(mut state) = Self::decode_vnode_frame(
                 restore.state,
                 restore.vnode,

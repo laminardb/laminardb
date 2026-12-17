@@ -1033,6 +1033,42 @@ async fn drain_reports_completion_exhaustion_and_authority_loss_distinctly() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn drain_gives_up_once_no_peer_could_take_the_vnodes() {
+    use super::shutdown::wait_until_no_successor;
+
+    let member = |id, state| NodeInfo {
+        id: NodeId(id),
+        name: format!("node-{id}"),
+        rpc_address: "127.0.0.1:0".into(),
+        state,
+        metadata: NodeMetadata::default(),
+        last_heartbeat_ms: 0,
+    };
+    let (members_tx, members_rx) = watch::channel(vec![
+        member(1, NodeState::Draining),
+        member(2, NodeState::Active),
+        member(3, NodeState::Draining),
+    ]);
+    let mut waiting = Box::pin(wait_until_no_successor(members_rx, NodeId(1)));
+    let mut gives_up_within = async |seconds| {
+        tokio::time::timeout(std::time::Duration::from_secs(seconds), &mut waiting)
+            .await
+            .is_ok()
+    };
+
+    assert!(!gives_up_within(60).await);
+    members_tx.send_replace(vec![member(2, NodeState::Suspected)]);
+    assert!(!gives_up_within(4).await);
+    members_tx.send_replace(vec![member(2, NodeState::Joining)]);
+    assert!(!gives_up_within(60).await);
+    members_tx.send_replace(vec![
+        member(2, NodeState::Draining),
+        member(3, NodeState::Left),
+    ]);
+    assert!(gives_up_within(6).await);
+}
+
 #[tokio::test]
 async fn process_lease_loss_revokes_http_controller_and_database_authority() {
     use laminar_core::checkpoint::{CheckpointAssignmentFence, CheckpointParticipant};

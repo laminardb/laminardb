@@ -357,12 +357,15 @@ assignment, and the new owners range-restore the committed donor frames before i
 
 - **Scale out:** start another node with a new stable `node_id`. The leader adds it after the
   rebalance debounce and a handoff checkpoint.
-- **Graceful scale in:** send SIGTERM. The node announces `Draining` and waits up to
-  `server.drain_timeout` (default `checkpoint.timeout` + 30 s) for the leader to move its vnodes.
+- **Graceful scale in:** send SIGTERM. Within `server.drain_timeout` (default
+  `checkpoint.timeout` + 30 s) the node lets a topology change in flight finish, announces
+  `Draining`, and waits for the leader to move its vnodes.
   The value must be at least `checkpoint.timeout`. If the allowance runs out, the node stops
   fenced and exits with `graceful drain incomplete`. Its process lease then expires and survivors
-  recover its vnodes from the last committed checkpoint, the same as a failed owner. Lease loss
-  during the drain takes precedence.
+  recover its vnodes from the last committed checkpoint, the same as a failed owner. A node that
+  sees no other node to take its vnodes for 5 s, as when every node stops at once, exits the same
+  way without waiting longer, and the next start recovers them. Lease loss during the drain takes
+  precedence.
 - **Failed owner:** when a process lease expires, survivors take its vnodes through a coordinated
   recovery round from the last committed checkpoint. At-least-once output may replay. In a cluster
   that never committed a checkpoint, every node starts over without state and sources start from
@@ -374,9 +377,14 @@ incarnations are fenced. Before you remove a node permanently, confirm that the 
 longer names it. More owners do not split a hot key, add source partitions or speed up a slow
 sink.
 
-Nodes only accept peers of their own LaminarDB version. To upgrade, stop every node, then start
-them all on the new version; they continue from the last committed checkpoint. While old nodes
-still run, a node on the new version waits for peers and does not become healthy.
+Nodes accept peers that speak their cluster protocol, whatever their LaminarDB version. Between two
+releases with the same protocol, upgrade one node at a time and wait for `/ready` before the next;
+topology changes keep working meanwhile. One submitted while a node rejoins is refused with
+`LDB-6061` until the checkpoint that hands the node its vnodes commits, about 20 s in tests, and can
+then be retried. 0.46.1 is the first release that checks the protocol, so the upgrade to it, and to
+any release whose changelog says that the protocol changed, needs a full stop: stop every node, then
+start them all on the new version. They continue from the last committed checkpoint. A node that
+speaks another protocol waits for peers and does not become healthy.
 
 After a [topology migration](../../README.md#change-a-running-clusters-topology) commits, the
 complete owner map stays frozen until the new topology is Active **and** has committed its own

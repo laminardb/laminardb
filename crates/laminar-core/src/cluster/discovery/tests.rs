@@ -1,4 +1,5 @@
 use super::*;
+use crate::checkpoint::checkpoint_sha256;
 
 #[test]
 fn test_node_id_display() {
@@ -82,4 +83,101 @@ fn test_node_info_serialization() {
     let back: NodeInfo = serde_json::from_str(&json).unwrap();
     assert_eq!(back.id, info.id);
     assert_eq!(back.name, "test-node");
+}
+
+/// Versions of external formats, which the nodes of a cluster do not agree on among themselves.
+const EXTERNAL_FORMATS: [&str; 7] = [
+    "ANTHROPIC_VERSION",
+    "CGROUP_V1_UNLIMITED",
+    "CONFLUENT_MAGIC",
+    "FIX50_DICTIONARY_VERSION",
+    "MONGODB_8_WIRE_VERSION",
+    "NATIVE_FORMAT",
+    "PARQUET_MAGIC",
+];
+
+fn names_a_format(name: &str) -> bool {
+    let numbered = name
+        .split("_V")
+        .skip(1)
+        .any(|rest| rest.starts_with(|first: char| first.is_ascii_digit()));
+    let suffixed = ["VERSION", "_ABI", "MAGIC", "_FORMAT"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    (numbered || suffixed) && !EXTERNAL_FORMATS.contains(&name)
+}
+
+/// Digests of the messages that the nodes of a cluster send each other.
+fn wire_schemas() -> Vec<String> {
+    [
+        ("barrier", include_str!("../../../proto/barrier.proto")),
+        ("shuffle", include_str!("../../../proto/shuffle.proto")),
+    ]
+    .map(|(name, schema)| {
+        let schema = schema.replace('\r', "");
+        format!(
+            "{name}.proto sha256 {}",
+            checkpoint_sha256(schema.as_bytes())
+        )
+    })
+    .to_vec()
+}
+
+/// Format versions declared in the crates whose bytes the nodes of a cluster share.
+fn declared_format_versions() -> Vec<String> {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let mut pending = ["core", "db", "connectors", "server"]
+        .map(|name| crates.join(format!("laminar-{name}/src")))
+        .to_vec();
+    let mut versions = Vec::new();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(
+                std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+            continue;
+        }
+        let file = path.strip_prefix(crates).unwrap().display().to_string();
+        let file = file.replace('\\', "/");
+        if path.extension().is_none_or(|extension| extension != "rs") || file.contains("tests") {
+            continue;
+        }
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            let Some((_, declaration)) = line.split_once("const ") else {
+                continue;
+            };
+            let Some((name, value)) = declaration.split_once(": ") else {
+                continue;
+            };
+            let Some((_, value)) = value.split_once(" = ") else {
+                continue;
+            };
+            let literal = value.starts_with(|first: char| first.is_ascii_digit() || first == '"')
+                || value.contains("b\"");
+            if names_a_format(name) && literal {
+                versions.push(format!("{file} {name} = {}", value.trim_end_matches(';')));
+            }
+        }
+    }
+    versions.sort_unstable();
+    versions
+}
+
+#[test]
+fn changed_formats_are_weighed_against_the_cluster_protocol_version() {
+    let recorded = include_str!("shared_formats.txt").replace('\r', "");
+    let current = format!(
+        "{}\n{}\n",
+        wire_schemas().join("\n"),
+        declared_format_versions().join("\n")
+    );
+    assert!(
+        recorded == current,
+        "A shared format changed. Raise CLUSTER_PROTOCOL_VERSION unless nodes of the last release \
+         read what this one writes, then record this in shared_formats.txt:\n{current}"
+    );
 }

@@ -17,12 +17,16 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 
-use laminar_core::cluster::discovery::NodeState;
+use laminar_core::cluster::discovery::{NodeId, NodeInfo, NodeState};
 
 use super::discovery::{announce_node_state_with_bound, stop_discovery_with_bound, DiscoveryImpl};
 
 use super::leases::LeaderLeaseRuntime;
 use super::{ClusterHandle, ClusterStartupError, CLUSTER_TASK_SHUTDOWN_TIMEOUT};
+
+/// How long a draining node sees no peer to take its vnodes before it stops waiting. A peer that
+/// only missed heartbeats is back within it.
+const NO_SUCCESSOR_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ClusterShutdownTrigger {
@@ -284,25 +288,26 @@ impl ClusterHandle {
             info!("Received shutdown signal, shutting down cluster node...");
         }
 
-        let mut drain_incomplete = false;
+        let mut drain_incomplete = None;
         if !authority_lost {
-            match drain_local_vnodes(&mut self, &terminal).await {
-                DrainOutcome::Drained => {}
-                DrainOutcome::AuthorityLost => authority_lost = true,
-                DrainOutcome::Incomplete => {
-                    // Still-owned vnodes must not publish from a node that is leaving. Exit
-                    // fenced; the expiring process lease drives failed-owner recovery.
-                    drain_incomplete = true;
-                    self.db.revoke_cluster_authority();
-                }
+            let outcome = drain_local_vnodes(&mut self, &terminal).await;
+            authority_lost = outcome == DrainOutcome::AuthorityLost;
+            drain_incomplete = outcome.incomplete_reason(self.drain_timeout);
+            if drain_incomplete.is_some() {
+                // Still-owned vnodes must not publish from a node that is leaving. Exit
+                // fenced; the expiring process lease drives failed-owner recovery.
+                self.db.revoke_cluster_authority();
             }
         }
         authority_lost |= terminal.is_cancelled();
         self.leader_lease.cancel();
 
-        let (shutdown_result, runtime_tasks_clean, mut authority_lost) =
-            teardown_runtime_and_database(&mut self, &terminal, authority_lost || drain_incomplete)
-                .await;
+        let (shutdown_result, runtime_tasks_clean) = teardown_runtime_and_database(
+            &mut self,
+            &terminal,
+            authority_lost || drain_incomplete.is_some(),
+        )
+        .await;
 
         authority_lost |= terminal.is_cancelled();
         authority_lost |= !self.process_lease.disarm_for_shutdown();
@@ -322,6 +327,15 @@ impl ClusterHandle {
                 Err(cleanup) => format!("{runtime_failure}; cleanup: {cleanup}"),
             };
             Err(ClusterStartupError::EngineShutdown(message))
+        } else if let Some(reason) = drain_incomplete {
+            // Revoking authority for the incomplete drain fenced the process lease, which reads
+            // as lease loss from then on; the lease was still held when the drain ended.
+            if let Err(error) = &shutdown_result {
+                warn!(%error, "Database shutdown after an incomplete drain failed");
+            }
+            Err(ClusterStartupError::DrainIncomplete(format!(
+                "{reason}; exited fenced for failed-owner recovery"
+            )))
         } else if authority_lost {
             if let Err(error) = &shutdown_result {
                 warn!(%error, "Database shutdown after authority loss failed");
@@ -332,14 +346,6 @@ impl ClusterHandle {
             Err(ClusterStartupError::AuthorityLost(
                 "stable node identity lease expired or was superseded".into(),
             ))
-        } else if drain_incomplete {
-            if let Err(error) = &shutdown_result {
-                warn!(%error, "Database shutdown after an incomplete drain failed");
-            }
-            Err(ClusterStartupError::DrainIncomplete(format!(
-                "owned vnodes were not reassigned within {:?}; exited fenced for failed-owner                  recovery",
-                self.drain_timeout
-            )))
         } else {
             shutdown_result
                 .map_err(|error| ClusterStartupError::EngineShutdown(error.to_string()))?;
@@ -361,39 +367,89 @@ pub(super) enum DrainOutcome {
     Drained,
     /// The allowance expired with vnodes still owned; ownership moves by failed-owner recovery.
     Incomplete,
+    /// No peer is left to take the vnodes; the next start recovers them.
+    NoSuccessor,
     /// Process authority ended first and takes precedence.
     AuthorityLost,
 }
 
+impl DrainOutcome {
+    /// Why a drain that ended this way leaves this node's vnodes owned, if it does.
+    fn incomplete_reason(self, drain_timeout: Duration) -> Option<String> {
+        match self {
+            Self::Drained | Self::AuthorityLost => None,
+            Self::Incomplete => Some(format!(
+                "owned vnodes were not reassigned within {drain_timeout:?}"
+            )),
+            Self::NoSuccessor => Some("no other node is left to take the owned vnodes".to_owned()),
+        }
+    }
+}
+
+/// Completes once no peer could have taken vnodes for [`NO_SUCCESSOR_GRACE`], as when every node
+/// stops at once. A drain already in flight cannot finish without one; the next start rolls it back.
+/// Never completes when membership is no longer observed.
+pub(super) async fn wait_until_no_successor(
+    mut members: tokio::sync::watch::Receiver<Vec<NodeInfo>>,
+    me: NodeId,
+) {
+    let has_successor = |members: &[NodeInfo]| {
+        members.iter().any(|peer| {
+            peer.id != me
+                && !peer.id.is_unassigned()
+                && matches!(peer.state, NodeState::Active | NodeState::Joining)
+        })
+    };
+    while members
+        .wait_for(|members| !has_successor(members))
+        .await
+        .is_ok()
+    {
+        let returned = members.wait_for(|members| has_successor(members));
+        match tokio::time::timeout(NO_SUCCESSOR_GRACE, returned).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => break,
+            Err(_) => return,
+        }
+    }
+    std::future::pending().await
+}
+
 /// Announce Draining, flip the local drain flag, and block until the leader has reassigned every
-/// vnode we own, bounded by the configured drain allowance. Leases keep renewing meanwhile.
+/// vnode we own or no peer is left to take them, bounded by the configured drain allowance. Leases
+/// keep renewing meanwhile.
 pub(super) async fn drain_local_vnodes(
     handle: &mut ClusterHandle,
     terminal: &tokio_util::sync::CancellationToken,
 ) -> DrainOutcome {
-    // Discovery and the rebalance control plane stay alive: peers must observe Draining and
-    // the leader must checkpoint and rotate our vnodes away before teardown.
-    let mut draining = handle.local_node.clone();
-    draining.state = NodeState::Draining;
-    if announce_node_state_with_bound(
-        &handle.discovery,
-        draining,
-        terminal,
-        "announce draining state",
-    )
-    .await
-    {
-        return DrainOutcome::AuthorityLost;
-    }
-    // A non-leader yields immediately. The certified current leader must keep renewing until
-    // it checkpoints its own predecessor cut; the target roster excludes it and transfers
-    // candidacy after the committed assignment is adopted.
-    if !handle.cluster_controller.begin_drain() {
-        handle.leader_lease.cancel();
-    }
-    let me = laminar_core::state::NodeId(handle.local_node.id.0);
     let drain = async {
-        match handle.cluster_controller.checkpoint_authority() {
+        // The leader refuses a drain while a topology change is in flight, and a draining node
+        // stops driving the change, so announcing Draining first stalls the drain.
+        while handle.db.topology_change_blocks_drain().await {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // Discovery and the rebalance control plane stay alive: peers must observe Draining and
+        // the leader must checkpoint and rotate our vnodes away before teardown.
+        let mut draining = handle.local_node.clone();
+        draining.state = NodeState::Draining;
+        if announce_node_state_with_bound(
+            &handle.discovery,
+            draining,
+            terminal,
+            "announce draining state",
+        )
+        .await
+        {
+            return DrainOutcome::AuthorityLost;
+        }
+        // A non-leader yields immediately. The certified current leader must keep renewing until
+        // it checkpoints its own predecessor cut; the target roster excludes it and transfers
+        // candidacy after the committed assignment is adopted.
+        if !handle.cluster_controller.begin_drain() {
+            handle.leader_lease.cancel();
+        }
+        let me = laminar_core::state::NodeId(handle.local_node.id.0);
+        let drained = match handle.cluster_controller.checkpoint_authority() {
             Ok(authority) => {
                 laminar_db::rebalance::wait_until_drained(
                     &handle.snapshot_store,
@@ -409,12 +465,22 @@ pub(super) async fn drain_local_vnodes(
                 warn!(%error, "Drain cannot certify assignment authority");
                 false
             }
+        };
+        if drained {
+            DrainOutcome::Drained
+        } else {
+            DrainOutcome::Incomplete
         }
     };
     let outcome = tokio::select! {
         biased;
         () = terminal.cancelled() => DrainOutcome::AuthorityLost,
-        drained = drain => if drained { DrainOutcome::Drained } else { DrainOutcome::Incomplete },
+        outcome = drain => outcome,
+        () = tokio::time::sleep(handle.drain_timeout) => DrainOutcome::Incomplete,
+        () = wait_until_no_successor(
+            handle.cluster_controller.members_watch(),
+            handle.local_node.id,
+        ) => DrainOutcome::NoSuccessor,
     };
     match outcome {
         DrainOutcome::Drained => info!("Drain complete: all owned vnodes reassigned"),
@@ -422,6 +488,9 @@ pub(super) async fn drain_local_vnodes(
             drain_timeout = ?handle.drain_timeout,
             "Drain allowance exhausted with vnodes still owned; exiting fenced"
         ),
+        DrainOutcome::NoSuccessor => {
+            info!("No other node is left to take the owned vnodes; exiting fenced");
+        }
         DrainOutcome::AuthorityLost => {
             warn!("Process lease lost while draining; switching to terminal shutdown");
         }
@@ -432,17 +501,17 @@ pub(super) async fn drain_local_vnodes(
 /// Tear down advertisement, rebalance, leader lease, and the database in the
 /// fixed order, re-checking the process terminal token between every stage.
 /// A graceful stop lets checkpoint tails settle before withdrawing discovery;
-/// terminal lease loss stops external admission and advertisement first.
-/// Returns the database shutdown result, whether every runtime task stopped
-/// cleanly, and whether authority was lost along the way.
+/// a fenced one, after lease loss or an incomplete drain, stops external
+/// admission and advertisement first. Returns the database shutdown result and
+/// whether every runtime task stopped cleanly.
 async fn teardown_runtime_and_database(
     handle: &mut ClusterHandle,
     terminal: &tokio_util::sync::CancellationToken,
-    mut authority_lost: bool,
-) -> (Result<(), laminar_db::DbError>, bool, bool) {
+    mut fenced: bool,
+) -> (Result<(), laminar_db::DbError>, bool) {
     let mut external_runtime_stopped = false;
     let mut runtime_tasks_clean = true;
-    if authority_lost {
+    if fenced {
         runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
             &mut handle.discovery,
             &mut handle.membership_handle,
@@ -456,8 +525,8 @@ async fn teardown_runtime_and_database(
     runtime_tasks_clean &=
         stop_rebalance_tasks(&mut handle.rebalance_tasks, &handle.rebalance_shutdown).await;
 
-    authority_lost |= terminal.is_cancelled();
-    if authority_lost && !external_runtime_stopped {
+    fenced |= terminal.is_cancelled();
+    if fenced && !external_runtime_stopped {
         runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
             &mut handle.discovery,
             &mut handle.membership_handle,
@@ -470,16 +539,16 @@ async fn teardown_runtime_and_database(
 
     let stop = handle.leader_lease.stop();
     tokio::pin!(stop);
-    if authority_lost {
+    if fenced {
         stop.await;
     } else {
         let mut leader_stopped = false;
         tokio::select! {
             biased;
-            () = terminal.cancelled() => authority_lost = true,
+            () = terminal.cancelled() => fenced = true,
             () = &mut stop => leader_stopped = true,
         }
-        if authority_lost {
+        if fenced {
             runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
                 &mut handle.discovery,
                 &mut handle.membership_handle,
@@ -494,9 +563,9 @@ async fn teardown_runtime_and_database(
         }
     }
 
-    authority_lost |= terminal.is_cancelled();
+    fenced |= terminal.is_cancelled();
 
-    if authority_lost && !external_runtime_stopped {
+    if fenced && !external_runtime_stopped {
         runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
             &mut handle.discovery,
             &mut handle.membership_handle,
@@ -510,15 +579,15 @@ async fn teardown_runtime_and_database(
     let shutdown = handle.db.shutdown();
     tokio::pin!(shutdown);
     let mut shutdown_result = None;
-    if !authority_lost {
+    if !fenced {
         tokio::select! {
             biased;
-            () = terminal.cancelled() => authority_lost = true,
+            () = terminal.cancelled() => fenced = true,
             result = &mut shutdown => shutdown_result = Some(result),
         }
     }
 
-    if authority_lost && !external_runtime_stopped {
+    if fenced && !external_runtime_stopped {
         runtime_tasks_clean &= stop_cluster_advertisement_and_admission(
             &mut handle.discovery,
             &mut handle.membership_handle,
@@ -559,7 +628,7 @@ async fn teardown_runtime_and_database(
         )
         .await;
     }
-    (shutdown_result, runtime_tasks_clean, authority_lost)
+    (shutdown_result, runtime_tasks_clean)
 }
 
 impl Drop for ClusterHandle {

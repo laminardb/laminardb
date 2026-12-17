@@ -245,6 +245,16 @@ impl CatalogManifestStore {
         self.authority.live_topology_commit().await
     }
 
+    /// Whether a topology change keeps the leader from publishing an assignment drain.
+    ///
+    /// # Errors
+    /// Fails closed when the authority is invalid or the read exceeds its deadline.
+    pub async fn topology_change_blocks_drain(
+        &self,
+    ) -> Result<bool, super::topology::TopologyError> {
+        self.authority.topology_change_blocks_drain().await
+    }
+
     /// Retained topology request identities against the fixed journal capacity.
     ///
     /// # Errors

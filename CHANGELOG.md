@@ -2,8 +2,16 @@
 
 ## [Unreleased]
 
+Upgrading a cluster to this release: stop every node, then start them all on it. Later releases can
+replace one node at a time.
+
 ### Added
 
+- Cluster: nodes of different releases form one cluster while they speak the same cluster protocol,
+  so an upgrade can replace one node at a time, and topology changes keep working meanwhile; one
+  submitted while a node rejoins is refused with `LDB-6061` until the checkpoint that hands the node
+  its vnodes commits, and can then be retried. Nodes only accepted peers of their own version. A
+  release that changes the protocol says so here and still needs a full stop.
 - MongoDB CDC: `output.mode = 'insert'` reads a collection whose documents are only inserted, such
   as trades or events, as an append-only stream of typed columns, so windows, joins and append-only
   sinks can read it. A delete, such as a TTL expiry, is skipped; an update or replace stops the
@@ -55,9 +63,20 @@
   state, several times its real size, and the checkpoint bytes as well, so a pipeline well inside
   its limit could stop with `LDB-4008` on its next start. Only the restored state is charged now.
   The memory used to decode a checkpoint comes on top of the limit.
+- Every mode: an interval join whose restored state is above `pipeline_max_managed_state_bytes` now
+  stops the pipeline with `LDB-4008`, as aggregates and the temporal join do. It reported a checkpoint
+  error, so cluster recovery retried the restore instead of stopping.
 - Cluster: after a topology change, a recovery could need several rounds of about seven seconds
   each. A node that was slower than the leader to consume a committed recovery Release found the
   leader's announcement already cleared, rejected the Release and asked for another round.
+- Cluster: a node stopped while a topology change was in flight waited out the whole
+  `drain_timeout` and exited fenced, because the leader refuses a drain until the change settles and
+  a draining node stops driving it. A node now lets a topology change in flight finish before it
+  drains.
+- Cluster: stopping every node at once took the whole `drain_timeout` (150 s by default), because
+  each node waited for another one to take its vnodes. A node now stops waiting after it has seen no
+  other node for 5 s, and exits with `graceful drain incomplete`. A drain that ran out of time, or
+  found no other node, used to report the stable node identity lease as lost instead.
 
 ## [0.46.0]
 

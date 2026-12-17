@@ -132,23 +132,25 @@ above for production.
 
 ## Upgrading a cluster
 
-Cluster nodes only accept peers of their own LaminarDB version. In a rolling update the first
-replaced pod cannot join the old pods, fails its startup probe and blocks the rollout, while the
-old pods keep running. Upgrade with a short outage instead. State, source positions and
-exactly-once sinks continue from the last committed checkpoint.
+From 0.46.1 on, `helm upgrade` with a new `image.tag` replaces the pods of a cluster one at a time.
+State, source positions and exactly-once sinks continue from the last committed checkpoint.
+
+Nodes of different versions work together while they speak the same cluster protocol. The upgrade to
+0.46.1, and to any later release whose changelog says that the protocol changed, needs a full stop
+instead: in a rolling update the first replaced pod could not join the old ones, would fail its
+startup probe and block the rollout, while the old pods keep running.
 
 1. Stop every pod: run `helm upgrade` with the values you run now and `--set replicaCount=0`.
-2. Wait until all pods are gone. Each waits out `drainTimeoutSeconds` (150 s by default), logs
-   `Drain allowance exhausted` and exits with an error, because no node is left to take its vnodes.
-   That is expected.
+2. Wait until all pods are gone. They exit with an error, because no node is left to take their
+   vnodes. That is expected. Releases before 0.46.1 wait out `drainTimeoutSeconds` (150 s by
+   default) first.
 3. Run `helm upgrade` with `image.tag` set to the new version and your usual `replicaCount`.
 
 With `autoscaling.enabled` the chart does not set the replica count. Use
 `kubectl scale statefulset my-laminardb --replicas=0` for step 1, and scale back to at least
 `replicaCount` after step 3.
 
-The same steps finish a version upgrade that is already stuck halfway. A rolling restart that keeps
-the version needs none of this.
+The same steps finish an upgrade that is already stuck halfway.
 
 ## 🔑 Custom Secrets, Credentials, & Kafka Configuration
 

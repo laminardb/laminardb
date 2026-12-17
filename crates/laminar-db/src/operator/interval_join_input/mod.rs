@@ -1598,10 +1598,11 @@ impl BoundedJoinInputNormalizer {
         state.logical_bytes = logical_bytes;
         state.refresh_capacity_charge()?;
         if state.accounted_state_bytes() > effective_limit {
-            return Err(DbError::Checkpoint(format!(
-                "bounded join input restored state accounts {} bytes; remaining limit is {effective_limit} bytes",
-                state.accounted_state_bytes()
-            )));
+            return Err(DbError::ManagedStateBudgetExceeded {
+                context: format!("bounded join input vnode {} restore", state.config.vnode),
+                accounted_bytes: state.accounted_state_bytes(),
+                limit_bytes: effective_limit,
+            });
         }
         Ok(state)
     }

@@ -14,14 +14,15 @@ use parking_lot::RwLock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{Discovery, DiscoveryError, NodeId, NodeInfo, NodeMetadata, NodeState};
+use super::{
+    Discovery, DiscoveryError, NodeId, NodeInfo, NodeMetadata, NodeState, CLUSTER_PROTOCOL_VERSION,
+};
 
 const MAX_METADATA_TAGS: usize = 32;
 const MAX_METADATA_TAG_KEY_BYTES: usize = 128;
 const MAX_METADATA_TAG_VALUE_BYTES: usize = 1_024;
 const MAX_METADATA_TAGS_ENCODED_BYTES: usize = 8 * 1_024;
 const PROCESS_INCARNATION_TAG: &str = "laminardb.process-incarnation";
-const DISCOVERY_PROTOCOL_VERSION: &str = "2";
 const DISCOVERY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct AbortTaskOnDrop(tokio::task::AbortHandle);
@@ -153,7 +154,7 @@ pub mod keys {
     pub const FAILURE_DOMAIN: &str = "node:failure_domain";
     /// Version key.
     pub const NODE_VERSION: &str = "node:version";
-    /// Exact discovery wire revision.
+    /// [`CLUSTER_PROTOCOL_VERSION`](super::super::CLUSTER_PROTOCOL_VERSION) of the node.
     pub const PROTOCOL_VERSION: &str = "node:discovery_protocol";
     /// Canonical JSON object containing the complete user/runtime metadata-tag map.
     pub const METADATA_TAGS: &str = "node:metadata_tags";
@@ -276,12 +277,9 @@ impl GossipDiscovery {
         let cores: u32 = kvs.get(keys::LOAD_CORES)?.parse().ok()?;
         let memory_bytes: u64 = kvs.get(keys::LOAD_MEMORY)?.parse().ok()?;
         let failure_domain = kvs.get(keys::FAILURE_DOMAIN).cloned();
-        let version = kvs
-            .get(keys::NODE_VERSION)
-            .filter(|version| version.as_str() == env!("CARGO_PKG_VERSION"))?
-            .clone();
+        let version = kvs.get(keys::NODE_VERSION)?.clone();
         kvs.get(keys::PROTOCOL_VERSION)
-            .filter(|version| version.as_str() == DISCOVERY_PROTOCOL_VERSION)?;
+            .filter(|version| version.parse() == Ok(CLUSTER_PROTOCOL_VERSION))?;
         let tags: HashMap<String, String> = {
             let encoded = kvs.get(keys::METADATA_TAGS)?;
             if encoded.len() > MAX_METADATA_TAGS_ENCODED_BYTES {
@@ -355,11 +353,10 @@ impl GossipDiscovery {
 
     /// Build the chitchat key-value set for the local node.
     fn local_kvs(info: &NodeInfo) -> Result<Vec<(String, String)>, DiscoveryError> {
-        if info.name.is_empty() || info.metadata.version != env!("CARGO_PKG_VERSION") {
-            return Err(DiscoveryError::Serialization(format!(
-                "gossip node name must be nonempty and version must be {:?}",
-                env!("CARGO_PKG_VERSION")
-            )));
+        if info.name.is_empty() {
+            return Err(DiscoveryError::Serialization(
+                "gossip node name must be nonempty".into(),
+            ));
         }
         Self::validate_metadata_tags(&info.metadata.tags, 0)?;
         Self::validate_process_incarnation(&info.metadata.tags)?;
@@ -384,7 +381,7 @@ impl GossipDiscovery {
             (keys::NODE_VERSION.into(), info.metadata.version.clone()),
             (
                 keys::PROTOCOL_VERSION.into(),
-                DISCOVERY_PROTOCOL_VERSION.into(),
+                CLUSTER_PROTOCOL_VERSION.to_string(),
             ),
             (keys::METADATA_TAGS.into(), encoded_tags),
         ];
@@ -616,7 +613,7 @@ impl GossipDiscovery {
                                 tracing::warn!(
                                     node_id,
                                     generation = cc_id.generation_id,
-                                    "excluding malformed highest gossip generation"
+                                    "excluding a peer with malformed gossip or another cluster protocol version"
                                 );
                             }
                         }
