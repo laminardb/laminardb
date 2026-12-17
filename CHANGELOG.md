@@ -2,8 +2,12 @@
 
 ## [Unreleased]
 
-Upgrading a cluster to this release: stop every node, then start them all on it. Later releases can
-replace one node at a time.
+## [0.46.0]
+
+Upgrading a cluster: stop every node, then start them all on 0.46.0. Earlier releases only accept
+peers of their own version, so a rolling update stops at the first replaced node. State, source
+positions and exactly-once sinks continue from the last committed checkpoint. From 0.46.0 on, an
+upgrade to a release with the same cluster protocol can replace one node at a time.
 
 ### Added
 
@@ -38,53 +42,6 @@ replace one node at a time.
   its later rows will not fall below. The floor moves the watermark as a row at that time would,
   when it names the source's watermark column, so a later row below the watermark is late. Its default calls `extract_watermark` and ignores the floor,
   so existing callbacks keep working.
-
-### Fixed
-
-- Every mode: a source with a watermark no longer faults when it emits a batch without rows to
-  advance its position. Before, the pipeline restarted with "Cannot extract timestamp from empty
-  batch".
-- Cluster: topology changes no longer run out. Every change stayed in the control record, which is
-  limited to 256 KiB, so a three-node cluster could take about 45 to 50 changes, not the 64 the
-  journal allows. At the limit every node stopped and restarted without end, and from about 44
-  changes on a node failure could not be recovered from. Finished changes now leave the record in
-  the background, or as soon as a new change needs their room, a cluster already stopped at the limit
-  starts again on this release, and a change the record still has no room for is refused. Older
-  releases cannot read a record that forgot a change: after 18 changes, or fewer on large clusters,
-  do not roll back to one.
-- Cluster: an idle leader reads the object store less. It checked the evidence of every recorded
-  topology change again after each lease renewal, which after 15 changes was about 200 requests a
-  second. It now checks a change once, and again only when the change has moved on.
-- Cluster: the checkpoints that topology changes started from are deleted once nothing needs them.
-  Each change kept its checkpoint, and every checkpoint before it that the cleanup had not reached
-  yet, for good. The first cleanup on this release also deletes those left by earlier releases.
-- State that fits `pipeline_max_managed_state_bytes` while a pipeline runs also fits when it
-  restarts, recovers or changes owner, in every mode. Restoring charged an estimate of the decoded
-  state, several times its real size, and the checkpoint bytes as well, so a pipeline well inside
-  its limit could stop with `LDB-4008` on its next start. Only the restored state is charged now.
-  The memory used to decode a checkpoint comes on top of the limit.
-- Every mode: an interval join whose restored state is above `pipeline_max_managed_state_bytes` now
-  stops the pipeline with `LDB-4008`, as aggregates and the temporal join do. It reported a checkpoint
-  error, so cluster recovery retried the restore instead of stopping.
-- Cluster: after a topology change, a recovery could need several rounds of about seven seconds
-  each. A node that was slower than the leader to consume a committed recovery Release found the
-  leader's announcement already cleared, rejected the Release and asked for another round.
-- Cluster: a node stopped while a topology change was in flight waited out the whole
-  `drain_timeout` and exited fenced, because the leader refuses a drain until the change settles and
-  a draining node stops driving it. A node now lets a topology change in flight finish before it
-  drains.
-- Cluster: stopping every node at once took the whole `drain_timeout` (150 s by default), because
-  each node waited for another one to take its vnodes. A node now stops waiting after it has seen no
-  other node for 5 s, and exits with `graceful drain incomplete`. A drain that ran out of time, or
-  found no other node, used to report the stable node identity lease as lost instead.
-
-## [0.46.0]
-
-Upgrading a cluster: stop every node, then start them all on 0.46.0. Nodes only accept peers of
-their own version, so a rolling update stops at the first replaced node. State, source positions
-and exactly-once sinks continue from the last committed checkpoint.
-
-### Added
 
 - Streams that unnest or project through subqueries and CTEs forward their input's event-time
   column when they repeat it unchanged, in every mode. A window, an interval join, a `UNION ALL` or
@@ -216,6 +173,43 @@ and exactly-once sinks continue from the last committed checkpoint.
   and after the process lease is lost, including during a migration.
 
 ### Fixed
+
+- Every mode: a source with a watermark no longer faults when it emits a batch without rows to
+  advance its position. Before, the pipeline restarted with "Cannot extract timestamp from empty
+  batch".
+- Cluster: topology changes no longer run out. Every change stayed in the control record, which is
+  limited to 256 KiB, so a three-node cluster could take about 45 to 50 changes, not the 64 the
+  journal allows. At the limit every node stopped and restarted without end, and from about 44
+  changes on a node failure could not be recovered from. Finished changes now leave the record in
+  the background, or as soon as a new change needs their room, a cluster already stopped at the limit
+  starts again on this release, and a change the record still has no room for is refused. Older
+  releases cannot read a record that forgot a change: after 18 changes, or fewer on large clusters,
+  do not roll back to one.
+- Cluster: an idle leader reads the object store less. It checked the evidence of every recorded
+  topology change again after each lease renewal, which after 15 changes was about 200 requests a
+  second. It now checks a change once, and again only when the change has moved on.
+- Cluster: the checkpoints that topology changes started from are deleted once nothing needs them.
+  Each change kept its checkpoint, and every checkpoint before it that the cleanup had not reached
+  yet, for good. The first cleanup on this release also deletes those left by earlier releases.
+- State that fits `pipeline_max_managed_state_bytes` while a pipeline runs also fits when it
+  restarts, recovers or changes owner, in every mode. Restoring charged an estimate of the decoded
+  state, several times its real size, and the checkpoint bytes as well, so a pipeline well inside
+  its limit could stop with `LDB-4008` on its next start. Only the restored state is charged now.
+  The memory used to decode a checkpoint comes on top of the limit.
+- Every mode: an interval join whose restored state is above `pipeline_max_managed_state_bytes` now
+  stops the pipeline with `LDB-4008`, as aggregates and the temporal join do. It reported a checkpoint
+  error, so cluster recovery retried the restore instead of stopping.
+- Cluster: after a topology change, a recovery could need several rounds of about seven seconds
+  each. A node that was slower than the leader to consume a committed recovery Release found the
+  leader's announcement already cleared, rejected the Release and asked for another round.
+- Cluster: a node stopped while a topology change was in flight waited out the whole
+  `drain_timeout` and exited fenced, because the leader refuses a drain until the change settles and
+  a draining node stops driving it. A node now lets a topology change in flight finish before it
+  drains.
+- Cluster: stopping every node at once took the whole `drain_timeout` (150 s by default), because
+  each node waited for another one to take its vnodes. A node now stops waiting after it has seen no
+  other node for 5 s, and exits with `graceful drain incomplete`. A drain that ran out of time, or
+  found no other node, used to report the stable node identity lease as lost instead.
 
 - Every mode: committed reads keep answering from the last committed checkpoint while the pipeline
   restarts. Before, they failed with "[LDB-8003] no checkpoint has committed yet" until the restart

@@ -381,7 +381,7 @@ Nodes accept peers that speak their cluster protocol, whatever their LaminarDB v
 releases with the same protocol, upgrade one node at a time and wait for `/ready` before the next;
 topology changes keep working meanwhile. One submitted while a node rejoins is refused with
 `LDB-6061` until the checkpoint that hands the node its vnodes commits, about 20 s in tests, and can
-then be retried. 0.46.1 is the first release that checks the protocol, so the upgrade to it, and to
+then be retried. 0.46.0 is the first release that checks the protocol, so the upgrade to it, and to
 any release whose changelog says that the protocol changed, needs a full stop: stop every node, then
 start them all on the new version. They continue from the last committed checkpoint. A node that
 speaks another protocol waits for peers and does not become healthy.

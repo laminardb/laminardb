@@ -132,17 +132,17 @@ above for production.
 
 ## Upgrading a cluster
 
-From 0.46.1 on, `helm upgrade` with a new `image.tag` replaces the pods of a cluster one at a time.
+From 0.46.0 on, `helm upgrade` with a new `image.tag` replaces the pods of a cluster one at a time.
 State, source positions and exactly-once sinks continue from the last committed checkpoint.
 
 Nodes of different versions work together while they speak the same cluster protocol. The upgrade to
-0.46.1, and to any later release whose changelog says that the protocol changed, needs a full stop
+0.46.0, and to any later release whose changelog says that the protocol changed, needs a full stop
 instead: in a rolling update the first replaced pod could not join the old ones, would fail its
 startup probe and block the rollout, while the old pods keep running.
 
 1. Stop every pod: run `helm upgrade` with the values you run now and `--set replicaCount=0`.
 2. Wait until all pods are gone. They exit with an error, because no node is left to take their
-   vnodes. That is expected. Releases before 0.46.1 wait out `drainTimeoutSeconds` (150 s by
+   vnodes. That is expected. Releases before 0.46.0 wait out `drainTimeoutSeconds` (150 s by
    default) first.
 3. Run `helm upgrade` with `image.tag` set to the new version and your usual `replicaCount`.
 
