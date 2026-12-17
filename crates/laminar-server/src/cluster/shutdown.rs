@@ -421,29 +421,34 @@ pub(super) async fn drain_local_vnodes(
     handle: &mut ClusterHandle,
     terminal: &tokio_util::sync::CancellationToken,
 ) -> DrainOutcome {
-    // Discovery and the rebalance control plane stay alive: peers must observe Draining and
-    // the leader must checkpoint and rotate our vnodes away before teardown.
-    let mut draining = handle.local_node.clone();
-    draining.state = NodeState::Draining;
-    if announce_node_state_with_bound(
-        &handle.discovery,
-        draining,
-        terminal,
-        "announce draining state",
-    )
-    .await
-    {
-        return DrainOutcome::AuthorityLost;
-    }
-    // A non-leader yields immediately. The certified current leader must keep renewing until
-    // it checkpoints its own predecessor cut; the target roster excludes it and transfers
-    // candidacy after the committed assignment is adopted.
-    if !handle.cluster_controller.begin_drain() {
-        handle.leader_lease.cancel();
-    }
-    let me = laminar_core::state::NodeId(handle.local_node.id.0);
     let drain = async {
-        match handle.cluster_controller.checkpoint_authority() {
+        // The leader refuses a drain while a topology change is in flight, and a draining node
+        // stops driving the change, so announcing Draining first stalls the drain.
+        while handle.db.topology_change_blocks_drain().await {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // Discovery and the rebalance control plane stay alive: peers must observe Draining and
+        // the leader must checkpoint and rotate our vnodes away before teardown.
+        let mut draining = handle.local_node.clone();
+        draining.state = NodeState::Draining;
+        if announce_node_state_with_bound(
+            &handle.discovery,
+            draining,
+            terminal,
+            "announce draining state",
+        )
+        .await
+        {
+            return DrainOutcome::AuthorityLost;
+        }
+        // A non-leader yields immediately. The certified current leader must keep renewing until
+        // it checkpoints its own predecessor cut; the target roster excludes it and transfers
+        // candidacy after the committed assignment is adopted.
+        if !handle.cluster_controller.begin_drain() {
+            handle.leader_lease.cancel();
+        }
+        let me = laminar_core::state::NodeId(handle.local_node.id.0);
+        let drained = match handle.cluster_controller.checkpoint_authority() {
             Ok(authority) => {
                 laminar_db::rebalance::wait_until_drained(
                     &handle.snapshot_store,
@@ -459,12 +464,18 @@ pub(super) async fn drain_local_vnodes(
                 warn!(%error, "Drain cannot certify assignment authority");
                 false
             }
+        };
+        if drained {
+            DrainOutcome::Drained
+        } else {
+            DrainOutcome::Incomplete
         }
     };
     let outcome = tokio::select! {
         biased;
         () = terminal.cancelled() => DrainOutcome::AuthorityLost,
-        drained = drain => if drained { DrainOutcome::Drained } else { DrainOutcome::Incomplete },
+        outcome = drain => outcome,
+        () = tokio::time::sleep(handle.drain_timeout) => DrainOutcome::Incomplete,
         () = wait_until_no_successor(
             handle.cluster_controller.members_watch(),
             handle.local_node.id,

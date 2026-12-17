@@ -27,6 +27,7 @@ pub(super) async fn installed() -> (
 async fn topology_activation_runtime_certification_keeps_intake_held_and_release_preserves_aggregate(
 ) {
     let (fixture, committed, probe) = installed().await;
+    assert!(fixture.db.topology_change_blocks_drain().await);
     let receipt = fixture
         .db
         .certify_installed_cluster_topology(committed.operation_id)
@@ -69,6 +70,7 @@ async fn topology_activation_runtime_certification_keeps_intake_held_and_release
     assert_eq!(active.migration_root, committed.migration_root);
     assert!(!fixture.db.topology_cut_hold.load(Ordering::Acquire));
     assert!(!fixture.db.source_gate.load(Ordering::Acquire));
+    assert!(fixture.db.topology_change_blocks_drain().await);
     let status = fixture.db.cluster_topology_status().await.unwrap();
     assert_eq!(status.committed_version.unwrap().get(), 2);
     assert_eq!(status.locally_active_version.unwrap().get(), 2);

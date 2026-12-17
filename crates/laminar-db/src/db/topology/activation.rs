@@ -27,6 +27,37 @@ enum ActivationAction {
 }
 
 impl LaminarDB {
+    /// Whether a topology change keeps this process from draining: it holds the change's cut, runs
+    /// its target unreleased, or the authority head blocks a drain. An unreadable authority does
+    /// not block.
+    pub async fn topology_change_blocks_drain(&self) -> bool {
+        if self.topology_cut_hold.load(Ordering::Acquire)
+            || self.held_topology_runtime_operation().is_some()
+        {
+            return true;
+        }
+        let Some(store) = self.catalog_manifest_store.lock().clone() else {
+            return false;
+        };
+        store.topology_change_blocks_drain().await.unwrap_or(false)
+    }
+
+    /// Operation whose installed runtime still holds intake: never released, or recovered but
+    /// not yet released.
+    pub(crate) fn held_topology_runtime_operation(&self) -> Option<TopologyOperationId> {
+        self.installed_topology_runtime
+            .lock()
+            .as_ref()
+            .filter(|binding| {
+                binding.released_sequence.is_none()
+                    && binding
+                        .recovery
+                        .as_ref()
+                        .is_none_or(|recovery| !recovery.released)
+            })
+            .map(|binding| binding.input.operation().operation_id)
+    }
+
     pub(crate) async fn refresh_released_topology_assignment(
         &self,
         controller: &laminar_core::cluster::control::ClusterController,

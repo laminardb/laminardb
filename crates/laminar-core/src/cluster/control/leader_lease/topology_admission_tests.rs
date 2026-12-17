@@ -65,6 +65,7 @@ async fn topology_driver_hint_tracks_progress_but_damaged_plan_never_grants_auth
         .await
         .unwrap()
         .is_none());
+    assert!(!authority.topology_change_blocks_drain().await.unwrap());
     let (lease, assignments, plan, target) = fixture(&authority).await;
     let admitted = authority
         .admit_topology_plan(&lease.proof(), &assignments, &plan, &target)
@@ -74,10 +75,17 @@ async fn topology_driver_hint_tracks_progress_but_damaged_plan_never_grants_auth
         authority.latest_topology_operation_hint().await.unwrap(),
         Some((plan.operation_id, admitted.status_sequence))
     );
+    assert!(authority.topology_change_blocks_drain().await.unwrap());
+    let proposal = drain(&assignments, &lease).await;
+    assert!(authority
+        .publish_assignment_drain(&lease.proof(), &assignments, &proposal)
+        .await
+        .is_err());
     let aborted = authority
         .abort_topology_plan(&lease.proof(), plan.operation_id, &admitted.plan)
         .await
         .unwrap();
+    assert!(!authority.topology_change_blocks_drain().await.unwrap());
     assert_eq!(
         authority.latest_topology_operation_hint().await.unwrap(),
         Some((plan.operation_id, aborted.status_sequence))

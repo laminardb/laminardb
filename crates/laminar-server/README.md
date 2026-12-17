@@ -357,8 +357,9 @@ assignment, and the new owners range-restore the committed donor frames before i
 
 - **Scale out:** start another node with a new stable `node_id`. The leader adds it after the
   rebalance debounce and a handoff checkpoint.
-- **Graceful scale in:** send SIGTERM. The node announces `Draining` and waits up to
-  `server.drain_timeout` (default `checkpoint.timeout` + 30 s) for the leader to move its vnodes.
+- **Graceful scale in:** send SIGTERM. Within `server.drain_timeout` (default
+  `checkpoint.timeout` + 30 s) the node lets a topology change in flight finish, announces
+  `Draining`, and waits for the leader to move its vnodes.
   The value must be at least `checkpoint.timeout`. If the allowance runs out, the node stops
   fenced and exits with `graceful drain incomplete`. Its process lease then expires and survivors
   recover its vnodes from the last committed checkpoint, the same as a failed owner. A node that
