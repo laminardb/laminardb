@@ -569,7 +569,13 @@ async fn history_export_keeps_every_event_including_deletes() {
             .flatten()
             .flatten()
         {
-            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+            // Publishing links a `.tmp` file to its final name before removing it, so reading
+            // `.tmp` files could count a row twice.
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(&path) {
                 rows.extend(
                     text.lines()
                         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()),
