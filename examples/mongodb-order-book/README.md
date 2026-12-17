@@ -77,8 +77,10 @@ resume token, and `check.py` still reports equality.
 
 ## Add a view while it runs
 
-With the server and the feeder running, add this view to the `sql` in `config.toml`, before the
-closing `"""`, and save the file:
+With the server and the feeder running, wait until `top_of_book` returns rows: its copy starts
+only once the first checkpoint has committed, and before that the server does not apply a changed
+`sql` until a restart. Then add this view to the `sql` in `config.toml`, before the closing `"""`,
+and save the file:
 
 ```sql
 CREATE MATERIALIZED VIEW spreads AS
