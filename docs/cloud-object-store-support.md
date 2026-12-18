@@ -1,6 +1,6 @@
 # Cloud object-store support
 
-**Status:** current implementation boundary, 2026-09-23
+**Status:** current implementation boundary, 2026-12-18
 
 Cloud storage is a backend capability, not a file or table format. This page records support for
 each storage consumer separately. It also separates code/configuration support from evidence: a
@@ -14,41 +14,41 @@ build, unit test, or emulator run is not native-provider certification.
   evidence.
 - **Native integration-tested**: all required native integration tests ran against the exact commit
   and produced an eligible JSON artefact.
-- **Native fault-soak certified**: the protected native fault workflow passed without skips against
-  the exact commit and uploaded eligible evidence.
+- **Native fault-soak certified**: the native fault tests passed without skips against the exact
+  commit and produced eligible evidence.
 - **Exact-delivery admitted**: production admission permits the composition. Admission is an
   independent fail-closed policy, not a consequence of compilation or a single integration test.
 - **Experimental**: usable behind an explicit feature, but either its upstream implementation or
   LaminarDB evidence is not yet sufficient for general-availability claims.
 - **Unsupported**: rejected at configuration/startup before backend I/O.
 
-No native AWS, Azure, or GCS evidence artefact was produced while preparing this change. The
-protected workflow exists for future runs, but an unexecuted or skipped job does not certify its
-provider.
+No CI workflow runs the native AWS, Azure or GCS tests. They run by hand against a real provider
+(see [Native evidence](#native-evidence)), and a provider without a current evidence artefact is not
+certified.
 
 **Azure checkpoint certification status (2026-09-17):** Azure Blob/ADLS checkpoint storage is
 certified by local native runs against Azure Blob, not by CI. Seventeen instrumented native CI
 runs (PRs #521–#537) proved the checkpoint/recovery machinery correct end to end on native
 Azure — including complete kill-recovery rounds with Release publication and consumption — but
 the soak's recovery liveness window cannot be met reliably on 4-CPU hosted runners: a latency
-limit of that runner class, not a correctness gap. The workflow's weekly schedule was removed
-(dispatch it manually for aws/gcs). Local certification: run the three-node checkpoint soak
+limit of that runner class, not a correctness gap, so the native CI workflow was removed. Local
+certification: run the three-node checkpoint soak
 with `--features cluster,kafka,azure` against a native Azure container
 (`LAMINAR_NATIVE_CLOUD=1`, `AZURE_USE_AZURE_CLI=true`) and archive the three evidence JSONs
 bound to the tested SHA.
 
 ## Capability matrix
 
-“Native job” means a protected job is implemented but has not established certification for the
-current commit. “ALO” means at-least-once only in cluster mode.
+“Native tests” means native test suites exist for the consumer but have not established
+certification for the current commit. “ALO” means at-least-once only in cluster mode.
 
 | Consumer | AWS S3 | Azure Blob / ADLS Gen2 | Google Cloud Storage | Local filesystem | S3-compatible endpoint |
 |---|---|---|---|---|---|
-| Checkpoint/recovery | URI/config; native capability + fault jobs; no current artefact | URI/config; Azurite Blob conditional/CAS/fault smoke job; native capability + fault jobs; local-native certification, no CI artefact (see status note) | URI/config; GCS-emulator basic I/O/restart smoke only; no emulator multipart/CAS/fault evidence; keyless native job enabled; no current native artefact | Supported through the built-in local directory; only absolute `file://` URLs classify as node-durable | URI/config; MinIO smoke coverage; compatibility tier only |
-| Delta source | URI/config; MinIO smoke; native job; replayable change feed, exactly-once certified; in a cluster on one node at a time | URI/config; Azurite read/reopen smoke job; native job; no current native artefact | URI/config; GCS-emulator read/reopen smoke job; keyless native job enabled; no current native artefact | Supported | MinIO smoke; compatibility tier only |
-| Delta sink | URI/config; MinIO smoke; native job; S3/S3A cluster exact admission retained | URI/config; coordinated-publication emulator smoke job; native job; cluster ALO only | URI/config; emulator append/read/reopen smoke at ALO only; keyless native job enabled; no current native artefact; cluster ALO only | Supported; local coordinated delivery rules apply | MinIO smoke; S3/S3A cluster exact requires native ETag conditional put and a successful atomic conditional-create startup probe. Any configured `s3_locking_provider` and enabled unsafe-rename mode are rejected; a lock provider is not required. |
-| Iceberg source | REST + S3/file wiring; append read exactly-once certified, cluster EO and ALO with `read.splits`; MinIO smoke; native job | **Experimental** `iceberg-azure`; native job; no current artefact | `iceberg-gcs`; native job; no current artefact | Supported by `iceberg` | MinIO smoke; SeaweedFS process-kill exactly-once tests and a three-node split soak leg exactly-once into Delta; compatibility tier only |
-| Iceberg sink | REST + S3/file wiring; existing direct-S3 admission retained; native job | **Experimental** `iceberg-azure`; ALO only; no current artefact | `iceberg-gcs`; ALO only; no current artefact | Supported; local coordinated delivery rules apply | MinIO smoke; no native certification claim |
+| Checkpoint/recovery | URI/config; native capability + fault tests; no current artefact | URI/config; Azurite Blob conditional/CAS/fault smoke job; native capability + fault tests; local-native certification, no CI artefact (see status note) | URI/config; GCS-emulator basic I/O/restart smoke only; no emulator multipart/CAS/fault evidence; keyless native tests; no current native artefact | Supported through the built-in local directory; only absolute `file://` URLs classify as node-durable | URI/config; MinIO smoke coverage; compatibility tier only |
+| Delta source | URI/config; MinIO smoke; native tests; replayable change feed, exactly-once certified; in a cluster on one node at a time | URI/config; Azurite read/reopen smoke job; native tests; no current native artefact | URI/config; GCS-emulator read/reopen smoke job; keyless native tests; no current native artefact | Supported | MinIO smoke; compatibility tier only |
+| Delta sink | URI/config; MinIO smoke; native tests; S3/S3A cluster exact admission retained | URI/config; coordinated-publication emulator smoke job; native tests; cluster ALO only | URI/config; emulator append/read/reopen smoke at ALO only; keyless native tests; no current native artefact; cluster ALO only | Supported; local coordinated delivery rules apply | MinIO smoke; S3/S3A cluster exact requires native ETag conditional put and a successful atomic conditional-create startup probe. Any configured `s3_locking_provider` and enabled unsafe-rename mode are rejected; a lock provider is not required. |
+| Iceberg source | REST + S3/file wiring; append read exactly-once certified, cluster EO and ALO with `read.splits`; MinIO smoke; native tests | **Experimental** `iceberg-azure`; native tests; no current artefact | `iceberg-gcs`; native tests; no current artefact | Supported by `iceberg` | MinIO smoke; SeaweedFS process-kill exactly-once tests and a three-node split soak leg exactly-once into Delta; compatibility tier only |
+| Iceberg sink | REST + S3/file wiring; existing direct-S3 admission retained; native tests | **Experimental** `iceberg-azure`; ALO only; no current artefact | `iceberg-gcs`; ALO only; no current artefact | Supported; local coordinated delivery rules apply | MinIO smoke; no native certification claim |
 | Files source (Parquet/CSV/JSON) | CSV/JSON/text with declared columns; exactly-once certified; cluster EO and ALO with `splits` | URI/config only; no emulator or native evidence | URI/config only; no emulator or native evidence | Supported | SeaweedFS end-to-end restart and process-kill exactly-once tests, and three-node split soak legs at-least-once and exactly-once into Delta; compatibility tier only |
 | Files sink (Parquet/CSV/JSON) | Unsupported remote URL | Unsupported remote URL | Unsupported remote URL | Supported | Unsupported remote URL |
 
@@ -159,10 +159,10 @@ not cache refreshable tokens or replace SDK/provider default chains with static 
   `adls.client-secret`, and `adls.authority-host`. `storage.endpoint` maps to S3/GCS only;
   the pinned experimental AzDLS adapter derives its endpoint from the fully qualified URL.
 
-The code-side GCS WIF gate is closed, so protected checkpoint and Delta jobs include GCS on manual
-and scheduled matrices. This is not a GCS certification or delivery-admission claim: promotion
-still requires protected environment setup and eligible exact-commit native capability and fault
-artefacts. The GCS Iceberg job continues to use OpenDAL's independent credential implementation.
+The code-side GCS workload identity gate is closed, so the native checkpoint and Delta tests accept
+GCS. This is not a GCS certification or delivery-admission claim: promotion still requires eligible
+exact-commit native capability and fault artefacts. The GCS Iceberg test uses OpenDAL's independent
+credential implementation.
 
 Endpoint overrides are classified in diagnostics without hostname, path, query, bucket, account,
 container, or object key. An S3 override is **S3-compatible**, while Azure/GCS overrides are
@@ -189,34 +189,43 @@ behaviour. The GCS-compatible container does not establish native generation, id
 service behaviour. Artefacts from this workflow therefore say `native_or_emulator=emulator` and are
 do not establish native-provider behaviour.
 
-## Native evidence workflow
+## Native evidence
 
-`.github/workflows/native-cloud-object-store-soak.yml` runs only on a protected schedule or manual
-dispatch. It uses OIDC/workload identity and unique prefixes of the form
-`laminardb-tests/<sha>/<run-id>/<suite>/<uuid>/`. Each provider job rejects endpoint overrides,
-requires a native marker, treats missing setup as failure, rejects exact-delivery selection until a
-matching provider fault contract exists, cleans up in an always path, validates the tested SHA and
-zero-skip result, and uploads JSON evidence.
+The native suites are ignored tests that run only with `LAMINAR_NATIVE_CLOUD=1`; with
+`LAMINAR_NATIVE_CLOUD_REQUIRED=1` missing setup fails instead of skipping. They reject endpoint
+overrides and use an ambient identity (`LAMINAR_NATIVE_AUTH_SOURCE` names its category, for example
+`azure-cli` or `application-default`). The conformance, Delta and Iceberg tests write JSON evidence
+bound to `LAMINAR_TESTED_SHA` into `LAMINAR_CLOUD_EVIDENCE_DIR`; keep the checkpoint process soak's
+log with the tested SHA. `LAMINAR_NATIVE_CLOUD_PROVIDER` is `aws`, `azure` or `gcs`. Point the
+provider URL at a fresh prefix such as `<bucket>/laminardb-tests/<sha>/<run-id>/<suite>/` and run
+the cleanup command for it afterwards.
 
-Protected GitHub environments named `native-cloud-aws`, `native-cloud-azure`, and
-`native-cloud-gcs` supply only identifiers and locations:
+| Suite | Command (`<p>` is the provider feature: `aws`, `azure` or `gcs`) |
+|---|---|
+| Object-store conformance | `cargo test -p laminar-core --no-default-features --features <p> --test object_store_conformance native_object_store_conformance -- --ignored --exact` |
+| Checkpoint fault contract | the same command with `native_checkpoint_store_fault_contract` |
+| Checkpoint process soak | `cargo test --profile soak -p laminar-server --no-default-features --features cluster,kafka,<p> --test cluster_soak three_node_alo_join_kill9_soak -- --ignored --exact` |
+| Delta | `cargo test -p laminar-connectors --no-default-features --features delta-lake-<s3, azure or gcs>,testing --test native_delta_cloud -- --ignored` |
+| Iceberg | `cargo test -p laminar-connectors --no-default-features --features <iceberg, iceberg-azure or iceberg-gcs> --test native_iceberg_cloud native_iceberg_append_scan_restart -- --ignored --exact` |
+| Cleanup | the conformance command with `native_cleanup_prefix`, and `LAMINAR_NATIVE_CLEANUP_URL` set to the run's prefix |
 
-- AWS: OIDC-trusted role, region, and `LAMINAR_AWS_TEST_URL`; grant list/read/create/update/delete
-  only for the pre-provisioned test bucket/prefix.
-- Azure: federated client, tenant and subscription identifiers plus `LAMINAR_AZURE_TEST_URL`; grant
-  the federated service principal the built-in **Storage Blob Data Contributor** role at the test
-  container scope. Management-plane Owner, Contributor, or Storage Account Contributor alone is
-  insufficient. The conformance cleanup uses Blob Batch, whose parent request needs blob write and
-  whose subrequests need blob delete; any role-assignment condition must allow both under the
-  generated `laminardb-tests/` prefix. Use a fully qualified
+Each provider needs a test location and an identity limited to it:
+
+- AWS: `LAMINAR_AWS_TEST_URL` and a region; grant list/read/create/update/delete only for the
+  pre-provisioned test bucket/prefix.
+- Azure: `LAMINAR_AZURE_TEST_URL`; grant the identity the built-in **Storage Blob Data
+  Contributor** role at the test container scope. Management-plane Owner, Contributor, or Storage
+  Account Contributor alone is insufficient. The conformance cleanup uses Blob Batch, whose parent
+  request needs blob write and whose subrequests need blob delete; any role-assignment condition
+  must allow both under the generated `laminardb-tests/` prefix. Use a fully qualified
   `abfss://filesystem@account.dfs.<suffix>` or `wasbs://container@account.blob.<suffix>` URL so the
   account, filesystem/container, and native endpoint are derived without another identifier.
   Generic HTTPS and signed URLs are rejected. Iceberg additionally uses
   `LAMINAR_AZURE_ICEBERG_TEST_URL` in the same fully qualified form.
-- GCP: Workload Identity Provider, service account, project, and `LAMINAR_GCS_TEST_URL`; grant
-  object list/read/create/update/delete only for the test bucket/prefix.
-- Iceberg jobs additionally require the provider-specific
-  `LAMINAR_<PROVIDER>_ICEBERG_CATALOG_URI` and a pre-provisioned REST catalogue/namespace policy.
+- GCP: `LAMINAR_GCS_TEST_URL`; grant object list/read/create/update/delete only for the test
+  bucket/prefix.
+- Iceberg tests additionally require `LAMINAR_ICEBERG_CATALOG_URI`, `LAMINAR_ICEBERG_NAMESPACE` and
+  a pre-provisioned REST catalogue/namespace policy.
 
 Actual account IDs, project IDs, tenant IDs, bucket names, secrets, and signed URLs must never be
 committed. Emulator runs belong in pull-request smoke coverage and must report
