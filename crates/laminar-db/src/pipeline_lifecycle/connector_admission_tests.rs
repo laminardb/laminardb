@@ -1129,7 +1129,7 @@ fn ibmmq_runs_in_cluster_on_one_node_at_least_once() {
 
 #[cfg(all(feature = "cluster", feature = "mongodb-cdc"))]
 #[test]
-fn a_mongodb_change_stream_runs_in_cluster_on_one_node_at_least_once() {
+fn a_mongodb_change_stream_runs_in_cluster_on_one_node_exactly_once() {
     use super::{admit_source_recovery_contract, cluster_assignment_scoped};
 
     let registry = laminar_connectors::registry::ConnectorRegistry::new();
@@ -1157,9 +1157,29 @@ fn a_mongodb_change_stream_runs_in_cluster_on_one_node_at_least_once() {
     for config in [&config, &document] {
         assert!(cluster_assignment_scoped(source.contract(config).unwrap()));
         assert_eq!(admit(config, DeliveryGuarantee::AtLeastOnce), Ok(()));
-        let error = admit(config, DeliveryGuarantee::ExactlyOnce).unwrap_err();
-        assert!(error.contains("across cluster nodes"), "{error}");
+        assert_eq!(admit(config, DeliveryGuarantee::ExactlyOnce), Ok(()));
     }
+    // Documents feed a temporal join as its right side.
+    assert_eq!(
+        admit_temporal_source_contract(
+            source.contract(&document).unwrap(),
+            TemporalSourceRole::Right,
+            true,
+            false,
+            DeliveryGuarantee::ExactlyOnce,
+            true,
+            RuntimeMode::Cluster,
+        ),
+        Ok(())
+    );
+
+    // An idle event-time floor follows when empty reads return, on one node or in a cluster.
+    let mut idle = document.clone();
+    idle.set("change.time.column", "changed_at");
+    idle.set("change.time.idle.advance", "true");
+    assert_eq!(admit(&idle, DeliveryGuarantee::AtLeastOnce), Ok(()));
+    let error = admit(&idle, DeliveryGuarantee::ExactlyOnce).unwrap_err();
+    assert!(error.contains("not production-certified"), "{error}");
 
     // The initial copy stays rejected in cluster, in either output mode, naming the setting.
     for base in [&config, &document] {

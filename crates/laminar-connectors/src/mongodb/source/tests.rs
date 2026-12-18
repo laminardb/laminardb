@@ -1098,31 +1098,48 @@ fn exactly_once_is_certified_in_every_output_mode_without_an_idle_event_time() {
         }
         config
     };
-    for options in [
-        &[][..],
-        &[("snapshot.mode", "initial")],
-        &[
-            ("output.mode", "document"),
-            ("full.document.mode", "required"),
-        ],
-        &[
-            ("output.mode", "document"),
-            ("full.document.mode", "required"),
-            ("snapshot.mode", "initial"),
-        ],
-        &[
-            ("output.mode", "changelog"),
-            ("full.document.mode", "required"),
-            ("snapshot.mode", "initial"),
-        ],
-        &[("output.mode", "insert")],
-        &[("output.mode", "insert"), ("snapshot.mode", "initial")],
+    for (options, in_cluster) in [
+        (&[][..], true),
+        (&[("snapshot.mode", "initial")], false),
+        (
+            &[
+                ("output.mode", "document"),
+                ("full.document.mode", "required"),
+            ],
+            true,
+        ),
+        (
+            &[
+                ("output.mode", "document"),
+                ("full.document.mode", "required"),
+                ("snapshot.mode", "initial"),
+            ],
+            false,
+        ),
+        (
+            &[
+                ("output.mode", "changelog"),
+                ("full.document.mode", "required"),
+                ("snapshot.mode", "initial"),
+            ],
+            false,
+        ),
+        (&[("output.mode", "insert")], false),
+        (
+            &[("output.mode", "insert"), ("snapshot.mode", "initial")],
+            false,
+        ),
     ] {
-        assert!(
-            source
-                .contract(&configured(options))
-                .unwrap()
-                .is_exact_delivery_certified(),
+        let contract = source.contract(&configured(options)).unwrap();
+        assert!(contract.is_exact_delivery_certified(), "{options:?}");
+        assert_eq!(
+            contract.is_cluster_exact_delivery_certified(),
+            in_cluster,
+            "{options:?}"
+        );
+        assert_eq!(
+            contract.supports_cluster_singleton_placement(),
+            in_cluster,
             "{options:?}"
         );
     }
@@ -1142,6 +1159,10 @@ fn exactly_once_is_certified_in_every_output_mode_without_an_idle_event_time() {
     ] {
         let contract = source.contract(&configured(options)).unwrap();
         assert!(!contract.is_exact_delivery_certified(), "{options:?}");
+        assert!(
+            !contract.is_cluster_exact_delivery_certified(),
+            "{options:?}"
+        );
     }
 }
 
@@ -1165,6 +1186,7 @@ fn exactly_once_certification_leaves_the_hashed_contract_as_released() {
     ] {
         let contract = source.contract(&config).unwrap();
         assert!(contract.is_exact_delivery_certified());
+        assert!(contract.is_cluster_exact_delivery_certified());
         assert_eq!(serde_json::to_string(&contract).unwrap(), released);
     }
 }

@@ -302,13 +302,30 @@ jobs:
             discovery: gossip
             emulator: "0"
             checkpoint_ms: "500"
-            # One node at a time follows the change stream, and the source moves through the kills
-            # and rejoins; the oracle requires every acknowledged id in the output collection.
+            # One node at a time follows the change stream, and the source moves through the
+            # kills, rejoins and a paused reader; the oracle requires every acknowledged id in the
+            # output collection.
             rps: "250"
             visibility_ms: "10000"
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs mongodb mongodb-rs
+          - label: Cluster EO MongoDB source to Delta (gossip)
+            test: mongodb_source::three_node_mongodb_source_delta_eo_kill9_soak
+            features: cluster,aws,kafka,mongodb-cdc,delta-lake-s3
+            delivery: eo
+            topology: cluster-mongodb-source-eo
+            discovery: gossip
+            emulator: "1"
+            # The same rounds exactly-once into Delta on S3 through a stream; after every round
+            # the table may hold no id twice, and at the end it holds every acknowledged id once.
+            checkpoint_ms: "2000"
+            rps: "250"
+            visibility_ms: "120000"
+            slo_mode: observe
+            visibility_slo_mode: observe
+            services: seaweedfs mongodb-rs
+            candidate: "true"
           - label: Cluster ALO MongoDB document temporal source (gossip)
             test: mongodb_document_source::three_node_mongodb_document_temporal_kill9_soak
             features: cluster,aws,kafka,mongodb-cdc

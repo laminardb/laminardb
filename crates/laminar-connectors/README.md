@@ -15,7 +15,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 |-----------|-------------|----------|--------|
 | Kafka | `kafka` | Replayable ALO with typed record metadata; exact-certified input for coordinated EO pipelines | Implemented |
 | PostgreSQL CDC | `postgres-cdc` | Logical replication of one table as typed keyed upserts or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and in a cluster on one node at a time | Implemented |
-| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations, a retractable changelog or typed rows of inserted documents; optional initial snapshot; exactly-once on a replica set, embedded/single-node; at-least-once without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
+| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations, a retractable changelog or typed rows of inserted documents; optional initial snapshot; exactly-once on a replica set; in a cluster `history` and `document` without a snapshot, on one node at a time (`document` as a temporal join's right side) | Implemented |
 | NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence and the source is exactly-once certified, embedded/single-node, and in a cluster on one node at a time, or with `splits` one channel per subject partition on its vnode owner ([replay](#nats-jetstream-replay)) | Implemented |
 | RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time except with `FORMAT FPML` ([guide](../../docs/RABBITMQ.md)) | Implemented |
 | IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set and a format other than FPML ([guide](../../docs/IBMMQ.md)) | Implemented |
@@ -418,10 +418,10 @@ token's contents.
 - At-least-once. Sinks are idempotent per key or event id, so replay after a crash converges.
   Writes across MongoDB, PostgreSQL and a lakehouse are not one transaction: one target may
   briefly lead another, and a replayed history record keeps its `event_id`.
-- Exactly-once in embedded and single-node mode, in every output mode, with or without the
-  copy, into the sinks that publish at checkpoints (Delta Lake, Iceberg append, Kafka with
-  `delivery.guarantee = 'exactly_once'`; [`docs/DELIVERY_GUARANTEES.md`](../../docs/DELIVERY_GUARANTEES.md)
-  lists the pairs). A checkpoint's resume token covers exactly the changes emitted before it, so a
+- Exactly-once in every output mode, with or without the copy, and in a cluster in the modes it
+  runs ([Cluster](#cluster)), into the sinks that publish at checkpoints (Delta Lake, Iceberg
+  append, Kafka with `delivery.guarantee = 'exactly_once'`;
+  [`docs/DELIVERY_GUARANTEES.md`](../../docs/DELIVERY_GUARANTEES.md) lists the pairs). A checkpoint's resume token covers exactly the changes emitted before it, so a
   restart reads every later change once and the sink publishes it once. A checkpoint can fall
   between the changes of one MongoDB transaction; the rest follow in the next one.
   - Replica sets only: on a sharded cluster the source refuses to start.
@@ -430,7 +430,6 @@ token's contents.
     reproduce.
   - A recovery must fall within the oplog window, the pre- and post-image retention and, during
     a copy, the snapshot history window. Outside them the source stops, as at at-least-once.
-  - A cluster runs the source at-least-once only.
 - Checkpoints store the last *emitted* resume token, never the reader's newer position, plus a
   row sequence. Idle post-batch tokens advance progress only after every earlier event.
 - A saved token does not reserve oplog history. Size the oplog for the longest outage.
@@ -458,9 +457,11 @@ token's contents.
   When it fails, a survivor resumes after the committed resume token. When the source moves at
   a rescale or a rejoin, the node giving it up stops at the handoff checkpoint and the node
   taking it resumes from there.
+- Exactly-once as on one node: the cut a survivor or the next owner resumes from holds exactly
+  the changes emitted before it.
 - A new source starts at the latest change when its first owner opens it. Until a checkpoint
   commits its position, a restart starts at the latest change again, as a single node does
-  before its first checkpoint.
+  before its first checkpoint. Under exactly-once, nothing it read before then was published.
 - A source that a topology change adds to a running cluster starts at the stream position
   recorded when the change was sealed. That position must still be in the oplog when the owner
   opens the source.

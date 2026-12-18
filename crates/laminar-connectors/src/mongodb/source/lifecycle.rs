@@ -387,10 +387,11 @@ impl SourceConnector for MongoDbCdcSource {
         let contract = SourceContract::new(consistency, SourceTopology::Singleton, input_mode);
         // An idle event-time floor follows when empty reads return, which a replay does not
         // reproduce.
-        let contract = if parsed.advances_idle_event_time() {
-            contract
-        } else {
+        let certified = !parsed.advances_idle_event_time();
+        let contract = if certified {
             contract.with_unhashed_exact_delivery_certification()
+        } else {
+            contract
         };
         let contract = if parsed.output_mode.projects_documents() {
             contract.with_row_positions(SourceRowPositionCapability::OrderedDeterministic)
@@ -402,7 +403,11 @@ impl SourceConnector for MongoDbCdcSource {
                 "cluster MongoDB CDC sources do not support output.mode=insert; it runs only in embedded and single-node mode",
             ),
             // Any one node may follow the change stream: it resumes after the committed token,
-            // the whole cursor (projected updates carry their images).
+            // the whole cursor (projected updates carry their images), so a handoff cut is as
+            // exact as a restart's.
+            (_, SnapshotMode::Never) if certified => contract
+                .with_cluster_singleton_placement()
+                .with_unhashed_cluster_exact_delivery_certification(),
             (_, SnapshotMode::Never) => contract.with_cluster_singleton_placement(),
             (_, SnapshotMode::Initial) => contract.with_cluster_singleton_refusal(
                 "cluster MongoDB CDC sources require snapshot.mode=never; the initial copy runs only in embedded and single-node mode",
