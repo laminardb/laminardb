@@ -141,7 +141,10 @@ interval = "10s"
 ```
 
 Then either start a PostgreSQL server with an `instruments` table and set `POSTGRES_URL`, or
-replace the example `[[lookup]]` and `[[pipeline]]` sections with your own. Add a
+replace the example `[[lookup]]` and `[[pipeline]]` sections with your own. The lookup connects
+with verified TLS and refuses a password, so `POSTGRES_URL` names a role that needs none, with
+`?user=` rather than `user@host`; the comments in `examples/laminardb.toml` show how to turn TLS
+off for a local database. Add a
 `docker-compose.override.yml` next to `docker-compose.yml`:
 
 ```yaml
@@ -151,6 +154,7 @@ services:
       - ./laminardb.local.toml:/etc/laminardb/laminardb.toml:ro
     environment:
       - LAMINAR_CONSOLE_TOKEN
+      - POSTGRES_URL
       - RUST_LOG=laminardb=info,laminar_server=info,laminar_db=info,laminar_core=info,laminar_sql=info,laminar_connectors=info
 ```
 
@@ -234,8 +238,9 @@ Create the console token Secret in the target namespace, then install the chart 
 LaminarDB Helm repository:
 
 ```bash
+export LAMINAR_CONSOLE_TOKEN="$(openssl rand -hex 32)"
 kubectl create secret generic laminardb-console \
-  --from-literal=token="$(openssl rand -hex 32)"
+  --from-literal=token="$LAMINAR_CONSOLE_TOKEN"
 
 helm repo add laminardb https://laminardb.io/charts
 helm repo update

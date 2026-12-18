@@ -113,9 +113,11 @@ TARGET=x86_64-unknown-linux-gnu   # or aarch64-apple-darwin, x86_64-unknown-linu
 ASSET="laminardb-server-$TARGET-$TAG.tar.gz"
 curl -fLO "https://github.com/laminardb/laminardb/releases/download/$TAG/$ASSET"
 curl -fLO "https://github.com/laminardb/laminardb/releases/download/$TAG/SHA256SUMS"
-grep " $ASSET\$" SHA256SUMS | sha256sum -c -   # macOS: shasum -a 256 -c -
-mkdir -p laminardb && tar -xzf "$ASSET" -C laminardb   # the archive has no top-level folder
-./laminardb/laminardb --config laminardb.toml
+# Extract and run only when the checksum matches (on macOS use shasum -a 256 -c -).
+# The archive has no top-level folder, so extract it into one.
+grep " $ASSET\$" SHA256SUMS | sha256sum -c - \
+  && mkdir -p laminardb && tar -xzf "$ASSET" -C laminardb \
+  && ./laminardb/laminardb --config laminardb.toml
 ```
 
 The [deployment guide](deploy/README.md) covers Docker Compose, Kubernetes and operations.
@@ -307,9 +309,9 @@ curl -s http://localhost:8080/api/v1/sql -H "Authorization: Bearer $LAMINAR_CONS
   -H 'Content-Type: application/json' \
   -d '{"sql": "SELECT * FROM tick_totals", "read_level": "committed"}'
 
-# The same view over the PostgreSQL wire protocol, after adding
-# pgwire_bind = "127.0.0.1:5433" under [server]. A loopback listener in a container is
-# reachable only from inside it, so for the quick start run psql in the container's network:
+# The same view over the PostgreSQL wire protocol. Add pgwire_bind = "127.0.0.1:5433" under
+# [server] and run `docker restart laminardb`: a [server] change needs a restart. A loopback
+# listener in a container is reachable only from inside it, so run psql in its network:
 docker run --rm --network container:laminardb postgres:17 \
   psql "host=127.0.0.1 port=5433 user=laminar" -c "SELECT * FROM tick_totals"
 ```
@@ -526,8 +528,9 @@ request, dependents first; a reset object processes only new input. A new Kafka 
 `'startup.mode' = 'earliest'` or `'latest'`. The cluster pauses at a checkpoint and returns an
 asynchronous receipt, and every required node must be ready to resume. The vnode owner map then
 stays frozen until the new topology is active and has committed its own checkpoint, so do not
-scale in or out until then. A single node migrates the same way from a script sent to
-`POST /api/v1/sql` or a configuration reload. See [topology changes](https://laminardb.io/docs/#topology-changes)
+scale in or out until then. A single node migrates from a script sent to `POST /api/v1/sql` or a
+configuration reload, but resets an object in two steps: drop it in one migration and create it
+in the next. See [topology changes](https://laminardb.io/docs/#topology-changes)
 and the [REST API](https://laminardb.io/docs/#rest-api).
 
 ### Upgrades

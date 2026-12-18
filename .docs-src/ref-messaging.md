@@ -125,7 +125,7 @@ These options behave as for the [NATS source](#nats-source).
 
 - The checks on the target stream are deliberate: one replica survives a process restart but not the loss of a server, so the sink refuses a stream with fewer than 3 replicas or with memory storage.
 - `dedup.id.column` removes duplicates only inside the stream's `duplicate_window`. Make the window longer than the checkpoint interval plus the time a recovery takes; the sink refuses to open below `min.duplicate.window.ms`.
-- Subject, header and deduplication columns are also written into the payload. With `FORMAT RAW` there is no room for them, so build the payload in a `CREATE STREAM` first and keep the routing columns out of the raw column.
+- Subject, header and deduplication columns are also written into the payload. `FORMAT RAW` takes a query of exactly one column, so with RAW a routing column can only be that same column: use a fixed `subject`, or `FORMAT JSON` or `CSV` when each message needs its own subject, headers or deduplication id.
 - Each message, headers included, must fit the server's `max_payload`.
 - The sink is append-only: input that carries deletes or retractions is refused. In a cluster it must read a `CREATE STREAM`, not a source directly.
 - In core mode a publish only proves that the client queued the message, so messages can be lost when a connection drops; use JetStream mode for anything that must arrive.

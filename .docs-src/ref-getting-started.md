@@ -41,9 +41,10 @@ TARGET=x86_64-unknown-linux-gnu
 ASSET="laminardb-server-$TARGET-$TAG.tar.gz"
 curl -fLO "https://github.com/laminardb/laminardb/releases/download/$TAG/$ASSET"
 curl -fLO "https://github.com/laminardb/laminardb/releases/download/$TAG/SHA256SUMS"
-grep " $ASSET\$" SHA256SUMS | sha256sum -c -    # macOS: shasum -a 256 -c -
-mkdir -p laminardb && tar -xzf "$ASSET" -C laminardb
-./laminardb/laminardb --version
+# Extract and run only when the checksum matches (on macOS use shasum -a 256 -c -)
+grep " $ASSET\$" SHA256SUMS | sha256sum -c - \
+  && mkdir -p laminardb && tar -xzf "$ASSET" -C laminardb \
+  && ./laminardb/laminardb --version
 ```
 
 The archive holds the `laminardb` binary, the licence files and an example configuration, with no
@@ -103,6 +104,9 @@ git clone https://github.com/laminardb/laminardb.git && cd laminardb
 cargo build --release -p laminar-server --bin laminardb
 ./target/release/laminardb --config laminardb.toml
 ```
+
+A clone has no `laminardb.toml` at its root: save the generator file under
+[configuration file](#config-file) there and export `LAMINAR_CONSOLE_TOKEN` first.
 
 You need Rust 1.95 or newer, CMake, a C and C++ compiler, Perl and `make` (librdkafka and OpenSSL
 are built from source). Protocol buffer compilation uses a bundled `protoc`. Add

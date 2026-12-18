@@ -3,7 +3,9 @@
 A connector is named in SQL (`FROM KAFKA (...)`, `INTO DELTA_LAKE (...)`) or in a structured
 `[[source]]`, `[[sink]]` or `[[lookup]]` table. Options are quoted strings. A value may be a
 `${NAME}` reference, resolved from the environment when the statement runs, so secrets stay out of
-the file. Each connector states the delivery guarantees and deployment modes it supports, and the
+the file. Inside `laminardb.toml`, in `sql` and in structured tables alike, write `$${NAME}`: the
+server replaces `${NAME}` throughout the file before parsing it, so the connector would receive the
+value itself rather than the reference. Each connector states the delivery guarantees and deployment modes it supports, and the
 engine checks them before it opens a connection. `GET /api/v1/connectors` lists every connector in
 the running build with its options.
 

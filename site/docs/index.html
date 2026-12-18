@@ -410,9 +410,10 @@ TARGET=x86_64-unknown-linux-gnu
 ASSET="laminardb-server-$TARGET-$TAG.tar.gz"
 curl -fLO "https://github.com/laminardb/laminardb/releases/download/$TAG/$ASSET"
 curl -fLO "https://github.com/laminardb/laminardb/releases/download/$TAG/SHA256SUMS"
-grep " $ASSET\$" SHA256SUMS | sha256sum -c -    # macOS: shasum -a 256 -c -
-mkdir -p laminardb &amp;&amp; tar -xzf "$ASSET" -C laminardb
-./laminardb/laminardb --version</code></pre></div>
+# Extract and run only when the checksum matches (on macOS use shasum -a 256 -c -)
+grep " $ASSET\$" SHA256SUMS | sha256sum -c - \
+  &amp;&amp; mkdir -p laminardb &amp;&amp; tar -xzf "$ASSET" -C laminardb \
+  &amp;&amp; ./laminardb/laminardb --version</code></pre></div>
 <p>The archive holds the <code>laminardb</code> binary, the licence files and an example configuration, with no top-level folder, so extract it into a folder of its own.</p>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -445,6 +446,7 @@ cargo add tokio --features full</code></pre></div>
 <div class="toml-block"><pre><code class="language-bash">git clone https://github.com/laminardb/laminardb.git &amp;&amp; cd laminardb
 cargo build --release -p laminar-server --bin laminardb
 ./target/release/laminardb --config laminardb.toml</code></pre></div>
+<p>A clone has no <code>laminardb.toml</code> at its root: save the generator file under <a href="#config-file">configuration file</a> there and export <code>LAMINAR_CONSOLE_TOKEN</code> first.</p>
 <p>You need Rust 1.95 or newer, CMake, a C and C++ compiler, Perl and <code>make</code> (librdkafka and OpenSSL are built from source). Protocol buffer compilation uses a bundled <code>protoc</code>. Add <code>--features rabbitmq,ibmmq,fix,fpml</code> for the optional connectors; see <a href="#build-features">build features</a> for their own requirements.</p>
 <h2 id="connect">Connect</h2>
 <p>A running server offers four ways in. They share one console token.</p>
@@ -785,7 +787,7 @@ complete = "writer"</code></pre></div>
 </tbody></table></div>
 <p><code>LAMINAR_CONSOLE_TOKEN</code> is a naming convention used by the image and the examples through <code>console_token = "${LAMINAR_CONSOLE_TOKEN}"</code>; the server does not read it directly.</p>
 <h2 id="connectors">Connectors</h2>
-<p>A connector is named in SQL (<code>FROM KAFKA (...)</code>, <code>INTO DELTA_LAKE (...)</code>) or in a structured <code>[[source]]</code>, <code>[[sink]]</code> or <code>[[lookup]]</code> table. Options are quoted strings. A value may be a <code>${NAME}</code> reference, resolved from the environment when the statement runs, so secrets stay out of the file. Each connector states the delivery guarantees and deployment modes it supports, and the engine checks them before it opens a connection. <code>GET /api/v1/connectors</code> lists every connector in the running build with its options.</p>
+<p>A connector is named in SQL (<code>FROM KAFKA (...)</code>, <code>INTO DELTA_LAKE (...)</code>) or in a structured <code>[[source]]</code>, <code>[[sink]]</code> or <code>[[lookup]]</code> table. Options are quoted strings. A value may be a <code>${NAME}</code> reference, resolved from the environment when the statement runs, so secrets stay out of the file. Inside <code>laminardb.toml</code>, in <code>sql</code> and in structured tables alike, write <code>$${NAME}</code>: the server replaces <code>${NAME}</code> throughout the file before parsing it, so the connector would receive the value itself rather than the reference. Each connector states the delivery guarantees and deployment modes it supports, and the engine checks them before it opens a connection. <code>GET /api/v1/connectors</code> lists every connector in the running build with its options.</p>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Connector</th>
@@ -1254,7 +1256,7 @@ CREATE SOURCE orders (
 <tr><td class="field-name"><code>tls.key.location</code></td><td>none</td><td>Private key for the client certificate.</td></tr>
 </tbody></table></div>
 <h4>Production notes</h4>
-<ul><li>The checks on the target stream are deliberate: one replica survives a process restart but not the loss of a server, so the sink refuses a stream with fewer than 3 replicas or with memory storage.</li><li><code>dedup.id.column</code> removes duplicates only inside the stream's <code>duplicate_window</code>. Make the window longer than the checkpoint interval plus the time a recovery takes; the sink refuses to open below <code>min.duplicate.window.ms</code>.</li><li>Subject, header and deduplication columns are also written into the payload. With <code>FORMAT RAW</code> there is no room for them, so build the payload in a <code>CREATE STREAM</code> first and keep the routing columns out of the raw column.</li><li>Each message, headers included, must fit the server's <code>max_payload</code>.</li><li>The sink is append-only: input that carries deletes or retractions is refused. In a cluster it must read a <code>CREATE STREAM</code>, not a source directly.</li><li>In core mode a publish only proves that the client queued the message, so messages can be lost when a connection drops; use JetStream mode for anything that must arrive.</li><li>Metrics: <code>nats_sink_records_total</code>, <code>nats_sink_bytes_total</code>, <code>nats_sink_publish_errors_total</code>, <code>nats_sink_ack_errors_total</code>, <code>nats_sink_dedup_total</code> and <code>nats_sink_pending_futures</code>, with the <code>laminardb_</code> prefix on the server's <code>/metrics</code> endpoint.</li></ul>
+<ul><li>The checks on the target stream are deliberate: one replica survives a process restart but not the loss of a server, so the sink refuses a stream with fewer than 3 replicas or with memory storage.</li><li><code>dedup.id.column</code> removes duplicates only inside the stream's <code>duplicate_window</code>. Make the window longer than the checkpoint interval plus the time a recovery takes; the sink refuses to open below <code>min.duplicate.window.ms</code>.</li><li>Subject, header and deduplication columns are also written into the payload. <code>FORMAT RAW</code> takes a query of exactly one column, so with RAW a routing column can only be that same column: use a fixed <code>subject</code>, or <code>FORMAT JSON</code> or <code>CSV</code> when each message needs its own subject, headers or deduplication id.</li><li>Each message, headers included, must fit the server's <code>max_payload</code>.</li><li>The sink is append-only: input that carries deletes or retractions is refused. In a cluster it must read a <code>CREATE STREAM</code>, not a source directly.</li><li>In core mode a publish only proves that the client queued the message, so messages can be lost when a connection drops; use JetStream mode for anything that must arrive.</li><li>Metrics: <code>nats_sink_records_total</code>, <code>nats_sink_bytes_total</code>, <code>nats_sink_publish_errors_total</code>, <code>nats_sink_ack_errors_total</code>, <code>nats_sink_dedup_total</code> and <code>nats_sink_pending_futures</code>, with the <code>laminardb_</code> prefix on the server's <code>/metrics</code> endpoint.</li></ul>
 <div class="toml-block"><div class="toml-header">Example</div><pre><code class="language-sql">CREATE STREAM enriched AS
 SELECT CAST(id AS VARCHAR) AS event_id, id, amount FROM orders;
 
@@ -3029,7 +3031,7 @@ source_idle_timeout = "30s"
 [checkpoint]
 url = "file:///var/lib/laminardb/checkpoints"
 interval = "10s"</code></pre></div>
-<p>A minute is written once the watermark passes its end plus five seconds. A topic partition that receives nothing holds the watermark back until <code>source_idle_timeout</code> marks it idle; the window then closes when the next trade arrives on another partition. After a restart, the server restores the last checkpoint and replays Kafka from the offsets it recorded, so either sink may receive a minute twice: give downstream readers a key of <code>symbol</code> and <code>window_start</code>, or move to exactly-once delivery with the Kafka sink and an append-mode Delta table.</p>
+<p>A minute is written once the watermark passes its end plus five seconds. A topic partition that receives nothing holds the watermark back until <code>source_idle_timeout</code> marks it idle; the window then closes when the next trade arrives on another partition. After a restart, the server restores the last checkpoint and replays Kafka from the offsets it recorded, so either sink may receive a minute twice: give downstream readers a key of <code>symbol</code> and <code>window_start</code>, or move to exactly-once delivery with the Kafka sink and an append-mode Delta table. Exactly-once also needs a <code>commit.topic</code> on the Kafka sink: an existing topic, separate from <code>topic</code>, with <code>cleanup.policy=compact</code> (see the <a href="#kafka-sink">Kafka sink</a>).</p>
 <!-- /docs:content -->
       </article>
     </main>

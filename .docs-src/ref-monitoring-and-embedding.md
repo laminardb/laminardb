@@ -182,4 +182,6 @@ receives nothing holds the watermark back until `source_idle_timeout` marks it i
 then closes when the next trade arrives on another partition. After a restart, the server restores
 the last checkpoint and replays Kafka from the offsets it recorded, so either sink may receive a
 minute twice: give downstream readers a key of `symbol` and `window_start`, or move to exactly-once
-delivery with the Kafka sink and an append-mode Delta table.
+delivery with the Kafka sink and an append-mode Delta table. Exactly-once also needs a
+`commit.topic` on the Kafka sink: an existing topic, separate from `topic`, with
+`cleanup.policy=compact` (see the [Kafka sink](#kafka-sink)).

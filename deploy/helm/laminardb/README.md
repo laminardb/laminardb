@@ -441,7 +441,7 @@ Every value is in [`values.yaml`](values.yaml). The main ones:
 | `laminardb.cluster.discovery.gossipPort` | `7946` | Discovery port. |
 | `laminardb.cluster.discovery.seeds` | `[]` | Empty generates one seed per replica from the headless Service. |
 | `laminardb.cluster.discovery.advertiseHost` | `""` | Empty uses the pod's headless-Service DNS name. Leave it empty. |
-| `sources`, `lookups`, `pipelines`, `sinks` | `[]` | Rendered into `[[source]]`, `[[lookup]]`, `[[pipeline]]` and `[[sink]]` sections. A lookup `strategy` is `replicated` or `on-demand`. A pipeline has only `name` and `sql`; `parallelism` is ignored. |
+| `sources`, `lookups`, `pipelines`, `sinks` | `[]` | Rendered into `[[source]]`, `[[lookup]]`, `[[pipeline]]` and `[[sink]]` sections. A lookup `strategy` is `replicated` or `on-demand`. The chart does not render `[[lookup.schema]]`, which the server requires, so a lookup given in `lookups` cannot start: define lookups in `laminardb.configOverride` or with `CREATE LOOKUP TABLE` through the SQL API. A pipeline has only `name` and `sql`; `parallelism` is ignored. |
 | `service.type` | `ClusterIP` | |
 | `service.httpPort` | `8080` | Service port for HTTP. |
 | `service.pgPort` | `5432` | Service port for pgwire. |

@@ -979,7 +979,8 @@ manually, so the group protocol and static membership affect only best-effort su
 advisory offset commits; guaranteed delivery rejects `group.instance.id`.
 
 Under at-least-once or exactly-once a source needs a start that recovery can repeat: set
-`startup.mode = 'earliest'`, `startup.specific.offsets` or `startup.timestamp.ms`. The default
+`startup.mode = 'earliest'`, `startup.specific.offsets` or `startup.timestamp.ms`. A cluster
+refuses the offset and timestamp keys, so use `earliest` there. The default
 `group-offsets` is rejected, because another group member can move that cursor, and `latest` is
 rejected until the source has a checkpointed position.
 
