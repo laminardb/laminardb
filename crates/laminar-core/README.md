@@ -11,10 +11,10 @@ Core streaming engine for LaminarDB: operators, checkpoint barriers, and streami
 | `streaming` | Bounded Source queue with one Sink consumer, backed by crossfire channels |
 | `checkpoint` | Barrier protocol for consistent snapshots |
 | `lookup` | Lookup table trait, predicate pushdown, in-memory cache |
-| `mv` | Cascading materialized views |
+| `mv` | Cascading materialised views |
 | `alloc` | Priority-class enforcement (debug builds) |
 | `error_codes` | Structured `LDB-NNNN` error codes and `HotPathError` |
-| `serialization` | Shared Arrow IPC serialization |
+| `serialization` | Shared Arrow IPC serialisation |
 | `delta` | (optional) Distributed coordination, gossip discovery |
 
 ## In-process source admission

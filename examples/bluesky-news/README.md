@@ -8,7 +8,7 @@ The pipeline in `laminar.toml` creates:
 
 - `bsky_jetstream_raw`, a WebSocket source that decodes nested Jetstream JSON;
 - `bsky_posts`, a subscribable stream of English post creates;
-- `bsky_hashtags_5s`, an event-time materialized view with five-second hashtag counts and distinct
+- `bsky_hashtags_5s`, an event-time materialised view with five-second hashtag counts and distinct
   author counts.
 
 The source watermark allows five seconds of out-of-order data. The public WebSocket feed is not

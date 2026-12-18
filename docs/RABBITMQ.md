@@ -8,8 +8,9 @@ broker: exchanges and bindings route, and policies or declaration arguments own 
 
 ## Before you start
 
-RabbitMQ support is the optional `rabbitmq` build feature, off by default. It is pure Rust and needs
-no native libraries:
+RabbitMQ support is the optional `rabbitmq` build feature, off by default. The Docker image does not
+include it; of the release binaries, only the x86_64 Linux (glibc) archive does. It is pure Rust and
+needs no native libraries:
 
 ```bash
 cargo build --release -p laminar-server --features rabbitmq
@@ -17,17 +18,18 @@ cargo build --release -p laminar-server --features rabbitmq
 
 The source needs checkpointing and at-least-once delivery (`[server] delivery = "at_least_once"`
 or `LaminarConfig::delivery_guarantee`). A best-effort pipeline rejects it before connecting,
-because without checkpoints nothing would ever acknowledge its messages.
+because without checkpoints nothing would ever acknowledge its messages. The server defaults to
+at-least-once; an embedded database defaults to best effort, so set the guarantee explicitly there.
 
-## What's supported
+## What is supported
 
 | Area | Supported | Rejected before any I/O |
 |---|---|---|
 | Protocol | AMQP 0-9-1, tested against RabbitMQ 4.3.6 with `lapin` 4.12.2 | AMQP 1.0 and the RabbitMQ stream protocol |
 | Queues (source) | Classic and quorum queues, existing or declared on request | Stream queues: declared ones are rejected at configuration; an existing one is detected by its `x-stream-offset` header and stops the source before anything is handed off |
 | Formats | `JSON`, `CSV` (a message may hold several lines), and `RAW` (`value BYTEA` keeps bytes exactly; `value VARCHAR` requires UTF-8). Sources also read `FPML` (the `fpml` build feature): one document per message | `AVRO` and `DEBEZIUM`; `FPML` sinks |
-| Delivery | At-least-once with checkpointing; a persistent sink is durable at-least-once | Exactly-once (neither direction is certified) and best-effort sources |
-| Deployment | Embedded and single-node server. In cluster mode one node at a time reads the source: the node that owns the source's home vnode. When that node fails or the vnode moves, another node opens the queue, and the broker redelivers every message no committed checkpoint acknowledged. The sink runs on every node as an independent at-least-once writer, under the same rule as Kafka and NATS output | `FPML` sources in cluster mode |
+| Delivery | At-least-once with checkpointing; a persistent sink is durable at-least-once. A `delivery.mode = 'transient'` sink is best effort only | Exactly-once (neither direction is certified), best-effort sources, and transient sinks under at-least-once |
+| Deployment | Embedded and single-node server. In cluster mode one node at a time reads the source: the node that owns the source's home vnode. When that node fails or the vnode moves, another node opens the queue, and the broker redelivers every message no committed checkpoint acknowledged. The sink runs on every node as an independent at-least-once writer, under the same rule as Kafka and NATS output; it must read a `CREATE STREAM`, not a source directly | `FPML` sources, transient sinks, and sinks that read a source directly, in cluster mode |
 | TLS | `amqps://` with peer and hostname verification against the Web PKI roots plus an optional CA bundle, and mutual TLS with a PEM certificate and PKCS#8 key | Plain `amqp://` with TLS options |
 
 ## Reading a queue
@@ -52,7 +54,7 @@ CREATE SOURCE blobs (value BYTEA) FROM RABBITMQ (
 ) FORMAT RAW;
 ```
 
-Credentials belong in `${ENV}` references: the durable catalog refuses literal secrets, including a
+Credentials belong in `${ENV}` references: the durable catalogue refuses literal secrets, including a
 password inside `url`.
 
 ### Source options
@@ -155,7 +157,7 @@ automatic recovery is deliberately off, because delivery tags belong to one chan
 |---|---|
 | The process is killed | The broker requeues unacknowledged deliveries; the restarted pipeline reads them again |
 | The connection or channel drops, or the broker restarts | The generation ends; the server's supervisor restarts the pipeline from its last checkpoint, trying the `url` endpoints in order |
-| A message doesn't decode | `fail`: the source stops and the message is redelivered after restart. `reject`: the broker dead-letters it through the queue's dead-letter exchange, or discards it if there is none |
+| A message does not decode | `fail`: the source stops and the message is redelivered after restart. `reject`: the broker dead-letters it through the queue's dead-letter exchange, or discards it if there is none |
 | A message is over `max.message.bytes` | The same as a decode failure |
 | A checkpoint fails | Nothing is acknowledged; the next checkpoint covers the same deliveries |
 | Checkpoints stall | Unacknowledged deliveries reach `prefetch.count` and the broker stops delivering. A delivery unacknowledged for `consumer_timeout` (30 minutes by default) closes the channel, which ends the generation |
@@ -180,7 +182,8 @@ provision the dead-letter exchange and queue yourself.
 It is durable only when the message is persistent (the default) and the routed queues are durable,
 and it survives broker node loss only for replicated (quorum) queues. AMQP gives no way to check this
 through the connection, so the connector cannot verify it; check it when you provision. A
-`delivery.mode = 'transient'` sink is declared ephemeral to the engine. With
+`delivery.mode = 'transient'` sink is declared ephemeral to the engine, so only a best-effort pipeline
+accepts it and cluster mode refuses it. With
 `mandatory = 'false'` the broker confirms unroutable messages and silently discards them.
 
 ## Provisioning and policies
@@ -201,12 +204,12 @@ The runtime user needs read permission on the consumed queue (and configure perm
 declares or binds), and write permission on the target exchange. It never needs administrator
 rights. `queue.type` and `x-max-priority` are declaration-only, so use `queue.declare` or provision
 them in advance. Use policies for TTL, length limits, dead-lettering, and delivery limits.
-Arguments sent at declaration take precedence over policies, so don't put policy-managed keys in
+Arguments sent at declaration take precedence over policies, so do not put policy-managed keys in
 `queue.arguments`.
 
 ## Monitoring
 
-Every metric has one `source` or `sink` label (the catalog source name, or the sink's connection
+Every metric has one `source` or `sink` label (the source name in the catalogue, or the sink's connection
 name), never queue, routing-key, or message identifiers.
 
 | Metric | Meaning |
@@ -285,7 +288,7 @@ other queue types, the stream protocol, or broker versions.
 supervisor restarts it from the last checkpoint. The default budget is 5 restarts in 60 seconds,
 with backoff capped at 30 seconds. An outage that outlasts it leaves the pipeline faulted until
 someone restarts it. For brokers that may be down longer, widen `[supervision]` (the broker-restart
-test uses `max_restarts = 100`). Embedded databases don't supervise by default; call
+test uses `max_restarts = 100`). Embedded databases do not supervise by default; call
 `enable_supervision` or restart the pipeline yourself.
 
 ## Performance

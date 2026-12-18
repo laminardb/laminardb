@@ -13,7 +13,7 @@ build, unit test, or emulator run is not native-provider certification.
 - **Emulator smoke-tested**: an emulator or compatible endpoint exercises I/O; this is never native
   evidence.
 - **Native integration-tested**: all required native integration tests ran against the exact commit
-  and produced an eligible JSON artifact.
+  and produced an eligible JSON artefact.
 - **Native fault-soak certified**: the protected native fault workflow passed without skips against
   the exact commit and uploaded eligible evidence.
 - **Exact-delivery admitted**: production admission permits the composition. Admission is an
@@ -22,7 +22,7 @@ build, unit test, or emulator run is not native-provider certification.
   LaminarDB evidence is not yet sufficient for general-availability claims.
 - **Unsupported**: rejected at configuration/startup before backend I/O.
 
-No native AWS, Azure, or GCS evidence artifact was produced while preparing this change. The
+No native AWS, Azure, or GCS evidence artefact was produced while preparing this change. The
 protected workflow exists for future runs, but an unexecuted or skipped job does not certify its
 provider.
 
@@ -44,11 +44,11 @@ current commit. “ALO” means at-least-once only in cluster mode.
 
 | Consumer | AWS S3 | Azure Blob / ADLS Gen2 | Google Cloud Storage | Local filesystem | S3-compatible endpoint |
 |---|---|---|---|---|---|
-| Checkpoint/recovery | URI/config; native capability + fault jobs; no current artifact | URI/config; Azurite Blob conditional/CAS/fault smoke job; native capability + fault jobs; local-native certification, no CI artifact (see status note) | URI/config; GCS-emulator basic I/O/restart smoke only; no emulator multipart/CAS/fault evidence; keyless native job enabled; no current native artifact | Supported through the built-in local directory; only absolute `file://` URLs classify as node-durable | URI/config; MinIO smoke coverage; compatibility tier only |
-| Delta source | URI/config; MinIO smoke; native job; replayable change feed, exactly-once certified; in a cluster on one node at a time | URI/config; Azurite read/reopen smoke job; native job; no current native artifact | URI/config; GCS-emulator read/reopen smoke job; keyless native job enabled; no current native artifact | Supported | MinIO smoke; compatibility tier only |
-| Delta sink | URI/config; MinIO smoke; native job; S3/S3A cluster exact admission retained | URI/config; coordinated-publication emulator smoke job; native job; cluster ALO only | URI/config; emulator append/read/reopen smoke at ALO only; keyless native job enabled; no current native artifact; cluster ALO only | Supported; local coordinated delivery rules apply | MinIO smoke; S3/S3A cluster exact requires native ETag conditional put and a successful atomic conditional-create startup probe. Any configured `s3_locking_provider` and enabled unsafe-rename mode are rejected; a lock provider is not required. |
-| Iceberg source | REST + S3/file wiring; append read exactly-once certified, cluster EO and ALO with `read.splits`; MinIO smoke; native job | **Experimental** `iceberg-azure`; native job; no current artifact | `iceberg-gcs`; native job; no current artifact | Supported by `iceberg` | MinIO smoke; SeaweedFS process-kill exactly-once tests and a three-node split soak leg exactly-once into Delta; compatibility tier only |
-| Iceberg sink | REST + S3/file wiring; existing direct-S3 admission retained; native job | **Experimental** `iceberg-azure`; ALO only; no current artifact | `iceberg-gcs`; ALO only; no current artifact | Supported; local coordinated delivery rules apply | MinIO smoke; no native certification claim |
+| Checkpoint/recovery | URI/config; native capability + fault jobs; no current artefact | URI/config; Azurite Blob conditional/CAS/fault smoke job; native capability + fault jobs; local-native certification, no CI artefact (see status note) | URI/config; GCS-emulator basic I/O/restart smoke only; no emulator multipart/CAS/fault evidence; keyless native job enabled; no current native artefact | Supported through the built-in local directory; only absolute `file://` URLs classify as node-durable | URI/config; MinIO smoke coverage; compatibility tier only |
+| Delta source | URI/config; MinIO smoke; native job; replayable change feed, exactly-once certified; in a cluster on one node at a time | URI/config; Azurite read/reopen smoke job; native job; no current native artefact | URI/config; GCS-emulator read/reopen smoke job; keyless native job enabled; no current native artefact | Supported | MinIO smoke; compatibility tier only |
+| Delta sink | URI/config; MinIO smoke; native job; S3/S3A cluster exact admission retained | URI/config; coordinated-publication emulator smoke job; native job; cluster ALO only | URI/config; emulator append/read/reopen smoke at ALO only; keyless native job enabled; no current native artefact; cluster ALO only | Supported; local coordinated delivery rules apply | MinIO smoke; S3/S3A cluster exact requires native ETag conditional put and a successful atomic conditional-create startup probe. Any configured `s3_locking_provider` and enabled unsafe-rename mode are rejected; a lock provider is not required. |
+| Iceberg source | REST + S3/file wiring; append read exactly-once certified, cluster EO and ALO with `read.splits`; MinIO smoke; native job | **Experimental** `iceberg-azure`; native job; no current artefact | `iceberg-gcs`; native job; no current artefact | Supported by `iceberg` | MinIO smoke; SeaweedFS process-kill exactly-once tests and a three-node split soak leg exactly-once into Delta; compatibility tier only |
+| Iceberg sink | REST + S3/file wiring; existing direct-S3 admission retained; native job | **Experimental** `iceberg-azure`; ALO only; no current artefact | `iceberg-gcs`; ALO only; no current artefact | Supported; local coordinated delivery rules apply | MinIO smoke; no native certification claim |
 | Files source (Parquet/CSV/JSON) | CSV/JSON/text with declared columns; exactly-once certified; cluster EO and ALO with `splits` | URI/config only; no emulator or native evidence | URI/config only; no emulator or native evidence | Supported | SeaweedFS end-to-end restart and process-kill exactly-once tests, and three-node split soak legs at-least-once and exactly-once into Delta; compatibility tier only |
 | Files sink (Parquet/CSV/JSON) | Unsupported remote URL | Unsupported remote URL | Unsupported remote URL | Supported | Unsupported remote URL |
 
@@ -66,7 +66,7 @@ keys, conditional publication, content validation on retry, and a durable visibi
 POSIX rename semantics are not emulated over object storage.
 
 Cluster exact-delivery admission remains limited to Kafka, split generator, Delta Lake change
-feed, NATS JetStream replay, split object-store files or split Iceberg append input with an S3/S3A append-mode Delta sink, a REST-catalog Iceberg append sink backed by
+feed, NATS JetStream replay, split object-store files or split Iceberg append input with an S3/S3A append-mode Delta sink, a REST-catalogue Iceberg append sink backed by
 S3/S3A storage (not the change feed, whose changes carry retractions), or a Kafka sink with
 `partition.count` set (change feed input only into an upsert topic). Sink startup probes a custom
 S3 endpoint's atomic conditional create before new table creation; failure closes admission.
@@ -98,7 +98,7 @@ normalised away.
 
 Azure Iceberg remains experimental for both ADLS Gen2 and Blob-style aliases. In particular, the
 pinned AzDLS implementation accepts `wasb[s]://` input but constructs its service endpoint through
-the ADLS/DFS path internally; native Blob-endpoint behavior has not been established. Use of a
+the ADLS/DFS path internally; native Blob-endpoint behaviour has not been established. Use of a
 Blob-style alias is therefore configuration wiring, not evidence of general Blob interoperability.
 
 Known public and sovereign Azure cloud suffixes are classified as native. Other qualified suffixes
@@ -162,7 +162,7 @@ not cache refreshable tokens or replace SDK/provider default chains with static 
 The code-side GCS WIF gate is closed, so protected checkpoint and Delta jobs include GCS on manual
 and scheduled matrices. This is not a GCS certification or delivery-admission claim: promotion
 still requires protected environment setup and eligible exact-commit native capability and fault
-artifacts. The GCS Iceberg job continues to use OpenDAL's independent credential implementation.
+artefacts. The GCS Iceberg job continues to use OpenDAL's independent credential implementation.
 
 Endpoint overrides are classified in diagnostics without hostname, path, query, bucket, account,
 container, or object key. An S3 override is **S3-compatible**, while Azure/GCS overrides are
@@ -173,21 +173,21 @@ never option values or full signed URLs.
 
 `.github/workflows/cloud-object-store-emulator-smoke.yml` runs on pull requests without cloud
 credentials. It uses version-pinned Azurite and GCS-compatible containers, creates a per-job test
-container/bucket, and emits artifacts that are explicitly classified as emulator evidence.
+container/bucket, and emits artefacts that are explicitly classified as emulator evidence.
 
 The Azure job executes the shared conditional-create, stale-CAS, fresh-client, cleanup, and
 checkpoint fault-boundary contracts. It also exercises Delta's coordinated descriptor publication,
 conflicting-cut rejection, idempotent retry, read, and fresh-client cursor recovery.
 
 The GCS job is deliberately narrower. The fake server used by pinned `object_store 0.13.2` does not
-implement XML multipart upload or honor `ifGenerationMatch`, so it runs basic put/get/range/head,
+implement XML multipart upload or honour `ifGenerationMatch`, so it runs basic put/get/range/head,
 list/delete, prefix-isolation, cleanup, fresh-client, and Delta ALO append/read/reopen smoke only.
 Its evidence records conditional-create, stale-CAS, and multipart as unproven (`false`).
 
 Azurite covers the Azure Blob protocol only and does not emulate ADLS Gen2 hierarchical namespace
-behavior. The GCS-compatible container does not establish native generation, identity, retry, or
-service behavior. Artifacts from this workflow therefore say `native_or_emulator=emulator` and are
-do not establish native-provider behavior.
+behaviour. The GCS-compatible container does not establish native generation, identity, retry, or
+service behaviour. Artefacts from this workflow therefore say `native_or_emulator=emulator` and are
+do not establish native-provider behaviour.
 
 ## Native evidence workflow
 
@@ -216,7 +216,7 @@ Protected GitHub environments named `native-cloud-aws`, `native-cloud-azure`, an
 - GCP: Workload Identity Provider, service account, project, and `LAMINAR_GCS_TEST_URL`; grant
   object list/read/create/update/delete only for the test bucket/prefix.
 - Iceberg jobs additionally require the provider-specific
-  `LAMINAR_<PROVIDER>_ICEBERG_CATALOG_URI` and a pre-provisioned REST catalog/namespace policy.
+  `LAMINAR_<PROVIDER>_ICEBERG_CATALOG_URI` and a pre-provisioned REST catalogue/namespace policy.
 
 Actual account IDs, project IDs, tenant IDs, bucket names, secrets, and signed URLs must never be
 committed. Emulator runs belong in pull-request smoke coverage and must report
@@ -224,5 +224,5 @@ committed. Emulator runs belong in pull-request smoke coverage and must report
 
 Promotion requires every required native capability and fault test to run without skips against
 the exact production commit, pass atomic create/stale-CAS/restart/cleanup assertions, and upload a
-validated artifact. A later or different commit does not automatically inherit the result, and an
+validated artefact. A later or different commit does not automatically inherit the result, and an
 evidence job does not automatically change delivery admission.

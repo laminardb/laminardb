@@ -14,7 +14,7 @@ row is: one per trade, one per message, or one per loan event or facility.
 
 ## Before you start
 
-FpML support is an optional build feature called `fpml`, and it's off by default. Turn it on when
+FpML support is an optional build feature called `fpml`, and it is off by default. Turn it on when
 you build the server:
 
 ```bash
@@ -22,7 +22,7 @@ cargo build --release -p laminar-server --features fpml
 ```
 
 The feature compiles a trimmed copy of libxml2 2.15.4 with CMake, so you need CMake and a C
-compiler. Builds without the feature don't compile or link libxml2. The prebuilt server binaries
+compiler. Builds without the feature do not compile or link libxml2. The prebuilt server binaries
 for Linux (glibc), macOS, and Windows include it; the Linux musl binary does not. The Docker
 image does not.
 
@@ -105,20 +105,20 @@ leg and notional of each swap to a JSON file.
 Restart the server and it carries on from its last checkpoint without reading the same files
 again. To start from scratch, stop it and delete `/tmp/laminardb-fpml`.
 
-## What's supported
+## What is supported
 
 | Area | Supported | Rejected before the source starts |
 |---|---|---|
 | Standard | FpML 5.13 Recommendation 2, build 8, confirmation view. It ships with LaminarDB and every schema file is pinned by SHA-256. You can extend it with your own schemas. | Other releases or views unless you supply their schemas. `xsi:schemaLocation` hints in documents are ignored. |
 | Transports | Files source (one document per file); Kafka, RabbitMQ, and IBM MQ sources (one document per message, with a profile that gives one row per document); and a FIX source field such as SecurityXML (1185), which adds one `fpml` column per message | Sinks, and other transports |
 | Coverage | Every product (50), loan facility and event (54), and document type (90) in the schema, each typed by a bundled profile. See the [support matrix](FPML_SUPPORT_MATRIX.md). | |
-| Deployment | Embedded and single-node server | Cluster mode. A files source can't be spread across nodes, Kafka, RabbitMQ and IBM MQ sources refuse `FORMAT FPML` in a cluster, and cluster mode rejects FIX sources. |
-| Delivery | At-least-once with checkpointing. A best-effort Kafka source can skip a rejected message. | No new exactly-once path. The usual source and sink rules decide, and FpML hasn't been tested on its own for exactly-once, including on a FIX source. |
+| Deployment | Embedded and single-node server | Cluster mode. A files source reads FpML only from a local path, which cluster mode refuses (object-store directories run in a cluster but refuse FpML); Kafka, RabbitMQ and IBM MQ sources refuse `FORMAT FPML` in a cluster; and cluster mode rejects FIX sources. |
+| Delivery | Whatever the transport allows; FpML adds no rule of its own. A local files source or a Kafka source runs exactly-once, at-least-once or best effort; RabbitMQ and IBM MQ sources run at-least-once; a FIX source runs exactly-once or at-least-once. A best-effort Kafka source can skip a rejected message. | No FpML-specific exactly-once path. The usual source and sink rules decide, and FpML has not been tested on its own for exactly-once, including on a FIX source. |
 | Bad documents | A rejected document stops a guaranteed source at that document. RabbitMQ and IBM MQ sources can route it through the broker instead, with their `on.decode.error` setting. | Files, Kafka, and FIX sources have no dead-letter or quarantine route |
 
 The bundled profiles are tested against all 535 schema-valid example documents published with
 FpML 5.13, plus synthetic documents written by the LaminarDB team for the cases the official
-examples don't cover. That's test evidence, not venue or counterparty certification. Before you go
+examples do not cover. That is test evidence, not venue or counterparty certification. Before you go
 live, run a sample of each counterparty's real documents through a test source.
 
 ## Reading documents
@@ -151,14 +151,14 @@ CREATE SOURCE messages (
 ) FORMAT FPML;
 ```
 
-You don't declare columns. The profile defines them, and the only thing you can add is a
+You do not declare columns. The profile defines them, and the only thing you can add is a
 watermark. Nested values work like any other SQL struct or list, for example
 `trade_header['trade_date']` or `swap['streams'][1]['payer_party_href']`.
 
 ### From RabbitMQ or IBM MQ
 
 Queues work like Kafka: each message is one document and one row, the document profile is the
-default, and you don't declare columns. Metadata columns are added after the profile's columns:
+default, and you do not declare columns. Metadata columns are added after the profile's columns:
 
 ```sql
 CREATE SOURCE confirmations FROM RABBITMQ (
@@ -177,7 +177,7 @@ CREATE SOURCE confirmations FROM RABBITMQ (
 
 FIX 5.0 SP1 and later carry an FpML document in SecurityXML (1185), with its length in
 SecurityXMLLen (1184). Name the field with `fpml.field` and the source adds a column called `fpml`
-after the columns you declare. It's a struct of the profile's columns, so you read it like any
+after the columns you declare. It is a struct of the profile's columns, so you read it like any
 other struct:
 
 ```sql
@@ -221,7 +221,7 @@ ships with fourteen:
 | `fpml-5-13-confirmation-commodity` | Commodity trade | The trade columns plus 7 commodity products |
 | `fpml-5-13-confirmation-securities` | Repo, securities lending, or instrument trade | The trade columns plus `repo`, `security_lending`, and `instrument_trade_details` |
 | `fpml-5-13-confirmation-cross-asset` | Generic, standard, or strategy trade | The trade columns plus `generic_product`, `standard_product`, and `strategy` |
-| `fpml-5-13-confirmation-document` (Kafka default) | Document | The message envelope and every top-level element, with trades and events summarized |
+| `fpml-5-13-confirmation-document` (default for Kafka, RabbitMQ, IBM MQ and FIX fields) | Document | The message envelope and every top-level element, with trades and events summarised |
 | `fpml-5-13-confirmation-loan-servicing` | Facility, loan contract, or letter of credit servicing event | The notification context plus the event |
 | `fpml-5-13-confirmation-loan-trading` | Loan allocation or loan trade event | The notification context plus the event |
 | `fpml-5-13-confirmation-loan-facilities` | Loan facility | The notification or statement context plus the facility |
@@ -236,10 +236,10 @@ A few things help when you pick one:
   in a trade package, or inside a business event such as an amendment or a clearing result.
 - **Every trade belongs to exactly one asset-class profile**, so one document can feed several
   sources if it holds trades from different classes. A strategy row lists its components; their
-  economics appear when they're traded on their own.
+  economics appear when they are traded on their own.
 - **Messages are facts, not trade state.** Amendments, terminations, and corrections arrive as new
   rows (`is_correction`, `trade_context`, `events`). The source never works out a trade's current
-  state for you; that's a job for your SQL.
+  state for you; that is a job for your SQL.
 
 Every column carries a description in its Arrow field metadata. To read the full column list and
 nested structure, open the profiles in
@@ -301,16 +301,16 @@ A document over any limit is rejected. Limits never cut a document short.
 | `date32` | `Date32` | The calendar day as written. A time zone suffix is checked but not applied. |
 | `datetime` | `struct<utc, local, offset_minutes>` | `local` is the wall-clock time as written. `utc` and `offset_minutes` are null when the document gave no offset. |
 | `timestamp(unit, UTC)` | `Timestamp(unit, "+00:00")` | Needs an offset unless the profile sets `offset = "optional"`, in which case a missing offset gives null. A value more precise than `unit` is rejected. |
-| `utf8`, `bool`, integers | As named | `whitespace = "collapse"` normalizes spacing in strings |
+| `utf8`, `bool`, integers | As named | `whitespace = "collapse"` normalises spacing in strings |
 | `struct<template>`, `list<T>` | `Struct`, `List` | If a single-value column matches two elements, the document is rejected. Use a list for repeating elements. |
 
 The trade, document, and loan profiles have a `creation_time_utc` column, the time the message
-was created, which is the natural choice for event-time windows. It's null when a data document has
-no header or the header's time was written without an offset. LaminarDB doesn't guess a time zone.
+was created, which is the natural choice for event-time windows. It is null when a data document has
+no header or the header's time was written without an offset. LaminarDB does not guess a time zone.
 
 ## Using your own schemas and columns
 
-New products, in-house extensions, or a different FpML release don't need code changes. You need
+New products, in-house extensions, or a different FpML release do not need code changes. You need
 two files: a schema bundle and a profile.
 
 **The schema bundle** is a directory with a `closure.toml` and your schema files. To add to the
@@ -410,15 +410,17 @@ fingerprint, release, build, and view, and the profile's name, version, and fing
 them changes, the next start fails with a schema mismatch before reading anything. To change
 them, drop the source and create it again.
 
-**Guarantees.** Delivery is at-least-once with checkpointing, so rows can repeat after a crash
-unless the sink commits with the checkpoint. Exactly-once is available only where the usual rules
-already allow it, for example a Kafka source into a certified sink. FpML doesn't add a new
-exactly-once path, and only at-least-once recovery has been tested with FpML.
+**Guarantees.** Delivery is whatever the transport and sinks allow: a local files or Kafka source
+runs exactly-once, at-least-once or best effort, RabbitMQ and IBM MQ sources at-least-once, and a
+FIX source exactly-once or at-least-once. Under at-least-once, rows can repeat after a crash unless
+the sink commits with the checkpoint. Exactly-once is available only where the usual rules already
+allow it, for example a Kafka source into a certified sink. FpML does not add a new exactly-once
+path, and only at-least-once recovery has been tested with FpML.
 
 | What goes wrong | What happens |
 |---|---|
 | A document is malformed, too large, in the wrong encoding, invalid against the schema, or has a broken reference | A guaranteed source stops at that document without moving past it. A best-effort Kafka source skips the message, within `max.deser.error.rate`. A RabbitMQ or IBM MQ source with a dead-letter setting hands the message to the broker instead. |
-| A value can't be converted exactly, a single-value column matches two elements, or a reference points at the wrong type | The same, and none of that document's rows are sent |
+| A value cannot be converted exactly, a single-value column matches two elements, or a reference points at the wrong type | The same, and none of that document's rows are sent |
 | The process is killed | The source resumes from its last committed position, and rows after it are sent again |
 | The profile, schema, or release changed | The source refuses to start, with a schema mismatch |
 | The validation thread dies | The current document fails and the source stops |
@@ -426,7 +428,7 @@ exactly-once path, and only at-least-once recovery has been tested with FpML.
 When a source stops on a bad document, someone has to decide what to do with it:
 
 - **Files:** fix or remove the document, then restart.
-- **Kafka:** a guaranteed source can't skip the message. Create the source again with
+- **Kafka:** a guaranteed source cannot skip the message. Create the source again with
   `startup.mode = 'latest'`, or with a consumer group whose committed offset is past the message.
   Both skip data, so check the topic for what was skipped. If losing rejected messages is
   acceptable, use best-effort delivery instead.
@@ -436,12 +438,12 @@ When a source stops on a bad document, someone has to decide what to do with it:
   give the queue `BOTHRESH` and a local `BOQNAME` and set `on.decode.error = 'backout-queue'`; the
   move commits with the checkpoint.
 - **FIX:** the record stays in the journal, so the source stops at it again after every restart,
-  as it does for a FIX value that can't be converted. There's no setting to skip one record.
+  as it does for a FIX value that cannot be converted. There is no setting to skip one record.
   Dropping the source and creating it again without `fpml.field` reads the session without FpML.
 
-We tested recovery by hard-killing the standalone server every 15 seconds for 15 minutes while
+Recovery was tested by hard-killing the standalone server every 15 seconds for 15 minutes while
 45,000 documents arrived at 50 per second. Every expected row reached the files sink. There were
-177 at-least-once duplicates and no rows that the documents don't contain. The test is
+177 at-least-once duplicates and no rows that the documents do not contain. The test is
 `crates/laminar-server/tests/fpml_files_soak.rs`.
 
 ## Security and sensitive data
@@ -452,8 +454,8 @@ We tested recovery by hard-killing the standalone server every 15 seconds for 15
   never treated as references.
 - Rejection messages name the stage and line, not document content, and schema errors have their
   values removed. Documents are never sent to online validators.
-- `document_sha256` is an integrity digest. It doesn't authenticate the sender. `ds:Signature`
-  elements are checked against the schema, but the signature isn't verified.
+- `document_sha256` is an integrity digest. It does not authenticate the sender. `ds:Signature`
+  elements are checked against the schema, but the signature is not verified.
 - Treat raw documents, rejected documents, and error details as sensitive trade data. Restrict
   access to the input directories and topics, and keep them out of general logs.
 

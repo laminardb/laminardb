@@ -1,21 +1,91 @@
 # laminar-db
 
-Unified database facade for LaminarDB. The main entry point that wires the SQL parser, query planner, DataFusion context, streaming infrastructure, and connector registry.
+The LaminarDB database for Rust programs. `LaminarDB` is the entry point: it connects the SQL parser, query planner, DataFusion context, streaming runtime and connector registry.
 
 ## Key Types
 
 - **`LaminarDB`** -- Main database handle. Manages sources, streams, sinks, and the streaming pipeline lifecycle.
-- **`LaminarDbBuilder`** -- Fluent builder for constructing `LaminarDB` with custom configuration, connectors, UDFs, and deployment profiles.
+- **`LaminarDbBuilder`** -- Builder for a `LaminarDB` with its configuration, checkpoints, delivery guarantee, connectors, UDFs and deployment profile.
 - **`ExecuteResult`** -- Result of executing a SQL statement (DDL, query, rows affected, metadata).
 - **`QueryHandle`** -- Handle to a running streaming query with schema and subscription access.
 - **`SourceHandle<T>`** / **`UntypedSourceHandle`** -- Typed and untyped handles for pushing data into sources.
 - **`TypedSubscription<T>`** -- Subscription to a named stream with automatic RecordBatch-to-struct conversion.
-- **`SubscriptionRegistry`** / **`SubscriptionPortal`** -- Broadcast fan-out and per-consumer pump.
+- **`subscription::SubscriptionPortal`** -- Untyped subscription with data, progress and error frames, returned by `LaminarDB::open_subscription`.
 - **`CheckpointCoordinator`** -- Seals source/operator state, records the exact durable decision, and hands coordinated external publication to the designated committer.
 - **`RecoveryManager`** -- Restores operator state, connector offsets, and watermarks from the latest checkpoint.
 - **`Profile`** -- Deployment profile (`BareMetal`, `Embedded`, `Durable`, `Cluster`).
-- **`PipelineMetrics`** / **`PipelineCounters`** -- Real-time pipeline observability.
+- **`PipelineMetrics`** / **`SourceMetrics`** / **`StreamMetrics`** -- Pipeline, source and stream counters.
 - **`DbError`** -- Structured error type with stable `LDB-NNNN` codes.
+- **`ReadLevel`** / **`CommittedRead`** -- Read views after the latest cycle or at a committed checkpoint (`LaminarDB::read`, `LaminarDB::query_committed`).
+
+## Open a database with checkpoints
+
+`LaminarDB::open()` gives a database with best-effort delivery and no checkpoints. For
+at-least-once delivery, use the builder: the database needs checkpointing and a local checkpoint
+directory.
+
+```bash
+cargo add laminar-db laminar-core tokio --features tokio/macros,tokio/rt-multi-thread
+```
+
+```rust
+use laminar_core::streaming::StreamCheckpointConfig;
+use laminar_db::{CommittedRead, DeliveryGuarantee, LaminarDB, ReadLevel};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let db = LaminarDB::builder()
+        .storage_dir("./laminar-data")
+        .checkpoint(StreamCheckpointConfig {
+            interval_ms: Some(10_000),
+            ..Default::default()
+        })
+        .delivery_guarantee(DeliveryGuarantee::AtLeastOnce)
+        .build()
+        .await?;
+
+    db.execute("CREATE SOURCE ticks FROM GENERATOR ('rows.per.second' = '1000')")
+        .await?;
+    db.execute("CREATE MATERIALIZED VIEW tick_count AS SELECT COUNT(*) AS n FROM ticks")
+        .await?;
+    db.start().await?;
+
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let checkpoint = db.checkpoint().await?;
+    println!("checkpoint {} committed: {}", checkpoint.epoch, checkpoint.success);
+
+    // Read the view at the newest committed checkpoint.
+    let read = db
+        .read(
+            "SELECT n FROM tick_count",
+            ReadLevel::Committed(CommittedRead::Latest),
+        )
+        .await?;
+    for batch in read.rows.read_all().await? {
+        println!("{batch:?}");
+    }
+
+    db.shutdown().await?;
+    Ok(())
+}
+```
+
+- `checkpoint(...)` is what enables checkpointing. At-least-once or exactly-once delivery without
+  it fails at `start()` with `[LDB-5032]`; a storage directory alone does not enable it.
+  `interval_ms: None` takes checkpoints only when `LaminarDB::checkpoint()` is called.
+- Checkpoints are written to `StreamCheckpointConfig::data_dir`, or else to the builder's
+  `storage_dir`, or else to `./data`. `object_store_url("file:///absolute/path")` names the
+  directory as a URL instead. One process at a time can use a checkpoint directory.
+- An embedded database with at-least-once or exactly-once delivery cannot keep its checkpoints in
+  a cloud object store: `build()` refuses an `s3://`, `gs://` or `az://` URL (and the other S3,
+  GCS and Azure schemes) with `[LDB-0014]`. Best-effort delivery may use one.
+- Every source must be able to replay from a checkpoint. A source that rows are pushed into from
+  the program (`CREATE SOURCE` with columns and no connector, filled with `INSERT INTO` or a source
+  handle) is refused at `start()` under at-least-once delivery; use it with the default
+  best-effort delivery.
+- `delivery_guarantee` defaults to `DeliveryGuarantee::BestEffort`. Exactly-once also needs
+  sources and sinks certified for it; see the
+  [delivery guarantees](../../docs/DELIVERY_GUARANTEES.md).
 
 ## Architecture
 
@@ -33,10 +103,9 @@ runtime. Connector I/O, checkpoint persistence and sink publication run on the m
 This model applies to embedded, single-node and cluster execution.
 
 See the [cluster SQL boundary](../../docs/SQL_REFERENCE.md#cluster-sql-boundary) for
-mode-specific admission. Cluster plans deliberately reject reference-table enrichment;
-materialized views, managed final windows and certified interval/temporal joins have their
-own admitted paths. Feature flags and checkpoints
-alone do not imply exactly-once delivery.
+mode-specific admission. Cluster plans reject reference-table and lookup-table enrichment;
+materialised views, managed final windows and certified interval and temporal joins have their
+own admitted paths. Feature flags and checkpoints alone do not give exactly-once delivery.
 
 ## Stateful process functions
 
@@ -51,10 +120,10 @@ out-of-orderness. Poll limits cannot change batch membership. The profile disabl
 wall-clock idleness, the wall-clock future-skew guard and external watermark advancement;
 inactivity timers therefore need subsequent source input to advance event time.
 Per-partition row positions or raw `SingleChannel` order alone do not qualify; built-in
-connectors currently leave replay order unspecified. Kafka preserves native partition order;
-FILES discovery order is not retained. Neither currently qualifies for guaranteed process
-replay. Independent-channel merging belongs to the engine and remains unsupported. The existing
-startup checks require durable checkpoint storage and a durable sink when a sink is configured. Replaying input
+connectors leave replay order unspecified. Kafka preserves native partition order;
+FILES discovery order is not retained. Neither qualifies for guaranteed process
+replay. Independent-channel merging belongs to the engine and is not supported. Startup checks
+require durable checkpoint storage and a durable sink when a sink is configured. Replaying input
 after a crash may publish an output again. Supervised Python also admits `AtLeastOnce` in the
 Rust library when reviewed code declares `replay_safe` and its complete package belongs to an
 unprivileged Linux deployment's read-only root image. A separately connected matching client
@@ -64,17 +133,17 @@ Undeclared Python remains `BestEffort`. Multiple logical sources remain unsuppor
 Single-owner and multi-owner clusters admit native and loopback remote Rust at-least-once with
 splittable placement and the same fixed-batch source profile. Register the deployment binding
 on every owner, then include `process_function_bootstrap_sql()` after source DDL and before
-consumers in the sealed startup catalog. Qualified supervised Python uses the same state and
+consumers in the sealed startup catalogue. Qualified supervised Python uses the same state and
 ownership lifecycle. The server installs this binding from `[[process_function]]` and fences
 serving and intake on worker exit. Cluster timers follow committed watermark cuts; checkpoint
-frequency bounds their latency. Package drift, live catalog changes,
+frequency bounds their latency. Package drift, live catalogue changes,
 exactly-once process delivery and distributed subscriptions over process output are rejected.
 See the [account activity example](../../examples/process_account).
 
-Local subscriptions use in-memory replay history; cluster subscriptions expose committed,
-partition-ordered output only for certified non-windowed keyed aggregates. Neither a separate
-snapshot query followed by a subscription nor a client cursor establishes an atomic
-snapshot-plus-tail or transactional external-consumer guarantee. See the
+Local subscriptions use in-memory replay history. Cluster subscriptions expose committed output
+for materialised views and, partition-ordered, for certified non-windowed keyed aggregates.
+Neither a separate snapshot query followed by a subscription nor a client cursor establishes an
+atomic snapshot-plus-tail or transactional external-consumer guarantee. See the
 [subscription boundaries](../../docs/SQL_REFERENCE.md#subscribe-over-the-postgres-wire-protocol)
 before designing consumers.
 
@@ -87,7 +156,7 @@ The limit applies in embedded, single-node and cluster modes, per DB instance (p
 a cluster). Main queries, connector operator graphs, sink-filter contexts and local-table
 diagnostics share the budget, including concurrent queries and restarted graph generations.
 DB-owned contexts disable disk spilling. Exhaustion returns an allocation/query error;
-streaming delivery and recovery use their existing failure handling.
+streaming delivery and recovery handle it as any other failure.
 
 This is a reservation limit, not a process RSS cap. Direct Arrow/expression allocations,
 managed operator state, queues, tables/MVs, checkpoint scratch and connector-owned I/O
@@ -139,7 +208,7 @@ advance the source sequence or change snapshot history. Typed `push_batch` repor
 of records admitted before its first failed conversion chunk. `is_backpressured` includes
 byte saturation. Writer `flush` remains a no-op; it does not drain or release queued input.
 
-Each source's snapshot history has an **independent cap of the same size** plus its existing
+Each source's snapshot history has an **independent cap of the same size** plus its
 batch-count limit. Successful pushes evict the oldest history until both bounds fit; this
 does not discard queued input. Queue reservations last until the pipeline receives the batch.
 Snapshot readers take ownership of their returned batch references, which can outlive history
@@ -149,7 +218,7 @@ The two caps measure retained Arrow storage using the
 [core admission contract](../laminar-core/README.md#in-process-source-admission). Each concurrent
 caller may additionally hold its input and typed-conversion scratch before admission. Caller-held
 batches, active query snapshots, query-result queues, graph/staged state and other downstream
-owners are outside these caps. Query-result queues retain their existing count bound. The
+owners are outside these caps. Query-result queues keep their own count bound. The
 connector-to-coordinator `source_queue_max_bytes` setting governs a separate owner; neither
 setting is a whole-process memory guarantee.
 
@@ -187,8 +256,8 @@ halts at the pre-execution capacity gate, and an already-executed result that ca
 rejected admission to graph destinations, and its possibly mutated graph cannot run or checkpoint
 again. Reduce batch size or raise the configured limit and resolve the terminal fault before
 restoring a committed cut. Ordinary retry/stop/start cannot reuse that graph; cluster terminal
-fault authority survives process restarts. Best-effort `ShedOldest` evicts the oldest existing/incoming batches
-before admitting the retained suffix, including dropping a batch that cannot fit by itself;
+fault authority survives process restarts. Best-effort `ShedOldest` evicts the oldest queued and
+incoming batches before admitting the retained suffix, including dropping a batch that cannot fit by itself;
 `shed_records_total` records discarded rows. Durable delivery still rejects `ShedOldest`.
 
 ## Reference-table memory limits
@@ -222,7 +291,7 @@ This is a per-table live-state limit. Hash-map spare capacity, allocator and sch
 caller-held inputs, query snapshots and checkpoint scratch are separate. An update may also
 hold one incoming batch and its key/delta scratch. Refresh or restore can hold the old live
 state plus one quota-checked candidate per table, and one decoded incoming batch; checkpoint
-decoding retains its existing 256 MiB encoded-image limit. Captured checkpoints can pin old
+decoding keeps its own 256 MiB encoded-image limit. Captured checkpoints can pin old
 buffers after live charges are released and retain their separate capture/encoding budgets.
 These owners must be included when sizing process memory; the table quota does not bound RSS.
 
@@ -240,9 +309,9 @@ Checkpoint restore rejects over-limit images without dropping committed rows to 
 
 All affected views pass quota and multiplicity validation before a cycle changes any MV or
 publishes MV subscription output. A quota failure halts the pipeline and leaves source cursors
-uncommitted: recovery would replay the same rows into the same view and reach the limit again. Multiset cycle publication also preflights the existing snapshot expansion
-guards (1,000,000 expanded rows and a 256 MiB encoded-row estimate), regardless of whether
-a subscriber is currently attached. Counted checkpoints retain multiplicities without
+uncommitted: recovery would replay the same rows into the same view and reach the limit again.
+Multiset cycle publication also preflights the snapshot expansion guards (1,000,000 expanded
+rows and a 256 MiB encoded-row estimate), whether or not a subscriber is attached. Counted checkpoints retain multiplicities without
 expanding them; reads continue to enforce those snapshot guards.
 
 Arrow batches charge Arrow-reported backing capacity and batch/column metadata, including nested,
@@ -262,13 +331,13 @@ net-neutral cycles, complex dictionary values or heavily aliased inputs can ther
 be rejected even if their final live state would fit. All modes validate input column names,
 types and nullability before staging; keyed input requires exactly one Int64 weight column.
 
-Cycle preflight retains staged deltas for every affected MV at once, plus existing output
-batches, one candidate scalar row and conversion scratch. These separate per-view charges do not
+Cycle preflight retains staged deltas for every affected MV at once, plus the output
+batches already held, one candidate scalar row and conversion scratch. These separate per-view charges do not
 establish a combined process bound; configure source and graph admission and reserve headroom as
 well. It does not clone live row maps or old append batches. Recovery may hold old stores, decoded
 checkpoint batches and private quota-checked replacement stores together. Query/subscriber
-materialization and pinned checkpoint captures
-need additional headroom and retain their existing separate guards.
+materialisation and pinned checkpoint captures need additional headroom and keep their own
+separate guards.
 
 ## Flow control and backpressure
 
@@ -280,14 +349,14 @@ the server's `/metrics` endpoint adds the `laminardb_` prefix.
 
 | Boundary | Modes | Bound (default) | When full | Metrics |
 |---|---|---|---|---|
-| In-process push queue (`insert`, source handles, writers) | embedded, single-node | per source: `default_buffer_size` messages (65,536) and `push_source_max_bytes` (64 MiB) | the push returns `ChannelFull` | `SourceMetrics::is_backpressured` |
+| In-process push queue (`insert`, source handles, writers) | embedded, single-node | per source: `default_buffer_size` messages (65,536, or 32,768 under the `Embedded` profile and 131,072 under `Durable`) and `push_source_max_bytes` (64 MiB) | the push returns `ChannelFull` | `SourceMetrics::is_backpressured` |
 | Connector-to-coordinator FIFO | all | shared: 64 messages and `source_queue_max_bytes` (64 MiB) | the source task waits | `source_queue_wait_seconds_total{source}`, `source_queue_messages`, `source_queue_reserved_bytes` |
 | Coordinator drain | all | 10,000 messages or 1 ms per cycle, and the room left on each source's graph ports | the first message that does not fit waits in a parked slot and the FIFO waits behind it | `intake_paused_seconds_total{reason="port_backpressure"}`, `cycles_backpressured_total` |
 | Intake fences (recovery, vnode transition, handoff) | all | — | intake waits | `intake_paused_seconds_total{reason="fence"}` |
 | Graph input ports | all | `pipeline_max_input_buf_batches` (256); `pipeline_max_input_buf_bytes` (unset) | the producer waits; under the default `Backpressure` policy one run's output may exceed the limit, and a source batch larger than an empty port halts the pipeline (see [graph input limits](#graph-input-limits)) | `input_buf_bytes{stream}`, `shed_records_total{stream}` |
 | Operator state | all | `pipeline_max_managed_state_bytes` (256 MiB, a lower-bound charge) over aggregates, windows, joins, process functions, temporal filters and analytic window frames; 1,000,000 groups per aggregate or window | the budget and the group cap halt the pipeline (LDB-4008) | `managed_state_accounted_bytes`, `managed_state_budget_ratio`, `vnode_state_bytes_max`, `vnode_state_bytes_mean`, `vnode_groups_max`, `vnode_hottest` |
 | Shuffle between nodes | cluster | 256 frames, 32 MiB per peer and 128 MiB per node, each direction | the sending operator waits; gRPC flow control pushes back | `shuffle_send_wait_seconds_total{peer}`, `shuffle_sent_bytes_total{peer}`, `shuffle_sent_rows_total{peer}`, `shuffle_budget_used_bytes{direction}`, `aggregate_shuffle_rows_total{operator,form}` |
-| Materialized views | all | 1,000,000 rows and 256 MiB per view | the pipeline halts (LDB-8003), leaving source cursors uncommitted (see [materialized-view memory limits](#materialized-view-memory-limits)) | — |
+| Materialised views | all | 1,000,000 rows and 256 MiB per view | the pipeline halts (LDB-8003), leaving source cursors uncommitted (see [materialised-view memory limits](#materialized-view-memory-limits)) | — |
 | Sink command queue and epoch gate | all | 32 commands per sink; a checkpoint-committable sink accepts writes only in an open epoch | the coordinator waits; the write timeout starts once the epoch is open | `sink_command_queue_depth{sink}`, `sink_epoch_gate_wait_seconds{sink}` |
 | Local subscriptions | embedded, single-node | per-log byte caps; 256 MiB per process | a slow reader gets `Lagged` and is closed | `subscription_log_bytes` |
 | Cluster subscription output | cluster | 256 MiB pending per node | at half, a checkpoint is requested; at three quarters, intake pauses | `cluster_subscription_pending_bytes`, `intake_paused_seconds_total{reason="output"}` |
@@ -333,25 +402,38 @@ consumed it, so a value near the cap means this node consumes slower than its pe
 
 ## Feature Flags
 
-| Flag | Purpose |
-|------|---------|
-| `api` | FFI-friendly API module with `Connection`, `Writer`, `QueryStream` |
-| `ffi` | C FFI layer with `extern "C"` functions and Arrow C Data Interface (implies `api`) |
-| `kafka` | Kafka source/sink connector |
-| `postgres-cdc` | PostgreSQL CDC source (every mode; in a cluster, `upsert` without the initial copy); also builds the `postgres` lookup connector |
-| `postgres-sink` | PostgreSQL sink |
-| `mongodb-cdc` | MongoDB CDC source (embedded/single-node), sink, and lookup |
-| `delta-lake` | Delta Lake sink and source |
-| `delta-lake-s3` / `delta-lake-azure` / `delta-lake-gcs` | Cloud storage backends for Delta Lake |
-| `delta-lake-unity` / `delta-lake-glue` | Databricks Unity / AWS Glue catalogs for Delta Lake |
-| `delta-lake-all` | All Delta Lake storage backends and catalogs |
-| `iceberg` | Apache Iceberg source and sink |
-| `websocket` | WebSocket source and sink connectors |
-| `files` | File source (AutoLoader) and sink (rolling files) |
-| `parquet-lookup` | Parquet schema and codec helpers; no standalone connector |
-| `otel` | OpenTelemetry OTLP/gRPC source |
-| `cluster` | Distributed mode with gRPC control plane, vnode state, and gossip/static discovery; ALO plus capability-gated EO. |
-| `aws` / `gcs` / `azure` | Object-store checkpoint backends (forwards to laminar-core) |
+Flags marked "yes" are in the default feature set.
+
+| Flag | Default | Purpose |
+|------|---------|---------|
+| `kafka` | yes | Kafka source and sink connectors |
+| `kafka-zstd` | | Zstandard compression in librdkafka (implies `kafka`) |
+| `postgres-cdc` | yes | PostgreSQL CDC source (every mode; in a cluster, both output modes, with or without the initial copy); also builds the `postgres` lookup and reference-table connector |
+| `postgres-sink` | yes | PostgreSQL sink |
+| `mongodb-cdc` | yes | MongoDB change-stream source (in a cluster only with `snapshot.mode = never`), sink, and `mongodb` on-demand lookup connector |
+| `delta-lake` | through `delta-lake-all` | Delta Lake source, change-feed source, sink, and lookup connector |
+| `delta-lake-s3` / `delta-lake-azure` / `delta-lake-gcs` | through `delta-lake-all` | Cloud storage backends for Delta Lake (imply `delta-lake`) |
+| `delta-lake-unity` / `delta-lake-glue` | through `delta-lake-all` | Databricks Unity / AWS Glue catalogues for Delta Lake (imply `delta-lake`) |
+| `delta-lake-all` | yes | All Delta Lake storage backends and catalogues |
+| `iceberg` | yes | Apache Iceberg source, sink, and lookup connector |
+| `iceberg-gcs` / `iceberg-azure` | | Google Cloud Storage / Azure storage (experimental) for Iceberg through a REST catalogue |
+| `websocket` | yes | WebSocket source and sink connectors |
+| `files` | yes | File source (AutoLoader) and sink (rolling files) |
+| `parquet-lookup` | yes | Parquet schema and codec helpers; no standalone connector |
+| `otel` | yes | OpenTelemetry OTLP/gRPC source |
+| `nats` | yes | NATS and NATS JetStream source and sink connectors |
+| `rabbitmq` | | RabbitMQ source and sink connectors |
+| `ibmmq` | | IBM MQ source and sink connectors; the IBM MQ client library is loaded at run time |
+| `fix` | | FIX initiator source; builds the QuickFIX C++ engine with CMake |
+| `fpml` | | FpML documents on the files, Kafka, RabbitMQ and IBM MQ sources and in FIX fields; builds libxml2 with CMake (implies `files`) |
+| `api` | | FFI-friendly API module with `Connection`, `Writer`, `QueryStream` |
+| `ffi` | | C FFI layer with `extern "C"` functions and the Arrow C Data Interface (implies `api`) |
+| `cluster` | | Distributed mode with gRPC control plane, vnode state, and gossip/static discovery; at-least-once, plus exactly-once where the sources and sinks are certified for it |
+| `aws` / `gcs` / `azure` | | Object-store checkpoint backends (forwards to laminar-core); `checkpoint-aws`, `checkpoint-gcs` and `checkpoint-azure` are aliases |
+| `remote` | | OpenAI and Anthropic inference backends for the AI functions, with rate limiting |
+| `local` | | Local ONNX inference backend for the AI functions |
+| `process-remote` | | gRPC transport for remote process-function workers |
+| `benchmark-internals` | | Exposes private cluster paths to the Criterion benchmarks; not for applications (implies `cluster`) |
 
 ## Related Crates
 

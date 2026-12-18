@@ -2,7 +2,7 @@
 
 A feeder keeps Binance's public order books in MongoDB, one document per price level, and
 deletes a level when its quantity reaches zero. LaminarDB reads the collection's change stream
-in `output.mode = 'changelog'` and keeps a materialized view of the top of each book that
+in `output.mode = 'changelog'` and keeps a materialised view of the top of each book that
 always equals the collection. You query that view with `psql`. No Kafka, Debezium or
 connector cluster is involved.
 

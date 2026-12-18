@@ -6,14 +6,14 @@ Sources can omit columns when their connector has an authoritative metadata or
 protocol schema. Sinks derive their input fields from a named source or stream.
 Creation resolves and validates the contract before activation. Durable local
 deployments publish it in the checkpoint namespace; cluster deployments retain it
-in the fenced catalog manifest. Ephemeral embedded deployments retain it in memory.
+in the fenced catalogue manifest. Ephemeral embedded deployments retain it in memory.
 
 SQL, server configuration and embedded `execute` use the same lifecycle. A console
 does not need to expand columns. Custom connector factories declare capabilities in
 `ConnectorInfo::schema_capabilities` and implement the existing source, sink,
 reference-table or lookup resolution hook. Direct connector users must resolve,
 validate, explicitly prepare and retain the binding themselves; using a raw
-connector does not create a database catalog or grant durable delivery.
+connector does not create a database catalogue or grant durable delivery.
 
 ## Settings
 
@@ -52,11 +52,11 @@ limitation before activation.
 | `kafka` | Streaming source | Raw / bytes | Built-in `value` (Utf8), or a declared Binary `value` that keeps bytes exactly | Existing Kafka metadata/header settings remain separate |
 | `kafka` | Sink | Avro, JSON, CSV, raw | Bound query | Avro uses a concrete registry writer ID; raw needs one Utf8 or Binary query field, or its view form; no Debezium writer |
 | `postgres-cdc` | Streaming source | Declared typed columns of one published table; `output.mode=changelog` adds a trailing `__weight` | Explicit fields required | PostgreSQL 17+; the declared `PRIMARY KEY` must equal the table's and every column must map exactly; system, timeline, database, publication and table identities, the exact claimed slot (`<slot.name>_<claim id>`, recorded in the source checkpoint) and the relation layout are persisted and revalidated on resume; layout drift stops the source |
-| `postgres` | Reference / lookup source | PostgreSQL table catalog | Metadata | Database/relation OIDs, column OIDs/modifiers/defaults/constraints; keys separately declared and validated |
+| `postgres` | Reference / lookup source | PostgreSQL table catalogue | Metadata | Database/relation OIDs, column OIDs/modifiers/defaults/constraints; keys separately declared and validated |
 | `postgres-sink` | Sink | Named PostgreSQL COPY / keyed writes | Bound query plus target metadata | Database/relation OIDs and target layout; explicit table-creation policy; no implicit evolution |
-| `delta-lake` | Streaming / reference / lookup source | Delta log/catalog metadata | Metadata | Table ID, native schema, protocol and column mapping; the SQL schema is pinned while the data cursor advances, and a later schema change fails the source |
+| `delta-lake` | Streaming / reference / lookup source | Delta log/catalogue metadata | Metadata | Table ID, native schema, protocol and column mapping; the SQL schema is pinned while the data cursor advances, and a later schema change fails the source |
 | `delta-lake` | Sink | Delta target metadata | Bound query | Table ID and validated writer mapping; `auto.create` is separate; durable bindings require `schema.evolution=false` |
-| `iceberg` | Streaming / reference / lookup source | Catalog/table metadata | Metadata | Table UUID, schema/field IDs, partition spec and sort order; data position remains a checkpoint concern |
+| `iceberg` | Streaming / reference / lookup source | Catalogue/table metadata | Metadata | Table UUID, schema/field IDs, partition spec and sort order; data position remains a checkpoint concern |
 | `iceberg` | Sink | Iceberg target metadata | Bound query | ID-aware alignment and native commits; creation requires `auto.create`; provider features and existing exact certification still apply |
 | `files` | Streaming source | Parquet / Arrow IPC embedded metadata | Metadata | Deterministically sorted bounded local file set, representative file size/mtime, complete Arrow schema |
 | `files` | Streaming source | Text | Built-in | Fixed text decoder schema; optional `_metadata` remains separately configured |
@@ -77,20 +77,20 @@ limitation before activation.
 | Custom factories | Registered directions | Declared capability and hook | According to that declaration | Empty, malformed, oversized and wrong-direction/wrong-connector results are rejected |
 
 Features are `kafka`, `postgres-cdc`, `postgres-sink`, `delta-lake`, `iceberg`
-(or its catalog/storage feature composition), `files`, `mongodb-cdc`, `nats`, `rabbitmq`, `ibmmq`,
+(or its catalogue/storage feature composition), `files`, `mongodb-cdc`, `nats`, `rabbitmq`, `ibmmq`,
 `websocket` and `otel`. The generator requires no external connector feature.
 Parquet lookup helpers are not a separately registered connector.
 
 Native protocols (generator, OTLP, PostgreSQL, MongoDB and lakehouse connectors)
-do not select a serialization codec through `FORMAT`; omit that clause. WebSocket
+do not select a serialisation codec through `FORMAT`; omit that clause. WebSocket
 binary readers require exactly one Binary or LargeBinary field. WebSocket sinks
 always emit JSON and reject `FORMAT` settings in both server and client mode.
 
 Embedded and single-node deployments use these contracts within their existing
 delivery constraints. Cluster admission remains fail-closed: whole-node reference
-tables/materialized views and unsupported distributed SQL remain rejected.
+tables/materialised views and unsupported distributed SQL remain rejected.
 Cluster exactly-once still requires Kafka, split generator, Delta Lake change feed, NATS
-JetStream replay, split object-store files or split Iceberg append input and the certified direct S3/S3A append Delta sink, REST-catalog/direct-S3
+JetStream replay, split object-store files or split Iceberg append input and the certified direct S3/S3A append Delta sink, REST-catalogue/direct-S3
 append Iceberg sink, or a Kafka sink with `partition.count` set. Schema discovery alone cannot
 certify any composition.
 
@@ -113,10 +113,10 @@ Aliases must name destination fields. Put intentional casts and projections in
 `CREATE STREAM`. There is no general implicit cast policy.
 
 PostgreSQL uses named COPY columns, allowing omitted columns only when the database
-write path can apply their default/generated/nullable behavior. Generated fields
+write path can apply their default/generated/nullable behaviour. Generated fields
 cannot be supplied as ordinary query fields. Lakehouse alignment follows the
 installed Rust libraries and existing writer policy. Delta's established top-level
-millisecond-to-microsecond timestamp normalization is retained. Nanosecond timestamps,
+millisecond-to-microsecond timestamp normalisation is retained. Nanosecond timestamps,
 and millisecond timestamps nested in lists, maps or structs, have no exact Delta
 representation and fail with a request to cast in `CREATE STREAM`; other unsupported
 lossy types, including UInt64, fail before target creation. Engine changelog fields are
@@ -169,7 +169,7 @@ references are retained rather than reconstructed from Arrow.
 
 File discovery and ingestion use the same directory/glob interpretation. Native
 metadata discovery sorts paths, admits at most 4096 entries and 64 selected files,
-bounds embedded schema footers to 1 MiB, and honors `max_file_bytes`. Subsequent
+bounds embedded schema footers to 1 MiB, and honours `max_file_bytes`. Subsequent
 files are validated against the frozen reader before their cursor is published.
 These local file identities use path/size/mtime; they do not certify arbitrary
 same-size, same-mtime content replacement. Remote file URLs remain subject to the
@@ -191,9 +191,9 @@ forward registry credentials to another origin.
 ## Durable creation, recovery and migration
 
 Creation validates deployment/delivery and dependency generations, resolves
-metadata without holding catalog locks, validates the mapping, performs only
-explicitly authorized preparation, rechecks authority and conditionally publishes
-the binding. Activation uses that definition. Catalog dependencies changing during
+metadata without holding catalogue locks, validates the mapping, performs only
+explicitly authorised preparation, rechecks authority and conditionally publishes
+the binding. Activation uses that definition. Catalogue dependencies changing during
 resolution require a retry; shutdown and lost authority fence stale completion.
 
 Bindings use representation version 1, complete Arrow/native JSON and canonical
@@ -203,13 +203,13 @@ resolved contract. Unchanged schema-less startup configuration and `IF NOT EXIST
 reuse a binding; real defining-configuration drift fails. Local contracts are in
 `catalog/schema-contracts-v1.json` under the checkpoint namespace's exclusive OS
 lease. Each start records its definitions with their bindings as a version of the
-local catalog in `catalog/local-topology-v1/`. Once a checkpoint has committed, a
+local catalogue in `catalog/local-topology-v1/`. Once a checkpoint has committed, a
 start whose definitions restate the latest or the first-started version restores
 the latest's sources from those bindings without contacting their schemas again;
 any other set fails with `LDB-6041`. Before a commit, a start runs the definitions
 it is given. A topology migration (`LaminarDB::migrate_topology`) resolves an added
-source once, when it records the migration's catalog version, and later starts restore
-it from that version. Cluster catalog entries carry the binding through the existing generation
+source once, when it records the migration's catalogue version, and later starts restore
+it from that version. Cluster catalogue entries carry the binding through the existing generation
 and conditional manifest authority. Recovery identities include the contract.
 
 On a running cluster, the leader resolves a new or replaced source once, when it
@@ -222,27 +222,27 @@ could never start. Its first start on a later release reads that metadata as adm
 should have, and stores it in the checkpoint namespace for every node and restart. The
 committed definition does not change.
 
-Existing explicit legacy catalog records reconstruct their declared logical
+Existing explicit legacy catalogue records reconstruct their declared logical
 schema deterministically. Apart from that first start, they do not acquire a new native
 identity by fetching latest: registry-backed Avro, metadata-bound tables and CDC
 collections whose legacy record lacks native identity fail before activation and require
 migration. An unresolved legacy record
 that lacks fields fails with a controlled
-migration remedy. To migrate, preserve the existing catalog/checkpoint cut, obtain
+migration remedy. To migrate, preserve the existing catalogue/checkpoint cut, obtain
 the native identity and complete schema for that cut, and validate a deliberate
-replacement definition through the deployment's existing catalog migration path.
+replacement definition through the deployment's existing catalogue migration path.
 Do not erase state or edit a checkpoint to make a different schema load.
 
-For rollback, retain a snapshot of the original catalog/checkpoint namespace and
+For rollback, retain a snapshot of the original catalogue/checkpoint namespace and
 use a binary that understands every committed binding version. A pre-binding
 binary cannot safely reinterpret new schema-less entries. Reverting application
-code alone is insufficient after publishing new contracts; coordinate catalog and
+code alone is insufficient after publishing new contracts; coordinate catalogue and
 state compatibility before returning to the saved cut. There is no automatic
 latest-based migration or silent fallback to a different checkpoint.
 
 Replay can produce many small interval-join batches. When this exceeds a graph
 port's batch-count budget, LaminarDB uses its existing bounded coalescer only if
-every downstream consumer is an initialized COUNT/MIN/MAX aggregate whose input
+every downstream consumer is an initialised COUNT/MIN/MAX aggregate whose input
 projection contains columns or literals without a filter. Rows retain their
 order and schema. Weighted input and unsupported Arrow representations preserve
 their original batch boundaries. Newly combined batches are bounded at 1,024
@@ -254,14 +254,14 @@ The graph generation is fenced against retry and checkpoint drain, and durable
 terminal authority continues to keep intake closed across recovery and leadership
 changes. Upgrading does not erase terminal faults from an earlier run.
 
-External creation/registration and catalog publication do not share a transaction.
-Failure or lost leadership can leave an unused authorized external table, collection
+External creation/registration and catalogue publication do not share a transaction.
+Failure or lost leadership can leave an unused authorised external table, collection
 or schema. LaminarDB does not delete it automatically. Fencing prevents local
 activation after stale completion. Native PostgreSQL transactions and lakehouse
 commit checks protect their supported write paths. MongoDB UUID checks around
 cache misses and before flush detect drift, but its name-based write API does not
 offer an atomic UUID precondition; replacement between the final check and write
-remains a connector limitation. Connectivity, authorization and resource identity
+remains a connector limitation. Connectivity, authorisation and resource identity
 checks are still required after restart.
 
 `DESCRIBE name` retains its existing first three columns and adds schema origin,

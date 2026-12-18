@@ -42,7 +42,7 @@ delivery each exactly-once sink publishes every row once: the stop aborts the si
 a kept sink continues from the checkpoint, an added one publishes from it, and a removed one has
 published everything up to it. A stopped exactly-once pipeline is refused, since its sinks' last
 epoch stays open until the running pipeline settles it. Views and kept state stay exact at
-the checkpoint. A cluster keeps its catalog in
+the checkpoint. A cluster keeps its catalogue in
 the shared object store and changes it through topology migrations.
 
 ## Admission matrix
@@ -185,7 +185,7 @@ evidence behind each admitted exactly-once composition and exactly what that evi
 | Delta Lake change feed → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/delta_change_feed_exactly_once.rs`: a child process forwards a change feed (inserts of several polls each, updates and deletes) through a stream into a local append table and is killed four times; the table must hold every change of the feed, read independently through delta-rs, exactly once. Object-store tables rest on the Delta sink's own certification. The feed carries retractions, so the Iceberg append sink, which takes no changelog, rejects it even where the matrix pairs the contracts. |
 | NATS JetStream (replay, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/nats_replay_exactly_once.rs`: while ids are published to a stream, a child process forwards them through a stream into a local append table and is killed four times, unsplit and with `splits = 4` over the stream's subject partitions. After every kill the table may hold no id twice; at the end it must hold every acknowledged id once. Other exactly-once sinks rest on their own certification. |
 | Files (local or object-store directory, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/files_exactly_once.rs`: while JSON-lines files of 2,500 ids are written (eight before the first child starts; local files are renamed in whole), a child process forwards them through a stream into a local append table and is killed four times; every written id must be committed once. Runs over a local directory and over an S3 directory unsplit and with `splits = 4` (SeaweedFS). The same test at at-least-once commits ids twice, the first of them inside a file. |
-| Iceberg (append read, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/iceberg_exactly_once.rs`: while snapshots of 160,000 ids in 16 data files are appended to a REST-catalog table on S3 (three before the first child starts), a child process forwards an append read through a stream into a local append table and is killed four times, unsplit and with `read.splits = 4`; every appended id must be committed once. The kills land inside the bootstrap and inside appended snapshots. A second test bounds every checkpoint at one second while the bootstrap takes longer to read: the read must commit through it. The same kill test at at-least-once commits ids twice. Other exactly-once sinks rest on their own certification. |
+| Iceberg (append read, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/iceberg_exactly_once.rs`: while snapshots of 160,000 ids in 16 data files are appended to a REST-catalogue table on S3 (three before the first child starts), a child process forwards an append read through a stream into a local append table and is killed four times, unsplit and with `read.splits = 4`; every appended id must be committed once. The kills land inside the bootstrap and inside appended snapshots. A second test bounds every checkpoint at one second while the bootstrap takes longer to read: the read must commit through it. The same kill test at at-least-once commits ids twice. Other exactly-once sinks rest on their own certification. |
 | Generator (splits) → Delta Lake append, across a topology migration | Embedded / single-node | `crates/laminar-db/tests/local_migration_exactly_once.rs`: a running exactly-once pipeline migrates, keeping one local append table's sink, removing one and adding one. The kept table must hold every id once, and the removed and added tables must split the ids, each once in one of them. `kill -9` of a child process at each point of the live migration (compiling, after its checkpoint, after its record, with the migrated pipeline's first attempt open, after its first commit), and an abandon after a kill with that attempt open, must leave the same. |
 | Generator (splits) → managed state | Embedded / single-node | `local_exact_source_state_kill9_soak` with `LAMINAR_SOAK_SPLITS=4`: `kill -9` inside a checkpoint while the finite source moves and three times after it is exhausted; each recovery must restore the exact aggregate of the finite prefix, from a cursor with one offset per split, without replaying input. `crates/laminar-db/tests/generator_splits.rs` restarts an embedded split generator under exactly-once. |
 
@@ -289,7 +289,7 @@ run must create one slot.
 An Iceberg append read with `read.splits = n` hashes each data file into one of `n` channels, and
 each channel keeps its own position in the table's snapshot lineage, so every node reads part of
 the table. `iceberg_source::three_node_iceberg_source_kill9_soak` appends snapshots of
-ids to a REST-catalog table on S3, seeded before the nodes start, and forwards each id through a
+ids to a REST-catalogue table on S3, seeded before the nodes start, and forwards each id through a
 stream to a MongoDB sink, through the same kills. Every appended id must reach the output
 collection, ids never appended fail the run, duplicates are counted, and more than one node must
 have read the table.
@@ -331,7 +331,7 @@ checkpoint, so a view over the feed holds each change once (the exactly-once evi
 covers sinks).
 `delta_cdf_source::three_node_delta_cdf_kill9_soak` seeds a change-feed table on S3
 with one large snapshot before the nodes start, then commits inserts, updates and deletes while a
-keyed materialized view folds the feed, through the same kills. One more round freezes the node
+keyed materialised view folds the feed, through the same kills. One more round freezes the node
 reading the table until a survivor reads it, then resumes it: the frozen node must exit fenced.
 Once the writer stops, every node's committed read of the view must equal the same aggregate over
 the table's final snapshot, and more than one node must have read the table.
@@ -343,7 +343,7 @@ at-least-once sink that applies changes by key reads the source, and after a han
 `postgres_changelog_source::three_node_postgres_changelog_kill9_soak` seeds a table
 of wide rows, so the copy outlasts the start, kills the node copying it and requires a survivor
 to continue, then runs the same kills and a paused-owner round while a writer inserts, updates
-and deletes rows and a keyed materialized view folds the changelog. Once the writer stops, every
+and deletes rows and a keyed materialised view folds the changelog. Once the writer stops, every
 node's committed read of the view must equal the aggregate of the table, and the run must create
 one slot. `postgres_upsert_copy_source::three_node_postgres_upsert_copy_interval_kill9_soak`
 copies an upsert quotes table keyed by `(at, key)`, in event-time order, as an
@@ -351,9 +351,11 @@ interval join's input against Kafka trades that each match one quote, kills the 
 then runs the same kills; every node's committed read of a view over every joined quote must
 hold each trade's one quote once.
 
-## Materialized view reads
+<a id="materialized-view-reads"></a>
 
-A materialized view is not a sink, so the pipeline's delivery guarantee does not describe it.
+## Materialised view reads
+
+A materialised view is not a sink, so the pipeline's delivery guarantee does not describe it.
 Checkpoints restore view state together with source positions, so in every mode a committed view
 holds each input row once, under at-least-once delivery as well. What a reader sees depends on the
 read level (`ReadLevel` embedded, `laminar.read_level` over pgwire, `read_level` over HTTP):

@@ -4,7 +4,7 @@ Real-time cost, token, and tool usage monitoring for Claude Code. Zero infrastru
 
 ## The Problem
 
-You're spending real money on Claude Code but flying blind:
+You are spending real money on Claude Code but flying blind:
 - How much did that last coding session cost?
 - Which prompts burned the most tokens?
 - Are you getting good cache hit rates or re-sending context?
@@ -17,7 +17,7 @@ You find out from next month's invoice. Not in real time.
 LaminarDB receives Claude Code's built-in OpenTelemetry events, runs streaming
 SQL over them in real time, and pushes results to a live dashboard over WebSocket.
 
-**One binary. One HTML file. Five env vars. That's it.**
+**One binary, one HTML file and five environment variables.**
 
 ```
 Claude Code  --OTLP/gRPC-->  LaminarDB  --WebSocket-->  Dashboard

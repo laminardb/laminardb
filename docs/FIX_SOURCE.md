@@ -7,7 +7,7 @@ the QuickFIX C++ engine; LaminarDB owns the receive journal, projection, checkpo
 The connector is behind the `fix` Cargo feature, which is off by default and builds the engine
 with CMake and a C++17 compiler. Builds without the feature do not compile or link the engine.
 The prebuilt server binaries for Linux (glibc), macOS, and Windows include it; the Linux musl
-binary does not.
+binary and the Docker image do not.
 
 ## Support matrix
 
@@ -30,7 +30,7 @@ certification. Qualify every venue with its own dictionary, schedule, and confor
 
 1. The engine validates each inbound message against the dictionary and checks CompIDs,
    SendingTime, and sequence number.
-2. For a selected message type, the source appends the engine's serialization of the message to
+2. For a selected message type, the source appends the engine's serialisation of the message to
    the journal inside the engine callback. If the append fails, the session logs out without
    advancing its inbound sequence number, and the counterparty retransmits after reconnecting.
 3. The session's sequence numbers live in a store the source owns (`session.identity` and
@@ -48,7 +48,7 @@ certification. Qualify every venue with its own dictionary, schedule, and confor
    dropped after a content comparison that ignores retransmission headers; a retransmission with
    different content stops the source.
 
-The journal holds the engine's re-serialization (`Message::toString`), which recomputes
+The journal holds the engine's re-serialisation (`Message::toString`), which recomputes
 BodyLength and CheckSum. It is not guaranteed to equal the bytes on the wire.
 
 ## Configuration
@@ -114,13 +114,13 @@ inbound application messages only.
 | `messages` | required | Comma-separated application MsgTypes to capture |
 | `journal.path` | required | Journal, session state, and pinned dictionary directory; exclusively locked |
 | `journal.sync` | `fsync` | `fsync` (host failure; group-committed flushes) or `os` (process failure only) |
-| `journal.max.bytes` | 1 GiB | Retained bytes above which intake pauses |
-| `journal.segment.bytes` | 64 MiB | Segment size; retention deletes whole segments |
-| `max.message.bytes` | 1 MiB | Largest captured message; larger ones stop the source |
-| `max.rows.per.message` | 10000 | Bound on expanded rows and list entries per message |
-| `heartbeat.interval.seconds` | 30 | HeartBtInt (108) |
-| `reconnect.interval.seconds` | 5 | Fixed engine reconnect interval |
-| `logon.timeout.seconds`, `logout.timeout.seconds` | 10, 2 | Engine timeouts |
+| `journal.max.bytes` | 1 GiB | Retained bytes above which intake pauses; at least 1 MiB |
+| `journal.segment.bytes` | 64 MiB | Segment size, 1 MiB to 4 GiB and room for at least two maximum-size messages; retention deletes whole segments |
+| `max.message.bytes` | 1 MiB | Largest captured message, 1024 bytes to 16 MiB; larger ones stop the source |
+| `max.rows.per.message` | 10000 | Bound on expanded rows and list entries per message, 1 to 1,000,000 |
+| `heartbeat.interval.seconds` | 30 | HeartBtInt (108), 1 to 3600 |
+| `reconnect.interval.seconds` | 5 | Fixed engine reconnect interval, 1 to 3600 |
+| `logon.timeout.seconds`, `logout.timeout.seconds` | 10, 2 | Engine timeouts, 1 to 600 each |
 | `schedule.start.time`, `schedule.end.time` | `00:00:00` | Session window; equal values mean 24 hours |
 | `schedule.start.day`, `schedule.end.day` | none | Weekly session (both or neither) |
 | `schedule.time.zone` | `utc` | `utc` or `local` (the engine supports no other zones) |
@@ -129,7 +129,7 @@ inbound application messages only.
 | `validate.fields.out.of.order` | `true` | Reject header/body/trailer ordering errors |
 | `validate.fields.have.values` | `true` | Reject empty fields |
 | `allow.unknown.message.fields` | `false` | Accept fields the dictionary does not define for a message |
-| `check.latency`, `max.latency.seconds` | `true`, 120 | SendingTime accuracy check |
+| `check.latency`, `max.latency.seconds` | `true`, 120 | SendingTime accuracy check; `max.latency.seconds` 1 to 86,400 |
 | `on.sequence.reset` | `fail` | `fail` or `continue` after an unrecoverable SequenceReset-Reset |
 | `timestamp.precision` | `exact` | `exact` fails on digits finer than the column unit; `truncate` drops them |
 | `expand` | none | Group count tag whose entries become rows |
@@ -178,8 +178,9 @@ Two options adapt the source to a counterparty without a venue profile:
 
 - `logon.field.<tag>` adds a static body field to every Logon. Header and trailer tags and Logon
   fields that the engine or another option owns (EncryptMethod, HeartBtInt, ResetSeqNumFlag,
-  RawData, MaxMessageSize, Username, Password, NextExpectedMsgSeqNum, DefaultApplVerID) are
-  rejected, as are empty values and control characters. Values are stored with the source
+  RawDataLength, RawData, MaxMessageSize, Username, Password, NextExpectedMsgSeqNum,
+  DefaultApplVerID, and with `venue = 'binance'` also MessageHandling (25035) and DropCopyFlag
+  (9406)) are rejected, as are empty values and control characters. Values are stored with the source
   definition, so they are not for secrets; a computed or secret field needs a venue profile.
   Logon fields are not part of the capture contract.
 - `counterparty.resends = 'false'` declares that the counterparty does not answer ResendRequest
@@ -269,7 +270,7 @@ Operational notes from Binance's documentation:
 - Binance sends News (B) every 10 seconds before maintenance and then logs the session out; the
   source reconnects, and the reconnect is a flagged series boundary.
 - Drop-copy data is delayed by one second. The Logon's SendingTime must be within 5 seconds of
-  Binance's clock, so keep the host clock synchronized.
+  Binance's clock, so keep the host clock synchronised.
 - A drop-copy session may send at most 60 messages per 60 seconds, counting Heartbeats, Test
   Request responses, and Rejects; a breach logs the session out.
 
@@ -325,7 +326,7 @@ describes entry `i`. Expanding one group never forms a product with other groups
 | `received_at` | TIMESTAMP | Wall-clock capture time, journaled; replay keeps the original |
 | `journal_index` | BIGINT / unsigned | Journal record index |
 | `session` | VARCHAR | `BeginString:Sender->Target` |
-| `message` | BYTEA | Engine serialization of the message (not wire-exact) |
+| `message` | BYTEA | Engine serialisation of the message (not wire-exact) |
 | `gap_before` | BOOLEAN | First row after an unrecoverable SequenceReset-Reset, or, with `counterparty.resends = 'false'`, after a gap fill or a new sequence series |
 
 Event identity is `(session, series, seq_num, row)`. A reconnect or restart never changes it.

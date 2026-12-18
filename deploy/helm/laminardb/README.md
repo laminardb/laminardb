@@ -1,45 +1,106 @@
-# LaminarDB Helm Chart
+# LaminarDB Helm chart
 
-A Helm chart for deploying [LaminarDB](https://laminardb.io) (Embedded Streaming SQL Database) on Kubernetes.
+This chart runs the [LaminarDB](https://laminardb.io) streaming SQL server on Kubernetes 1.25 or
+newer, as a single node or as a cluster. It is published as a plain HTTP Helm repository at
+`https://laminardb.io/charts`.
 
-## 🚀 Quick Start (Standalone / Standalone-Durable)
+The production checklist for the server itself (memory, checkpoints, security, monitoring) is at
+[laminardb.io/docs/#production](https://laminardb.io/docs/#production).
 
-By default, the chart runs in `single` (standalone) mode and binds HTTP on all interfaces.
-Non-loopback binds require a console token. Create a secret in the installation namespace:
+## Quick start
+
+The HTTP API listens on all interfaces, so it needs a console token. Create it as a Secret in the
+installation namespace, then install:
 
 ```bash
 export LAMINAR_CONSOLE_TOKEN="$(openssl rand -hex 32)"
 kubectl create secret generic laminardb-console --from-literal=token="$LAMINAR_CONSOLE_TOKEN"
-```
 
-```bash
 helm repo add laminardb https://laminardb.io/charts
 helm repo update
 helm install my-laminardb laminardb/laminardb \
   --set laminardb.consoleToken.existingSecret=laminardb-console
 ```
 
-For air-gapped / on-prem clusters, install from a local clone or a packaged tarball:
-```bash
-helm install my-laminardb deploy/helm/laminardb \
-  --set laminardb.consoleToken.existingSecret=laminardb-console
-# A packaged chart uses the same --set option.
+Without the Secret the pod fails at startup, because a non-loopback bind needs a token.
+
+The defaults are for trying LaminarDB out. They do not keep data:
+
+- `laminardb.delivery` is `best_effort`. The server's own default is `at_least_once`.
+- Checkpoints go to an `emptyDir` volume, so a replaced pod starts empty.
+- The chart creates a Deployment with one replica.
+
+Connect with `kubectl port-forward svc/my-laminardb 8080:8080`. The Service and workload take the
+release name when it contains `laminardb`, and `<release>-laminardb` otherwise.
+
+## Durable single node
+
+A single node with replay needs a persistent volume and `at_least_once` (or `exactly_once`)
+delivery:
+
+```yaml
+laminardb:
+  delivery: at_least_once
+
+persistence:
+  checkpoints:
+    enabled: true
+    size: 50Gi
 ```
 
----
+With the volume enabled the chart creates a StatefulSet with one `checkpoints` claim per pod, and
+the server checkpoints to `file:///var/lib/laminardb/checkpoints` on it. Leave
+`laminardb.checkpoint.url` empty for this. A single node refuses an object-store URL with
+`at_least_once` or `exactly_once` (error `LDB-0014`); object stores are for clusters, or for
+`best_effort`.
 
-## 🌐 Durable Clustered Setup (`cluster` mode)
+Keep `replicaCount: 1` in single mode. More replicas are independent servers, and each one runs
+every pipeline.
 
-LaminarDB supports distributed streaming execution across multiple nodes.
+## Install from a clone or a packaged chart
 
-Cluster mode is still pre-production while the open security and operability work is completed. To run a durable 3-node cluster configuration for evaluation:
+The chart in this repository carries an old `appVersion` in `Chart.yaml`, and the image tag
+defaults to it. When you install from a clone, set the release you want, without the leading `v`:
 
-1. **Set `laminardb.mode` to `"cluster"`**
-2. **Increase `replicaCount` to `3` (or more)**
-3. **Configure a cluster-shared checkpoint URL**
-4. **Supply the console-token secret created above**
+```bash
+TAG=$(curl -fsSL https://api.github.com/repos/laminardb/laminardb/releases/latest \
+  | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+helm install my-laminardb deploy/helm/laminardb \
+  --set laminardb.consoleToken.existingSecret=laminardb-console \
+  --set image.tag="${TAG#v}"
+```
 
-Here is an example cluster values file (`cluster-values.yaml`):
+Charts from the Helm repository already name the matching image. For an air-gapped cluster, run
+`helm pull laminardb/laminardb` on a connected machine, copy the chart file and the
+`laminardb/laminardb-server` image across, and set `image.repository` if you mirror the image.
+A new release can reach the repository later than the image; `helm search repo laminardb
+--versions` lists what it has.
+
+## Cluster mode
+
+LaminarDB can spread pipelines across several nodes. Cluster mode admits fewer SQL shapes and
+connector combinations than a single node, and refuses the others before it starts them.
+LaminarDB is pre-1.0, so test your workload and its recovery in a staging cluster first.
+
+A cluster needs all of the following:
+
+1. `laminardb.mode: cluster` and `replicaCount: 3` (or more).
+2. `laminardb.delivery: at_least_once` or `exactly_once`. The chart refuses `best_effort` in
+   cluster mode.
+3. A shared checkpoint URL: `s3://`, `gs://` or `az://`, with credentials in the pod environment.
+   If you leave the URL empty, the chart asks you to enable the checkpoint volume. Do not follow
+   that advice: the server refuses `file://` checkpoints in a cluster.
+4. The console token Secret.
+5. `terminationGracePeriodSeconds` at least `laminardb.cluster.drainTimeoutSeconds + 60`. The
+   defaults (240 and 150) satisfy this.
+6. Network access between the pods, described in [Network policy](#network-policy).
+
+Each pod uses its own name as its node ID and its headless-Service DNS name as its address. The
+chart generates the seed list from `replicaCount`. Leave `laminardb.cluster.nodeId` and
+`laminardb.cluster.discovery.advertiseHost` empty: the chart writes one ConfigMap for all pods, so
+a fixed value would be shared by every pod.
+
+Example values file (`cluster-values.yaml`):
 
 ```yaml
 replicaCount: 3
@@ -51,26 +112,22 @@ laminardb:
   keyGroups: 256
   consoleToken:
     existingSecret: laminardb-console
-  
   checkpoint:
     interval: "30s"
     timeout: "120s"
-    # Object store so checkpoints are recoverable across nodes (credentials via extraEnv).
+    # Shared by every node.
     url: "az://laminardb-checkpoints/cluster"
-    
   cluster:
     discovery:
       strategy: gossip
       gossipPort: 7946
-      # seeds are generated from replicaCount (per-pod headless DNS names);
-      # set `seeds` explicitly only for non-standard topologies
 
 persistence:
-  # The cluster uses the object store above, so it needs no checkpoint PVC.
+  # The object store holds the checkpoints, so no volume is needed.
   checkpoints:
     enabled: false
 
-# Object-store credentials (example: Azure).
+# Object-store credentials. The server reads AWS_*, GOOGLE_* and AZURE_* variables.
 extraEnv:
   - name: AZURE_STORAGE_ACCOUNT_NAME
     valueFrom:
@@ -98,12 +155,52 @@ topologySpreadConstraints:
         app.kubernetes.io/name: laminardb
 ```
 
-Apply this via:
 ```bash
-helm install my-laminardb deploy/helm/laminardb -f cluster-values.yaml
+helm install my-laminardb laminardb/laminardb -f cluster-values.yaml
 ```
 
----
+Traffic between nodes (discovery, barrier sync and row shuffle) is plaintext by default. To
+require mutual TLS, set the four `[discovery].cluster_tls_*` keys through
+`laminardb.configOverride` and mount the certificates with `extraVolumes` and `extraVolumeMounts`.
+
+## Network policy
+
+Cluster pods talk to each other in three ways:
+
+| Traffic | Port | Protocol |
+|---|---|---|
+| Gossip discovery (`strategy: gossip`) | `gossipPort` (7946) | **UDP** |
+| Static discovery (`strategy: static`) | `gossipPort` (7946) | TCP |
+| Row shuffle and barrier sync (gRPC) | chosen by the operating system at startup | TCP |
+
+The chart declares the gossip port as TCP on the pods and the headless Service. Kubernetes does
+not enforce those declarations, so traffic flows without a NetworkPolicy. The shuffle and barrier
+ports change on every start and are advertised to peers through discovery.
+
+The chart creates no NetworkPolicy unless `networkPolicy.enabled` is true. If you enable it, or
+your cluster applies its own policies, allow all TCP and UDP traffic between LaminarDB pods of the
+release, as well as port 8080 from your clients:
+
+```yaml
+networkPolicy:
+  enabled: true
+  ingress:
+    # Every port and protocol between the pods of this release.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: laminardb
+              app.kubernetes.io/instance: my-laminardb
+    # The HTTP API and metrics from your clients and Prometheus; narrow the selector.
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - port: 8080
+          protocol: TCP
+```
+
+If you also restrict egress, allow the same pods, DNS, the checkpoint object store and every
+broker or database your sources and sinks use.
 
 ## Scaling a cluster
 
@@ -128,7 +225,8 @@ voluntary evictions. The optional HPA (`autoscaling.enabled`) scales on average 
 does not see migrations, source partition counts, hot keys or slow sinks. In cluster mode the
 chart disables HPA scale-down (`selectPolicy: Disabled`) unless
 `autoscaling.scaleDown.enabled=true`, and it requires gossip discovery. Use the manual steps
-above for production.
+above for production. In single mode, keep autoscaling off: extra replicas are independent
+servers.
 
 ## Upgrading a cluster
 
@@ -152,21 +250,59 @@ With `autoscaling.enabled` the chart does not set the replica count. Use
 
 The same steps finish an upgrade that is already stuck halfway.
 
-## 🔑 Custom Secrets, Credentials, & Kafka Configuration
+## Probes
 
-If you connect to external sources (like Kafka, Postgres CDC, or Azure Event Hubs), you can inject credential configurations via standard environment variables or files:
+All three probes call the HTTP port (container port 8080).
 
-### 1. Environment Variable injection
+| Probe | Path | Timing |
+|---|---|---|
+| Startup | `/health` | starts after 5 s, every 5 s, 12 failures allowed (about 65 s) |
+| Liveness | `/health` | every 10 s, 3 s timeout, 3 failures |
+| Readiness | `/ready` | every 5 s, 3 s timeout, 3 failures |
+
+- `/health` returns 503 only when the pipeline is `Stopped`. A `Faulted` pipeline still returns
+  200, so Kubernetes does not restart a pod whose pipeline has failed. The pod drops out of the
+  Service instead, because `/ready` fails.
+- `/ready` returns 200 when the pipeline is `Running`, or while a planned cluster topology change
+  moves it. It returns 503 while a cluster node is recovering.
+- A cluster pod opens its HTTP port only after it has found its peers (up to 60 seconds) and
+  joined the cluster, so every probe fails until then. The startup probe allows about 65 seconds,
+  and the chart has no value to change it. If pods restart during the first start of a cluster,
+  check that they can reach each other before anything else.
+- The container port and the probes stay on 8080 whatever `laminardb.httpBind` says. Keep the
+  bind port at 8080.
+
+Alert on readiness or on `GET /api/v1/pipeline/status`, not on liveness.
+
+## PostgreSQL wire protocol
+
+`laminardb.pgwire.enabled: true` opens the listener on `0.0.0.0:5432` and adds port `pg` to the
+Service. A non-loopback listener needs TLS and at least one user; without them the pod fails at
+startup.
 
 ```yaml
+laminardb:
+  pgwire:
+    enabled: true
+    users:
+      alice: PGWIRE_ALICE          # name of an env var that holds the password
+    tls:
+      existingSecret: laminardb-pgwire-tls   # tls.crt and tls.key (and ca.crt with mtls)
+
 extraEnv:
-  - name: KAFKA_BOOTSTRAP_SERVERS
-    value: "kafka.default.svc.cluster.local:9092"
+  - name: PGWIRE_ALICE
+    valueFrom:
+      secretKeyRef: { name: laminardb-pgwire-users, key: alice }
 ```
 
-### 2. Loading from existing ConfigMaps / Secrets (`extraEnvFrom`)
+The password may be plaintext of at least 12 characters or the pre-hashed form `md5` followed by
+32 lowercase hexadecimal characters. The chart sets `LAMINAR_DISABLE_FILE_WATCH=1` unless
+`laminardb.configWatch` is true, and that also stops automatic reloading of rotated certificates:
+roll the pods after you replace the Secret.
 
-For secret tokens, database credentials, or Azure SAS tokens, reference Kubernetes secrets directly:
+## Credentials and environment variables
+
+Pass credentials as environment variables from Secrets with `extraEnv` or `extraEnvFrom`:
 
 ```yaml
 extraEnvFrom:
@@ -176,11 +312,50 @@ extraEnvFrom:
       name: laminardb-global-config
 ```
 
----
+Mount credential files, such as a GCS service-account key, with `extraVolumes` and
+`extraVolumeMounts`, and point the matching variable (for example
+`GOOGLE_APPLICATION_CREDENTIALS`) at the mounted path.
 
-## 📊 Monitoring & Alerts
+The server reads object-store credentials (`AWS_*`, `GOOGLE_*`, `AZURE_*`) directly. Any other
+variable takes effect only where the configuration refers to it as `${NAME}`. The chart copies
+source and sink properties into the configuration file as written, so you can refer to a variable
+there:
 
-The chart integrates natively with the Prometheus Operator:
+```yaml
+extraEnv:
+  - name: KAFKA_BOOTSTRAP_SERVERS
+    value: "kafka.default.svc.cluster.local:9092"
+
+sources:
+  - name: trades
+    connector: kafka
+    format: json
+    properties:
+      bootstrap.servers: "${KAFKA_BOOTSTRAP_SERVERS}"
+      topic: raw-trades
+      group.id: laminardb-trades
+```
+
+The console token works the same way: the chart writes `console_token = "${LAMINAR_CONSOLE_TOKEN}"`
+and fills the variable from `laminardb.consoleToken.existingSecret`, so the token never enters the
+ConfigMap. With `laminardb.configOverride`, include that line in your TOML yourself.
+
+## Logs
+
+The server writes plain-text logs to standard output with ANSI colour codes. Add `NO_COLOR=1`
+through `extraEnv` if your log collector does not strip them. `laminardb.logLevel` sets the level
+for the LaminarDB crates. A `RUST_LOG` variable replaces it completely and silences every target
+it does not name, so list each crate:
+
+```yaml
+extraEnv:
+  - name: RUST_LOG
+    value: "laminardb=debug,laminar_server=debug,laminar_db=debug,laminar_core=info,laminar_sql=info,laminar_connectors=info"
+```
+
+## Monitoring and alerts
+
+The chart can create Prometheus Operator objects:
 
 ```yaml
 serviceMonitor:
@@ -190,7 +365,7 @@ serviceMonitor:
 prometheusRule:
   enabled: true
   rules:
-    - alert: LaminarDBClusterDown
+    - alert: LaminarDBDown
       expr: up{job="laminardb"} == 0
       for: 2m
       labels:
@@ -199,45 +374,107 @@ prometheusRule:
         summary: "LaminarDB instance is down on {{ $labels.pod }}"
 ```
 
-`grafanaDashboard.enabled` installs the separate cluster dashboard. Import the
+The chart ships no alert rules of its own. In cluster mode the ServiceMonitor matches both the
+main Service and the headless Service, so each pod is scraped twice. Drop one copy:
+
+```yaml
+serviceMonitor:
+  relabelings:
+    - sourceLabels: [__meta_kubernetes_service_name]
+      regex: ".*-headless"
+      action: drop
+```
+
+`grafanaDashboard.enabled` installs a ConfigMap with the cluster dashboard for the Grafana
+sidecar. That copy has no failure-domain placement row; import
+[`grafana/laminardb-cluster.json`](../../../grafana/laminardb-cluster.json) for it. Import the
 [overview dashboard](../../../grafana/laminardb.json) as well for Kafka reader lag and freshness
 panels. See the [monitoring notes](../../../grafana/README.md) for metric semantics and opt-in
 checkpoint progress alerts using the existing `prometheusRule.rules` setting.
 
----
+## Security
 
-## ⚙️ Configuration Reference
+- The HTTP API has no built-in TLS. Terminate TLS at your ingress or a trusted proxy. pgwire and
+  cluster TLS settings do not protect HTTP.
+- `/health`, `/ready` and `/metrics` need no token. Keep them off public networks.
+- Requests to `/api/v1/*` need `Authorization: Bearer <token>`.
+- Pods run as uid 1000 with a read-only root file system, no privilege escalation, all
+  capabilities dropped and the `RuntimeDefault` seccomp profile.
 
-| Option | Description | Default |
-|--------|-------------|---------|
-| `replicaCount` | Number of pods to run | `1` |
-| `podManagementPolicy` | StatefulSet pod launch ordering: `Parallel` or `OrderedReady` (immutable after creation) | `Parallel` |
-| `laminardb.mode` | Server mode: `single` or `cluster` | `single` |
-| `laminardb.logLevel` | Log level: `trace`, `debug`, `info`, `warn`, `error` | `info` |
-| `laminardb.httpBind` | HTTP API bind address | `0.0.0.0:8080` |
-| `laminardb.keyGroups` | Stable hash partitions; one node owns all in single mode and clusters distribute them | `256` |
-| `laminardb.consoleToken.existingSecret` | Secret holding the console API bearer token (key from `secretKey`, default `token`); required for non-loopback HTTP binds | `""` |
-| `laminardb.consoleCorsAllowedOrigins` | CORS allow-list of console origins; empty = permissive legacy policy | `[]` |
-| `laminardb.delivery` | Pipeline-wide delivery: `best_effort`, `at_least_once`, or capability-gated `exactly_once` | `best_effort` |
-| `laminardb.checkpoint.interval` | Checkpoint frequency | `30s` |
-| `laminardb.checkpoint.url` | Provider-neutral checkpoint URL: `s3://` (including R2/MinIO), `gs://`, `az://`, `abfs(s)://`, or local `file://`. Empty = local default. | `""` |
-| `laminardb.configWatch` | Hot-reload config on file change. Off in K8s (config changes roll pods via the checksum annotation); sets `LAMINAR_DISABLE_FILE_WATCH=1`. | `false` |
-| `laminardb.cluster.discovery.strategy` | Discovery method (`gossip`, `static`) | `gossip` |
-| `laminardb.cluster.drainTimeoutSeconds` | SIGTERM handoff allowance rendered as `server.drain_timeout`; at least `checkpoint.timeout` | `150` |
-| `terminationGracePeriodSeconds` | Pod grace period; a cluster render fails below `drainTimeoutSeconds + 60` | `240` |
-| `autoscaling.enabled` | Optional coarse CPU HPA (see [Scaling](#scaling-a-cluster)) | `false` |
-| `autoscaling.scaleDown.enabled` | Allow HPA replica reduction in cluster mode | `false` |
-| `persistence.checkpoints.enabled` | Provision a dedicated checkpoints PVC. Off by default — prefer an object store via `laminardb.checkpoint.url`. | `false` |
-| `guaranteedQoS` | Pin requests == limits for guaranteed CPU/Mem | `false` |
-| `extraEnvFrom` | Inject variables from ConfigMaps / Secrets | `[]` |
-| `extraVolumes` | Additional volumes to mount into pods | `[]` |
+## Configuration reference
 
-For `at_least_once` or `exactly_once`, a local `file://` checkpoint URL requires
-`persistence.checkpoints.enabled=true`; the chart rejects an ephemeral combination at render time.
+Every value is in [`values.yaml`](values.yaml). The main ones:
 
-An empty console-token secret with the default bind fails server startup. The token is resolved
-from `LAMINAR_CONSOLE_TOKEN` in the pod and never written to the ConfigMap. With `configOverride`,
-include `server.console_token` in the custom TOML and supply its secret through the pod environment.
-Use `Authorization: Bearer <token>` for control-plane requests. Terminate HTTP TLS at a trusted
-proxy and restrict network access to public health/metrics routes; cluster and pgwire TLS settings
-do not protect HTTP.
+| Value | Default | Description |
+|---|---|---|
+| `replicaCount` | `1` | Number of pods. In cluster mode it also generates the seed list. |
+| `image.repository` | `laminardb/laminardb-server` | Image on Docker Hub. |
+| `image.tag` | chart `appVersion` | Image tag. Set it when you install from a clone. |
+| `image.pullPolicy` | `IfNotPresent` | |
+| `podManagementPolicy` | `Parallel` | StatefulSet launch ordering: `Parallel` or `OrderedReady`. Cannot change after creation. |
+| `clusterDomain` | `cluster.local` | DNS suffix used for generated discovery addresses. |
+| `laminardb.mode` | `single` | `single` or `cluster`. |
+| `laminardb.delivery` | `best_effort` | `best_effort`, `at_least_once` or `exactly_once`. |
+| `laminardb.logLevel` | `info` | `trace`, `debug`, `info`, `warn` or `error`. |
+| `laminardb.httpBind` | `0.0.0.0:8080` | HTTP bind address. Keep port 8080. |
+| `laminardb.keyGroups` | `256` | Stable hash partitions; one node owns all of them in single mode. |
+| `laminardb.checkpoint.interval` | `30s` | Time between checkpoints. |
+| `laminardb.checkpoint.timeout` | `120s` | Deadline for one checkpoint attempt. |
+| `laminardb.checkpoint.url` | `""` | Empty means `file:///var/lib/laminardb/checkpoints`. Clusters need `s3://` (or `s3a://`, including S3-compatible stores such as R2 and MinIO), `gs://` or `az://` (or `abfs://`, `abfss://`). |
+| `laminardb.consoleToken.existingSecret` | `""` | Secret that holds the console token. Required for the default bind. |
+| `laminardb.consoleToken.secretKey` | `token` | Key inside that Secret. |
+| `laminardb.consoleCorsAllowedOrigins` | `[]` | CORS allow-list of console origins. Empty allows any origin. |
+| `laminardb.configWatch` | `false` | Watch the configuration file. When false the pod gets `LAMINAR_DISABLE_FILE_WATCH=1`; ConfigMap changes roll the pods instead. |
+| `laminardb.configOverride` | `""` | A complete TOML file that replaces everything the chart would generate. |
+| `laminardb.pgwire.enabled` | `false` | Open the PostgreSQL wire protocol listener. Needs `users` and `tls.existingSecret`. |
+| `laminardb.pgwire.bind` | `0.0.0.0:5432` | pgwire bind address. Keep port 5432. |
+| `laminardb.pgwire.allowRemote` | `true` | Allow the non-loopback bind. |
+| `laminardb.pgwire.users` | `{}` | User name to the name of an environment variable that holds the password. |
+| `laminardb.pgwire.maxConnections` | `256` | Concurrent session limit. |
+| `laminardb.pgwire.maxAuthFailuresPerMin` | `10` | Failed logins per client IP per minute; `0` disables the limit. |
+| `laminardb.pgwire.tls.existingSecret` | `""` | Secret with `tls.crt`, `tls.key` and, for mTLS, `ca.crt`. |
+| `laminardb.pgwire.tls.mtls` | `false` | Require client certificates signed by `ca.crt`. |
+| `laminardb.pgwire.tls.minVersion` | `"1.2"` | `"1.2"` or `"1.3"`. |
+| `laminardb.cluster.nodeId` | `""` | Empty uses the pod name. Leave it empty. |
+| `laminardb.cluster.drainTimeoutSeconds` | `150` | SIGTERM handoff allowance; at least `checkpoint.timeout`. |
+| `laminardb.cluster.discovery.strategy` | `gossip` | `gossip` (UDP) or `static` (TCP). |
+| `laminardb.cluster.discovery.gossipPort` | `7946` | Discovery port. |
+| `laminardb.cluster.discovery.seeds` | `[]` | Empty generates one seed per replica from the headless Service. |
+| `laminardb.cluster.discovery.advertiseHost` | `""` | Empty uses the pod's headless-Service DNS name. Leave it empty. |
+| `sources`, `lookups`, `pipelines`, `sinks` | `[]` | Rendered into `[[source]]`, `[[lookup]]`, `[[pipeline]]` and `[[sink]]` sections. A lookup `strategy` is `replicated` or `on-demand`. A pipeline has only `name` and `sql`; `parallelism` is ignored. |
+| `service.type` | `ClusterIP` | |
+| `service.httpPort` | `8080` | Service port for HTTP. |
+| `service.pgPort` | `5432` | Service port for pgwire. |
+| `service.gossipPort` | `7946` | Headless Service port for discovery (declared as TCP). |
+| `headlessService.enabled` | `false` | Create the headless Service in single mode too. Always created in cluster mode. |
+| `ingress.enabled` | `false` | Ingress to the HTTP port. |
+| `resources` | `{}` | No requests or limits by default. Set them from measured peaks. |
+| `guaranteedQoS` | `false` | Copy `resources.limits` into requests. |
+| `persistence.checkpoints.enabled` | `false` | One checkpoint volume per pod (switches to a StatefulSet). |
+| `persistence.checkpoints.size` | `50Gi` | Volume size. |
+| `persistence.checkpoints.storageClass` | `""` | Empty uses the default class. |
+| `terminationGracePeriodSeconds` | `240` | In cluster mode at least `drainTimeoutSeconds + 60`. |
+| `podDisruptionBudget.enabled` | `false` | With one replica, `minAvailable: 1` blocks node drains. |
+| `autoscaling.enabled` | `false` | Optional CPU-only HPA (see [Scaling a cluster](#scaling-a-cluster)). |
+| `autoscaling.scaleDown.enabled` | `false` | Allow HPA scale-down in cluster mode. |
+| `serviceMonitor.enabled` | `false` | Prometheus Operator ServiceMonitor for `/metrics`. |
+| `prometheusRule.enabled` | `false` | PrometheusRule with your `rules`. |
+| `grafanaDashboard.enabled` | `false` | ConfigMap with the cluster dashboard. |
+| `networkPolicy.enabled` | `false` | NetworkPolicy built from `networkPolicy.ingress` and `.egress`. |
+| `serviceAccount.create` | `true` | The server does not call the Kubernetes API. |
+| `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints` | empty | Scheduling. |
+| `extraEnv`, `extraEnvFrom` | `[]` | Extra environment variables. |
+| `extraVolumes`, `extraVolumeMounts` | `[]` | Extra volumes. |
+
+Some server settings have no chart value: object-store settings in `[checkpoint.storage]`, memory
+and queue limits, idle and stall timeouts, cluster TLS, failure domains, `[supervision]`, process
+functions, AI providers and raw `sql`. Set them through `laminardb.configOverride`.
+
+The chart stops at render time when:
+
+- cluster mode uses `best_effort` delivery;
+- cluster mode has `terminationGracePeriodSeconds` below `drainTimeoutSeconds + 60`;
+- cluster mode combines autoscaling with static discovery;
+- `at_least_once` or `exactly_once` uses a `file://` checkpoint URL without the checkpoint volume.
+
+The `ci/` values files are render tests for the chart's CI, not deployment examples.

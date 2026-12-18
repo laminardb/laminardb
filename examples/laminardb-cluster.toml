@@ -1,9 +1,10 @@
 # LaminarDB Server Configuration — Cluster Mode (multi-node distributed)
 #
 # Each node in the cluster runs with its own copy of this config file,
-# with a unique node_id.
+# with a unique node_id. Every other line stays the same on every node.
 #
-# Start with:
+# Generate the console token once and give every node the same value: a node
+# forwards checkpoint and topology requests to the leader with its own token.
 #   export LAMINAR_CONSOLE_TOKEN="$(openssl rand -hex 32)"
 #   laminardb --config laminardb-cluster.toml
 
@@ -28,12 +29,13 @@ seeds = [
     "star-3.laminardb.svc:7946",
 ]
 gossip_port = 7946
-# Optional barrier/shuffle mTLS. Uncomment all four fields together.
-# Protect Chitchat gossip separately at the network layer.
-# cluster_tls_cert = "${LAMINAR_CLUSTER_TLS_CERT}"
-# cluster_tls_key = "${LAMINAR_CLUSTER_TLS_KEY}"
-# cluster_tls_client_ca = "${LAMINAR_CLUSTER_TLS_CLIENT_CA}"
-# cluster_tls_server_name = "${LAMINAR_CLUSTER_TLS_SERVER_NAME}"
+# Optional barrier/shuffle mTLS. Uncomment all four fields together; each
+# path must exist. Discovery traffic and node-to-node HTTP stay plaintext,
+# so protect them separately at the network layer.
+# cluster_tls_cert = "/etc/laminardb/tls/node.crt"
+# cluster_tls_key = "/etc/laminardb/tls/node.key"
+# cluster_tls_client_ca = "/etc/laminardb/tls/cluster-ca.pem"
+# cluster_tls_server_name = "laminardb-cluster.internal"
 
 # ── Sources ─────────────────────────────────────────────────────────────
 
@@ -45,25 +47,23 @@ format = "avro"
 "bootstrap.servers" = "${KAFKA_BROKERS}"
 topic = "orders"
 "group.id" = "laminardb-orders"
+"startup.mode" = "earliest" # at_least_once cannot start from committed group offsets
 "schema.registry.url" = "${SCHEMA_REGISTRY_URL}"
 
 # ── Pipelines ───────────────────────────────────────────────────────────
 
 [[pipeline]]
-name = "order_enrichment"
+name = "orders_passthrough"
 sql = """
-SELECT o.*, c.name AS customer_name, c.tier
-FROM orders o
-JOIN customers c ON o.customer_id = c.id
+SELECT * FROM orders
 """
-parallelism = 8
 
 # ── Sinks ───────────────────────────────────────────────────────────────
 
 [[sink]]
-name = "enriched_orders"
-pipeline = "order_enrichment"
+name = "orders_out"
+pipeline = "orders_passthrough"
 connector = "kafka"
 [sink.properties]
 "bootstrap.servers" = "${KAFKA_BROKERS}"
-topic = "enriched_orders"
+topic = "orders_out"

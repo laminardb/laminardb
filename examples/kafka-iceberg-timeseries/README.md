@@ -1,7 +1,7 @@
 # Kafka → Iceberg time-series demo
 
 Five-minute walkthrough: Redpanda topic of synthetic crypto trade ticks
-→ a 1-minute OHLC materialized view in LaminarDB → Apache Iceberg table
+→ a 1-minute OHLC materialised view in LaminarDB → Apache Iceberg table
 on MinIO → DuckDB read-back with a tick-weighted hourly VWAP.
 
 ## Prerequisites
@@ -102,11 +102,11 @@ First block: most recent 30 OHLC bars. Second block: hourly VWAP
 (`SUM(notional) / SUM(volume)` — never `AVG(close)` and never the
 weighted-incorrect `AVG(notional / volume)`).
 
-`query.sql` reads via the iceberg-REST catalog (`AUTHORIZATION_TYPE
+`query.sql` reads via the iceberg-REST catalogue (`AUTHORIZATION_TYPE
 'none'`, port 8181), not by globbing `s3://`. DuckDB 1.5.x refuses
 filesystem-glob Iceberg reads without `unsafe_enable_version_guessing`,
 and even when forced can land on stale `metadata.json` from prior runs
-still in the persistent MinIO volume. The catalog path always returns
+still in the persistent MinIO volume. The catalogue path always returns
 the current snapshot.
 
 ### 5. Cleanup
@@ -122,18 +122,18 @@ checkpoint state and deployment identity before a clean rerun.
 
 ## What the pipeline does
 
-| Stage | Behavior |
+| Stage | Behaviour |
 |---|---|
 | `crypto_ticks` source | Reads `crypto.ticks` with `WATERMARK FOR ts AS ts - INTERVAL '5' SECOND` as the single event-time policy (allows 5s of out-of-orderness before a window closes). |
 | `ohlc_1m` MV | `GROUP BY TUMBLE(ts, INTERVAL '1' MINUTE), symbol` produces non-overlapping per-symbol 1-minute buckets. `EMIT ON WINDOW CLOSE` makes the MV append-only for the Iceberg append sink. |
 | `ohlc_iceberg_sink` | Durably appends each emitted batch with at-least-once delivery; `auto.create='true'` authors the unpartitioned table on first write. |
-| `query.sql` | Reads the Iceberg table through the iceberg-REST catalog; computes tick-weighted hourly VWAP from per-bar `notional` and `volume` so per-tick weighting is preserved across bars of different volume. |
+| `query.sql` | Reads the Iceberg table through the iceberg-REST catalogue; computes tick-weighted hourly VWAP from per-bar `notional` and `volume` so per-tick weighting is preserved across bars of different volume. |
 
 ## Gotchas
 
 - **Window close is watermark-driven.** A 1-minute window only emits
   once the watermark passes `window_end + 5s`. After the producer stops
-  the watermark stalls, so the final partial minute won't commit until
+  the watermark stalls, so the final partial minute will not commit until
   more events arrive.
 - **`FIRST_VALUE` / `LAST_VALUE` for open/close are order-sensitive.**
   The producer partitions by symbol and Kafka preserves per-partition
@@ -142,4 +142,4 @@ checkpoint state and deployment identity before a clean rerun.
   makes the open/close columns unspecified.
 - **Iceberg writes are unpartitioned.** To partition by, say,
   `days(window_start)` or `bucket(N, symbol)`, pre-create the table in
-  the catalog with the desired spec and set `auto.create='false'`.
+  the catalogue with the desired spec and set `auto.create='false'`.
