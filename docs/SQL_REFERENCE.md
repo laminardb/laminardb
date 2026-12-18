@@ -1,14 +1,14 @@
 # SQL Dialect Reference
 
-> Practical guide to LaminarDB's SQL dialect: gotchas, working patterns, tested examples.
+> A guide to LaminarDB's SQL dialect: common mistakes, working patterns and tested examples.
 
-LaminarDB uses [Apache DataFusion](https://datafusion.apache.org/) as its SQL engine. While most standard SQL works, streaming-specific operations have differences from other streaming databases (Flink SQL, ksqlDB, etc.). This reference documents patterns that are **confirmed working** in LaminarDB embedded mode.
+LaminarDB uses [Apache DataFusion](https://datafusion.apache.org/) as its SQL engine. Most standard SQL works, but streaming operations differ from other streaming databases such as Flink SQL and ksqlDB. The examples in this reference are tested in LaminarDB embedded mode; sections that apply only to the server or to a cluster say so.
 
 ---
 
 ## Quick Reference
 
-| What you might try | What actually works | Notes |
+| What you might try | What works | Notes |
 |---|---|---|
 | `TUMBLE_START(ts, ...)` | `tumble(ts, ...)` | Returns `Timestamp(Millisecond)` directly |
 | `FIRST(price)` / `LAST(price)` | `first_value(price)` / `last_value(price)` | DataFusion aggregate function names |
@@ -25,7 +25,7 @@ LaminarDB uses [Apache DataFusion](https://datafusion.apache.org/) as its SQL en
 Columns can be omitted for metadata-capable or built-in source formats. Creation
 resolves a validated contract, and durable deployments commit it before activation.
 Explicit columns remain authoritative. See [connector schema resolution](SCHEMA_RESOLUTION.md)
-for format policies, query-derived sinks, sampling and recovery/migration behavior.
+for format policies, query-derived sinks, sampling and recovery/migration behaviour.
 
 Create data sources using `CREATE SOURCE`. Event-time columns must be
 declared as `TIMESTAMP`. LaminarDB uses Arrow `Timestamp(_)` internally
@@ -290,7 +290,7 @@ AND o.ts BETWEEN t.ts AND t.ts + INTERVAL '10' SECOND;
   forwards it unchanged, also through subqueries, another interval join, or a closed window). Append-only pairs use the ordinary path. If either input is a mutable connector, both
   connectors must expose ordered deterministic row positions and a replayable recovery contract.
 - Append-only bounded intervals retain live hot-add support in a running local checkpoint-disabled
-  pipeline; their post-projection is initialized before the first cycle can route or retain input.
+  pipeline; their post-projection is initialised before the first cycle can route or retain input.
   Mutable bounded intervals and consumers of their changelog are fixed startup topology and must be
   created while stopped.
 - A keyed-upsert input needs an explicit primary key containing every equality key and its
@@ -359,6 +359,72 @@ Both event-time columns require watermarks. A result becomes final only after th
 passes its probe time. Configure `server.temporal_join_idle_history_retention` to bound version
 history when an input idles. The same rules apply in single-node and cluster mode.
 
+### Lookup tables
+
+A lookup table holds reference rows under a one-column key, for enriching a stream with `JOIN`,
+or with `LEFT JOIN` to keep stream rows that have no match:
+
+```sql
+CREATE LOOKUP TABLE instruments (
+    symbol VARCHAR NOT NULL,
+    venue  VARCHAR NOT NULL,
+    PRIMARY KEY (symbol)
+) WITH (
+    'connector' = 'postgres',
+    'host'      = 'refdata.example',
+    'database'  = 'refdata',
+    'user'      = 'laminar',
+    'table'     = 'public.instruments'
+);
+
+CREATE STREAM enriched_orders AS
+SELECT o.symbol, o.qty, i.venue
+FROM orders o
+LEFT JOIN instruments i ON o.symbol = i.symbol;
+```
+
+```sql
+CREATE LOOKUP TABLE [IF NOT EXISTS] <name> (<column definitions>, PRIMARY KEY (<column>)) WITH (...)
+DROP LOOKUP TABLE [IF EXISTS] <name>
+```
+
+- The `WITH` clause is required, and the primary key must be exactly one column. With a connector
+  that reports its schema, the column list may hold only the `PRIMARY KEY`; see
+  [connector schema resolution](SCHEMA_RESOLUTION.md).
+- `CREATE OR REPLACE LOOKUP TABLE` is refused; drop the table and create it again.
+- Embedded and single-node mode only: a cluster refuses `CREATE LOOKUP TABLE`.
+- Aggregate before you enrich: a windowed aggregate over a lookup join is not supported. Put the
+  window in one stream and join that stream's output to the lookup table in the next.
+- A database with checkpointing, which includes every server, refuses a password, token or other
+  secret in a lookup table's options or connection URI, even as a `${VAR}` reference. Use a
+  database role that needs no password from the LaminarDB host, or a database without
+  checkpointing. A user name in a URL's `user@host` part also counts as a secret, so name the
+  role with `?user=` or the `host=... user=...` form instead.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `connector` | required | `static`, `postgres`, `mongodb`, `delta-lake` or `iceberg`. The connector's own options, such as `table` above, go in the same clause. |
+| `strategy` | `replicated` | `replicated` loads a snapshot of the whole table into memory. `on-demand` fetches the keys each batch needs from the connector and caches them. |
+| `cache.memory` | `64mb` | `on-demand` only: the cache's size in bytes, with an optional `b`, `kb`, `mb`, `gb` or `tb` suffix. |
+| `cache.ttl` | none | `on-demand` only: seconds after which a cached row is fetched again. Without it, a row stays cached until it is evicted for space. |
+| `pushdown` | `auto` | `auto`, `enabled` (also `true` or `on`) or `disabled` (also `false` or `off`): whether `WHERE` and `ON` predicates on the table's columns may be passed to the connector instead of being evaluated by the engine. |
+
+`cache.disk` is refused, because the on-demand cache is held in memory only.
+
+Each connector supports these strategies:
+
+| Connector | `replicated` | `on-demand` | Build feature |
+|---|---|---|---|
+| `static` | yes | no | none |
+| `postgres` | yes | yes | `postgres-cdc` |
+| `mongodb` | no | yes | `mongodb-cdc` |
+| `delta-lake` | yes | yes | `delta-lake` |
+| `iceberg` | yes | yes | `iceberg` |
+
+A `static` table reads from no external system. Fill it with `INSERT INTO <name> VALUES (...)` while the
+pipeline is stopped, in a database without checkpointing. An `on-demand` table is refused under
+exactly-once delivery, because the rows it fetches are not checkpointed.
+
 ---
 
 ## Aggregation Patterns
@@ -409,7 +475,7 @@ non-`DISTINCT` aggregates:
 named-aggregate path. `DISTINCT` aggregates over changelog inputs remain rejected. `MIN` and `MAX`
 over a changelog (an `EMIT CHANGES` aggregate, a changelog view, or a CDC or change-feed source)
 keep each value a group holds with its net weight, so retracting the current extreme falls back
-to the next one; that state counts toward the memory budgets like other retained state. In
+to the next one; that state counts towards the memory budgets like other retained state. In
 cluster mode a global (ungrouped) `MIN` or `MAX` over a changelog has every node send its rows to
 the owner of vnode 0, which holds every value, so that one node applies the whole input. Mutable
 bounded-join output can feed `COUNT`, `SUM`, and `AVG` aggregate stages or a full-changelog sink;
@@ -494,7 +560,7 @@ GROUP BY trade_count;
 
 ### Spreading a hot key
 
-In cluster mode every row of a group key goes to the node that owns the key's vnode, so one very
+In cluster mode every row of a group key goes to the node that owns the key's vnode, so one
 frequent key loads one node. Aggregate in two stages with a salt: the first stage groups by the
 key and the salt, which spreads the key's rows over the nodes that own the salted groups; the
 second adds the per-salt results back up.
@@ -626,9 +692,15 @@ Debezium envelope for keyed changes.
 `FROM RABBITMQ` / `INTO RABBITMQ` (`rabbitmq` feature) and `FROM IBMMQ` / `INTO IBMMQ` (`ibmmq`
 feature) read queues and write exchanges or queues with at-least-once delivery. Both sources are
 commit-coupled: a message is acknowledged (RabbitMQ) or committed (`MQCMIT`) only after the
-checkpoint containing it is durable, so they need checkpointing and at-least-once delivery, and
-cluster mode rejects them. In cluster mode the sinks run on every node as independent
-at-least-once writers, like at-least-once Kafka output. `FORMAT RAW` with a `value BYTEA` column keeps payload
+checkpoint containing it is durable, so they need checkpointing and at-least-once delivery;
+exactly-once is not certified for either. In cluster mode each source runs at-least-once on one
+node at a time: only the node that owns the source's home vnode opens the queue, and when that
+vnode moves to another node, the source moves with it and resumes from the last committed
+checkpoint. Messages that checkpoint did not cover stay unacknowledged (RabbitMQ) or are backed
+out by the queue manager (IBM MQ) and are delivered again to the next owner. A cluster IBM MQ
+source must set `'queue.manager'`, so that the next owner connects to the same queue manager,
+and `FORMAT FPML` on either source is rejected in cluster mode. The sinks run on every node as independent at-least-once
+writers, like at-least-once Kafka output. `FORMAT RAW` with a `value BYTEA` column keeps payload
 bytes exactly; `metadata.columns` appends typed broker metadata after the declared columns.
 
 ```sql
@@ -693,7 +765,7 @@ a second; after a topology migration it keeps the last checkpoint of its own top
 runs the new one. A `SELECT` over pgwire or HTTP on a cluster node reads committed checkpoints in
 the same way unless the session asks for the latest cycle, which a cluster node refuses because
 it holds only its part of each view (see section 8). `SUBSCRIBE` to a view reads committed
-checkpoints in the same way, as described below. [Delivery guarantees](DELIVERY_GUARANTEES.md#materialized-view-reads)
+checkpoints in the same way, as described below. [Delivery guarantees](DELIVERY_GUARANTEES.md#materialised-view-reads)
 lists what a committed read guarantees and the fault soak that checks it.
 
 An append-only view's interval retention follows one event-time frontier per view, committed
@@ -707,7 +779,7 @@ checkpoint retains at most 24,576 view-log segments across all nodes, an even sh
 (8,192 each on three nodes), and a rebalance is refused before it starts when the remaining nodes
 could not take over the leaving nodes' logs within their share.
 
-A `SUBSCRIBE` to a materialized view first delivers the view's rows, then each change to them.
+A `SUBSCRIBE` to a materialised view first delivers the view's rows, then each change to them.
 A changelog view (an aggregate, or a projection or filter over one) adds an Int64 `__weight`
 column. Every snapshot row has weight 1. A change gives each row the amount by which it changed
 the row's count, so an update retracts the old row with `-1` and inserts the new one with `+1`,
@@ -733,16 +805,30 @@ it last delivered is no longer retained.
 
 ### SUBSCRIBE over the Postgres wire protocol
 
-When the server is started with `pgwire_bind` set, materialized views can be streamed directly to any libpq client (psql, JDBC, asyncpg, etc.):
+When the server is started with `pgwire_bind` set, a PostgreSQL client can read a materialised
+view or a named stream as it changes:
 
 ```sql
 SUBSCRIBE <name> [AS OF EPOCH <n>] [WHERE <predicate>]
 ```
 
-- `<name>` may be a materialized view or a resolved named stream. A bare source is not subscribable. A view's rows arrive as described above.
+- `<name>` may be a materialised view or a resolved named stream. A bare source is not subscribable. A view's rows arrive as described above.
 - The optional `WHERE` clause is compiled by DataFusion against the target's schema and applied per batch before the row reaches the wire. Named streams whose output schema is not resolved reject `WHERE`.
-- The query stays open until the client disconnects. Local runtimes preserve their existing delivery behaviour; cluster data becomes visible only after a complete cluster checkpoint commits.
-- Cluster `SUBSCRIBE` is supported for materialized views, as described above, and for named, non-windowed managed keyed aggregate streams whose planner certificate binds the aggregate grouping to stable vnode ownership. Stateless streams, raw join output, windowed aggregates, and uncertified plans fail before subscription backend I/O.
+- A subscription has no end, so the server reads it only in bounded steps. Sent as a simple query,
+  which is what `psql` sends for a statement typed at its prompt or passed with `-c`, `SUBSCRIBE`
+  fails with `0A000` ("continuous pgwire SUBSCRIBE is not supported; use WebSocket or a bounded
+  portal/cursor fetch"). Read it through a cursor (below), or through an extended-query portal
+  that the client executes with a positive row limit inside a transaction, as `tokio-postgres`
+  `query_portal` does. An `Execute` without a
+  row limit fails with `0A000`. The subscription opens at the first `Execute`.
+- Each row carries the subscribed columns followed by six `VARCHAR` control columns:
+  `__laminar_kind` (`data` or `progress`), `__laminar_epoch`, `__laminar_checkpoint_id`,
+  `__laminar_log_sequence`, `__laminar_row_index` and `__laminar_through_sequence`. A progress row
+  has every subscribed column `NULL`. A reader that falls too far behind is ended with `54000`;
+  a failed subscription ends with `XX000`.
+- On a single-node server rows arrive after each cycle; in a cluster they become visible only
+  after a complete cluster checkpoint commits.
+- Cluster `SUBSCRIBE` is supported for materialised views, as described above, and for named, non-windowed managed keyed aggregate streams whose planner certificate binds the aggregate grouping to stable vnode ownership. Stateless streams, raw join output, windowed aggregates, and uncertified plans fail before subscription backend I/O.
 - Every cluster server is a gateway over the same shared committed history; clients do not need to locate current vnode owners.
 - Cluster ordering is strict and contiguous within each vnode output partition. Fair gateway merging defines no order between partitions and does not imply arrival, event-time, SQL-sort, or global total order.
 - Partition sequences describe committed source-log frames. A `WHERE` predicate can remove every row from a frame, so optional frame metadata observed by a filtered client can have non-adjacent partition sequences without indicating that a matching row was skipped.
@@ -759,16 +845,17 @@ CREATE STREAM positions AS
   WITH ('retain_history' = '64mb');
 ```
 
-Local runtimes keep the suffix in their existing byte-bounded registry. For the supported cluster
+Local runtimes keep the suffix in a byte-bounded registry. For the supported cluster
 aggregate scope, history is a byte-bounded suffix of verified immutable Arrow segments referenced
 by authoritative committed checkpoint indexes in shared object storage. Object listing is never
 commit authority.
 
 WebSocket consumers receive `progress` frames containing `epoch` and `checkpoint_id`; in a
-cluster, a materialized view's data frames also carry `committed_epoch` and `snapshot`. Pgwire adds
-`__laminar_kind`, `__laminar_epoch`, and `__laminar_checkpoint_id` control columns without changing
-the user data schema. Cluster progress is emitted only after the complete participant roster and
-partition-frontier vector commit. Durably record a marker after processing its preceding data, then
+cluster, a materialised view's data frames also carry `committed_epoch` and `snapshot`. Pgwire
+reports the same through its control columns (`__laminar_kind = 'progress'` with
+`__laminar_epoch` and `__laminar_checkpoint_id`) without changing the user data schema. Cluster
+progress is emitted only after the complete participant roster and partition-frontier vector
+commit. Durably record a marker after processing its preceding data, then
 resume from the exclusive frontier of that checkpoint:
 
 ```sql
@@ -786,16 +873,29 @@ are excluded, and rows exposed by later committed checkpoints are delivered.
 
 #### Cursored consumption: `DECLARE` / `FETCH` / `CLOSE`
 
-For libpq clients that drive flow control via `\set FETCH_COUNT n` (psql, JDBC with `setFetchSize`):
+From `psql`, or any client that sends simple queries, read a subscription through a cursor
+inside an explicit transaction. Setting `\set FETCH_COUNT` in `psql` does not change how
+`SUBSCRIBE` is sent, so type the cursor statements yourself.
 
 ```sql
+BEGIN;
 DECLARE c CURSOR FOR SUBSCRIBE positions WHERE total_pnl > 0;
 FETCH FORWARD 100 FROM c;
 FETCH FORWARD 100 FROM c;
 CLOSE c;
+COMMIT;
 ```
 
-The cursor is forward-only, lives for the duration of the connection, and shares the same `WHERE` and `AS OF EPOCH` semantics as bare `SUBSCRIBE`.
+- `DECLARE`, `FETCH` and `CLOSE` outside a transaction fail with `25001`. `COMMIT` or `ROLLBACK`
+  closes every cursor on the connection, so a cursor lasts as long as its transaction.
+- A `FETCH` asks for at most 1,024 rows; a larger count fails with `22023`. `FETCH NEXT` and a
+  bare `FETCH FORWARD` read one row. `FETCH ALL`, backward and absolute directions fail with
+  `0A000`.
+- A `FETCH` returns when it has the rows it asked for, when the subscription ends, or after one
+  second in which nothing new arrives, with whatever rows it has by then. Rows a `FETCH` did not
+  take stay on the cursor for the next one.
+- The cursor is forward-only and has the same `WHERE` and `AS OF EPOCH` semantics as a bare
+  `SUBSCRIBE`.
 
 ---
 
@@ -952,7 +1052,7 @@ order_source.watermark(ts + 10_000);
 ```
 
 An inner match can emit before either watermark advances. Both sources must still define and
-advance watermarks for bounded state cleanup and for outer or anti unmatched-row finalization.
+advance watermarks for bounded state cleanup and for outer or anti unmatched-row finalisation.
 
 ### 6. Chained aggregates need `EMIT CHANGES` upstream
 
@@ -973,7 +1073,7 @@ CREATE STREAM per_key AS SELECT k, COUNT(*) AS n FROM events GROUP BY k EMIT CHA
 CREATE STREAM histogram AS SELECT n, COUNT(*) AS keys FROM per_key GROUP BY n;
 ```
 
-A server configuration or sealed cluster catalog containing this chain is rejected when it is
+A server configuration or sealed cluster catalogue containing this chain is rejected when it is
 replayed at startup.
 
 A non-windowed aggregate inside `CREATE MATERIALIZED VIEW` always emits its changelog, global
@@ -1080,7 +1180,7 @@ and returns the checkpoint's epoch and when it was taken:
 
 Such a result is never rolled back and never mixes checkpoints. It is as fresh as the checkpoint
 interval, or for a recent read with `recent_read_interval_ms`, that shorter interval plus one
-checkpoint. A committed read needs checkpointing, may scan only materialized views, and holds its
+checkpoint. A committed read needs checkpointing, may scan only materialised views, and holds its
 checkpoint for at most 30 seconds, which also bounds the wait for `AtLeast`. A view with a
 row-count retention is not exact, because which rows the cap keeps depends on arrival order.
 Equality filters on every key column of an aggregate view read only the state of that key's
@@ -1125,8 +1225,8 @@ The following patterns are confirmed working in LaminarDB embedded mode (tested 
 | HOP + aggregates | Rolling volume baselines |
 | SESSION + aggregates | Burst detection |
 | All bounded join kinds + time window | Inner, outer, semi, and anti correlation |
-| Cascading materialized views | Stream A -> Stream B -> Stream C |
-| 5+ concurrent streams, 2 sources | Single LaminarDB instance, sub-ms latency |
+| Cascading materialised views | Stream A -> Stream B -> Stream C |
+| 5+ concurrent streams, 2 sources | Single LaminarDB instance |
 | Multiple GROUP BY columns | account_id + symbol + window |
 | SHOW SOURCES/SINKS/STREAMS | Metadata listing with connector/format info |
 | SHOW CREATE SOURCE/SINK | DDL reconstruction |

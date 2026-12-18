@@ -9,7 +9,9 @@ bind = "127.0.0.1:8080"
 delivery = "at_least_once"
 
 [checkpoint]
-# Provider-neutral object_store URL: file://, s3:// (including R2/MinIO), gs://, or az://.
+# A single-node server with at_least_once or exactly_once delivery needs a local
+# file:// directory. Object-store URLs (s3://, gs://, az://) suit cluster mode or
+# single-node best_effort delivery.
 url = "file:///tmp/laminardb/checkpoints"
 interval = "10s"
 
@@ -23,7 +25,7 @@ format = "json"
 "bootstrap.servers" = "${KAFKA_BROKERS:-localhost:9092}"
 topic = "trades"
 "group.id" = "laminardb-trades"
-"auto.offset.reset" = "latest"
+"startup.mode" = "earliest" # at_least_once cannot start from committed group offsets
 [[source.schema]]
 name = "symbol"
 type = "VARCHAR"
@@ -50,34 +52,58 @@ max_out_of_orderness = "5s"
 name = "instruments"
 connector = "postgres"
 strategy = "replicated"
-pushdown = true
+primary_key = ["symbol"]
 [lookup.properties]
+# With checkpointing on, a lookup table refuses a password in its URL, even from the
+# environment, so connect as a role that needs none from this host. Name the role with
+# ?user=, not user@host, which is also treated as a credential.
 connection_string = "${POSTGRES_URL:-postgres://localhost/market_data}"
 table = "instruments"
-poll_interval = "60s"
-[lookup.cache]
-size_bytes = 104857600  # 100 MB
-ttl = "5m"
-hybrid = false
+# TLS with certificate verification is the default; uncomment for a local database
+# without TLS.
+# "ssl.mode" = "disable"
+[[lookup.schema]]
+name = "symbol"
+type = "VARCHAR"
+nullable = false
+[[lookup.schema]]
+name = "exchange"
+type = "VARCHAR"
+[[lookup.schema]]
+name = "currency"
+type = "VARCHAR"
 
 # ── Pipelines ───────────────────────────────────────────────────────────
+
+# Aggregate first, then enrich: a window over a lookup join is not supported
+# (see "Lookup tables" in docs/SQL_REFERENCE.md).
+[[pipeline]]
+name = "trades_1m"
+sql = """
+SELECT
+    symbol,
+    TUMBLE(trade_time, INTERVAL '1' MINUTE) AS window_start,
+    SUM(price * quantity) AS notional,
+    SUM(quantity) AS total_volume,
+    COUNT(*) AS trade_count
+FROM market_trades
+GROUP BY symbol, TUMBLE(trade_time, INTERVAL '1' MINUTE)
+EMIT AFTER WATERMARK
+"""
 
 [[pipeline]]
 name = "vwap_1m"
 sql = """
 SELECT
-    t.symbol,
-    SUM(t.price * t.quantity) / SUM(t.quantity) AS vwap,
-    SUM(t.quantity) AS total_volume,
-    COUNT(*) AS trade_count,
+    v.symbol,
+    v.window_start,
+    v.notional / v.total_volume AS vwap,
+    v.total_volume,
+    v.trade_count,
     i.exchange,
     i.currency
-FROM market_trades t
-JOIN instruments i ON t.symbol = i.symbol
-GROUP BY
-    TUMBLE(t.trade_time, INTERVAL '1' MINUTE),
-    t.symbol, i.exchange, i.currency
-EMIT AFTER WATERMARK
+FROM trades_1m v
+JOIN instruments i ON v.symbol = i.symbol
 """
 
 # ── Sinks ───────────────────────────────────────────────────────────────

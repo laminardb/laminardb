@@ -7,7 +7,7 @@ state, timers, checkpoints, and output publication. Handler-local mutable data i
 not managed state.
 
 The [account activity example](../../examples/process_account) runs the
-same monitor in native Rust and vectorized Python. It checks running totals,
+same monitor in native Rust and vectorised Python. It checks running totals,
 threshold crossings, named inactivity timers and completed-checkpoint recovery
 against a fixed independent reference. Its container targets reuse the Compose
 controls below. The smaller running-total quickstart remains available here.
@@ -136,14 +136,14 @@ ws.onmessage = event => console.log(event.data);
 ```
 
 Use a dedicated local `[checkpoint].url` for a restartable deployment. On
-restart, the same config and immutable artifacts must be present so the
+restart, the same config and immutable artefacts must be present so the
 checkpoint binding can be verified. A committed state/timer checkpoint can be
 restored by a new server and worker; the direct source cannot replay input
 that was not committed. This route admits only single-node `best_effort`
 execution. Worker loss during a call faults the pipeline; an idle worker loss
 is observed by the server even without another call. The server revokes serving,
 stops the database and exits with an error after either loss. A process manager
-can restart the entire server with the same checkpoint and artifacts. There is
+can restart the entire server with the same checkpoint and artefacts. There is
 no in-place worker replacement, and uncommitted direct-source input is lost.
 For replayable server input, use the [replay-safe Linux deployment](#replay-safe-linux-deployment)
 profile below. The HTTP control API uses the
@@ -178,15 +178,15 @@ and cannot restore state from the previous package.
 Use a self-contained CPython 3.13 installation. Bound startup uses `-I -S -B`,
 checks that the interpreter's standard-library paths remain inside `runtime_root`,
 then adds only the declared import roots. Virtual environments whose standard
-library lives outside that root are rejected. Site initialization and bytecode
+library lives outside that root are rejected. Site initialisation and bytecode
 writes are disabled. `-X pycache_prefix` points to the interpreter file, so paths
 beneath it cannot contain source caches. This applies before bootstrap, including
 the initial `encodings` import. Filesystem source modules compile from source;
 neither timestamp nor hash caches in `__pycache__` can override it. The launcher
 uses the already inventoried executable, adding no file handles. Frozen modules,
-sourceless `.pyc` modules and ZIP imports keep their interpreter behavior and
+sourceless `.pyc` modules and ZIP imports keep their interpreter behaviour and
 their containing files remain in the bound inventory. See
-[CPython's cache-prefix behavior](https://docs.python.org/3.13/library/sys.html#sys.pycache_prefix) and the
+[CPython's cache-prefix behaviour](https://docs.python.org/3.13/library/sys.html#sys.pycache_prefix) and the
 [Python 3.13 command-line controls](https://docs.python.org/3.13/using/cmdline.html).
 
 The packaging command writes a new canonical manifest from an existing function
@@ -233,7 +233,7 @@ per-record work. Identical trees may move while retaining their identity.
 On Windows, bound supervision opens inventoried files with read sharing only,
 hashes those handles, and retains them during startup and execution. It also
 retains the manifest, inventoried directories and configured path ancestors.
-Ancestors are opened from the filesystem root downward before canonicalization
+Ancestors are opened from the filesystem root downward before canonicalisation
 can erase a link. Read access to those directories is required. Existing writers
 reject startup; later edits, deletion and replacement of held entries fail with a
 sharing violation. Read access remains available for imports and native loaders.
@@ -262,7 +262,7 @@ embedded, single-node and cluster mode when the manifest declares `"determinism"
 This is a reviewed trusted-code contract: results must depend only on activations
 and managed state. The handler must not read external data, use wall-clock time
 or randomness, perform external writes, or keep business state in worker globals.
-It is not a sandbox or an attestation of handler behavior.
+It is not a sandbox or an attestation of handler behaviour.
 
 Package the complete interpreter, dependencies and handler with the existing
 `package_process_python` command, placing `--replay-safe` before its paths. Deploy
@@ -296,7 +296,7 @@ For server deployments, set `server.delivery = "at_least_once"` and configure th
 same `[[process_function]]` package on every owner. Its `source_sql` supplies the
 replayable source; a configured sink must support durable at-least-once delivery.
 Cluster mode uses a shared checkpoint URL. The server binds workers before sealing
-the startup catalog and fences intake and serving if a worker exits, including
+the startup catalogue and fences intake and serving if a worker exits, including
 while idle. A process manager can restart with the same package and committed
 checkpoints. Cluster timers advance from committed watermark cuts, so checkpoint
 frequency also bounds timer latency. Uncommitted output may be replayed.
@@ -312,7 +312,7 @@ recovery, rejection of dependency drift, and checkpoint rejection after a
 dependency rebuild; the configured server test exercises SQL input and recovery.
 Windows regressions also verify denied edits, successful lazy imports, and child
 cleanup with guard release after shutdown, startup cancellation, readiness
-timeout and handler initialization failure. A configured path beneath a junction
+timeout and handler initialisation failure. A configured path beneath a junction
 ancestor is rejected, and deployment-directory renaming remains blocked through
 worker execution and succeeds after cleanup.
 

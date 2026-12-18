@@ -42,7 +42,7 @@ server processes. This fixture creates plaintext Kafka topics with replication f
 does not qualify broker high availability. Each run retains
 checkpoints, source acknowledgement offsets, all observed output
 IDs/offsets/times, full Prometheus scrapes and logs. The final SHA-256 index detects subsequent
-artifact changes; it is not a cryptographic signature or external attestation.
+artefact changes; it is not a cryptographic signature or external attestation.
 
 Copy the smoke JSON to declare a workload. `fault` accepts `none`, `process_kill` (after half
 the configured run, once a committed cut exists), or `source_pause` (five seconds at halfway).

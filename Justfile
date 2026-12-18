@@ -10,6 +10,11 @@ default:
 readability-check:
     cargo run --quiet --manifest-path tools/readability-check/Cargo.toml -- .
 
+# Rebuild site/docs/index.html from .docs-src and check links in the tracked markdown.
+docs-site:
+    python3 .docs-src/build-docs.py
+    python3 .docs-src/checklinks.py $(git ls-files '*.md' | grep -v -E '^(vendor|\.docs-src)/')
+
 # ── Docker ───────────────────────────────────────────────────────────────
 
 # Build Docker image locally

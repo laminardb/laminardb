@@ -1,22 +1,23 @@
 # LaminarDB
 
-> LaminarDB is an open-source streaming SQL engine written in Rust (Apache-2.0). It reads events from sources such as Kafka, runs SQL continuously over them, and writes results to sinks or keeps them as queryable materialized views. It can be embedded in a Rust program (crate `laminar-db`) or run as a server (`laminardb` binary, Docker image `laminardb/laminardb-server`). The current packaged release is v0.33.0. LaminarDB is pre-1.0.
+> LaminarDB is an open-source streaming SQL engine written in Rust (Apache-2.0). It reads events from sources such as Kafka, runs SQL continuously over them, and writes results to sinks or keeps them as queryable materialised views. It can be embedded in a Rust program (crate `laminar-db`) or run as a server (`laminardb` binary, Docker image `laminardb/laminardb-server:latest`). LaminarDB is pre-1.0; the latest release is at https://github.com/laminardb/laminardb/releases/latest.
 
 Key facts:
 
-- SQL: `CREATE SOURCE`, `CREATE STREAM`, `CREATE MATERIALIZED VIEW`, `CREATE SINK`. Event-time windows with `tumble`, `hop` and `session`; watermarks are declared on sources with `WATERMARK FOR ts AS ts - INTERVAL ...`; emit clauses include `EMIT ON WINDOW CLOSE` and `EMIT CHANGES`. Bounded interval joins, temporal joins and lookup tables are supported.
-- Connectors in the default server build: Kafka (source and sink), PostgreSQL logical replication (source) and PostgreSQL (sink), MongoDB change streams (source) and MongoDB (sink), Delta Lake and Apache Iceberg (source and sink), NATS (source and sink), local files (source and sink), WebSocket and OpenTelemetry (best-effort only), and a built-in `generator` source. RabbitMQ, IBM MQ, FIX and FpML are optional build features: none is in the Docker image; the v0.33.0 x86_64 Linux (glibc) binary includes all four, the x86_64 Linux (musl) binary none, and the other binaries FIX and FpML.
-- Delivery: at-least-once is the server default. Exactly-once needs a replayable source and a sink that commits with the checkpoint (for example Kafka input with Kafka, Delta Lake or Iceberg output in embedded and single-node mode). Single-node replayable delivery needs a local `file://` checkpoint.
-- Deployment modes: embedded, single-node server, cluster. Cluster mode needs shared object-store checkpoints (S3, Google Cloud Storage or Azure), accepts Kafka sources only, and rejects materialized views and AI functions.
-- Server API: SQL over HTTP (`POST /api/v1/sql`, bearer `console_token`), WebSocket subscriptions (`/ws/{name}`), Prometheus metrics (`/metrics`), health probes (`/health`, `/ready`), optional PostgreSQL wire protocol (`pgwire_bind`).
+- SQL: `CREATE SOURCE`, `CREATE STREAM`, `CREATE MATERIALIZED VIEW`, `CREATE SINK`, `CREATE LOOKUP TABLE`. Event-time windows with `tumble`, `hop` and `session`; watermarks are declared on sources with `WATERMARK FOR ts AS ts - INTERVAL ...`; emit clauses include `EMIT ON WINDOW CLOSE` and `EMIT CHANGES`. Interval joins, temporal joins and lookup joins are supported.
+- Connectors in the default server build: Kafka (source and sink, JSON, CSV, Avro with a schema registry, raw bytes, Debezium), PostgreSQL logical replication (source) and PostgreSQL (sink), MongoDB change streams (source) and MongoDB (sink), Delta Lake (snapshot and change feed source, sink) and Apache Iceberg (source and sink), NATS core and JetStream (source and sink), files on local disk, S3, Google Cloud Storage or Azure (source and sink), WebSocket and OpenTelemetry (best effort only), and a built-in `generator` source. RabbitMQ, IBM MQ, FIX and FpML are optional build features: none is in the Docker image; the x86_64 Linux (glibc) binary includes all four, the x86_64 Linux (musl) binary none, and the other binaries FIX and FpML.
+- Delivery: at-least-once is the server default; best effort, at-least-once and exactly-once are checked before any connector I/O and a pipeline that cannot meet its guarantee is refused. Exactly-once needs a source certified for exact replay (Kafka, NATS JetStream replay, Delta change feed, Iceberg append reads, files, generator, FIX on one node) and a sink that commits with the checkpoint (Kafka, Delta Lake append, Iceberg append). Single-node replayable delivery needs a local `file://` checkpoint.
+- Deployment modes: embedded, single-node server, cluster. A cluster shares object-store checkpoints (S3, Google Cloud Storage or Azure), runs Kafka, NATS, RabbitMQ, IBM MQ, PostgreSQL and MongoDB change capture, Delta Lake, Iceberg, files on object storage and the generator, serves materialised views from any node at a committed checkpoint, and refuses compositions it cannot guarantee.
+- Server API: SQL over HTTP (`POST /api/v1/sql`, bearer `console_token`, read levels `latest`, `committed`, `recent`), WebSocket subscriptions (`/ws/{name}`), Prometheus metrics (`/metrics`), health probes (`/health`, `/ready`), optional PostgreSQL wire protocol (`pgwire_bind`).
 - LaminarDB Console: a separate browser app (github.com/laminardb/laminardb-console-ui) for a server you run.
 
 ## Documentation
 
 - [README](https://github.com/laminardb/laminardb/blob/main/README.md): overview, quick start and examples
+- [Reference](https://laminardb.io/docs/): install, connect, server settings, every connector option, production tuning, metrics and the REST API
 - [SQL reference](https://github.com/laminardb/laminardb/blob/main/docs/SQL_REFERENCE.md): streaming SQL syntax and mode-specific limits
-- [Server configuration](https://laminardb.io/docs/): TOML keys, HTTP API and connector options
-- [Connector guide](https://github.com/laminardb/laminardb/blob/main/crates/laminar-connectors/README.md): per-connector options and guarantees
+- [Delivery guarantees](https://github.com/laminardb/laminardb/blob/main/docs/DELIVERY_GUARANTEES.md): every source and sink pair in each mode
+- [Connector guide](https://github.com/laminardb/laminardb/blob/main/crates/laminar-connectors/README.md): connector setup and guarantees
 - [Rust API](https://laminardb.io/api/laminar_db/): rustdoc for the crates on the main branch
 - [Changelog](https://github.com/laminardb/laminardb/blob/main/CHANGELOG.md)
 - [Releases](https://github.com/laminardb/laminardb/releases)

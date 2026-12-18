@@ -1,12 +1,20 @@
 # Contributing to LaminarDB
 
-Hey! Thanks for your interest in contributing. Whether it's a bug fix, a new connector, better tests, or a typo in the docs -- we appreciate it.
+Thank you for contributing. Bug fixes, new connectors, tests and documentation corrections are all welcome.
 
-This guide will get you from zero to a working build in a few minutes.
+This guide takes you from a fresh clone to a working build and the checks CI runs.
 
 ## Quick Setup
 
-You need **Rust stable** (1.95+). That's it for the default build.
+You need:
+
+- **Rust stable**, 1.95 or newer (the repository pins the stable toolchain);
+- **CMake** and a **C and C++ compiler**: the default build compiles librdkafka for the Kafka connector, and the `fix` and `fpml` features compile QuickFIX and libxml2;
+- **Perl** and **make**: the default build compiles OpenSSL from source for the Kafka client.
+
+You do not need `protoc`: the protobuf compiler used for cluster and remote-process code is vendored. The IBM MQ connector needs no IBM software to build; the IBM MQ client library is loaded at run time.
+
+On Debian or Ubuntu, `sudo apt-get install build-essential cmake perl` covers these. On macOS, install the Xcode command-line tools and `brew install cmake`. On Windows, use the MSVC build tools, CMake and Strawberry Perl.
 
 ```bash
 git clone https://github.com/laminardb/laminardb.git
@@ -16,65 +24,49 @@ cargo test --all --lib
 cargo clippy --all -- -D warnings
 ```
 
-If everything passes, you're good to go.
+If these pass, your build environment is complete.
 
 ### Optional system libraries (Linux only)
 
-Some feature-gated connectors need extra libs. You only need these if you're working on that specific connector:
+The default build needs no system libraries beyond the tools above: librdkafka, OpenSSL and zstd are compiled from source. On Linux, `--no-default-features` builds that turn on `websocket` without `kafka` link the system OpenSSL, so they need its headers:
 
 ```bash
-# Kafka (rdkafka)
-sudo apt-get install cmake pkg-config libsasl2-dev
+sudo apt-get install pkg-config libssl-dev
 ```
 
-## How the project is organized
+## How the project is organised
 
-LaminarDB is a Rust workspace with 6 crates. Here's what each one does:
+LaminarDB is a Rust workspace with six crates:
 
 | Crate | What it does |
 |-------|-------------|
-| **laminar-core** | The engine. Operators, window assigners, streaming channels (crossfire), checkpoint barrier protocol, lookup tables, time/watermarks, structured error codes, checkpoint manifests, and object-store checkpoint persistence. |
-| **laminar-sql** | SQL parser with streaming extensions (EMIT, watermarks, windows, and bounded joins), query planner, DataFusion integration, custom UDFs, streaming physical optimizer. |
-| **laminar-connectors** | All external connectors: Kafka, PostgreSQL CDC, MongoDB CDC, Delta Lake, Iceberg, WebSocket, OpenTelemetry (OTLP/gRPC), files, Postgres/Parquet lookup. Also the schema framework and serde layer. |
-| **laminar-db** | The main entry point. Ties everything together -- `StreamingCoordinator` pipeline, checkpoint coordination, recovery, FFI API. |
+| **laminar-core** | The engine core: operators, window assigners, streaming channels (crossfire), the checkpoint barrier protocol, lookup tables, event time and watermarks, structured error codes, checkpoint manifests, object-store checkpoint persistence, cluster authority and shuffle. |
+| **laminar-sql** | SQL parser with streaming extensions (EMIT, watermarks, windows and bounded joins), query planner, DataFusion integration, custom UDFs and the streaming physical optimiser. |
+| **laminar-connectors** | All external connectors: Kafka, PostgreSQL CDC and sink, MongoDB CDC and sink, Delta Lake, Iceberg, NATS, RabbitMQ, IBM MQ, FIX, WebSocket, OpenTelemetry (OTLP/gRPC), files, the generator source, and PostgreSQL, MongoDB and Parquet lookups. Also the schema framework, the formats (including FpML) and the serialisation layer. |
+| **laminar-db** | The main entry point. It ties everything together: the `StreamingCoordinator` pipeline, checkpoint coordination, recovery and the FFI API. |
 | **laminar-derive** | Proc macros: `Record`, `FromRecordBatch`, `FromRow`, `ConnectorConfig`. |
-| **laminar-server** | Standalone server binary with TOML config, Axum HTTP API, hot reload, Prometheus metrics. |
+| **laminar-server** | Standalone `laminardb` binary: TOML configuration, Axum HTTP and WebSocket API, PostgreSQL wire protocol, hot reload, Prometheus metrics and cluster startup. |
 
 ## Where things live
 
 A few common starting points:
 
-- **Connector traits**: `crates/laminar-connectors/src/connector.rs` -- `SourceConnector` and `SinkConnector`
+- **Connector traits**: `crates/laminar-connectors/src/connector/` -- `SourceConnector` and `SinkConnector`
 - **Connector registry**: `crates/laminar-connectors/src/registry.rs`
 - **Schema decoders**: `crates/laminar-connectors/src/schema/` -- JSON, CSV, Avro, Parquet
 - **SQL parser**: `crates/laminar-sql/src/parser/` -- streaming SQL extensions
 - **Operators & window assigners**: `crates/laminar-core/src/operator/` -- windows, changelog, table cache
 - **Streaming channels**: `crates/laminar-core/src/streaming/` -- source/sink/subscription API (crossfire MPSC)
 - **Checkpoint barrier protocol**: `crates/laminar-core/src/checkpoint/`
-- **Streaming coordinator**: `crates/laminar-db/src/pipeline/streaming_coordinator.rs`
-- **Checkpoint coordinator**: `crates/laminar-db/src/checkpoint_coordinator.rs`
-- **Recovery manager**: `crates/laminar-db/src/recovery_manager.rs`
-- **Server HTTP API**: `crates/laminar-server/src/http.rs` -- REST endpoints
+- **Streaming coordinator**: `crates/laminar-db/src/pipeline/streaming_coordinator/`
+- **Checkpoint coordinator**: `crates/laminar-db/src/checkpoint_coordinator/`
+- **Recovery manager**: `crates/laminar-db/src/recovery_manager/`
+- **Server HTTP API**: `crates/laminar-server/src/http/` -- REST endpoints
 - **FFI layer**: `crates/laminar-db/src/ffi/` -- C bindings for language interop
 
 ## Feature flags
 
-Most connectors are behind feature flags so the default build stays fast. Here are the ones you'll see most:
-
-| Flag | What it enables |
-|------|----------------|
-| `kafka` | Kafka source/sink with Avro serde |
-| `postgres-cdc` | PostgreSQL CDC (logical replication) source |
-| `postgres-sink` | PostgreSQL sink |
-| `mongodb-cdc` | MongoDB change stream source and sink |
-| `delta-lake` | Delta Lake source and sink |
-| `iceberg` | Apache Iceberg source and sink |
-| `websocket` | WebSocket source and sink |
-| `files` | File source and sink (AutoLoader-style) |
-| `parquet-lookup` | Parquet file lookup table source |
-| `otel` | OpenTelemetry OTLP/gRPC source (traces, metrics, logs) |
-| `ffi` | C FFI layer and Arrow C Data Interface |
-| `delta` | Delta Lake connector bundle (local, S3, Azure, GCS, Unity, and Glue) |
+Each connector is a Cargo feature. Most are on by default in `laminar-db` and `laminar-server`; RabbitMQ, IBM MQ, FIX and FpML are opt-in, and the generator source is always built. The [build features table](https://laminardb.io/docs/#build-features) lists every feature, what it turns on, which builds include it and the native libraries it needs to compile. `laminar-db` also has an `ffi` feature, off by default, for the C FFI layer and the Arrow C Data Interface.
 
 To run tests with a specific connector:
 
@@ -85,16 +77,16 @@ cargo test --all --features postgres-cdc,postgres-sink
 
 ## The hot path rules
 
-If you're touching operator code in `laminar-core` (the event-processing path executed each pipeline cycle), there are some strict rules:
+If you are changing operator code in `laminar-core` (the event-processing path executed each pipeline cycle), these rules apply:
 
-- **Minimize heap allocations.** Use pre-allocated buffers, SmallVec, and shared state maps. Per-event allocation destroys throughput.
+- **Minimise heap allocations.** Use pre-allocated buffers, SmallVec, and shared state maps. Per-event allocation destroys throughput.
 - **No locks on the cycle path.** State is owned by the coordinator task; use lock-free or atomic types if cross-thread sharing is required.
 - **No blocking system calls.** No `println!`, no file I/O, no network calls inside an execute cycle. Push I/O to the source/sink tokio tasks or to background checkpoint threads.
 - **`// SAFETY:` comments** on every `unsafe` block. No exceptions.
 
-If you're not sure whether your code is on the hot path, it probably isn't. The hot path is the `StreamingCoordinator` → `PipelineCallback::execute_cycle()` path running on the dedicated `laminar-compute` thread. Most contributions (connectors, SQL planning, storage) run on the main tokio runtime where these rules don't apply.
+If you are not sure whether your code is on the hot path, it probably is not. The hot path is the `StreamingCoordinator` → `PipelineCallback::execute_cycle()` path running on the dedicated `laminar-compute` thread. Most contributions (connectors, SQL planning, storage) run on the main tokio runtime, where these rules do not apply.
 
-Run benchmarks before and after if you're touching performance-sensitive code:
+Run the benchmarks before and after a change to performance-sensitive code:
 
 ```bash
 cargo bench --bench latency_bench     # End-to-end event latency (<10us mean target)
@@ -122,13 +114,14 @@ cargo test --all --features kafka,postgres-cdc,mongodb-cdc
 cargo bench --bench streaming_bench
 ```
 
-We have ~2,700 tests across the workspace. If you're adding new functionality, please add tests. If you're fixing a bug, a regression test is always welcome.
+New functionality needs tests, and a bug fix should come with a regression test.
 
 ## Code style
 
 - **Format**: `cargo +nightly fmt --all` (we use nightly rustfmt for import grouping)
-- **Lint**: `cargo clippy --all -- -D warnings` (must be clean)
+- **Lint**: `cargo clippy --workspace --all-features --all-targets -- -D warnings` and `cargo clippy --workspace --no-default-features -- -D warnings` (both must be clean)
 - **Docs**: All public APIs need doc comments. We enforce `#![deny(missing_docs)]`.
+- **Site reference**: `site/docs/index.html` is built from the `ref-*.md` parts in `.docs-src/`. Edit a part, run `just docs-site`, and commit the part with the page; CI fails when the two differ or a markdown link is broken.
 - **Errors**: Use `thiserror` in library crates, `anyhow` in the server binary.
 - **Imports**: Group as std, external crates, then internal modules.
 
@@ -140,8 +133,10 @@ We have ~2,700 tests across the workspace. If you're adding new functionality, p
 4. Run the checks:
    ```bash
    cargo +nightly fmt --all -- --check
-   cargo clippy --all -- -D warnings
-   cargo test --all --lib
+   cargo clippy --workspace --all-features --all-targets -- -D warnings
+   cargo clippy --workspace --no-default-features -- -D warnings
+   cargo test --workspace --lib
+   cargo run --quiet --manifest-path tools/readability-check/Cargo.toml -- .
    ```
 5. Open a PR against `main`
 
@@ -161,19 +156,19 @@ chore(deps): update arrow to 57.2
 
 ### Review policy
 
-**Open a draft PR early** if you want feedback before finishing. We'd rather help you course-correct than review a big surprise.
+**Open a draft PR early** if you want feedback before finishing. Early feedback is easier to act on than a review of a large finished change.
 
 ## Good places to start
 
-Check out issues labeled [`good first issue`](https://github.com/laminardb/laminardb/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) -- these are scoped to be approachable without deep knowledge of the internals.
+Look at issues labelled [`good first issue`](https://github.com/laminardb/laminardb/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) -- these are scoped to be approachable without deep knowledge of the internals.
 
-Some areas that are especially welcoming to new contributors:
+Areas that suit new contributors:
 
-- **Tests** -- We can always use more. Property tests, integration tests, edge cases.
-- **Documentation** -- Config options, connector setup guides, SQL examples, and API docs.
-- **Connectors** -- Adding a new source or sink is self-contained. The `SourceConnector` and `SinkConnector` traits in `connector.rs` are the interface.
-- **Language bindings** -- Java, Node.js, .NET bindings are all open for contribution. The Python bindings and C FFI layer are the reference implementations.
+- **Tests** -- property tests, integration tests and edge cases.
+- **Documentation** -- configuration options, connector setup guides, SQL examples and API docs.
+- **Connectors** -- adding a new source or sink is self-contained. The `SourceConnector` and `SinkConnector` traits in `crates/laminar-connectors/src/connector/` are the interface.
+- **Language bindings** -- Java, Node.js and .NET bindings are open for contribution. The Python bindings and the C FFI layer are the reference implementations.
 
 ## Questions?
 
-Open an issue or drop a comment on any existing issue. There's no such thing as a dumb question. We'd rather help you get unstuck than have you give up quietly.
+Open an issue or comment on an existing one. Questions of any size are welcome.

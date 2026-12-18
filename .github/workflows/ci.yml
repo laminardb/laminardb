@@ -43,6 +43,11 @@ jobs:
       - run: cargo +nightly fmt --all -- --check
       - name: Readability review baseline
         run: cargo +nightly run --quiet --manifest-path tools/readability-check/Cargo.toml -- .
+      - name: Site reference matches .docs-src and markdown links resolve
+        run: |
+          python3 .docs-src/build-docs.py
+          git diff --exit-code site/docs/index.html
+          python3 .docs-src/checklinks.py $(git ls-files '*.md' | grep -v -E '^(vendor|\.docs-src)/')
 
   # ============================================
   # Clippy Lints

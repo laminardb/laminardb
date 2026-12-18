@@ -8,7 +8,8 @@ write returns. It is not an AMQP, JMS, or REST bridge.
 
 ## Before you start
 
-IBM MQ support is the optional `ibmmq` build feature, off by default:
+IBM MQ support is the optional `ibmmq` build feature, off by default. The Docker image does not
+include it; of the release binaries, only the x86_64 Linux (glibc) archive does:
 
 ```bash
 cargo build --release -p laminar-server --features ibmmq
@@ -29,11 +30,13 @@ Then either set `'client.library'` to the library file, or set `MQ_INSTALLATION_
 connector looks for `lib64/libmqm_r.so`, `lib64/libmqm_r.dylib`, or `bin64/mqm.dll`), or put the
 library on the platform loader path. One process loads one client library; a second source or sink
 naming a different library fails at start. The IBM client runtime is supported by IBM under your
-MQ license. The `mqi` Rust binding is a community crate that IBM does not support.
+MQ licence. The `mqi` Rust binding is a community crate that IBM does not support.
 
-The source needs checkpointing and at-least-once delivery; a best-effort pipeline rejects it.
+The source needs checkpointing and at-least-once delivery; a best-effort pipeline rejects it. The
+server defaults to at-least-once; an embedded database defaults to best effort, so set the guarantee
+explicitly there.
 
-## What's supported
+## What is supported
 
 | Area | Supported | Rejected before any I/O |
 |---|---|---|
@@ -41,8 +44,8 @@ The source needs checkpointing and at-least-once delivery; a best-effort pipelin
 | Objects | Queues: local, alias, cluster, and (sink) remote definitions | Topics |
 | Formats | `JSON`, `CSV` (several lines per message), and `RAW` (`value BYTEA` keeps bytes exactly; `value VARCHAR` requires UTF-8). Sources also read `FPML` (the `fpml` build feature): one document per message | `AVRO` and `DEBEZIUM`; `FPML` sinks |
 | Messages | Complete messages up to `max.message.bytes`, including group members | Segmented messages (`MQMF_SEGMENT`), which would be partial records |
-| Delivery | At-least-once with checkpointing; a persistent sink is durable at-least-once | Exactly-once, XA, and best-effort sources |
-| Deployment | Embedded and single-node server. In cluster mode one node at a time reads the source: the node that owns the source's home vnode. When that node fails or the vnode moves, another node opens the queue and gets every message no committed checkpoint covered, because the queue manager backed out the previous owner's unit of work. A backout raises each message's `BackoutCount`, so with `BOTHRESH` set a message can reach the backout queue instead of the pipeline (see poison messages below). A cluster source needs `queue.manager`, and every node must reach that queue manager. The sink runs on every node as an independent at-least-once writer, under the same rule as Kafka and NATS output | `FPML` sources, and sources without `queue.manager`, in cluster mode |
+| Delivery | At-least-once with checkpointing; a persistent sink is durable at-least-once. A `not-persistent` or `as-queue-definition` sink is best effort only | Exactly-once, XA, best-effort sources, and non-persistent sinks under at-least-once |
+| Deployment | Embedded and single-node server. In cluster mode one node at a time reads the source: the node that owns the source's home vnode. When that node fails or the vnode moves, another node opens the queue and gets every message no committed checkpoint covered, because the queue manager backed out the previous owner's unit of work. A backout raises each message's `BackoutCount`, so with `BOTHRESH` set a message can reach the backout queue instead of the pipeline (see poison messages below). A cluster source needs `queue.manager`, and every node must reach that queue manager. The sink runs on every node as an independent at-least-once writer, under the same rule as Kafka and NATS output; it must use `persistence = 'persistent'` and read a `CREATE STREAM`, not a source directly | `FPML` sources, sources without `queue.manager`, non-persistent sinks, and sinks that read a source directly, in cluster mode |
 | Reconnect | Source: disabled. Sink: `disabled`, `qmgr`, or `any` | Source reconnect (a reconnect backs out the unit of work holding uncheckpointed messages) |
 | TLS | `tls.cipher.spec`, key repository, certificate label, and `SSLPEER` filter on an explicit channel; a CCDT's channel definition owns its own TLS settings | TLS options combined with `ccdt.url` |
 
@@ -104,7 +107,7 @@ runtime. `operation.timeout.ms` (default 30 s) bounds how long LaminarDB waits f
 a poll, a commit, or one complete sink write including all of its units of work. An expired wait
 ends the connector generation. It does not cancel an MQI call already running; that call finishes
 on its thread, and the generation is then backed out and disconnected. Raise
-`operation.timeout.ms` for very large sink batches. TCP connect timeouts come from the MQ client
+`operation.timeout.ms` for large sink batches. TCP connect timeouts come from the MQ client
 (`TCP:Connect_Timeout` in `mqclient.ini`).
 
 ## Source
@@ -112,7 +115,7 @@ on its thread, and the generation is then backed out and disconnected. Raise
 | Option | Default | Native field / API |
 |---|---|---|
 | `queue` (required) | | `MQOPEN` with `MQOO_INPUT_AS_Q_DEF`, `MQOO_INQUIRE`, `MQOO_FAIL_IF_QUIESCING` |
-| `wait.interval.ms` | `100` | `MQGMO` `WaitInterval` for the first message of a poll (later gets in the poll don't wait) |
+| `wait.interval.ms` | `100` | `MQGMO` `WaitInterval` for the first message of a poll (later gets in the poll do not wait) |
 | `max.message.bytes` | `4194304` | Receive buffer; MQ's default `MAXMSGL` |
 | `max.batch.bytes` | `16777216` | Payload bytes per poll |
 | `max.uow.messages` | `10000` | Messages per unit of work (keep at or below the queue manager's `MAXUMSGS`) |
@@ -173,7 +176,7 @@ holds exactly the handed-off messages plus any poison moves. Each batch carries 
 polling between checkpoints never pauses. When a checkpoint barrier captures the source, the cursor
 records the number of messages in the unit of work, and intake pauses: polls return nothing until
 that checkpoint is durable. On the durable-commit notification the source issues
-`MQCMIT` and resumes. A cursor that doesn't cover the whole unit of work cannot be committed; a
+`MQCMIT` and resumes. A cursor that does not cover the whole unit of work cannot be committed; a
 unit of work commits as a whole, and partial commits are refused. If a checkpoint fails, the next
 one captures the same unit of work.
 
@@ -210,7 +213,7 @@ codec rejects and messages over `max.message.bytes` move the same way. An oversi
 received whole for the move, matched by `MsgId` and never truncated. Startup fails when:
 
 - `BOTHRESH` is set without `BOQNAME`;
-- `BOQNAME` resolves to another queue manager (a remote definition can't move atomically);
+- `BOQNAME` resolves to another queue manager (a remote definition cannot move atomically);
 - `backout-queue` is requested without a usable route.
 
 The connector never falls back to the dead-letter queue.
@@ -242,7 +245,7 @@ and TCP keepalive settings.
 |---|---|
 | The process is killed | The queue manager backs out; the restarted pipeline reads the messages again |
 | The connection breaks | The generation ends; the server's supervisor restarts the pipeline from its last checkpoint |
-| A message doesn't decode | `fail`: the source stops, the message is backed out and redelivered (and eventually moved by `BOTHRESH`). `backout-queue`: moved to `BOQNAME` |
+| A message does not decode | `fail`: the source stops, the message is backed out and redelivered (and eventually moved by `BOTHRESH`). `backout-queue`: moved to `BOQNAME` |
 | A message is over `max.message.bytes` | `fail`: the source stops and the message stays on the queue untouched. `backout-queue`: moved whole |
 | A segmented message arrives | The source stops; segments are never delivered as records |
 | `MQCMIT` returns `MQRC_BACKED_OUT`, or its outcome is unknown | The generation ends; the messages may be redelivered |
@@ -251,7 +254,8 @@ and TCP keepalive settings.
 
 **Sink durability.** A write returns after `MQCMIT`, so persistent messages are logged by the queue
 manager. `not-persistent` and `as-queue-definition` sinks are declared ephemeral to the engine,
-because the connector does not check the queue's `DEFPSIST`.
+because the connector does not check the queue's `DEFPSIST`; only a best-effort pipeline accepts
+them, and cluster mode refuses them.
 
 ## Provisioning
 
@@ -273,7 +277,7 @@ no set-context authority: the connector passes no context.
 
 ## Monitoring
 
-Every metric has one `source` or `sink` label (the catalog source name, or the sink's queue name).
+Every metric has one `source` or `sink` label (the source name in the catalogue, or the sink's queue name).
 
 | Metric | Meaning |
 |---|---|
@@ -289,7 +293,7 @@ Every metric has one `source` or `sink` label (the catalog source name, or the s
 
 Tests ran on 2026-10-17 on an arm64 macOS client (IBM MQ macOS Toolkit 10.0.1.0) against a
 Rosetta-emulated amd64 queue manager (IBM MQ Advanced for Developers 9.4.0.26). Treat them as
-development-host evidence. They don't certify a platform, and they aren't Linux CI results; the
+development-host evidence. They do not certify a platform, and they are not Linux CI results; the
 live suites are a manual lane because the server image is amd64-only and licensed for development.
 
 Connector tests (`crates/laminar-connectors/tests/ibmmq_integration.rs`) cover:

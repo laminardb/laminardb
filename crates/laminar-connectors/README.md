@@ -15,16 +15,18 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 |-----------|-------------|----------|--------|
 | Kafka | `kafka` | Replayable ALO with typed record metadata; exact-certified input for coordinated EO pipelines | Implemented |
 | PostgreSQL CDC | `postgres-cdc` | Logical replication of one table as typed keyed upserts or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and in a cluster on one node at a time | Implemented |
-| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
+| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations, a retractable changelog or typed rows of inserted documents; optional initial snapshot; replayable at-least-once, embedded/single-node, and without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
 | NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence and the source is exactly-once certified, embedded/single-node, and in a cluster on one node at a time, or with `splits` one channel per subject partition on its vnode owner ([replay](#nats-jetstream-replay)) | Implemented |
-| RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time ([guide](../../docs/RABBITMQ.md)) | Implemented |
-| IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set ([guide](../../docs/IBMMQ.md)) | Implemented |
+| RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time except with `FORMAT FPML` ([guide](../../docs/RABBITMQ.md)) | Implemented |
+| IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set and a format other than FPML ([guide](../../docs/IBMMQ.md)) | Implemented |
 | OpenTelemetry (OTLP/gRPC) | `otel` | OTLP/gRPC receiver (traces, metrics, logs) via tonic | Implemented |
 | WebSocket Client | `websocket` | tokio-tungstenite | Implemented |
 | Delta Lake Source | `delta-lake` | Change data feed and snapshots through the Delta kernel as a retractable changelog, replayed at commit/file boundaries; a change feed is exactly-once certified, embedded/single-node and, on object storage, in a cluster on one node at a time; snapshot reads are at-least-once | Implemented |
 | Iceberg Source | `iceberg` | Bounded snapshot scans (best effort) or replayable append-lineage reads (exactly-once certified); `read.splits` reads appends in parallel, across cluster nodes too; changelog fails closed | Implemented |
-| File Auto-Loader | `files` | Local directory watch/glob discovery (Parquet/CSV/JSON), or a listed S3/GCS/Azure directory (CSV/JSON/text) | Implemented |
+| File Auto-Loader | `files` | Local directory watch/glob discovery (Parquet/CSV/JSON/text/Arrow IPC, and FpML with the `fpml` feature), or a listed S3/GCS/Azure directory (CSV/JSON/text) | Implemented |
+| FIX | `fix` | FIX TagValue initiator session through vendored QuickFIX C++; the connector owns the sequence store and a group-committed receive journal; exactly-once certified, embedded/single-node; rejected in a cluster ([guide](../../docs/FIX_SOURCE.md)) | Implemented |
 | FpML documents | `fpml` | `FORMAT FPML` on the files, Kafka, RabbitMQ, and IBM MQ sources, and `fpml.field` on the FIX source: schema-validated FpML 5.13 documents projected to typed rows by profiles; embedded/single-node ([guide](../../docs/FPML_SOURCE.md)) | Implemented |
+| Generator | none (always built) | Deterministic synthetic rows at a configured rate, for demos, benchmarks and soak tests; replayable and exactly-once certified; with `splits = n`, `n` channels, each read by its vnode owner in a cluster (a cluster rejects the unsplit source) | Implemented |
 
 Feature flags compile connector implementations; startup validates the complete source/SQL/sink
 composition before any connector I/O.
@@ -41,9 +43,9 @@ New to it? [Try it locally](#try-mongodb-cdc-locally) first.
 
 | `output.mode` | Rows | Contract | Destinations |
 |---|---|---|---|
-| `history` (default) | One immutable, versioned record per change event (and per snapshot copy) | Append-only | Append-only sinks; tested with files, Delta and Iceberg append, PostgreSQL append, and MongoDB `cdc_replay` |
+| `history` (default) | One immutable, versioned record per change event (and per snapshot copy) | Append-only | Append-only sinks; tested with files, Delta and Iceberg append, PostgreSQL append, and MongoDB `cdc_replay` (embedded and single-node only) |
 | `document` | Full post-image → keyed put; delete → key-only tombstone | Keyed upsert | PostgreSQL upsert + `changelog.mode`, Delta `write.mode=upsert` |
-| `changelog` | Z-set with a trailing `__weight BIGINT NOT NULL`: insert `+1`, delete `−1` pre-image, update or replace `−1` pre-image then `+1` post-image | Full changelog | Projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates and materialized views, and full-changelog sinks; windows, temporal joins and append-only sinks are rejected. Needs `snapshot.mode=initial` ([Changelog](#changelog)) |
+| `changelog` | Z-set with a trailing `__weight BIGINT NOT NULL`: insert `+1`, delete `−1` pre-image, update or replace `−1` pre-image then `+1` post-image | Full changelog | Projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates and materialised views, and full-changelog sinks; windows, temporal joins and append-only sinks are rejected. Needs `snapshot.mode=initial` ([Changelog](#changelog)) |
 | `insert` | One row of typed columns per inserted document; a delete is skipped; an update or replace stops the source | Append-only | Windows, joins, aggregates and append-only sinks, for collections whose documents are only inserted ([Insert streams](#insert-streams)) |
 
 `snapshot.mode=never` (default) captures changes made after the source first opens; documents
@@ -137,8 +139,10 @@ again.
 
 The source needs MongoDB 6.0+ (tested with 8.0) as a replica set or sharded cluster; a MongoDB
 sink needs 8.0+. Sharded clusters are untested, and their `PRIMARY KEY` must include the shard
-key. `document` mode and `full.document.mode=required` need pre/post-images on the source
-collection:
+key. The sink writes boolean, integer, floating-point, string and `TIMESTAMP` columns; it
+rejects other input types, such as `DECIMAL`, `DATE`, `BYTEA`, unsigned 64-bit integers and
+nested values, at startup. `document` mode and `full.document.mode=required` need pre/post-images
+on the source collection:
 
 ```javascript
 db.runCommand({ collMod: "users", changeStreamPreAndPostImages: { enabled: true } })
@@ -281,7 +285,7 @@ SELECT side, SUM(qty) AS total, COUNT(*) AS levels FROM book GROUP BY side;
   is the document key, non-key columns are nullable because a document may omit them, and
   `objectid.columns` and `document.json.column` apply. `change.time.column` does not apply.
 - Consumers are projections, filters, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates (with
-  `EMIT CHANGES`, or in a materialized view), and full-changelog sinks such as PostgreSQL upsert
+  `EMIT CHANGES`, or in a materialised view), and full-changelog sinks such as PostgreSQL upsert
   with `changelog.mode = 'true'` and Delta `write.mode = 'upsert'`. Windows, temporal joins and
   append-only sinks are rejected.
 
@@ -422,7 +426,7 @@ so no write is counted twice. Only [`change.time.idle.advance` and
   tiers reject `replSetGetConfig` and are unsupported.
 - Network errors, elections, and labelled resumable errors retry with bounded backoff; only
   stream progress resets the budget. History loss, rejected resume tokens, missing post-images,
-  authorization failures, and rejected options stop the source with a specific error. It never
+  authorisation failures, and rejected options stop the source with a specific error. It never
   restarts from "now".
 - Required privileges: `changeStream` and `find` on the collection, `listCollections` on the
   database, and `replSetGetConfig` (or read on `config.version` for sharded clusters).
@@ -456,7 +460,8 @@ so no write is counted twice. Only [`change.time.idle.advance` and
   only once a change after the source's start emits it.
 - [`change.time.idle.advance`](#quiet-collections) runs with `output.mode=document`: the node
   that follows the change stream reports the time.
-- `snapshot.mode=initial` and `output.mode=insert` are rejected in a cluster.
+- `snapshot.mode=initial`, `output.mode=insert` and the MongoDB sink's `write.mode=cdc_replay`
+  are rejected in a cluster.
 
 ### PostgreSQL CDC
 
@@ -595,6 +600,11 @@ CREATE ROLE laminar LOGIN REPLICATION PASSWORD '...';
 GRANT SELECT ON public.orders TO laminar;
 ```
 
+The source also calls `pg_catalog.pg_control_system()` and `pg_catalog.pg_control_checkpoint()`
+to bind its checkpoints to one physical cluster and WAL timeline. If the server denies the role
+either function, the source fails with an error asking you to grant the role `pg_monitor` or
+`EXECUTE` on both functions.
+
 Startup fails before it creates a slot unless:
 
 - the publication is `FOR TABLE` exactly this one table, publishes all of `insert, update,
@@ -640,7 +650,7 @@ in a server TOML `sql` block write `$${VAR}`.
 | Property | Default | Meaning |
 |---|---|---|
 | `host`, `port`, `database` | required, `5432`, required | Server and database |
-| `username`, `password` | `postgres`, none | Role with `REPLICATION` and `SELECT` on the table |
+| `username`, `password` | `postgres`, none | Role with `REPLICATION` and `SELECT` on the table that can execute `pg_control_system()` and `pg_control_checkpoint()` (if the server denies them, grant `pg_monitor` or `EXECUTE` on both) |
 | `ssl.mode`, `ssl.ca.cert.path` | `verify-full`, bundled public CA roots | `verify-full` or `disable` |
 | `publication`, `slot.name`, `table` | required | `slot.name` is a prefix of at most 46 bytes of lower-case letters, digits and `_` (see [Slots](#slots)); `table` is `schema.table` |
 | `snapshot.mode` | `initial` | `initial` or `never` |
@@ -824,16 +834,19 @@ committed after it was copied: no gap and no overlap.
   statement that times out. A batch is never split, and read directly from the source a batch
   holds whole transactions, so one source transaction must apply within the sink's write
   deadline (`statement.timeout.ms` plus 5 s; twice `statement.timeout.ms` plus 5 s with
-  `changelog.mode`; or `sink.write.timeout.ms` when set) and the checkpoint timeout (120 s by default). A larger transaction
-  faults the pipeline on every attempt: raise those limits, or speed up the target.
+  `changelog.mode`) and the checkpoint timeout (120 s by default). The PostgreSQL sink does not
+  accept `sink.write.timeout.ms`. A larger transaction faults the pipeline on every attempt:
+  raise those limits, or speed up the target.
 - Retained WAL grows while the pipeline is stopped or slow. Set `max_slot_wal_keep_size` and
   watch `postgres_cdc_replication_lag_bytes`; a slot that has lost WAL cannot resume. An idle
   captured table does not hold back WAL written by other tables: once every received change has
   been emitted, the source position follows the server's keepalives, and the next committed
   checkpoint confirms it.
-- `max.buffered.bytes` bounds the source. One transaction may use about a sixth of it while it is
-  decoded; a larger one fails the source with a message naming the limit. While downstream is
-  slow the source stops reading WAL but still reports committed progress to the server.
+- `max.buffered.bytes` bounds the source in three equal stages: raw WAL, decoded transactions and
+  Arrow building. One transaction's decoded rows must fit in the decoded stage, a third of
+  `max.buffered.bytes` less the table's relation metadata; a larger transaction fails the source
+  with a message naming the limit. While downstream is slow the source stops reading WAL but
+  still reports committed progress to the server.
 - Reset, when an error asks for it: stop the pipeline, run the
   `SELECT pg_drop_replication_slot('<slot>')` the error names (or the prefix query under
   [Slots](#slots)), delete the pipeline's checkpoints, empty the targets, and start again.
@@ -850,8 +863,9 @@ committed after it was copied: no gap and no overlap.
   hardware before relying on a number.
 - Metrics: `postgres_cdc_events_received_total`, `postgres_cdc_inserts_total`,
   `postgres_cdc_updates_total`, `postgres_cdc_deletes_total`, `postgres_cdc_transactions_total`,
-  `postgres_cdc_snapshot_rows_total`, `postgres_cdc_confirmed_flush_lsn`,
-  `postgres_cdc_replication_lag_bytes`.
+  `postgres_cdc_snapshot_rows_total`, `postgres_cdc_bytes_received_total`,
+  `postgres_cdc_batches_produced_total`, `postgres_cdc_confirmed_flush_lsn`,
+  `postgres_cdc_replication_lag_bytes`, `postgres_cdc_orphaned_slots`.
 
 #### PostgreSQL CDC in a cluster
 
@@ -872,7 +886,7 @@ committed after it was copied: no gap and no overlap.
 - In a cluster an upsert source may only be a temporal join's right side, with the watermark on
   `change.time.column` (so without the copy), or an interval join's input when its `PRIMARY KEY`
   holds every join column and the watermarked event-time column.
-- In a cluster a changelog source's consumers are aggregates, materialized views, Delta `append`
+- In a cluster a changelog source's consumers are aggregates, materialised views, Delta `append`
   sinks on object storage, which keep `__weight`, and PostgreSQL or MongoDB upsert sinks on input
   [placed by their key](#keyed-sinks-in-a-cluster). Under such an upsert sink a crash inside the
   copy fails closed, as on one node; a handoff to another node resumes it.
@@ -900,12 +914,12 @@ the corresponding checkpoint and recovery protocol.
 Kafka input uses librdkafka partition offsets, assignment, seek, pause/resume and broker
 commits. Broker commits use the engine's durable checkpoint positions; automatic commits
 cannot advance recovery authority. Kafka preserves partition order. It provides neither a
-cross-partition replay order nor fixed poll batches. Stateful process replay currently rejects
-that missing order contract in embedded, single-node and cluster modes. Best-effort process
-execution remains available locally. There is no Kafka `replay.order` setting.
+cross-partition replay order nor fixed poll batches. Stateful process replay rejects that
+missing order contract in embedded, single-node and cluster modes. Best-effort process execution
+remains available locally. There is no Kafka `replay.order` setting.
 
 Delta uses delta-rs writers, log-store APIs and application transactions; Iceberg uses native
-writers and catalog transactions. Their storage libraries handle the configured object store.
+writers and catalogue transactions. Their storage libraries handle the configured object store.
 The engine coordinates staged output with source positions and managed state. Provider wiring
 alone does not certify that complete recovery protocol. See the
 [object-store support matrix](../../docs/cloud-object-store-support.md) for current admission
@@ -918,8 +932,11 @@ admission does not establish a latency measurement.
 ### Kafka
 
 Client: rust-rdkafka 0.39.0 over librdkafka 2.16.0 (a vendored `rdkafka-sys` with regenerated
-bindings, static CMake build; see `vendor/rdkafka-sys/VENDORED.md`). The table records what this
-tree implements; "rejected" means startup fails before connector I/O with the stated reason.
+bindings, static CMake build; see `vendor/rdkafka-sys/VENDORED.md`). That fork applies to
+workspace builds, including the server binary and release artefacts; an application that
+depends on the published crates resolves `rdkafka-sys` with librdkafka 2.12.1 unless it adds
+the same patch. The table records what this tree implements; "rejected" means startup fails
+before connector I/O with the stated reason.
 
 | Capability | Embedded / single-node | Cluster |
 |---|---|---|
@@ -961,6 +978,12 @@ idempotence, isolation or the delivery guarantee:
 manually, so the group protocol and static membership affect only best-effort subscriptions and
 advisory offset commits; guaranteed delivery rejects `group.instance.id`.
 
+Under at-least-once or exactly-once a source needs a start that recovery can repeat: set
+`startup.mode = 'earliest'`, `startup.specific.offsets` or `startup.timestamp.ms`. A cluster
+refuses the offset and timestamp keys, so use `earliest` there. The default
+`group-offsets` is rejected, because another group member can move that cursor, and `latest` is
+rejected until the source has a checkpointed position.
+
 #### Source records
 
 - `metadata.columns` appends typed columns after the value columns, in this order: `_key`
@@ -971,9 +994,9 @@ advisory offset commits; guaranteed delivery rejects `group.instance.id`.
 - A record with a NULL value produces no row in an append or Debezium source (for Debezium it is
   the tombstone that follows a delete, which the `d` event already applied) and still advances
   the cursor; a poll of only such records emits a zero-row batch that carries the cursor.
-- A record larger than `record.max.bytes` (key and value; default 16 MiB) or with a non-UTF-8
-  header name cannot become a row. It fails a guaranteed source at that offset and is skipped,
-  with its offset, by a best-effort one, like an undecodable record.
+- A record larger than `record.max.bytes` (value bytes, plus key bytes when `_key` is selected;
+  default 16 MiB) or with a non-UTF-8 header name cannot become a row. It fails a guaranteed source
+  at that offset and is skipped, with its offset, by a best-effort one, like an undecodable record.
 - Retention: a guaranteed append source checks each subscribed topic's `cleanup.policy` at
   startup and rejects `compact`, which can delete records inside a checkpoint's replay range
   (read with DescribeConfigs; when that is denied or unanswered the source starts and logs a
@@ -1001,7 +1024,7 @@ key bytes:
 | `key.format` | Key bytes | Column types |
 |---|---|---|
 | `native` (default) | UTF-8 for strings, raw bytes for binary (Java `StringSerializer`/`ByteArraySerializer`) | Utf8, LargeUtf8, Utf8View, Binary, LargeBinary, BinaryView, FixedSizeBinary |
-| `kafka` | `native` plus big-endian `Short`/`Integer`/`Long`/`Float`/`Double` serializer bytes | adds Int16, Int32, Int64, Float32, Float64 |
+| `kafka` | `native` plus big-endian `Short`/`Integer`/`Long`/`Float`/`Double` serialiser bytes | adds Int16, Int32, Int64, Float32, Float64 |
 | `text` | The SQL text rendering of the value | any single column |
 | `json` | A JSON object of the key columns, NULLs written explicitly | any; never a NULL key |
 
@@ -1024,7 +1047,7 @@ librdkafka (2.16.0 included) cannot resume another producer's open transaction (
 output must be recoverable without the process that buffered it. The sink stages it in the
 checkpoint itself and publishes it only after the engine's durable Commit decision:
 
-1. During epoch `N`, `write_batch` serializes and routes each record (explicit partition, key,
+1. During epoch `N`, `write_batch` serialises and routes each record (explicit partition, key,
    value, headers) into a bounded in-memory epoch buffer. No broker I/O.
 2. `pre_commit(N)` returns the compressed buffer as the phase-one descriptor. The engine
    persists it in the checkpoint manifest with source positions and operator state, publishes
@@ -1052,18 +1075,18 @@ checkpoint itself and publishes it only after the engine's durable Commit decisi
 | Transaction timeout or abortable error | Nothing visible | Abort and publish again from the staged descriptor |
 | Fenced by a successor | Nothing more from this producer can commit | Outcome unknown; the successor's fenced cursor read decides |
 
-Configuration: `delivery = exactly_once` (pipeline-wide) plus `commit.topic`, an existing topic
-with `cleanup.policy=compact` (checked before fencing; one topic may serve several sinks, each
-under its own key). `transaction.timeout.ms` (default 60000, at most 900000) bounds publication;
-the delivery deadline is capped to it. `epoch.max.bytes` (default 64 MiB) bounds one epoch's
-staged key and value bytes: a write past it fails with a sizing error (output bytes per second x
-checkpoint interval), and an epoch whose compressed descriptor exceeds the engine's 16 MiB
-descriptor limit fails its checkpoint. `dlq.topic` is rejected because dead-lettered records
-would escape the transaction. Output becomes visible when its checkpoint commits, so visibility
-latency is about half the checkpoint interval plus checkpoint persistence and one transaction;
-the latency profile tunes the publication batching only. The first transactional use of a fresh
-Apache Kafka cluster creates `__transaction_state`, which can outlast one commit deadline; the
-engine retries the commit.
+Configuration: `delivery = exactly_once` (pipeline-wide) plus `commit.topic`, an existing topic with
+`cleanup.policy` exactly `compact`, so `compact,delete` is rejected (checked before fencing; one
+topic may serve several sinks, each under its own key). `transaction.timeout.ms` (default 60000, at
+most 900000) bounds publication; the delivery deadline is capped to it. `epoch.max.bytes` (default
+64 MiB) bounds one epoch's staged key and value bytes: a write past it fails with a sizing error
+(output bytes per second x checkpoint interval), and an epoch whose compressed descriptor exceeds
+the engine's 16 MiB descriptor limit fails its checkpoint. `dlq.topic` is rejected because
+dead-lettered records would escape the transaction. Output becomes visible when its checkpoint
+commits, so visibility latency is about half the checkpoint interval plus checkpoint persistence and
+one transaction; the latency profile tunes the publication batching only. The first transactional
+use of a fresh Apache Kafka cluster creates `__transaction_state`, which can outlast one commit
+deadline; the engine retries the commit.
 
 #### Exactly-once in a cluster
 
@@ -1167,7 +1190,7 @@ batch; lookups are separate.
 - A checkpoint waits for the commit or snapshot file the node is reading, and in a cluster every
   node's checkpoint waits with it; keep the cluster checkpoint timeout above the time to read
   the largest one.
-- In a cluster the feed's consumers are aggregates, materialized views, Delta `append` sinks on
+- In a cluster the feed's consumers are aggregates, materialised views, Delta `append` sinks on
   object storage, which keep `__weight`, and PostgreSQL, MongoDB or Kafka upsert sinks on input
   [placed by their key](#keyed-sinks-in-a-cluster). The Delta upsert sink stays rejected in a
   cluster.
@@ -1176,7 +1199,7 @@ batch; lookups are separate.
   sinks that take a changelog (the Iceberg and Kafka append sinks take none). The node
   reading the feed and the nodes writing its aggregates commit in the same checkpoint, so the sink
   holds each committed change once.
-- A local `table.path`, a Glue catalog name, `read.mode = 'snapshot'`, and adding the source to a
+- A local `table.path`, a Glue Data Catalog name, `read.mode = 'snapshot'`, and adding the source to a
   running cluster are rejected in a cluster.
 
 ### Iceberg append reads
@@ -1272,7 +1295,7 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
   sequence. It is certified for exactly-once delivery in every mode: each checkpoint holds the
   sequence after exactly the messages it covers, one row each, and recovery reads the messages
   after it in stream order. In a cluster the exactly-once sinks are Delta Lake append on direct
-  S3/S3A, the REST-catalog Iceberg append sink and Kafka with `partition.count`; the Delta pairing
+  S3/S3A, the REST-catalogue Iceberg append sink and Kafka with `partition.count`; the Delta pairing
   is soaked, the others rest on the sinks' certification.
 - `consumer`, `ack.policy`, `ack.wait.ms`, `max.deliver` and `max.ack.pending` do not apply and
   are rejected, as are core mode and `format = 'debezium'`. Each message must decode to one row.
@@ -1371,21 +1394,22 @@ CREATE SOURCE orders (id BIGINT NOT NULL, amount DOUBLE) FROM NATS (
 ### On-demand lookup sources (partial cache mode)
 
 `CREATE LOOKUP TABLE ... WITH ('strategy' = 'on-demand', 'cache.memory' = '64mb')`
-caches the hot working set in a byte-bounded RAM cache and fetches misses on demand —
-the only model that addresses dimension tables larger than memory. Each backend
-batches all missed keys of a probe into one pushed-down, key-filtered fetch
-(`pk IN (...)` / `= ANY($1)` / `$in`) and realigns results to the input order.
+keeps recently used rows in a RAM cache bounded in bytes and fetches misses from the backend, so
+the table can be larger than memory. Each backend fetches all the keys a probe missed in one
+key-filtered query pushed down to the backend (`pk IN (...)` / `= ANY($1)` / `$in`) and returns
+the results in input order.
 
 | Backend | Feature Flag | Miss fetch | Notes |
 |---------|-------------|-----------|-------|
 | Delta Lake | `delta-lake` | `WHERE pk IN (...)` (file/partition pruning) | Warns if not clustered on the key |
 | Iceberg | `iceberg` | Native scan `with_filter(pk IN ...)` (manifest pruning) | Reloads snapshot per fetch |
-| PostgreSQL | `postgres-cdc` | Pooled (`deadpool`) `WHERE pk = ANY($1)` | Single-column key; server-auth TLS via `ssl.mode` + optional `ssl.ca.cert.path` |
-| MongoDB | `mongodb-cdc` | `find({ pk: { $in: [...] } })` | Projects documents into the declared schema |
+| PostgreSQL | `postgres-cdc` | Pooled (`deadpool`) `WHERE pk = ANY($1)` | Single-column key backed by a valid, non-partial unique index whose only column is that key; server-authenticated TLS via `ssl.mode` and an optional `ssl.ca.cert.path` |
+| MongoDB | `mongodb-cdc` | `find({ pk: { $in: [...] } })` | Single key field backed by a unique, single-field index with no partial filter and no collation (or the default `_id` index); `INT`, `BIGINT`, `DOUBLE`, `BOOLEAN` and `VARCHAR` columns only; a sharded cluster reached through `mongos` is rejected; projects documents into the declared schema |
 
-Misses run off the compute thread (the lookup-enrich operator is async-decoupled),
-results are byte-bounded with optional TTL (`cache.ttl`), and a source error
-backpressures rather than dropping rows.
+Misses are fetched off the compute thread. Cached results are bounded in bytes, with an optional
+TTL (`cache.ttl`). A backend error applies backpressure instead of dropping rows. On-demand lookup
+tables are rejected under exactly-once, because lookup results are not checkpointed, and a cluster
+rejects `CREATE LOOKUP TABLE`.
 
 ### Sink Connectors
 
@@ -1393,21 +1417,25 @@ backpressures rather than dropping rows.
 |-----------|-------------|----------|--------|
 | Kafka | `kafka` | Durable broker-acknowledged at-least-once (append, or upsert; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster)); exactly-once append and upsert via checkpoint-staged output and one fenced transactional committer, in a cluster with `partition.count` set | Implemented |
 | NATS | `nats` | JetStream durable at-least-once after stream validation; Core is ephemeral | Implemented |
-| RabbitMQ | `rabbitmq` | Publisher-confirmed, mandatory publishes to one exchange; durable at-least-once for persistent messages on durable queues | Implemented |
-| IBM MQ | `ibmmq` | `MQPUT` under syncpoint with `MQCMIT` per unit of work; durable at-least-once for persistent messages | Implemented |
+| RabbitMQ | `rabbitmq` | Publisher-confirmed publishes to one exchange, `mandatory` by default (an unroutable message fails the write); durable at-least-once for persistent messages on durable queues; `delivery.mode = 'transient'` is best effort only | Implemented |
+| IBM MQ | `ibmmq` | `MQPUT` under syncpoint with `MQCMIT` per unit of work; durable at-least-once for persistent messages; `persistence = 'not-persistent'` or `'as-queue-definition'` is best effort only | Implemented |
 | PostgreSQL | `postgres-sink` | COPY BINARY, upsert, durable at-least-once; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster) | Implemented |
-| MongoDB | `mongodb-cdc` | Majority-journaled ordered writes, upsert, history `cdc_replay`, durable at-least-once; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster) | Implemented |
+| MongoDB | `mongodb-cdc` | Majority-journalled ordered writes, upsert, history `cdc_replay` (not in a cluster), durable at-least-once; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster) | Implemented |
 | Delta Lake | `delta-lake` | Coordinated append (cluster EO certified only for direct S3/S3A); at-least-once append, MERGE upsert on non-null keys, and whole-table overwrite | Implemented |
-| Iceberg | `iceberg` | Rolling append writer; direct ALO, coordinated local EO, and REST + direct S3/S3A cluster EO; MOR/COW fail closed | Implemented |
+| Iceberg | `iceberg` | Rolling append writer; direct ALO, coordinated local EO, and REST + direct S3/S3A cluster EO; MOR/COW fail closed. In a cluster a local (`fs`) warehouse is rejected, and a warehouse given by name is at-least-once only | Implemented |
 | WebSocket Server | `websocket` | Fan-out to connected subscribers | Implemented |
 | WebSocket Client | `websocket` | Push to external server | Implemented |
-| Files | `files` | Local CSV, JSON, Parquet rolling output; remote URLs fail at startup | Implemented |
+| Files | `files` | Local CSV (no header row), JSON, text (written as JSON lines), Parquet and Arrow IPC rolling output; an object-store `path` is rejected when the options are parsed | Implemented |
 
-Iceberg REST supports no authentication, a resolved static bearer token, or OAuth2 client credentials with proactive token refresh. Access delegation, vended storage credentials, and remote signing fail closed. Cluster exactly-once Iceberg admission remains limited to no authentication or static bearer authentication pending an OAuth2 cluster recovery fault matrix. Data-storage credentials for cluster exactly-once belong under `storage.property.*`; secret-bearing `catalog.property.*` values are treated as uncertified catalog authentication.
+In a cluster a connector sink must read a `CREATE STREAM`: a sink that reads a source directly is
+rejected. Ephemeral sinks, which are best effort only, are rejected in a cluster too.
+
+Iceberg REST supports no authentication, a resolved static bearer token, or OAuth2 client credentials whose tokens are refreshed before they expire. Access delegation, vended storage credentials, and remote signing fail closed. Cluster exactly-once Iceberg admission remains limited to no authentication or static bearer authentication pending an OAuth2 cluster recovery fault matrix. Data-storage credentials for cluster exactly-once belong under `storage.property.*`; secret-bearing `catalog.property.*` values are treated as uncertified catalogue authentication.
 
 Backend support and native-provider evidence are tracked independently in the
 [cloud object-store support matrix](../../docs/cloud-object-store-support.md). Azure Iceberg is
-experimental; remote Files source/sink URLs are unsupported.
+experimental. The files source reads object-store directories
+([Files on object storage](#files-on-object-storage)); the files sink writes only to a local path.
 
 Delta sink write modes have distinct contracts. `append` writes every input row; a changelog input
 keeps its `__weight` column, so the table is a change log, not current state. `upsert` collapses
@@ -1427,8 +1455,8 @@ target disappeared, was recreated, or no longer matches the bound schema.
 Catalog API (`catalog.workspace_url`), with either `catalog.access_token` or OAuth
 machine-to-machine credentials (`catalog.client_id`, `catalog.client_secret`; tokens renew
 automatically). With the default `catalog.storage.credentials = 'vended'`, LaminarDB requests
-temporary credentials for that table — `READ` for sources, reference and lookup tables,
-`READ_WRITE` for sinks — and renews them before they expire, between replay units and before each
+temporary credentials for that table (`READ` for sources, reference and lookup tables,
+`READ_WRITE` for sinks) and renews them before they expire, between replay units and before each
 flush or coordinated pre-commit. Vending needs external data access enabled on the metastore and
 `EXTERNAL USE SCHEMA` for the principal; a refusal fails the connector. On-demand lookups keep the
 credentials they open with, so they refuse vended credentials; use a reference table instead.
@@ -1437,7 +1465,7 @@ connector's own `storage.*` credentials or cloud identity instead and bypasses U
 storage governance.
 
 External Delta tables can be read and written. Managed tables can be read with vended credentials
-and are never written: their commits belong to the catalog (catalog-managed commits), which the
+and are never written: their commits belong to the catalogue (catalogue-managed commits), which the
 pinned delta-rs writer does not implement. Views and non-Delta formats are rejected. Registering
 a missing table (`catalog.storage.location`) requires `catalog.access_token`. Open-source Unity
 Catalog uses the same API; plain `http` is accepted only for a loopback server.
@@ -1472,9 +1500,9 @@ the [object-store matrix](../../docs/cloud-object-store-support.md).
 | Direct storage (`file`, `s3`, `az`, `gs`) | Yes / yes, local ALO | ALO; coordinated EO (cluster EO direct S3/S3A only) | ALO | ALO, whole table | Local tests; Spark 4.2 / delta-spark 4.4 oracle; cloud per object-store matrix |
 | Unity Catalog external table | Yes / yes, vended or configured credentials | ALO; coordinated EO local | ALO | ALO | Mocked Unity API tests; live Databricks and OSS UC unverified |
 | Unity Catalog managed table | Yes / yes, vended credentials only | Rejected | Rejected | Rejected | Mocked Unity API tests; live unverified |
-| Catalog-managed (`catalogManaged`, catalog commits) | Rejected | Rejected | Rejected | Rejected | Blocked: delta-rs has no catalog commit path ([delta-rs#4549](https://github.com/delta-io/delta-rs/issues/4549)); the kernel UC committer (`delta-kernel-unity-catalog` 0.1.0) is a separate delta_kernel 0.29 writer stack |
+| Catalogue-managed (`catalogManaged`, catalogue commits) | Rejected | Rejected | Rejected | Rejected | Blocked: delta-rs has no catalogue commit path ([delta-rs#4549](https://github.com/delta-io/delta-rs/issues/4549)); the kernel UC committer (`delta-kernel-unity-catalog` 0.1.0) is a separate delta_kernel 0.29 writer stack |
 | Row filters, column masks, ABAC | Rejected (Unity refuses vending) | Rejected | Rejected | Rejected | Blocked: Databricks enforces these for external engines only through Spark server-side planning; `configured` credentials would bypass them and must not be used for such tables |
-| AWS Glue | Location lookup, then as direct storage | As direct storage; no registration or schema sync | ALO | ALO | Existing Glue lookup tests |
+| AWS Glue | Location lookup, then as direct storage; rejected in a cluster | As direct storage; no registration or schema sync; rejected in a cluster | ALO | ALO | Existing Glue lookup tests |
 | Hive Metastore, Polaris generic tables, Delta Sharing | Not implemented | — | — | — | Polaris generic tables (beta) offer no commit coordination or credential vending; Delta Sharing is a read-only sharing protocol |
 
 Table features follow the libraries' own protocol checks. Reads: deletion vectors (snapshot and
@@ -1484,7 +1512,7 @@ use delta-rs's writer feature list: append-only, invariants, CHECK constraints, 
 change data feed, deletion vectors, timestamp_ntz and variant are accepted (coordinated append
 additionally rejects invariants, CHECK constraints and generated columns); column mapping,
 identity columns, row tracking, clustering, type widening, UniForm (Iceberg compatibility) and
-catalog-managed tables are rejected before data is published. Only the cases named as tested
+catalogue-managed tables are rejected before data is published. Only the cases named as tested
 have dedicated tests; the rest rely on the upstream check.
 
 S3 commits use native conditional put. delta-rs 1.0 removed the DynamoDB log store, so
@@ -1493,19 +1521,17 @@ S3 commits use native conditional put. delta-rs 1.0 removed the DynamoDB log sto
 
 ### Upsert sinks and changelog collapse
 
-An upsert sink (`write.mode = 'upsert'`) holds the current per-key state of its
-table. Its source changelog (a Z-set `__weight` column from an aggregating MV,
-or an `_op` column from CDC) can carry many events per key in one epoch, so the
-sink collapses each epoch to one row per merge key before the MERGE — keeping it
-cardinality-safe and stripping the `__weight`/`_op`/`_ts_ms` metadata from the
-table. The collapse (`changelog` module) backs Delta upsert today and is
-sink-agnostic by design, for future reuse by an Iceberg MOR sink. Two
-requirements:
+An upsert sink holds the current state of each key in its target. Its input changelog (a Z-set
+`__weight` column from an aggregating view, or an `_op` column from CDC) can carry many events
+per key in one epoch, so the sink collapses each epoch to one row per key before it writes: a
+Delta MERGE fails when two input rows match one target row. The collapse also keeps the
+`__weight`/`_op`/`_ts_ms` metadata out of the target. The collapse (`changelog` module) serves the Delta, PostgreSQL and
+MongoDB upsert sinks and the Kafka `envelope = 'upsert'` sink. Two requirements:
 
-- **`merge.key.columns` must be unique over the sink's input** — collapse errors
-  loudly if two live rows share a key, rather than dropping data.
-- **Partition or Z-order the table by the merge key** for copy-on-write MERGE
-  performance (each commit then rewrites only the touched files).
+- **The sink key must be unique over the sink's input**: the collapse fails if two live rows
+  share a key, instead of dropping data.
+- **Partition or Z-order a Delta table by the merge key**, so each copy-on-write MERGE rewrites
+  only the files it touches.
 
 ### Keyed sinks in a cluster
 
@@ -1553,7 +1579,7 @@ since, so each key converges on its latest value, except for the MongoDB case be
   the process's lease ended. In a cluster each process therefore writes through its own
   transactional producer, one transaction per written batch, under the `transactional.id`
   `laminardb-writer-<sink>-<node>-<boot id>`. Before a recovery hands a failed process's keys to a
-  successor, the leader initializes transactions under that id: the broker aborts the process's
+  successor, the leader initialises transactions under that id: the broker aborts the process's
   open transaction and rejects anything it still sends, so none of it can land after the
   successor's record. A restarted node is a new boot with a new id, so the fence never reaches a
   live process.
@@ -1576,18 +1602,17 @@ since, so each key converges on its latest value, except for the MongoDB case be
 | `registry` | `ConnectorRegistry` for registering and looking up connectors by name |
 | `kafka` | Kafka source/sink, Avro serde, schema registry, partitioner, backpressure |
 | `postgres` | PostgreSQL durable at-least-once sink (COPY BINARY, upsert/changelog) |
-| `postgres/cdc` | PostgreSQL CDC source: catalog contract, snapshot, `pgoutput` decoding, typed rows, slot feedback |
-| `mongodb` | Change-stream CDC source (history and document modes, initial snapshot), lookup reads and durable at-least-once majority-journaled sink |
+| `postgres/cdc` | PostgreSQL CDC source: catalogue contract, snapshot, `pgoutput` decoding, typed rows, slot feedback |
+| `mongodb` | Change-stream CDC source (history and document modes, initial snapshot), lookup reads and durable at-least-once majority-journalled sink |
 | `otel` | OpenTelemetry OTLP/gRPC receiver for traces, metrics, and logs (tonic server) |
 | `websocket` | WebSocket client source and client/server sinks (fan-out, backpressure, reconnect) |
-| `lakehouse` | Delta Lake source and sink (buffering, epoch, changelog, recovery, schema evolution) and Apache Iceberg source and sink (REST catalog) |
+| `lakehouse` | Delta Lake source and sink (buffering, epoch, changelog, recovery, schema evolution) and Apache Iceberg source and sink (REST catalogue) |
 | `files` | File source (auto-loader, glob, watch) and sink (rolling, CSV/JSON/Parquet) |
-| `lookup` | Lookup table support: PostgreSQL and Parquet reference tables |
 | `reference` | Finite startup snapshots for reference tables |
 | `storage` | Cloud storage: provider detection, credential resolver, config validation, secret masking |
-| `serde` | Format implementations: JSON, CSV, raw, Debezium, Avro |
+| `serde` | Record formats: `json`, `csv`, `raw` (alias `bytes`), `debezium` (alias `debezium-json`), `avro` (alias `confluent-avro`) and `fpml`; the JSON, CSV, raw and Debezium codecs live here, Avro in `kafka` and FpML in `fpml` |
 | `schema` | Schema framework: inference, resolution, evolution, decoders (JSON/CSV/Avro/Parquet) |
-| `testing` | Mock connectors for unit testing |
+| `testing` | Mock connectors for unit testing (`testing` feature) |
 
 ## Schema Framework
 
@@ -1605,31 +1630,39 @@ since, so each key converges on its latest value, except for the MongoDB case be
 
 ## Feature Flags
 
+Default features of this crate: `kafka`, `postgres-cdc`, `postgres-sink`, `mongodb-cdc`, `nats`,
+`delta-lake` with `delta-lake-s3`, `delta-lake-azure`, `delta-lake-gcs`, `delta-lake-unity` and
+`delta-lake-glue`, `iceberg`, `files`, `otel` and `parquet-lookup`. `laminar-db` and
+`laminar-server` also turn on `websocket` by default.
+
 | Flag | Purpose |
 |------|---------|
 | `kafka` | rdkafka, Avro serde, schema registry (reqwest) |
+| `kafka-zstd` | zstd record compression in librdkafka; implies `kafka` |
 | `postgres-cdc` | PostgreSQL CDC source; also builds the `postgres` lookup source |
 | `postgres-sink` | PostgreSQL sink via tokio-postgres |
 | `mongodb-cdc` | MongoDB CDC source, sink, and lookup |
 | `nats` | NATS Core and JetStream source/sink via async-nats |
 | `rabbitmq` | RabbitMQ AMQP 0-9-1 source/sink via lapin (pure Rust, rustls) |
 | `ibmmq` | IBM MQ source/sink via the `mqi` binding; IBM's client library is loaded at run time, so builds need no IBM software |
-| `changelog-collapse` | Sink-agnostic Z-set/CDC changelog collapse for upsert sinks (pulled in by `delta-lake`) |
+| `changelog-collapse` | Sink-agnostic Z-set/CDC changelog collapse for upsert sinks (pulled in by `kafka`, `postgres-sink`, `mongodb-cdc` and `delta-lake`) |
 | `delta-lake` | Delta Lake sink/source via deltalake crate |
 | `delta-lake-s3` | S3 storage backend for Delta Lake |
 | `delta-lake-azure` | Azure storage backend for Delta Lake |
 | `delta-lake-gcs` | GCS storage backend for Delta Lake |
-| `delta-lake-unity` | Databricks Unity catalog for Delta Lake |
-| `delta-lake-glue` | AWS Glue catalog for Delta Lake |
+| `delta-lake-unity` | Databricks Unity Catalog for Delta Lake |
+| `delta-lake-glue` | AWS Glue Data Catalog for Delta Lake |
 | `iceberg` | Apache Iceberg source and sink with REST, S3, and filesystem support |
 | `iceberg-gcs` / `iceberg-azure` | REST Iceberg with GCS / experimental Azure ADLS storage |
-| `iceberg-catalog-rest` | REST catalog; other typed catalog features currently fail with an explicit capability error |
+| `iceberg-catalog-rest` | REST catalogue; other typed catalogue features fail with an explicit capability error |
 | `iceberg-storage-s3` / `iceberg-storage-gcs` / `iceberg-storage-azure` / `iceberg-storage-fs` | Isolated OpenDAL storage backends for Iceberg |
 | `otel` | OpenTelemetry OTLP/gRPC source (traces, metrics, logs) |
 | `parquet-lookup` | Parquet schema and codec helpers; no standalone connector |
 | `websocket` | WebSocket source and sink (tokio-tungstenite) |
 | `files` | File source (auto-loader) over a local or object-store directory, and local sink (rolling files); object-store providers come from the `aws`, `gcs` and `azure` features of `laminar-db` or `laminar-server` |
+| `fix` | FIX TagValue source over a QuickFIX initiator session; builds the vendored QuickFIX C++ engine with CMake |
 | `fpml` | FpML format for the files, Kafka, RabbitMQ, and IBM MQ sources and FIX fields; builds a vendored libxml2 with CMake |
+| `testing` | Exposes the `testing` module's mock connectors outside this crate's tests |
 
 ## Custom Connectors
 

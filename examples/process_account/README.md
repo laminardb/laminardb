@@ -1,6 +1,6 @@
 # Account activity process function
 
-This embedded example implements the same monitor in native Rust and vectorized
+This embedded example implements the same monitor in native Rust and vectorised
 Python/PyArrow. LaminarDB owns one `Int64` running total and one named `inactive`
 event-time timer per account. Every input emits its total. An upward crossing
 from below 100 emits `kind=threshold`; other input emits `kind=running`. Each
@@ -124,7 +124,7 @@ a connector that implements it. Durable output uses the existing sink contracts.
 This FILES example does not become a cluster replay source.
 
 Each database owner registers the same immutable descriptor and trusted code
-before replaying or sealing the startup catalog. After registration, obtain the
+before replaying or sealing the startup catalogue. After registration, obtain the
 canonical invocation and place it between source and consumer DDL:
 
 ```rust,ignore
@@ -138,7 +138,7 @@ laminar_process('events', '<manifest>')`. SQL references deployment-supplied cod
 it never downloads or loads a package. Modified predicates, limits, projection,
 manifest, or source bindings are rejected. Fresh owners replay the exact sealed
 statement. Descriptor/checkpoint compatibility is checked before state restore.
-Live catalog changes involving process pipelines require a new checkpoint namespace.
+Live catalogue changes involving process pipelines require a new checkpoint namespace.
 
 The database process-loss tests use durable shared control/checkpoint storage,
 renewable leases, public bindings and a durable at-least-once fixture sink. They
@@ -149,7 +149,7 @@ uninterrupted run at the same committed watermark cuts. Existing transfer tests
 cover reassignment, rescale, network interruption and delayed old-owner replies.
 
 Cluster Python, exactly-once process delivery, distributed subscriptions over
-process output, and live package/catalog upgrades remain explicitly rejected.
+process output, and live package/catalogue upgrades remain explicitly rejected.
 Python still needs immutable lifetime dependency/effect binding for replay-capable
 delivery. The stock server's Python configuration remains local best-effort;
 native and remote Rust cluster bindings use the Rust API. Trusted native handlers

@@ -54,7 +54,7 @@ cargo build --release -p laminar-server \
     --features mimalloc,nats,iceberg,websocket
 
 # 3. Run the server.
-./target/release/laminardb --config examples/nats-payments/config.toml
+RUSTFS_SECRET_KEY=rustfsadmin ./target/release/laminardb --config examples/nats-payments/config.toml
 
 # 4. In another terminal, start the publisher (default 10K payments/s).
 pip install nats-py
@@ -101,7 +101,7 @@ JOIN fraud_checks f
 Routes through laminardb's `IntervalJoinOperator`. Both streams need
 advancing watermarks for the operator to emit. Payments whose score
 arrives outside the 2-second window — or never — fall out of this
-table; that's the operationally meaningful "fraud system slow" signal.
+table; that is the operationally meaningful "fraud system slow" signal.
 
 ## Throughput
 

@@ -47,7 +47,6 @@
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows",
         "license": "https://www.apache.org/licenses/LICENSE-2.0",
-        "softwareVersion": "0.33.0",
         "url": "https://laminardb.io/",
         "codeRepository": "https://github.com/laminardb/laminardb",
         "programmingLanguage": "Rust"
@@ -71,6 +70,7 @@
       <nav class="site-nav" aria-label="Main">
         <a href="docs/">Docs</a>
         <a class="nav-wide" href="#platform">Platform</a>
+        <a class="nav-wide" href="#connectors">Connectors</a>
         <a class="nav-wide" href="#console">Console</a>
         <button class="theme-toggle" type="button" data-mode="system" aria-label="Colour theme: system">
           <svg data-icon="light" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/></svg>
@@ -150,7 +150,7 @@
         <li><strong>Rust</strong> implementation</li>
         <li><strong>Apache Arrow</strong> data format</li>
         <li><strong>DataFusion</strong> query engine</li>
-        <li><strong>Apache 2.0</strong> engine license</li>
+        <li><strong>Apache 2.0</strong> licence</li>
       </ul>
     </div>
 
@@ -159,7 +159,7 @@
         <div>
           <p class="eyebrow">The platform</p>
           <h2 class="section-title" id="platform-title">Sources, queries,<br>and results.</h2>
-          <p class="lede">Every pipeline reads from a source, runs a continuous query and delivers a result. What each connector and deployment mode supports is listed beside it in the docs.</p>
+          <p class="lede">Every pipeline reads from a source, runs a continuous query and delivers a result. The reference lists what each connector and deployment mode supports, so you can check a design before you build it.</p>
         </div>
         <ol class="rows">
           <li>
@@ -173,11 +173,11 @@
             </a>
           </li>
           <li>
-            <a class="row" href="https://github.com/laminardb/laminardb/blob/main/crates/laminar-connectors/README.md">
+            <a class="row" href="#connectors">
               <span class="row-num">02</span>
               <span>
                 <span class="row-title">Sources and sinks</span>
-                <span class="row-text">Kafka, PostgreSQL and MongoDB change streams, Delta Lake, Iceberg, NATS and local files, among others. Each connector states its delivery guarantee and the modes it runs in.</span>
+                <span class="row-text">Kafka, NATS, RabbitMQ and IBM MQ; PostgreSQL and MongoDB change streams; Delta Lake, Iceberg and files on S3, Google Cloud Storage or Azure. Each connector states the delivery guarantee and the deployment modes it supports.</span>
               </span>
               <span class="row-arrow"><svg class="arrow" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 9.5 9.5 2.5M3.5 2.5h6v6"/></svg></span>
             </a>
@@ -187,7 +187,7 @@
               <span class="row-num">03</span>
               <span>
                 <span class="row-title">Results you can query</span>
-                <span class="row-text">Keep a result as a materialized view and read it with SQL over HTTP, or subscribe to a stream over WebSocket. Materialized views run embedded or on a single server.</span>
+                <span class="row-text">Keep a result as a materialised view and query it over HTTP or the PostgreSQL wire protocol, at the latest cycle or at a committed checkpoint. Subscribe to a stream or a view over WebSocket.</span>
               </span>
               <span class="row-arrow"><svg class="arrow" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 9.5 9.5 2.5M3.5 2.5h6v6"/></svg></span>
             </a>
@@ -197,7 +197,7 @@
               <span class="row-num">04</span>
               <span>
                 <span class="row-title">Checkpoints and delivery</span>
-                <span class="row-text">State and source positions are checkpointed, and a restart resumes from the last committed checkpoint. Exactly-once output needs a replayable source and a sink that commits with the checkpoint; other pairs are at-least-once.</span>
+                <span class="row-text">State and source positions are checkpointed together, and a restart resumes from the last committed checkpoint. Exactly-once output needs a source that replays exactly and a sink that commits with the checkpoint. A pipeline that cannot meet its guarantee is refused before it starts.</span>
               </span>
               <span class="row-arrow"><svg class="arrow" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 9.5 9.5 2.5M3.5 2.5h6v6"/></svg></span>
             </a>
@@ -207,7 +207,7 @@
               <span class="row-num">05</span>
               <span>
                 <span class="row-title">Deployment choices</span>
-                <span class="row-text">Embed the engine or run a server. Cluster support has mode-specific limits on sources, SQL and delivery.</span>
+                <span class="row-text">Embed the engine, run one server, or run a cluster over shared object storage. A cluster states its narrower limits on connectors, SQL and delivery up front.</span>
               </span>
               <span class="row-arrow"><svg class="arrow" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1v9.5M2 6.5l4 4 4-4"/></svg></span>
             </a>
@@ -267,6 +267,37 @@ CREATE SINK minute_volume_out FROM minute_volume
       </div>
     </section>
 
+    <section class="section" id="connectors" aria-labelledby="connectors-title">
+      <div class="wrap">
+        <p class="eyebrow">Connectors</p>
+        <h2 class="section-title" id="connectors-title">Sources and sinks,<br>with their guarantees stated.</h2>
+        <p class="lede">Each connector declares what it can promise. Before a pipeline opens a single connection, LaminarDB checks those promises against the delivery guarantee you asked for, and refuses the pipeline if they fall short.</p>
+        <div class="matrix-scroll" tabindex="0" role="region" aria-labelledby="connectors-title">
+          <table class="matrix">
+            <thead>
+              <tr><th scope="col">Connector</th><th scope="col">Source</th><th scope="col">Sink</th><th scope="col">Lookup joins</th><th scope="col">In a cluster</th><th scope="col">Exactly-once</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Kafka</th><td>Yes</td><td>Yes</td><td>—</td><td>Yes</td><td>Source and sink</td></tr>
+              <tr><th scope="row">NATS</th><td>Yes</td><td>Yes</td><td>—</td><td>Yes</td><td>Source, in replay mode</td></tr>
+              <tr><th scope="row">RabbitMQ <sup>1</sup></th><td>Yes</td><td>Yes</td><td>—</td><td>Yes</td><td>—</td></tr>
+              <tr><th scope="row">IBM MQ <sup>1</sup></th><td>Yes</td><td>Yes</td><td>—</td><td>Yes</td><td>—</td></tr>
+              <tr><th scope="row">PostgreSQL</th><td>Change data capture</td><td>Yes</td><td>Yes</td><td>Yes</td><td>—</td></tr>
+              <tr><th scope="row">MongoDB</th><td>Change streams</td><td>Yes</td><td>Yes</td><td>Yes</td><td>—</td></tr>
+              <tr><th scope="row">Delta Lake</th><td>Snapshot and change feed</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Source and sink</td></tr>
+              <tr><th scope="row">Apache Iceberg</th><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Source and sink</td></tr>
+              <tr><th scope="row">Files: local, S3, GCS, Azure</th><td>Yes</td><td>Yes</td><td>—</td><td>Source only</td><td>Source</td></tr>
+              <tr><th scope="row">FIX <sup>1</sup></th><td>Yes</td><td>—</td><td>—</td><td>—</td><td>Source, one node</td></tr>
+              <tr><th scope="row">WebSocket</th><td>Yes</td><td>Yes</td><td>—</td><td>—</td><td>—</td></tr>
+              <tr><th scope="row">OpenTelemetry</th><td>Yes</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+              <tr><th scope="row">Generator</th><td>Yes</td><td>—</td><td>—</td><td>Yes</td><td>Source</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="code-note"><sup>1</sup> Optional build feature, included in some release binaries but not in the Docker image. Lookup joins run on a single node or embedded. Formats include JSON, CSV, Avro with a schema registry, raw bytes, Parquet and Debezium; FpML trade confirmations are validated against the FpML 5.13 schema. <a class="text-link" href="docs/#connectors">Every option for every connector</a></p>
+      </div>
+    </section>
+
     <section class="section" id="deploy" aria-labelledby="deploy-title">
       <div class="wrap">
         <p class="eyebrow">Deployment</p>
@@ -280,11 +311,11 @@ CREATE SINK minute_volume_out FROM minute_volume
           <li>
             <h3>Single server</h3>
             <p>Run the <code>laminardb</code> binary or Docker image with a TOML file. It serves SQL over HTTP, WebSocket subscriptions and Prometheus metrics, with an optional PostgreSQL wire endpoint.</p>
-            <p class="mode-meta">laminardb/laminardb-server:0.33.0</p>
+            <p class="mode-meta">laminardb/laminardb-server:latest</p>
           </li>
           <li>
             <h3>Cluster</h3>
-            <p>Several servers share checkpoints in S3, Google Cloud Storage or Azure storage and find each other by gossip or a static list. Sources must be Kafka, and materialized views and AI functions are not available.</p>
+            <p>Several servers share checkpoints in S3, Google Cloud Storage or Azure storage and find each other by gossip or a static list. Sources are split across nodes or placed on one node at a time, any node reads materialised views, and releases that share a cluster protocol upgrade one node at a time.</p>
             <p class="mode-meta"><a class="text-link" href="https://github.com/laminardb/laminardb/blob/main/docs/SQL_REFERENCE.md#cluster-sql-boundary">Cluster SQL limits</a></p>
           </li>
         </ul>
@@ -302,8 +333,8 @@ CREATE SINK minute_volume_out FROM minute_volume
           </div>
           <ul class="next-links">
             <li><a class="text-link" href="https://github.com/laminardb/laminardb#example-per-minute-volume-from-kafka">Try the Kafka example</a></li>
-            <li><a class="text-link" href="docs/">Server configuration reference</a></li>
-            <li><a class="text-link" href="https://github.com/laminardb/laminardb/releases/tag/v0.33.0">Prebuilt v0.33.0 binaries</a></li>
+            <li><a class="text-link" href="docs/">Configuration and connector reference</a></li>
+            <li><a class="text-link" href="docs/#install">Binaries, Helm and other installs</a></li>
           </ul>
         </div>
         <div>
@@ -332,7 +363,7 @@ interval = "10s"</code></pre>
 docker run --rm -d --name laminardb -p 127.0.0.1:8080:8080 \
   -e LAMINAR_CONSOLE_TOKEN \
   -v "$PWD/laminardb.toml:/etc/laminardb/laminardb.toml:ro" \
-  laminardb/laminardb-server:0.33.0</code></pre>
+  laminardb/laminardb-server:latest</code></pre>
           </div>
           <span class="code-label" id="qs-query">3. Query the view</span>
           <div class="code">
@@ -365,19 +396,19 @@ docker run --rm -d --name laminardb -p 127.0.0.1:8080:8080 \
     </section>
 
     <div class="wrap">
-      <p class="status-note">LaminarDB is pre-1.0. Test your workload, delivery requirements and recovery path before relying on it in production. <a class="text-link" href="https://github.com/laminardb/laminardb#production-tuning">Read the production guidance.</a></p>
+      <p class="status-note">LaminarDB is pre-1.0. Test your workload, delivery requirements and recovery path before you rely on it in production. <a class="text-link" href="docs/#production">Read the production guide.</a></p>
     </div>
   </main>
 
   <footer class="site-footer">
     <div class="wrap">
-      <p>laminardb / Streaming SQL / v0.33.0</p>
+      <p>laminardb / Streaming SQL / Apache-2.0</p>
       <nav aria-label="Footer">
         <ul>
           <li><a href="https://github.com/laminardb/laminardb">Source code</a></li>
           <li><a href="docs/">Documentation</a></li>
           <li><a href="api/laminar_db/">API reference</a></li>
-          <li><a href="https://github.com/laminardb/laminardb/releases/tag/v0.33.0">Releases</a></li>
+          <li><a href="https://github.com/laminardb/laminardb/releases/latest">Latest release</a></li>
           <li><a href="https://github.com/laminardb/laminardb-console-ui">Console source</a></li>
         </ul>
       </nav>

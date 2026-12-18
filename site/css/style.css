@@ -1122,3 +1122,49 @@ a.row:hover .row-arrow {
     display: none !important;
   }
 }
+
+/* Connector matrix */
+
+.matrix-scroll {
+  margin-top: 40px;
+  overflow-x: auto;
+}
+
+.matrix {
+  width: 100%;
+  min-width: 720px;
+  border-collapse: collapse;
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.matrix th,
+.matrix td {
+  padding: 11px 14px 11px 0;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.matrix thead th {
+  border-bottom-color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.matrix tbody th {
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.matrix td {
+  color: var(--muted);
+}
+
+.matrix sup {
+  font-size: 0.7em;
+}

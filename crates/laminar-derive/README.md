@@ -2,6 +2,8 @@
 
 Derive macros for LaminarDB: `Record`, `FromRecordBatch`, `FromRow`, `ConnectorConfig`. Eliminates the boilerplate of writing `to_record_batch()` / `from_batch()` by hand.
 
+The generated code refers to the `arrow` crate, so add `arrow` to your own dependencies at the major version `laminar-db` uses (`cargo tree -i arrow` shows it).
+
 ## Macros
 
 ### `#[derive(Record)]`
@@ -30,7 +32,7 @@ struct Trade {
 
 ### `#[derive(FromRecordBatch)]`
 
-Generates `from_batch()` and `from_batch_all()` for deserializing Arrow RecordBatches into typed structs. Fields are matched by name.
+Generates `from_batch()` and `from_batch_all()` for deserialising Arrow RecordBatches into typed structs. Fields are matched by name.
 
 ```rust
 use laminar_derive::FromRecordBatch;

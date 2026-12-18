@@ -1,16 +1,16 @@
 # laminar-server
 
-Standalone server binary for LaminarDB. Reads a TOML configuration file, constructs streaming pipelines, and serves a REST API.
+The standalone LaminarDB server binary, `laminardb`. It reads a TOML configuration file, builds the streaming pipelines it describes and serves a REST API.
 
 ## Features
 
-- **TOML configuration** with `${VAR}` and `${VAR:-default}` environment variable substitution
-- **REST API** (Axum) for health checks, pipeline introspection, ad-hoc SQL, and manual checkpoints
-- **Postgres wire protocol** (optional) for `SUBSCRIBE` streaming via `psql` and any libpq client
+- **TOML configuration** with `${VAR}` and `${VAR:-default}` environment variable substitution (`$${VAR}` keeps a literal `${VAR}`)
+- **REST API** (Axum) for health checks, pipeline introspection, ad hoc SQL and manual checkpoints
+- **PostgreSQL wire protocol** (optional) for `SELECT` and `SUBSCRIBE` from `psql` or any libpq client
 - **Prometheus metrics** at `/metrics`
-- **Hot reload**: edit the TOML file and changes are applied automatically (file watcher with debounce), or `POST /api/v1/reload`
-- **Platform allocators**: jemalloc on Linux and macOS, mimalloc on Windows MSVC (see [Tuning the Allocator](#tuning-the-allocator-malloc_conf) for `MALLOC_CONF` recommendations)
-- **Docker and Helm** deployment with multi-arch images
+- **Hot reload** of sources, lookups, pipelines and sinks when the TOML file changes (file watcher with a 500 ms debounce), or on `POST /api/v1/reload`
+- **Platform allocators**: jemalloc on Linux and macOS, mimalloc on Windows MSVC (see [Tuning the Allocator](#tuning-the-allocator-malloc_conf))
+- **Docker and Helm** deployment with multi-architecture images
 
 ## CLI
 
@@ -21,10 +21,19 @@ Options:
   -c, --config <CONFIG>            [default: laminardb.toml]
       --log-level <LOG_LEVEL>      [default: info]
       --admin-bind <ADMIN_BIND>
-      --pgwire-bind <PGWIRE_BIND>  Postgres wire bind address (e.g. `127.0.0.1:5433`). Wildcard binds rejected
+      --pgwire-bind <PGWIRE_BIND>  Postgres wire bind address (e.g. `127.0.0.1:5433`)
   -h, --help                       Print help
   -V, --version                    Print version
 ```
+
+| Flag | Effect |
+|---|---|
+| `-c`, `--config` | Path to the configuration file, relative to the working directory. Relative paths inside `[[process_function]]` resolve against this file's directory. |
+| `--log-level` | Log level for LaminarDB's own targets (`laminardb`, `laminar_server`, `laminar_db`, `laminar_core`, `laminar_sql`, `laminar_connectors`). Every other target, including dependencies and the pgwire `audit` events, is off. When `RUST_LOG` is set and valid, it replaces this filter entirely. |
+| `--admin-bind` | Replaces `[server].bind`, the HTTP API address. In cluster mode its host part is also where the discovery, barrier and shuffle listeners bind. A non-loopback address still needs `console_token`. |
+| `--pgwire-bind` | Replaces `[server].pgwire_bind`; an empty string turns the listener off. A non-loopback address, wildcards included, needs `pgwire_users`, `pgwire_allow_remote = true` and TLS (see [Authentication](#authentication)). |
+
+A hot reload reads the file without these overrides, so after either bind override every reload reports `[server] section changed — requires restart`.
 
 ## Quick Start
 
@@ -47,20 +56,38 @@ curl http://localhost:8080/health
 
 ## Configuration
 
-See the [Configuration Reference](https://laminardb.io/docs/) for every field, or the example below:
+The [configuration reference](https://laminardb.io/docs/) describes every field. The example below
+shows the common ones.
 
-`[[process_function]]` configures a supervised Python worker and its source. Single-node
-best-effort execution supports direct input. Replay-safe Linux packages also support
-at-least-once execution in single-node and cluster mode with a qualifying fixed-batch source and
-durable checkpoints. Shipped sources currently lack the required replay-order contract, so
-at-least-once process compositions using them fail before intake. See the
+`[[process_function]]` configures a supervised Python worker and its source. A single-node server
+with best-effort delivery runs it on direct input. Replay-safe Linux packages also run
+at-least-once in single-node and cluster mode, given a qualifying fixed-batch source and durable
+checkpoints. No shipped source provides the required replay-order contract, so an at-least-once
+process composition that uses one fails before intake. See the
 [Python deployment profile](../../python/laminardb_process/README.md#replay-safe-linux-deployment)
 for package, source and worker-loss requirements.
 
-Set `LAMINAR_CONSOLE_TOKEN` before starting with this configuration. Non-loopback HTTP binds
-require a console token; loopback development can omit it. Use `Authorization: Bearer <token>`
-for protected routes. HTTP TLS terminates at a trusted proxy; pgwire and cluster TLS settings
-do not protect HTTP. Restrict network access to the public health and metrics endpoints.
+Set `LAMINAR_CONSOLE_TOKEN` before starting with this configuration. An HTTP bind on any address
+other than loopback requires a console token; local development on loopback can omit it. Send it
+as `Authorization: Bearer <token>` on protected routes. In a cluster, give every node the same
+`console_token`: a node forwards checkpoint and topology requests to the leader with its own token.
+HTTP TLS terminates at a trusted proxy; the pgwire and cluster TLS settings do not cover HTTP.
+`/health`, `/ready` and `/metrics` need no token, so restrict network access to them.
+
+How the file is read:
+
+- `${VAR}` and `${VAR:-default}` are replaced from the environment across the whole file before it
+  is parsed, comments included. A variable that is unset and has no default stops the load, even
+  inside a comment. Write `$${VAR}` to keep a literal `${VAR}`. Values are inserted as they are,
+  so a value containing `"` or `\` can break the TOML string around it.
+- Unknown keys fail the load at the top level and in `[server]`, `[checkpoint]`, `[discovery]`,
+  `[[source]]`, `[[sink]]` and `[[process_function]]`. In `[supervision]`, `[[lookup]]`,
+  `[lookup.cache]`, `[[pipeline]]`, `[[source.schema]]`, `[source.watermark]`, `[ai]` and
+  `[models]` an unknown or misspelt key is ignored without a warning, so check the spelling there.
+- `bind` and `pgwire_bind` take an IP address and port; host names such as `localhost:8080` are
+  refused.
+- Top-level keys (`node_id`, `sql`) must come before the first `[table]` header, or TOML assigns
+  them to that table.
 
 ```toml
 [server]
@@ -82,12 +109,9 @@ materialized_view_read_cache_bytes = 268435456 # decoded committed view state ca
 # drain_timeout = "150s" # cluster SIGTERM handoff allowance; default checkpoint.timeout + 30s
 # shuffle_send_stall_timeout = "10m" # cluster: fail a stuck shuffle send for recovery; unset waits
 pgwire_bind = "127.0.0.1:5433"  # optional; enables Postgres wire protocol for SELECT and SUBSCRIBE
-# Optional MD5 password auth for the pgwire listener. When this map is set,
-# the listener requires MD5 auth and is allowed to bind to non-localhost
-# interfaces. When empty, auth is "trust" and the bind must be localhost.
-# [server.pgwire_users]
-# alice = "${ALICE_PASSWORD}"
-# bob   = "${BOB_PASSWORD}"
+# Without [server.pgwire_users] the listener uses trust auth and stays on loopback.
+# Any other address needs users, pgwire_allow_remote = true and TLS: see
+# "Postgres Wire Protocol" below.
 # Main I/O runtime worker count uses $TOKIO_WORKER_THREADS (default: logical CPUs).
 # Streaming compute uses one separate single-threaded laminar-compute runtime.
 
@@ -96,8 +120,8 @@ pgwire_bind = "127.0.0.1:5433"  # optional; enables Postgres wire protocol for S
 # az://, abfs[s]://, or wasb[s]://.
 # R2 and MinIO use s3:// with their endpoint option. Credentials come from the
 # standard provider environment or [checkpoint.storage]. Cluster URLs must be
-# visible to every node. Replay-capable single-node delivery currently requires
-# file:// until remote writer fencing lands. Startup verifies conditional puts.
+# visible to every node. A single-node server with at_least_once or exactly_once
+# delivery needs file://. Cluster startup checks that the store supports conditional puts.
 url = "file:///tmp/laminardb/checkpoints"
 interval = "30s"
 # Optional: while a `recent` view read waits for a newer checkpoint, the next one starts this
@@ -154,9 +178,11 @@ format = "json"
 topic = "avg-prices"
 ```
 
-Materialized views have no structured section. Declare them, and any other DDL, in the top-level
+Materialised views have no structured section. Declare them, and any other DDL, in the top-level
 `sql` key, which must come before the first `[table]`. It runs after the structured sections, and
-in a cluster it is part of the startup catalog every node must agree on:
+in a cluster it is part of the startup catalogue every node must agree on. A `[[sink]]` can read
+only a `[[pipeline]]` or a process-function output, so write `CREATE SINK` in `sql` for a sink
+that reads a view or stream defined there:
 
 ```toml
 sql = """
@@ -172,8 +198,9 @@ SELECT symbol, COUNT(*) AS trades FROM trades GROUP BY symbol;
 
 SQL functions (`ai_classify`, `ai_sentiment`, `ai_embed`, `ai_complete`, …) run a
 named model resolved from a registry. A model is either **remote** (an LLM over
-HTTP) or **local** (an ONNX encoder run in-process). Configure providers, models,
-and per-task defaults:
+HTTP) or **local** (an ONNX encoder run in-process). AI functions run on a
+single-node server; cluster mode does not load `[ai]` or `[models]`. Changes to
+either section need a restart. Configure providers, models and per-task defaults:
 
 ```toml
 [ai.providers.openai]              # kind inferred from the name (openai/anthropic/local)
@@ -200,19 +227,19 @@ sentiment = "sentiment"
 complete = "writer"
 ```
 
-**Local models require ONNX Runtime at runtime.** The `local` backend loads the
-ONNX Runtime shared library dynamically rather than bundling it, so the build
-stays independent of the host toolchain. Install ONNX Runtime **1.24 or newer**
-and make the library loadable — on the system search path, or via `ORT_DYLIB_PATH`:
+**Local models need ONNX Runtime on the host.** The `local` backend loads the
+ONNX Runtime shared library at run time instead of bundling it, so the build
+does not depend on the host toolchain. Install ONNX Runtime **1.24 or newer**
+and make the library loadable, either on the system search path or through `ORT_DYLIB_PATH`:
 
 ```bash
 export ORT_DYLIB_PATH=/opt/onnxruntime/lib/libonnxruntime.so   # onnxruntime.dll on Windows
 ```
 
 Local models are encoder-only (BERT / DistilBERT / MiniLM family) for `classify`,
-`sentiment`, and `embed`; generative tasks require a remote provider. If the
-library is absent, local inference returns an error while the rest of the server —
-including remote AI — runs normally.
+`sentiment` and `embed`; generative tasks need a remote provider. If the
+library is absent, local inference returns an error and the rest of the server,
+remote AI included, runs normally.
 
 ## REST API
 
@@ -225,25 +252,25 @@ including remote AI — runs normally.
 | GET | `/api/v1/sinks` | List configured sinks |
 | GET | `/api/v1/streams` | List running streams |
 | GET | `/api/v1/streams/{name}` | Stream detail by name |
-| POST | `/api/v1/checkpoint` | Trigger immediate checkpoint |
+| POST | `/api/v1/checkpoint` | Take a checkpoint now |
 | POST | `/api/v1/checkpoint/expedite` | Internal: a node forwards a waiting `recent` read's request to the cluster leader, which starts the next periodic checkpoint early under `recent_read_interval` (202) |
-| POST | `/api/v1/sql` | Execute ad-hoc SQL (`{"sql": "...", "read_level": "committed", "min_epoch": 42}`; both read fields optional; `read_level` is `latest`, `committed` or `recent`) |
-| POST | `/api/v1/reload` | Hot-reload configuration |
+| POST | `/api/v1/sql` | Run ad hoc SQL (`{"sql": "...", "read_level": "committed", "min_epoch": 42}`; both read fields optional; `read_level` is `latest`, `committed` or `recent`) |
+| POST | `/api/v1/reload` | Reload the configuration file ([Hot Reload](#hot-reload)) |
 | GET | `/api/v1/cluster` | Cluster status (only available when `server.mode = "cluster"`) |
 | GET | `/api/v1/cluster/vnodes/load` | Per-vnode state of each keyed operator: this node's live state and every participant's committed frame bytes ([Reading skew](#reading-skew)) |
-| GET | `/api/v1/cluster/topology` | Durable catalog version and this process's activation evidence (console authorization) |
+| GET | `/api/v1/cluster/topology` | Durable catalogue version and this process's activation evidence (console authorisation) |
 | POST | `/api/v1/cluster/topology/validate` | Validate a topology candidate without applying it |
 | POST | `/api/v1/cluster/topology/operations` | Submit one atomic migration with an operation UUID and expected parent version |
-| GET | `/api/v1/cluster/topology/operations/{operation_id}` | Audited migration status (console authorization) |
+| GET | `/api/v1/cluster/topology/operations/{operation_id}` | Audited migration status (console authorisation) |
 | GET | `/ws/{name}` | WebSocket upgrade for push-based subscriptions to a stream |
 
 `POST /api/v1/sql` returns at most 1000 result rows (and stops after a 5s collection budget). When the result is larger, the JSON response sets `"truncated": true` and `data` holds the first 1000 rows; the field is omitted when the result is complete. Use SUBSCRIBE (pgwire/WebSocket) to stream unbounded results.
 
 In cluster mode, DDL sent to `POST /api/v1/sql` becomes a topology migration and returns 202 with its receipt. A script of several DDL statements becomes one atomic migration. A script that mixes DDL with other statements is rejected before any of it runs.
 
-On a single-node server that checkpoints to the local filesystem, a script of only `CREATE` and `DROP` statements for sources, sinks, streams, materialized views, tables and lookup tables sent to `POST /api/v1/sql` while the pipeline runs becomes one topology migration once a checkpoint can be taken. The server holds periodic checkpoints, takes one, stops the pipeline, records the migration in `catalog/local-topology-v1/` and starts the pipeline again from that checkpoint. The response is 200 with `result_type` `TOPOLOGY MIGRATION` and a `topology_migration` receipt: `catalog_version`, `parent_epoch`, `parent_checkpoint_id`, both pipeline identities, `phase` (`active`) and each object's `change` (`kept`, `added` or `removed`). Kept views and state continue from the checkpoint, and added ones start empty at it, except that an added view over a kept changelog aggregate or changelog view starts from its rows there. Kept reference and replicated lookup tables keep the rows they loaded, and added ones load their connector's snapshot when the pipeline starts again; an on-demand lookup table queries its connector on each cache miss. Only unchanged objects keep their state: a script cannot drop and create the same object, so changing a definition takes one migration that drops it, which discards its state, and a later one that creates it. Sources are not paused: a replayable source resumes from the checkpoint, so rows it delivered after it are processed a second time and at-least-once sinks may receive them twice, while under best-effort delivery a source that cannot replay loses them; exactly-once sinks publish every row once. A change the checkpoint cannot carry is refused before the pipeline is touched. A failure before the migration is recorded starts the previous pipeline again, unless the server is shutting down or fenced (`LDB-6044`); if that start fails, the error says the pipeline is down. If the migration is recorded but the pipeline does not start, the response is 500 with the error and the receipt in phase `committed`; the next start runs the migrated pipeline. A script that mixes these statements with others is refused with `LDB-6043`.
+On a single-node server that checkpoints to the local filesystem, a script of only `CREATE` and `DROP` statements for sources, sinks, streams, materialised views, tables and lookup tables sent to `POST /api/v1/sql` while the pipeline runs becomes one topology migration once a checkpoint can be taken. The server holds periodic checkpoints, takes one, stops the pipeline, records the migration in `catalog/local-topology-v1/` and starts the pipeline again from that checkpoint. The response is 200 with `result_type` `TOPOLOGY MIGRATION` and a `topology_migration` receipt: `catalog_version`, `parent_epoch`, `parent_checkpoint_id`, both pipeline identities, `phase` (`active`) and each object's `change` (`kept`, `added` or `removed`). Kept views and state continue from the checkpoint, and added ones start empty at it, except that an added view over a kept changelog aggregate or changelog view starts from its rows there. Kept reference and replicated lookup tables keep the rows they loaded, and added ones load their connector's snapshot when the pipeline starts again; an on-demand lookup table queries its connector on each cache miss. Only unchanged objects keep their state: a script cannot drop and create the same object, so changing a definition takes one migration that drops it, which discards its state, and a later one that creates it. Sources are not paused: a replayable source resumes from the checkpoint, so rows it delivered after it are processed a second time and at-least-once sinks may receive them twice, while under best-effort delivery a source that cannot replay loses them; exactly-once sinks publish every row once. A change the checkpoint cannot carry is refused before the pipeline is touched. A failure before the migration is recorded starts the previous pipeline again, unless the server is shutting down or fenced (`LDB-6044`); if that start fails, the error says the pipeline is down. If the migration is recorded but the pipeline does not start, the response is 500 with the error and the receipt in phase `committed`; the next start runs the migrated pipeline. A script that mixes these statements with others is refused with `LDB-6043`.
 
-A query reads materialized views at `read_level`: `latest` (the latest completed cycle, which
+A query reads materialised views at `read_level`: `latest` (the latest completed cycle, which
 recovery may roll back), `committed` (one committed checkpoint for every view in the query) or
 `recent` (a committed checkpoint holding every record written to the views' Kafka sources before
 the request arrived, waited for up to 30 seconds before the 5s collection budget starts; with
@@ -255,7 +282,7 @@ recent level is rejected. A read that passes its 30 second deadline (a `min_epoc
 commits, or no checkpoint yet holding a recent read's records) answers 504; a recent read whose
 source cannot be asked how far it has been written answers 502; other read errors, including a
 recent read of a view over a source that cannot report it, answer 400. See
-[Delivery guarantees](../../docs/DELIVERY_GUARANTEES.md#materialized-view-reads). While a cluster node completes a coordinated recovery round, it keeps answering reads and
+[Delivery guarantees](../../docs/DELIVERY_GUARANTEES.md#materialised-view-reads). While a cluster node completes a coordinated recovery round, it keeps answering reads and
 keeps `/ws/{name}` subscriptions open; other statements and routes answer 503 until it ends.
 
 Supported cluster DDL returns an asynchronous migration receipt. See the main
@@ -263,13 +290,13 @@ README's [topology support and limits](../../README.md#change-a-running-clusters
 
 ## Postgres Wire Protocol
 
-When `[server].pgwire_bind` is set, the server also listens for Postgres clients over the simple and extended query protocols. A cluster node opens the listener when it starts serving and closes it, with every session, when it stops. Like HTTP SQL reads and WebSocket subscriptions, it keeps answering committed reads while the node completes a coordinated recovery round (see [Delivery guarantees](../../docs/DELIVERY_GUARANTEES.md#materialized-view-reads)):
+When `[server].pgwire_bind` is set, the server also listens for Postgres clients over the simple and extended query protocols. A cluster node opens the listener when it starts serving and closes it, with every session, when it stops. Like HTTP SQL reads and WebSocket subscriptions, it keeps answering committed reads while the node completes a coordinated recovery round (see [Delivery guarantees](../../docs/DELIVERY_GUARANTEES.md#materialised-view-reads)):
 
 - `SELECT` reads the database, with the same read levels as `POST /api/v1/sql`, chosen per connection: `SET laminar.read_level = 'latest' | 'committed' | 'recent' | 'default'` and `SET laminar.min_epoch = <n>`. `SHOW laminar.read_epoch` returns the epoch of the connection's last committed or recent read, and later committed and recent reads on the connection read no earlier epoch. A recent read fails with `0A000` when a source behind its views cannot report how far it has been written, `58000` when one cannot be reached, and `57014` when no checkpoint holds every source within 30 seconds. Rows stream as the client reads them; statements with bind parameters are rejected (`0A000`).
 
-- `SUBSCRIBE <name> [AS OF EPOCH n] [WHERE <predicate>]`: local mode streams live output from a materialized view, source, or named stream. Cluster mode exposes committed output only for materialized views and certified non-windowed keyed aggregate streams. The query stays open until the client disconnects or a terminal error occurs.
-- `SHOW`, `SET <key> = <value>`, and a handful of driver builtins (`SELECT version()`, `current_database()`, etc.) are accepted so standard psql / libpq clients can connect. `SET` of names outside `laminar.*` changes database-wide session properties, not the connection's.
-- `INSERT`, `UPDATE`, `DELETE`, and DDL are rejected with a clear error pointing to `POST /api/v1/sql`.
+- `SUBSCRIBE <name> [AS OF EPOCH n] [WHERE <predicate>]`: local mode streams live output from a materialised view, source, or named stream. Cluster mode exposes committed output only for materialised views and certified non-windowed keyed aggregate streams. The query stays open until the client disconnects or a terminal error occurs.
+- `SHOW`, `SET <key> = <value>` and a few driver built-ins (such as `SELECT version()` and `current_database()`) are accepted so that standard psql and libpq clients can connect. `SET` of names outside `laminar.*` changes database-wide session properties, not the connection's.
+- `INSERT`, `UPDATE`, `DELETE` and DDL are rejected with an error that points to `POST /api/v1/sql`.
 
 `WHERE` is compiled with DataFusion against the resolved output schema; an unresolved named-stream
 schema is rejected. Local epoch replay uses byte-bounded in-memory history. Cluster replay uses
@@ -279,11 +306,14 @@ snapshot-plus-tail attachment or durable named-consumer cursor. See the
 
 ### Authentication
 
-By default the listener uses **trust** auth and rejects non-localhost binds. The assumption is that any caller who can reach the loopback interface is already trusted. To bind to a routable address, configure MD5 password auth and explicitly opt in to remote binds:
+By default the listener uses **trust** auth and refuses any address other than loopback, on the assumption that a caller who can reach the loopback interface is already trusted. Trust auth never leaves loopback. To bind to a routable address, including a wildcard such as `0.0.0.0`, the listener needs three things: MD5 password users, an explicit `pgwire_allow_remote = true`, and TLS ([TLS](#tls) below). A configuration missing any of them fails at load or when the listener binds:
 
 ```toml
+[server]
 pgwire_bind = "0.0.0.0:5433"
-pgwire_allow_remote = true        # required even with auth on, two-key rule
+pgwire_allow_remote = true        # required even with users configured
+pgwire_tls_cert = "/etc/laminar/pgwire.crt"
+pgwire_tls_key  = "/etc/laminar/pgwire.key"
 
 [server.pgwire_users]
 alice = "${ALICE_PASSWORD}"       # min 12 chars, validated at config load
@@ -292,23 +322,29 @@ alice = "${ALICE_PASSWORD}"       # min 12 chars, validated at config load
 Clients then connect with the password using the standard Postgres MD5 challenge flow:
 
 ```bash
-PGPASSWORD=$ALICE_PASSWORD psql "host=db.internal port=5433 dbname=laminardb user=alice" -c "SUBSCRIBE avg_price"
+PGPASSWORD=$ALICE_PASSWORD psql "host=db.internal port=5433 dbname=laminardb user=alice sslmode=require" -c "SELECT * FROM avg_price"
 ```
 
-> **MD5 is provided for libpq compatibility, not as a recommended production stance.** Postgres itself deprecated it in PG 14 in favor of SCRAM-SHA-256. Use it for development and short-lived deployments; for production, wait for the SCRAM work in the FIR follow-ups before exposing this listener beyond a trusted network segment.
+> **MD5 is here for libpq compatibility.** PostgreSQL 14 deprecated it in favour of SCRAM-SHA-256, which this listener does not support. Keep the listener on a trusted network segment, with TLS, and prefer client certificates (`pgwire_tls_client_ca`) where clients can present them.
 
-Plaintext passwords sit in the TOML file. Use `${VAR}` substitution to pull them from environment variables or a secret manager rather than committing them. To avoid plaintext at rest entirely, supply the `pg_authid`-style pre-hashed form: `md5` followed by `md5(password ‖ username)` as 32 lowercase hex characters. The wire protocol is unchanged; clients still send the same plaintext password.
+A password is either plaintext of at least 12 characters or a pre-hashed value. Plaintext passwords sit in the TOML file, so use `${VAR}` substitution to take them from environment variables or a secret manager instead of committing them. To keep plaintext out of the file entirely, supply the `pg_authid`-style pre-hashed form: `md5` followed by `md5(password ‖ username)` as 32 lowercase hex characters. The wire protocol is unchanged; clients still send the same plaintext password.
 
 ```bash
 # bash, where pw and user are the plaintext password and username:
 printf '%s' "${pw}${user}" | md5sum | awk '{print "md5"$1}'
 ```
 
-The listener emits `target: "audit"` events on every connection accepted/closed, including auth-failed outcomes. Wire these into your SIEM.
+The listener logs an event under the `audit` target for every accepted and closed connection, failed authentication included, and for every TLS certificate reload. The default log filter (`--log-level`) covers only LaminarDB's own targets, so these events are dropped unless `RUST_LOG` enables them, for example:
+
+```bash
+RUST_LOG=laminardb=info,laminar_server=info,laminar_db=info,laminar_core=info,laminar_sql=info,laminar_connectors=info,audit=info
+```
+
+Forward them to your log pipeline or SIEM from there.
 
 ### TLS
 
-Optional. Setting both `pgwire_tls_cert` and `pgwire_tls_key` enables TLS via [`tokio-rustls`](https://crates.io/crates/tokio-rustls) (aws-lc-rs backend). Both must be PEM-encoded; the key may be PKCS#8 or RSA.
+Setting both `pgwire_tls_cert` and `pgwire_tls_key` enables TLS through [`tokio-rustls`](https://crates.io/crates/tokio-rustls) (aws-lc-rs backend). TLS is optional on a loopback listener and required on any other address and whenever `pgwire_tls_client_ca` is set. Both files must be PEM-encoded and must exist when the configuration loads; the key may be PKCS#8 or RSA.
 
 ```toml
 pgwire_tls_cert = "/etc/laminar/pgwire.crt"
@@ -320,12 +356,21 @@ pgwire_tls_min_version = "1.2"
 pgwire_tls_client_ca = "/etc/laminar/clients-ca.pem"
 ```
 
-Postgres clients negotiate TLS via `sslmode=require` (or `verify-ca` / `verify-full` if your cert chain is trusted by the client). The handshake follows the standard `SSLRequest` flow, so `psql`, JDBC, asyncpg, and friends all just work.
+PostgreSQL clients negotiate TLS with `sslmode=require` (or `verify-ca` / `verify-full` when the client trusts your certificate chain). The handshake follows the standard `SSLRequest` flow, so `psql`, JDBC, asyncpg and other PostgreSQL clients connect without extra settings.
 
-The server watches `pgwire_tls_cert`, `pgwire_tls_key`, and `pgwire_tls_client_ca` and reloads the TLS acceptor in place after a 500ms debounce, so cert rotation does not require a restart. In-flight handshakes finish with the cert that was current when the socket was accepted; new accepts pick up the rotated cert. A bad rotation (truncated file, expired cert) is logged as `pgwire.tls_reload outcome=failed` and the previous acceptor is kept. Set `LAMINAR_DISABLE_FILE_WATCH=1` to disable.
+The server watches `pgwire_tls_cert`, `pgwire_tls_key` and `pgwire_tls_client_ca` and reloads the TLS acceptor in place after a 500 ms debounce, so certificate rotation does not need a restart. In-flight handshakes finish with the certificate that was current when the socket was accepted; new connections pick up the rotated one. A bad rotation (truncated file, expired certificate) is logged under the `audit` target as `pgwire.tls_reload outcome=failed`, and the previous acceptor is kept. `LAMINAR_DISABLE_FILE_WATCH=1` (or `true`) turns this watcher off, together with the configuration file watcher.
+
+A subscription over pgwire is read through a cursor inside a transaction; a plain
+`psql -c "SUBSCRIBE ..."` is refused. Each `FETCH` returns at most 1,024 rows:
 
 ```bash
-psql "host=127.0.0.1 port=5433 dbname=laminardb user=any" -c "SUBSCRIBE avg_price WHERE symbol = 'AAPL'"
+psql "host=127.0.0.1 port=5433 dbname=laminardb user=any" <<'SQL'
+BEGIN;
+DECLARE c CURSOR FOR SUBSCRIBE avg_price WHERE symbol = 'AAPL';
+FETCH FORWARD 100 FROM c;
+CLOSE c;
+COMMIT;
+SQL
 ```
 
 ## Failure-Domain Placement (rack/zone awareness)
@@ -340,7 +385,7 @@ failure_domain = "region=us-east-1;zone=us-east-1a;rack=r17"
 placement_isolation_tier = 1     # 0=region, 1=zone, 2=rack — what counts as a "domain"
 ```
 
-`placement_vnodes_per_domain{domain}` and `placement_blast_radius_ratio` (the largest domain's share of vnodes — the state that goes into recovery if that domain fails at once) are exported; see the "Failure-Domain Placement" row in the cluster Grafana dashboard. Unlabeled nodes collapse into one shared `unknown` domain. Placement itself is plain rendezvous hashing — this surfaces the blast radius, it does not yet act on it.
+`placement_vnodes_per_domain{domain}` and `placement_blast_radius_ratio` (the largest domain's share of vnodes — the state that goes into recovery if that domain fails at once) are exported; see the "Failure-Domain Placement" row in the cluster Grafana dashboard. Unlabelled nodes fall into one shared `unknown` domain. Placement itself is plain rendezvous hashing: the labels show the blast radius but do not change where vnodes go.
 
 ## Cluster rescaling, drain and recovery
 
@@ -416,7 +461,7 @@ others on that node, and `laminardb_vnode_hottest` names the vnode. Imbalance be
 the spread of each node's total, for example
 `max(sum by (instance) (laminardb_managed_state_accounted_bytes{phase="live"})) / avg(sum by (instance) (laminardb_managed_state_accounted_bytes{phase="live"}))`.
 
-`GET /api/v1/cluster/vnodes/load` (console authorization) then lists every vnode of every keyed
+`GET /api/v1/cluster/vnodes/load` (console authorisation) then lists every vnode of every keyed
 operator:
 
 - `live`: this node's `state_bytes`, `groups` and `applied_rows` for each vnode it holds state
@@ -437,7 +482,7 @@ global aggregate counts no `applied_rows`, because other nodes send it partial r
 
 ## Cluster Control-Plane TLS (mTLS)
 
-In `mode = "cluster"`, the inter-node control plane (barrier sync and row shuffle) is plaintext and unauthenticated by default — run it on a trusted/isolated network. To require mutual TLS between nodes, set all four `[discovery]` keys together (omit them for plaintext):
+In `mode = "cluster"`, the inter-node control plane (barrier sync and row shuffle, both gRPC) is plaintext and unauthenticated by default, so run it on a trusted or isolated network. To require mutual TLS between nodes, set all four `[discovery]` keys together (omit them for plaintext). Each path must exist when the node starts:
 
 ```toml
 [discovery]
@@ -449,18 +494,27 @@ cluster_tls_client_ca = "/etc/laminar/cluster-ca.pem"  # CA that signed every no
 cluster_tls_server_name = "laminar-cluster"       # DNS SAN present in every node cert
 ```
 
-Every node both serves and dials, so the CA verifies **both** directions. Because peers connect by IP, issue all node certs with one shared DNS SAN and set `cluster_tls_server_name` to it (rather than per-node IP SANs). Enabling mTLS is a **coordinated cutover**: a TLS node cannot talk to a plaintext peer, so roll it out to all nodes at once. Cert rotation currently requires a restart (no hot reload on the control plane).
+Every node both serves and dials, so the CA verifies **both** directions. Because peers connect by IP, issue all node certificates with one shared DNS SAN and set `cluster_tls_server_name` to it (instead of per-node IP SANs). Enabling mTLS is a **coordinated cutover**: a TLS node cannot talk to a plaintext peer, so roll it out to all nodes at once. Certificate rotation needs a restart; the control plane does not reload certificates.
 
-Gossip discovery uses separate UDP traffic and is not covered by cluster mTLS. With `strategy = "gossip"`, keep the gossip network trusted or isolated.
+Cluster mTLS covers barrier and shuffle traffic only. These stay plaintext whatever the `cluster_tls_*` keys say:
+
+- **Discovery** on `gossip_port`: UDP under `strategy = "gossip"`, TCP heartbeats under `strategy = "static"`.
+- **Node-to-node HTTP**: a node forwards checkpoint and topology requests to the leader over plain `http://` at the leader's advertised HTTP address, carrying its own `console_token` as the bearer token. Every node therefore needs the same `console_token`, and the HTTP port must be reachable directly between nodes, not only through a TLS-terminating proxy.
+
+Keep the discovery and HTTP networks trusted or isolated.
+
+The barrier and shuffle gRPC servers bind the host part of `[server].bind` on ports the operating system chooses at start, and each node advertises its ports to its peers. Firewall rules between nodes must therefore allow TCP across the operating system's ephemeral port range, as well as `gossip_port` (UDP for gossip, TCP for static discovery) and the HTTP port.
 
 ## Hot Reload
 
-Edit the TOML file while the server is running. The file watcher detects changes (500ms debounce) and diffs the configuration; `POST /api/v1/reload` does the same on request. Without a committed checkpoint on the local filesystem, it applies incremental DDL:
+Edit the TOML file while the server is running. The file watcher detects changes (500 ms debounce) and compares the new configuration with the running one; `POST /api/v1/reload` does the same on request. A file that fails to load or validate changes nothing: the watcher logs the error and the endpoint answers 400. A second reload while one is running answers 409. Without a committed checkpoint on the local filesystem, a reload applies incremental DDL:
 
-1. Removes sinks, pipelines, lookups, sources that were deleted or changed
-2. Recreates sources, lookups, pipelines, sinks that were added or changed
+1. Drops the sinks, pipelines, lookups and sources that were removed or changed
+2. Creates the sources, lookups, pipelines and sinks that were added or changed
 
-A failed statement leaves the others applied (HTTP 207), and a changed `sql` field needs a restart. Changes to `[server]` and `[checkpoint]` require a restart. Disable the file watcher with `LAMINAR_DISABLE_FILE_WATCH=1`.
+A failed statement leaves the others applied (HTTP 207), and the configuration is not recorded as applied, so the next reload compares against the old one. A changed `sql` field needs a restart. In cluster mode the server submits each of these statements as its own topology migration, so a changed object is dropped and created in two migrations; send one DDL script to `POST /api/v1/sql` when a change must apply as a single migration.
+
+Reload never applies these; a change to any of them is reported as needing a restart: `[server]`, `[checkpoint]`, `[discovery]`, `[supervision]`, `[[process_function]]`, `node_id`, `[ai]` and `[models]`. `LAMINAR_DISABLE_FILE_WATCH=1` (or `true`) turns the file watcher off; `POST /api/v1/reload` still works. The Docker image sets it.
 
 Once a checkpoint on the local filesystem has committed, a reload is one topology migration to the whole new configuration, `sql` included. Objects the file no longer defines are dropped with their state, new ones are created, and the rest keep their committed state. A running pipeline holds periodic checkpoints, takes one, stops and starts again from it, as for DDL sent to `POST /api/v1/sql` ([REST API](#rest-api)), so saving the file can deliver rows to at-least-once sinks a second time. The response is 200 with the `topology_migration` receipt, and `applied` lists the created and dropped objects. The reload applies completely or not at all: a refusal is 409 and changes nothing, and the configuration is not committed, so the next reload compares against the old one. A recorded migration whose pipeline does not start is 500 with the receipt; the configuration is committed and the next start runs the migration. A storage failure that fences the server is also 500 and commits nothing: restart it, and the start settles whether the migration was recorded. A reload adds and drops `[[lookup]]` tables: a kept replicated one keeps the rows it loaded, an added one loads its snapshot when the pipeline starts again, and an on-demand one queries its connector on each cache miss. A reload is refused when it changes an object (remove it, reload, then add it back changed, which starts it empty), when its only change is a `static` `[[lookup]]` (a checkpointed server never fills one), and when it would undo a change made over `POST /api/v1/sql` since the configuration was last applied (define such objects in the file as they run, or drop them over SQL first). It is also refused while a migration over SQL has not committed its first checkpoint; reload again once it has. A migrated definition keeps secrets as environment references: write `$${VAR}` in the file, since the server substitutes `${VAR}` when it loads the file and a literal secret is refused. A reload that changes only sections needing a restart applies nothing.
 
@@ -486,7 +540,7 @@ empty checkpoint directory, which discards the committed state and starts every 
 configured start position. Older releases ignore the directory; if one changes the
 definitions and commits a checkpoint, delete `catalog/local-topology-v1` before starting a newer
 release on it again, with the definitions that checkpoint was taken with; any others fail with
-`LDB-6041`. Checkpoints on a shared object store keep no local catalog, and cluster mode
+`LDB-6041`. Checkpoints on a shared object store keep no local catalogue, and cluster mode
 migrates topologies in place.
 
 ## Memory limits and production tuning
@@ -498,12 +552,12 @@ bytes in `laminardb.toml`; the example under [Configuration](#configuration) sho
 | Setting | Default | Scope |
 |---|---:|---|
 | `server.datafusion_memory_limit_bytes` | 256 MiB | Shared participating DataFusion reservations; DB-owned contexts do not spill to disk. |
-| `server.source_queue_max_bytes` | 64 MiB | Shared connector-to-coordinator Arrow queue, including parked input; each source's waiting batch must also fit. Must be positive and at most `MAX_SOURCE_QUEUE_BYTES`. |
+| `server.source_queue_max_bytes` | 64 MiB | Shared connector-to-coordinator Arrow queue, including parked input; each source's waiting batch must also fit. Must be positive and at most 4,294,967,295 bytes (4 GiB less one byte) on 64-bit platforms. |
 | `server.pipeline_max_managed_state_bytes` | 256 MiB | Charged bytes of operator state (keyed aggregates, windows, joins, process functions, temporal filters, analytic window frames) per pipeline; must be positive. Lower bound, not RSS. |
 | `server.pipeline_max_input_buf_batches` | 256 | Each graph input port; `0` disables the count limit. |
 | `server.pipeline_max_input_buf_bytes` | unset | Each graph input port; a configured value must be positive. |
 | `server.reference_table_max_rows` / `server.reference_table_max_bytes` | 1,000,000 / 256 MiB | Each local reference table; both values must be positive. |
-| `server.materialized_view_max_rows` / `server.materialized_view_max_bytes` | 1,000,000 / 256 MiB | Each local materialized view; both values must be positive. |
+| `server.materialized_view_max_rows` / `server.materialized_view_max_bytes` | 1,000,000 / 256 MiB | Each local materialised view; both values must be positive. |
 | `server.materialized_view_read_cache_bytes` | 256 MiB | Decoded committed view state, cached by digest for committed reads and view subscriptions; `0` disables the cache. |
 | `checkpoint.max_node_data_bytes` | 512 MiB | Maximum participant checkpoint data object and in-flight captured-state admission, separate from live-state limits. |
 
@@ -554,7 +608,7 @@ workload-specific requests and limits. Reducing one budget does not reduce all o
 If a queue or port saturates, inspect source batch size and downstream capacity before raising
 its cap. An oversized graph result after execution faults the pipeline; an oversized checkpoint
 or restored state can fail recovery. Set `checkpoint.max_node_data_bytes` high enough for the
-largest expected participant artifact and, in a cluster, for everything one node reads in one
+largest expected participant artefact and, in a cluster, for everything one node reads in one
 recovery or handoff, then validate with fault/restart testing. Choose
 `checkpoint.interval` for acceptable replay work and storage traffic, and keep
 `checkpoint.timeout` above observed checkpoint duration (defaults: 10s and 120s).
@@ -603,7 +657,7 @@ Cluster reference-table admission remains restricted. See the
 for shared Arrow buffers, external ownership, checkpoint captures and memory headroom.
 
 `server.materialized_view_max_rows` and `server.materialized_view_max_bytes` apply to every
-local MV storage mode, and on a cluster node to its part of each view. Both must be nonzero.
+local MV storage mode, and on a cluster node to its part of each view. Both must be non-zero.
 Aggregate, upsert and multiset growth fails before any affected MV changes or publishes cycle
 output. Append views count the rows waiting for the next checkpoint and fail instead of dropping
 rows. Restore fails instead of truncating committed state. See the
@@ -611,22 +665,22 @@ rows. Restore fails instead of truncating committed state. See the
 
 ## Tuning the Allocator (`MALLOC_CONF`)
 
-The server ships with [`jemalloc`](https://jemalloc.net/) on Linux / non-MSVC (via `tikv-jemallocator`) and `mimalloc` on Windows MSVC. These replace the system allocator and materially reduce fragmentation under bursty sink workloads (Delta Lake, Iceberg, Parquet writers). Both are enabled by default; no action needed to turn them on.
+The server ships with [`jemalloc`](https://jemalloc.net/) on Linux and macOS (through `tikv-jemallocator`) and `mimalloc` on Windows MSVC. They replace the system allocator and reduce fragmentation under bursty sink workloads (Delta Lake, Iceberg, Parquet writers). Both are enabled by default.
 
-For long-running deployments, jemalloc's behavior can be tuned at process start via the `MALLOC_CONF` environment variable. The recommended baseline is:
+For long-running deployments, jemalloc's behaviour can be tuned at process start with the `MALLOC_CONF` environment variable on Linux. On macOS the bundled jemalloc uses prefixed symbols and reads `_RJEM_MALLOC_CONF` instead; `MALLOC_CONF` has no effect there. The recommended Linux baseline is:
 
 ```bash
 MALLOC_CONF=background_thread:true,metadata_thp:auto
 ```
 
-- `background_thread:true` spawns an auxiliary thread that purges freed pages back to the OS asynchronously. Without this, decay only fires on alloc/free events; a server that settles into a steady rhythm can end up holding pages indefinitely and RSS drifts upward. **This is the single most impactful setting for a long-running streaming process.**
+- `background_thread:true` starts an auxiliary thread that returns freed pages to the operating system asynchronously. Without it, decay runs only on allocation and free events, so a server that settles into a steady rhythm can hold pages indefinitely while RSS drifts upward. It has the most effect of any setting on a long-running streaming process.
 - `metadata_thp:auto` backs jemalloc's internal metadata with transparent huge pages where available, reducing TLB pressure.
 
-Linux builds already enable `background_thread` by default. jemalloc has no background threads on macOS, where the option makes its initialisation fail and the server abort at startup, so macOS builds leave it off.
+Linux builds already enable `background_thread` by default. jemalloc has no background threads on macOS, where the option makes its initialisation fail and the server abort at startup, so macOS builds leave it off; do not set `background_thread` in `_RJEM_MALLOC_CONF`.
 
-### When you're specifically trying to minimize RSS
+### When the aim is to minimise RSS
 
-Streaming sinks (Delta, Iceberg, Parquet) allocate in bursts per commit and free everything shortly after. The default decay intervals (`dirty_decay_ms=10000`, `muzzy_decay_ms=0`) favour *reusing* those freed pages over returning them to the kernel. If RSS growth is the primary operational concern and you're willing to trade syscall count for lower peak memory, shorten the decays:
+Streaming sinks (Delta, Iceberg, Parquet) allocate in bursts per commit and free everything shortly after. The default decay intervals (`dirty_decay_ms=10000`, `muzzy_decay_ms=0`) favour *reusing* those freed pages over returning them to the kernel. If RSS growth is the main operational concern and you are willing to trade more system calls for lower peak memory, shorten the decays:
 
 ```bash
 MALLOC_CONF=background_thread:true,metadata_thp:auto,dirty_decay_ms:3000,muzzy_decay_ms:0
@@ -635,20 +689,20 @@ MALLOC_CONF=background_thread:true,metadata_thp:auto,dirty_decay_ms:3000,muzzy_d
 ### Settings to avoid
 
 - **Leave `narenas` unset unless measurements justify changing it.** LaminarDB runs one coordinator on the dedicated single-threaded `laminar-compute` runtime; connector I/O, checkpoint persistence and sink publication use the main work-stealing runtime. Too few allocator arenas can increase contention among those threads. Profile the actual workload before tuning the arena count.
-- **Do not set `tcache:false`.** The per-thread small-allocation cache is load-bearing on any sink that churns Arrow/Parquet buffers.
+- **Do not set `tcache:false`.** Every sink that churns Arrow and Parquet buffers relies on the per-thread small-allocation cache.
 
 ### How to set it
 
 - **systemd**: `Environment=MALLOC_CONF=background_thread:true,metadata_thp:auto` in the unit file.
 - **Docker**: `-e MALLOC_CONF=background_thread:true,metadata_thp:auto` on `docker run`, or the `environment:` block in Compose.
-- **Kubernetes / Helm**: add to `env:` on the container, or set via the Helm chart's `env` values.
+- **Kubernetes / Helm**: add it to `env:` on the container, or set it through the Helm chart's `env` values.
 - **Shell**: `MALLOC_CONF=... laminardb --config laminardb.toml`.
 
-The setting is read by jemalloc at process start; changing it requires a restart. It has no effect on the Windows MSVC build (mimalloc has its own env vars; see the [mimalloc options](https://microsoft.github.io/mimalloc/environment.html) if tuning is needed).
+jemalloc reads the setting at process start, so changing it needs a restart. It has no effect on the Windows MSVC build; mimalloc has its own environment variables (see the [mimalloc options](https://microsoft.github.io/mimalloc/environment.html)).
 
 ### Verifying it took effect
 
-Dump jemalloc stats via SIGUSR1 (if enabled) or by configuring `stats_print:true` at startup:
+The server has no signal handler for dumping allocator statistics. Add `stats_print:true` at startup instead:
 
 ```bash
 MALLOC_CONF=background_thread:true,metadata_thp:auto,stats_print:true laminardb --config laminardb.toml
@@ -663,7 +717,7 @@ failure after Iceberg publication does not create a second snapshot or duplicate
 profile uses the repository's Kafka, Iceberg REST, and MinIO containers.
 
 Set `ICEBERG_CLUSTER_PROFILE=aws` to run the same fault sequence against an external HTTPS REST
-catalog and real S3. The external profile requires:
+catalogue and real S3. The external profile requires:
 
 - `ICEBERG_CLUSTER_CATALOG_URI`
 - `ICEBERG_CLUSTER_S3_BUCKET`
@@ -675,7 +729,7 @@ catalog and real S3. The external profile requires:
 `ICEBERG_CLUSTER_CATALOG_AUTH_TYPE=bearer` and
 `ICEBERG_CLUSTER_CATALOG_BEARER_TOKEN`. AWS credentials come from the standard provider
 environment, including temporary, web-identity, and container credentials; do not put them in the
-test configuration. The catalog must be allowed to create a namespace and table beneath
+test configuration. The catalogue must be allowed to create a namespace and table beneath
 `s3://$ICEBERG_CLUSTER_S3_BUCKET/$ICEBERG_CLUSTER_S3_PREFIX/wh`; the prefix defaults to
 `laminardb-iceberg-certification`. Its configured base URI must directly expose the standard
 `/v1` routes; this independent test oracle does not apply a server-advertised prefix override.
@@ -688,7 +742,7 @@ cargo test --profile soak -p laminar-server --no-default-features \
   -- --ignored --exact --test-threads=1 --nocapture
 ```
 
-The AWS profile fails closed when the catalog is not HTTPS, the resource scope is malformed, the
+The AWS profile fails closed when the catalogue is not HTTPS, the resource scope is malformed, the
 visibility bound is absent, either configured bound exceeds ten minutes, or an AWS endpoint
 override would redirect the run away from real S3. It prints operation visibility in milliseconds
 and retains its uniquely named namespace and objects for failure investigation and operator-managed

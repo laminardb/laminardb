@@ -110,7 +110,7 @@ python watch.py "AS OF EPOCH 0"
 
 The replay anchor is the subscription-registry barrier epoch, not the
 checkpoint id, and it is **not a fixed number** — the windowed
-`posts_per_min` MV advances it as windows close. So don't hardcode it:
+`posts_per_min` MV advances it as windows close. So do not hard-code it:
 ask for `AS OF EPOCH 0` and LaminarDB tells you the earliest epoch it
 still retains —
 
@@ -174,7 +174,7 @@ flushes per batch, so each row arrives as its window closes.
 
 ## Notes
 
-- The WebSocket source can't replay on recovery, so the config explicitly sets
+- The WebSocket source cannot replay on recovery, so the config explicitly sets
   the pipeline-wide delivery contract to **best effort**. A failure can lose
   accepted events; at-least-once and exactly-once are rejected for this source
   instead of being silently downgraded.

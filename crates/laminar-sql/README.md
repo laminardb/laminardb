@@ -96,7 +96,7 @@ require certified non-windowed keyed aggregates.
 | `last_value(col)` | Last value in window (retractable) |
 | `PROCTIME()` | Processing time function |
 
-## Streaming Physical Optimizer
+## Streaming Physical Optimiser
 
 The `StreamingPhysicalValidator` rule catches invalid physical plans (e.g., SortExec + Final AggregateExec on unbounded inputs) before execution. Configurable via `StreamingValidatorMode`:
 
