@@ -175,16 +175,10 @@ async fn transaction(
     Ok(removed)
 }
 
-/// The writes the server acknowledged: the ids the writer inserted, and those its deletes removed.
-#[derive(Default)]
-struct Acknowledged {
-    inserted: BTreeSet<i64>,
-    deleted: BTreeSet<i64>,
-}
-
 /// Cycle an insert of a new id, an update of any id written so far, a delete of an id the writer
 /// inserted, and a transaction, until `stop`; deletes wait for `deleting`, so no document lives and
-/// dies before the copy's snapshot time. Returns the rounds written and the acknowledged writes. A
+/// dies before the copy's snapshot time. Returns the rounds written and the ids the server
+/// acknowledged inserting, or deleting a document of. A
 /// write may fail across a primary election, and the oracle reads the collection for it; a new id
 /// is never tried twice, since a failed insert may still have been applied.
 async fn write(
@@ -192,10 +186,10 @@ async fn write(
     docs: Collection<Document>,
     deleting: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-) -> (u64, Acknowledged) {
+) -> (u64, BTreeSet<i64>) {
     let mut next_id = SEED;
     let (mut round, mut failed) = (0_u64, 0_u64);
-    let mut acknowledged = Acknowledged::default();
+    let mut acknowledged = BTreeSet::new();
     while !stop.load(Ordering::Acquire) {
         tokio::time::sleep(WRITE_INTERVAL).await;
         let step = i64::try_from(round).expect("round");
@@ -209,7 +203,7 @@ async fn write(
                 docs.insert_one(doc! { "_id": id, "v": 0_i64 })
                     .await
                     .map(|_| {
-                        acknowledged.inserted.insert(id);
+                        acknowledged.insert(id);
                     })
             }
             (1, _) => docs
@@ -218,7 +212,7 @@ async fn write(
                 .map(drop),
             (2, Some(id)) => docs.delete_one(doc! { "_id": id }).await.map(|result| {
                 if result.deleted_count == 1 {
-                    acknowledged.deleted.insert(id);
+                    acknowledged.insert(id);
                 }
             }),
             (2, None) => Ok(()),
@@ -228,9 +222,9 @@ async fn write(
                 transaction(&client, &docs, any, id, deleted)
                     .await
                     .map(|removed| {
-                        acknowledged.inserted.insert(id);
+                        acknowledged.insert(id);
                         if removed {
-                            acknowledged.deleted.extend(deleted);
+                            acknowledged.extend(deleted);
                         }
                     })
             }
@@ -396,29 +390,24 @@ impl Committed {
         assert!(twice.is_empty(), "committed more than once: {twice:?}");
     }
 
-    /// Whether the committed changes are exactly the collection's: every acknowledged insert has a
-    /// version and every acknowledged delete a delete row (history) or a retraction (changelog);
-    /// under a changelog, each version's weights net to 1 if the collection holds it and to 0
-    /// otherwise; under history, each document's versions run without a gap from its copy or its
-    /// insert at 0 to its version in the collection, or to its delete.
+    /// Whether the committed changes are exactly the collection's: every acknowledged id has a
+    /// version, so the checks that follow also demand its delete; under a changelog, each
+    /// version's weights net to 1 if the collection holds it and to 0 otherwise; under history,
+    /// each document's versions run without a gap from its copy or its insert at 0 to its version
+    /// in the collection, or to its delete.
     fn matches(
         &self,
         mode: OutputMode,
         collection: &BTreeMap<i64, i64>,
-        acknowledged: &Acknowledged,
+        acknowledged: &BTreeSet<i64>,
     ) -> bool {
-        let has_row = |id: &i64, weight: i64| {
+        let versioned = |id: &i64| {
             self.versions
-                .keys()
-                .any(|(row_id, _, row_weight)| row_id == id && *row_weight == weight)
+                .range((*id, i64::MIN, i64::MIN)..=(*id, i64::MAX, i64::MAX))
+                .next()
+                .is_some()
         };
-        let deleted = |id: &i64| match mode {
-            OutputMode::Changelog => has_row(id, -1),
-            OutputMode::History => self.deletes.contains_key(id),
-        };
-        if !acknowledged.inserted.iter().all(|id| has_row(id, 1))
-            || !acknowledged.deleted.iter().all(deleted)
-        {
+        if !acknowledged.iter().all(versioned) {
             return false;
         }
         match mode {
@@ -529,10 +518,8 @@ async fn process_kills_commit_every_change_once(uri: &str, mode: OutputMode, ste
     let docs = seeded_collection(&client, &database).await;
     let dir = tempfile::tempdir().expect("dir");
     let output = dir.path().join("output");
-    let (deleting, stop) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
+    let deleting = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let writer = tokio::spawn(write(
         client.clone(),
         docs.clone(),
@@ -600,13 +587,17 @@ async fn process_kills_and_an_election_commit_every_history_change_once() {
 /// collection as it is, so only the acknowledged writes reveal the loss.
 #[test]
 fn a_lost_inserted_and_deleted_document_does_not_match() {
-    let acknowledged = Acknowledged {
-        inserted: BTreeSet::from([7]),
-        deleted: BTreeSet::from([7]),
-    };
+    let acknowledged = BTreeSet::from([7]);
     let collection = BTreeMap::new();
     for mode in [OutputMode::Changelog, OutputMode::History] {
         assert!(!Committed::default().matches(mode, &collection, &acknowledged));
+    }
+    let undeleted = Committed {
+        versions: BTreeMap::from([((7, 0, 1), 1)]),
+        ..Committed::default()
+    };
+    for mode in [OutputMode::Changelog, OutputMode::History] {
+        assert!(!undeleted.matches(mode, &collection, &acknowledged));
     }
 
     let changelog = Committed {

@@ -12,6 +12,11 @@ A composition that is not admitted fails at startup; it is never downgraded sile
 - **Exactly-once (EO)**: requires a source certified for exact replay and a sink that publishes
   each checkpoint's output in one fenced, checkpoint-committed step. Committed output appears once.
 
+No source position is durable until a pipeline commits its first checkpoint: a pipeline stopped
+before then starts again from each source's configured initial position, so a source that starts
+at its latest position skips what arrived in between. Under exactly-once delivery such a pipeline
+has published nothing.
+
 Restored state and source positions belong to the definitions the checkpoint was taken with. An
 embedded or single-node database checkpointing to the local filesystem keeps its definitions beside
 its checkpoints and, once one has committed, restores them on every restart. The definitions issued
