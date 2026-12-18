@@ -5,8 +5,10 @@
 //! forwards every change through a stream into an append table. The parent kills the child without
 //! warning several times, the first time inside the copy. Every write makes a new version
 //! `(_id, v)` of a document, and ids are never reused, so the table may hold each version at most
-//! once, and at the end it must hold every change of the collection. This is process-kill evidence
-//! only; it does not model power loss.
+//! once, and at the end it must hold every change of the collection. Deletes start once the copy
+//! has committed rows, so every document the writer inserted reaches the table, by the copy or by
+//! the stream, and every acknowledged insert and delete must be in it. This is process-kill
+//! evidence only; it does not model power loss.
 //!
 //! Needs `docker compose -f tests/docker/mongodb-cdc-compose.yml up -d --wait`. Tests skip when
 //! MongoDB is unreachable unless `LAMINAR_REQUIRE_MONGODB_CDC=1`.
@@ -136,15 +138,15 @@ async fn seeded_collection(client: &Client, database: &str) -> Collection<Docume
     docs
 }
 
-/// Two `$inc`s of one document, an insert and an update of a new document, and a delete, in one
-/// transaction.
+/// Two `$inc`s of one document, an insert and an update of a new document, and a delete, if
+/// `deleted` is given, in one transaction; returns whether the delete removed a document.
 async fn transaction(
     client: &Client,
     docs: &Collection<Document>,
     updated: i64,
     inserted: i64,
-    deleted: i64,
-) -> mongodb::error::Result<()> {
+    deleted: Option<i64>,
+) -> mongodb::error::Result<bool> {
     let mut session = client.start_session().await?;
     session.start_transaction().await?;
     let increment = doc! { "$inc": { "v": 1_i64 } };
@@ -159,44 +161,78 @@ async fn transaction(
     docs.update_one(doc! { "_id": inserted }, increment)
         .session(&mut session)
         .await?;
-    docs.delete_one(doc! { "_id": deleted })
-        .session(&mut session)
-        .await?;
-    session.commit_transaction().await
+    let removed = match deleted {
+        Some(id) => {
+            docs.delete_one(doc! { "_id": id })
+                .session(&mut session)
+                .await?
+                .deleted_count
+                == 1
+        }
+        None => false,
+    };
+    session.commit_transaction().await?;
+    Ok(removed)
+}
+
+/// The writes the server acknowledged: the ids the writer inserted, and those its deletes removed.
+#[derive(Default)]
+struct Acknowledged {
+    inserted: BTreeSet<i64>,
+    deleted: BTreeSet<i64>,
 }
 
 /// Cycle an insert of a new id, an update of any id written so far, a delete of an id the writer
-/// inserted, and a transaction, until `stop`; returns the rounds written. A write may fail across a
-/// primary election, and the oracle reads the collection, not what the writer meant; a new id is
-/// never tried twice, since a failed insert may still have been applied.
-async fn write(client: Client, docs: Collection<Document>, stop: Arc<AtomicBool>) -> u64 {
+/// inserted, and a transaction, until `stop`; deletes wait for `deleting`, so no document lives and
+/// dies before the copy's snapshot time. Returns the rounds written and the acknowledged writes. A
+/// write may fail across a primary election, and the oracle reads the collection for it; a new id
+/// is never tried twice, since a failed insert may still have been applied.
+async fn write(
+    client: Client,
+    docs: Collection<Document>,
+    deleting: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> (u64, Acknowledged) {
     let mut next_id = SEED;
     let (mut round, mut failed) = (0_u64, 0_u64);
+    let mut acknowledged = Acknowledged::default();
     while !stop.load(Ordering::Acquire) {
         tokio::time::sleep(WRITE_INTERVAL).await;
         let step = i64::try_from(round).expect("round");
         let any = step * 7919 % next_id;
         let inserted_before = SEED + step * 31 % (next_id - SEED + 1);
-        let written = match round % 4 {
-            0 => {
+        let deleted = deleting.load(Ordering::Acquire).then_some(inserted_before);
+        let written = match (round % 4, deleted) {
+            (0, _) => {
                 let id = next_id;
                 next_id += 1;
                 docs.insert_one(doc! { "_id": id, "v": 0_i64 })
                     .await
-                    .map(drop)
+                    .map(|_| {
+                        acknowledged.inserted.insert(id);
+                    })
             }
-            1 => docs
+            (1, _) => docs
                 .update_one(doc! { "_id": any }, doc! { "$inc": { "v": 1_i64 } })
                 .await
                 .map(drop),
-            2 => docs
-                .delete_one(doc! { "_id": inserted_before })
-                .await
-                .map(drop),
+            (2, Some(id)) => docs.delete_one(doc! { "_id": id }).await.map(|result| {
+                if result.deleted_count == 1 {
+                    acknowledged.deleted.insert(id);
+                }
+            }),
+            (2, None) => Ok(()),
             _ => {
                 let id = next_id;
                 next_id += 1;
-                transaction(&client, &docs, any, id, inserted_before).await
+                transaction(&client, &docs, any, id, deleted)
+                    .await
+                    .map(|removed| {
+                        acknowledged.inserted.insert(id);
+                        if removed {
+                            acknowledged.deleted.extend(deleted);
+                        }
+                    })
             }
         };
         if let Err(error) = written {
@@ -209,7 +245,7 @@ async fn write(client: Client, docs: Collection<Document>, stop: Arc<AtomicBool>
         failed * 10 <= round,
         "{failed} of {round} write rounds failed"
     );
-    round
+    (round, acknowledged)
 }
 
 /// The version `v` of every document in the collection.
@@ -360,11 +396,31 @@ impl Committed {
         assert!(twice.is_empty(), "committed more than once: {twice:?}");
     }
 
-    /// Whether the committed changes are exactly the collection's: under a changelog, each
-    /// version's weights net to 1 if the collection holds it and to 0 otherwise; under history,
-    /// each document's versions run without a gap from its copy or its insert at 0 to its version
-    /// in the collection, or to its delete.
-    fn matches(&self, mode: OutputMode, collection: &BTreeMap<i64, i64>) -> bool {
+    /// Whether the committed changes are exactly the collection's: every acknowledged insert has a
+    /// version and every acknowledged delete a delete row (history) or a retraction (changelog);
+    /// under a changelog, each version's weights net to 1 if the collection holds it and to 0
+    /// otherwise; under history, each document's versions run without a gap from its copy or its
+    /// insert at 0 to its version in the collection, or to its delete.
+    fn matches(
+        &self,
+        mode: OutputMode,
+        collection: &BTreeMap<i64, i64>,
+        acknowledged: &Acknowledged,
+    ) -> bool {
+        let has_row = |id: &i64, weight: i64| {
+            self.versions
+                .keys()
+                .any(|(row_id, _, row_weight)| row_id == id && *row_weight == weight)
+        };
+        let deleted = |id: &i64| match mode {
+            OutputMode::Changelog => has_row(id, -1),
+            OutputMode::History => self.deletes.contains_key(id),
+        };
+        if !acknowledged.inserted.iter().all(|id| has_row(id, 1))
+            || !acknowledged.deleted.iter().all(deleted)
+        {
+            return false;
+        }
         match mode {
             OutputMode::Changelog => {
                 let mut net = BTreeMap::<(i64, i64), i64>::new();
@@ -422,6 +478,7 @@ async fn kill_inside_the_copy(mut child: ChildPipeline, mode: OutputMode, output
         assert!(Instant::now() < deadline, "the copy committed nothing");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    child.assert_running();
     drop(child);
     let committed = Committed::read(mode, output).await;
     committed.assert_committed_once();
@@ -472,11 +529,20 @@ async fn process_kills_commit_every_change_once(uri: &str, mode: OutputMode, ste
     let docs = seeded_collection(&client, &database).await;
     let dir = tempfile::tempdir().expect("dir");
     let output = dir.path().join("output");
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer = tokio::spawn(write(client.clone(), docs.clone(), Arc::clone(&stop)));
+    let (deleting, stop) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let writer = tokio::spawn(write(
+        client.clone(),
+        docs.clone(),
+        Arc::clone(&deleting),
+        Arc::clone(&stop),
+    ));
     let spawn = || spawn_child(dir.path(), uri, &database, mode);
 
     kill_inside_the_copy(spawn(), mode, &output).await;
+    deleting.store(true, Ordering::Release);
     let election = step_down.then(|| tokio::spawn(step_down_later(client.clone())));
     // Each later generation finishes the copy, if it is not done, and commits changes of its own
     // before it is killed.
@@ -491,7 +557,7 @@ async fn process_kills_commit_every_change_once(uri: &str, mode: OutputMode, ste
         election.await.expect("step-down");
     }
     stop.store(true, Ordering::Release);
-    let rounds = writer.await.expect("writer");
+    let (rounds, acknowledged) = writer.await.expect("writer");
 
     let collection = collection_versions(&docs).await;
     let deadline = Instant::now() + CATCH_UP;
@@ -499,7 +565,7 @@ async fn process_kills_commit_every_change_once(uri: &str, mode: OutputMode, ste
         child.assert_running();
         let committed = Committed::read(mode, &output).await;
         committed.assert_committed_once();
-        if committed.matches(mode, &collection) {
+        if committed.matches(mode, &collection, &acknowledged) {
             break committed;
         }
         assert!(
@@ -528,4 +594,30 @@ async fn process_kills_commit_every_change_of_a_copied_collection_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn process_kills_and_an_election_commit_every_history_change_once() {
     process_kills_commit_every_change_once(MONGO_RS3_URI, OutputMode::History, true).await;
+}
+
+/// A document inserted and deleted after the copy whose every change is missing leaves the
+/// collection as it is, so only the acknowledged writes reveal the loss.
+#[test]
+fn a_lost_inserted_and_deleted_document_does_not_match() {
+    let acknowledged = Acknowledged {
+        inserted: BTreeSet::from([7]),
+        deleted: BTreeSet::from([7]),
+    };
+    let collection = BTreeMap::new();
+    for mode in [OutputMode::Changelog, OutputMode::History] {
+        assert!(!Committed::default().matches(mode, &collection, &acknowledged));
+    }
+
+    let changelog = Committed {
+        versions: BTreeMap::from([((7, 0, 1), 1), ((7, 0, -1), 1)]),
+        ..Committed::default()
+    };
+    assert!(changelog.matches(OutputMode::Changelog, &collection, &acknowledged));
+    let history = Committed {
+        versions: BTreeMap::from([((7, 0, 1), 1)]),
+        deletes: BTreeMap::from([(7, 1)]),
+        ..Committed::default()
+    };
+    assert!(history.matches(OutputMode::History, &collection, &acknowledged));
 }

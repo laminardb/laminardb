@@ -390,7 +390,7 @@ impl SourceConnector for MongoDbCdcSource {
         let contract = if parsed.advances_idle_event_time() {
             contract
         } else {
-            contract.with_exact_delivery_certification()
+            contract.with_unhashed_exact_delivery_certification()
         };
         let contract = if parsed.output_mode.projects_documents() {
             contract.with_row_positions(SourceRowPositionCapability::OrderedDeterministic)

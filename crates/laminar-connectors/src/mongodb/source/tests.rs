@@ -1145,6 +1145,30 @@ fn exactly_once_is_certified_in_every_output_mode_without_an_idle_event_time() {
     }
 }
 
+/// Cluster topology certificates hash the serialized contract, so certification leaves it as
+/// released clusters certified it and their in-flight migrations still restore.
+#[test]
+fn exactly_once_certification_leaves_the_hashed_contract_as_released() {
+    let source = MongoDbCdcSource::new(MongoDbSourceConfig::default(), None);
+    let mut document = valid_connector_config();
+    document.set("output.mode", "document");
+    document.set("full.document.mode", "required");
+    for (config, released) in [
+        (
+            valid_connector_config(),
+            r#"{"consistency":"replayable","topology":"singleton","input_mode":"append_only","row_positions":"unavailable","replay_order":"unspecified","locality":"portable","placement":null,"exact_delivery_certified":false,"cluster_exact_delivery_certified":false,"cluster_singleton_placement":true}"#,
+        ),
+        (
+            document,
+            r#"{"consistency":"replayable","topology":"singleton","input_mode":"keyed_upsert","row_positions":"ordered_deterministic","replay_order":"unspecified","locality":"portable","placement":null,"exact_delivery_certified":false,"cluster_exact_delivery_certified":false,"cluster_singleton_placement":true}"#,
+        ),
+    ] {
+        let contract = source.contract(&config).unwrap();
+        assert!(contract.is_exact_delivery_certified());
+        assert_eq!(serde_json::to_string(&contract).unwrap(), released);
+    }
+}
+
 #[test]
 fn exactly_once_refuses_a_sharded_cluster() {
     use super::admission::admit_deployment_for_delivery;
