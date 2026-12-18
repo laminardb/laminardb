@@ -1,0 +1,48 @@
+# Trades from Kafka, one-minute volume per symbol, written to Kafka and to a Delta table.
+
+# Top-level keys such as sql come before the first [table].
+sql = """
+CREATE SOURCE trades (
+    symbol VARCHAR NOT NULL,
+    price  DOUBLE NOT NULL,
+    volume BIGINT NOT NULL,
+    ts     TIMESTAMP NOT NULL,
+    WATERMARK FOR ts AS ts - INTERVAL '5' SECOND
+) FROM KAFKA (
+    'bootstrap.servers' = '${KAFKA_BROKERS}',
+    'topic'             = 'trades',
+    'group.id'          = 'laminardb-volume',
+    'startup.mode'      = 'earliest'
+) FORMAT JSON;
+
+CREATE STREAM volume_1m AS
+SELECT symbol,
+       tumble(ts, INTERVAL '1' MINUTE) AS window_start,
+       SUM(volume) AS volume,
+       MAX(price)  AS high,
+       MIN(price)  AS low
+FROM trades
+GROUP BY symbol, tumble(ts, INTERVAL '1' MINUTE)
+EMIT ON WINDOW CLOSE;
+
+CREATE SINK volume_to_kafka FROM volume_1m INTO KAFKA (
+    'bootstrap.servers' = '${KAFKA_BROKERS}',
+    'topic'             = 'volume-1m'
+) FORMAT JSON;
+
+CREATE SINK volume_to_delta FROM volume_1m INTO "delta-lake" (
+    'table.path' = '/var/lib/laminardb/tables/volume_1m',
+    'write.mode' = 'append',
+    'auto.create' = 'true'
+);
+"""
+
+[server]
+bind = "0.0.0.0:8080"
+console_token = "${LAMINAR_CONSOLE_TOKEN}"
+delivery = "at_least_once"
+source_idle_timeout = "30s"
+
+[checkpoint]
+url = "file:///var/lib/laminardb/checkpoints"
+interval = "10s"
