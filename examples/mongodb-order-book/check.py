@@ -1,6 +1,7 @@
 """Compare LaminarDB's top_of_book view with the same aggregation run inside MongoDB.
 
-Stop the feeder first: the check waits until the view has caught up with the collection.
+Once the spreads view has been added, it is compared too. Stop the feeder first: the check waits
+until the views have caught up with the collection.
 
     python check.py
 """
@@ -43,17 +44,32 @@ def collection_books(levels):
     }
 
 
-def view_books(pgwire):
-    query = f"SELECT symbol, {', '.join(COLUMNS)} FROM top_of_book"
-    output = subprocess.run(
+def psql_lines(pgwire, query):
+    return subprocess.run(
         ["psql", pgwire, "-At", "-F", "|", "-c", query],
         check=True, capture_output=True, text=True,
-    ).stdout
-    books = {}
-    for line in output.splitlines():
+    ).stdout.splitlines()
+
+
+def view_rows(pgwire, query):
+    """The query's rows keyed by their first column, the other columns as numbers."""
+    rows = {}
+    for line in psql_lines(pgwire, query):
         symbol, *values = line.split("|")
-        books[symbol] = tuple(number(value) for value in values)
-    return books
+        rows[symbol] = tuple(number(value) for value in values)
+    return rows
+
+
+def has_view(pgwire, name):
+    views = psql_lines(pgwire, "SHOW MATERIALIZED VIEWS")
+    return any(line.startswith(f"{name}|") for line in views)
+
+
+def spreads_of(books):
+    """Mid and spread from each book's best bid and ask, as the spreads view computes them."""
+    return {symbol: (None, None) if bid is None or ask is None
+            else (((bid + ask) / 2).normalize(), (ask - bid).normalize())
+            for symbol, (bid, ask, *_) in books.items()}
 
 
 def main():
@@ -65,18 +81,27 @@ def main():
     parser.add_argument("--wait", type=float, default=30, help="seconds to wait for agreement")
     args = parser.parse_args()
     levels = MongoClient(args.uri)[args.database][args.collection]
+    checks = {"top_of_book": (f"SELECT symbol, {', '.join(COLUMNS)} FROM top_of_book",
+                              lambda books: books)}
+    if has_view(args.pgwire, "spreads"):
+        checks["spreads"] = ("SELECT symbol, mid, spread FROM spreads", spreads_of)
     deadline = time.monotonic() + args.wait
     while True:
-        expected, actual = collection_books(levels), view_books(args.pgwire)
-        if expected == actual:
-            for symbol, values in sorted(actual.items()):
+        books = collection_books(levels)
+        compared = {name: (expected_of(books), view_rows(args.pgwire, query))
+                    for name, (query, expected_of) in checks.items()}
+        if all(expected == actual for expected, actual in compared.values()):
+            for symbol, values in sorted(books.items()):
                 print(symbol, "  ".join(f"{c}={shown(v)}" for c, v in zip(COLUMNS, values)))
-            print(f"view equals the collection ({sum(v[-1] for v in actual.values())} levels)")
+            total = sum(values[-1] for values in books.values())
+            print(f"equal to the collection ({total} levels): {', '.join(checks)}")
             return
         if time.monotonic() >= deadline:
-            for symbol in sorted(expected.keys() | actual.keys()):
-                print(symbol, "mongodb:", expected.get(symbol), "view:", actual.get(symbol))
-            raise SystemExit("view differs from the collection")
+            for name, (expected, actual) in compared.items():
+                for symbol in sorted(expected.keys() | actual.keys()):
+                    print(name, symbol, "mongodb:", expected.get(symbol),
+                          "view:", actual.get(symbol))
+            raise SystemExit("a view differs from the collection")
         time.sleep(1)
 
 
