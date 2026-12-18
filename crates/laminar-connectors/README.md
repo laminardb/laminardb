@@ -15,7 +15,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 |-----------|-------------|----------|--------|
 | Kafka | `kafka` | Replayable ALO with typed record metadata; exact-certified input for coordinated EO pipelines | Implemented |
 | PostgreSQL CDC | `postgres-cdc` | Logical replication of one table as typed keyed upserts or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and in a cluster on one node at a time | Implemented |
-| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations, a retractable changelog or typed rows of inserted documents; optional initial snapshot; replayable at-least-once, embedded/single-node, and without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
+| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations, a retractable changelog or typed rows of inserted documents; optional initial snapshot; exactly-once on a replica set, embedded/single-node; at-least-once without a snapshot in a cluster on one node at a time (`document` as a temporal join's right side) | Implemented |
 | NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence and the source is exactly-once certified, embedded/single-node, and in a cluster on one node at a time, or with `splits` one channel per subject partition on its vnode owner ([replay](#nats-jetstream-replay)) | Implemented |
 | RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time except with `FORMAT FPML` ([guide](../../docs/RABBITMQ.md)) | Implemented |
 | IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set and a format other than FPML ([guide](../../docs/IBMMQ.md)) | Implemented |
@@ -317,12 +317,13 @@ GROUP BY symbol, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE;
   `objectid.columns` and `document.json.column`, but rows are appended, so declare no
   `PRIMARY KEY`. A `NOT NULL` column fails the batch, naming the document, when a document omits
   the field or holds `null` in it.
-- `snapshot.mode=initial` copies the existing documents first; the stream starts just after the
-  copy's snapshot time, so no document is counted twice ([Initial snapshot](#initial-snapshot)).
+- `snapshot.mode=initial` copies the existing documents first, and each document is appended once
+  ([Initial snapshot](#initial-snapshot)).
 - `change.time.column` receives each insert's server wall time and needs `snapshot.mode=never`,
   because a copied document carries no insert time.
-- At-least-once: a replay after a crash can append a document again, and its `_id` identifies it.
-  Embedded and single-node only; a cluster rejects it.
+- At-least-once, a replay after a crash can append a document again, and its `_id` identifies
+  it; [exactly-once](#delivery-recovery-and-failures) into an exactly-once sink appends each
+  document once. Embedded and single-node only; a cluster rejects it.
 
 #### Quiet collections
 
@@ -390,13 +391,13 @@ FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection
 #### Initial snapshot
 
 The server chooses a majority snapshot time *T*. The source checks the change stream can start
-at *T*, commits *T* in a checkpoint before copying anything, copies the collection in `_id`
-order with `readConcern: snapshot` at *T*, then streams every change at or after *T*. The copy
-holds every write at or before *T* and the stream every change at or after it, so nothing is
-missed. Changes at exactly *T* (whole transactions included) arrive twice; puts, deletes and
-history consumers tolerate that. A `changelog` or `insert` stream starts just after *T* instead,
-so no write is counted twice. Only [`change.time.idle.advance` and
-`event.time.idle.column`](#quiet-collections) read a resume token's contents.
+just after *T*, commits *T* in a checkpoint before copying anything, copies the collection in
+`_id` order with `readConcern: snapshot` at *T*, then streams every change after *T*. The copy
+holds every write at or before *T* and the stream every change after it, so each write arrives
+once in every output mode. The changes of one transaction share its commit time, so a
+transaction is never split between the copy and the stream. Only
+[`change.time.idle.advance` and `event.time.idle.column`](#quiet-collections) read a resume
+token's contents.
 
 - A restart during the copy resumes after the last checkpointed `_id` at the same *T*. A
   restart before *T* commits copies nothing, so no partial copy can mix two snapshot times.
@@ -404,8 +405,8 @@ so no write is counted twice. Only [`change.time.idle.advance` and
   and the oplog must still hold *T*; otherwise the source fails and names the recovery
   action: empty the targets and restart with fresh pipeline state.
 - Supported on replica sets only, because `_id` need not be unique across shards. It needs
-  checkpointing and at-least-once delivery. With manual checkpoints (no interval), the copy
-  starts after the first `checkpoint()` and logs that it is waiting.
+  checkpointing and at-least-once or exactly-once delivery. With manual checkpoints (no
+  interval), the copy starts after the first `checkpoint()` and logs that it is waiting.
 - Use new or empty targets. The snapshot never truncates or deletes rows that are absent from
   the source.
 - `mongodb_cdc_snapshot_in_progress` is 1 while copied documents are being emitted. Once it is
@@ -417,6 +418,19 @@ so no write is counted twice. Only [`change.time.idle.advance` and
 - At-least-once. Sinks are idempotent per key or event id, so replay after a crash converges.
   Writes across MongoDB, PostgreSQL and a lakehouse are not one transaction: one target may
   briefly lead another, and a replayed history record keeps its `event_id`.
+- Exactly-once in embedded and single-node mode, in every output mode, with or without the
+  copy, into the sinks that publish at checkpoints (Delta Lake, Iceberg append, Kafka with
+  `delivery.guarantee = 'exactly_once'`; [`docs/DELIVERY_GUARANTEES.md`](../../docs/DELIVERY_GUARANTEES.md)
+  lists the pairs). A checkpoint's resume token covers exactly the changes emitted before it, so a
+  restart reads every later change once and the sink publishes it once. A checkpoint can fall
+  between the changes of one MongoDB transaction; the rest follow in the next one.
+  - Replica sets only: on a sharded cluster the source refuses to start.
+  - Not with `change.time.idle.advance` or `event.time.idle.column`, which keep the source at
+    at-least-once: their idle floors follow when empty reads return, which a replay does not
+    reproduce.
+  - A recovery must fall within the oplog window, the pre- and post-image retention and, during
+    a copy, the snapshot history window. Outside them the source stops, as at at-least-once.
+  - A cluster runs the source at-least-once only.
 - Checkpoints store the last *emitted* resume token, never the reader's newer position, plus a
   row sequence. Idle post-batch tokens advance progress only after every earlier event.
 - A saved token does not reserve oplog history. Size the oplog for the longest outage.
@@ -435,7 +449,7 @@ so no write is counted twice. Only [`change.time.idle.advance` and
   tested not to overwrite newer values. After a crash, a MongoDB `bulkWrite` the dead process
   already sent can still complete on the server after the restarted process writes; driver
   3.x has no server-side time limit for `bulkWrite`, so only the server bounds that window.
-- Exactly-once is not available. Events are limited to 16 MiB unsplit;
+- Events are limited to 16 MiB unsplit;
   `$changeStreamSplitLargeEvent` is not supported.
 
 #### Cluster

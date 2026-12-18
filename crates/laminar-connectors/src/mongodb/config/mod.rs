@@ -142,7 +142,7 @@ pub enum SnapshotMode {
     /// Capture only changes made after the source first opens.
     #[default]
     Never,
-    /// Copy the collection at one snapshot time, then stream every change from that time.
+    /// Copy the collection at one snapshot time, then stream every change after that time.
     Initial,
 }
 
@@ -389,6 +389,13 @@ impl MongoDbSourceConfig {
             }
         }
         Ok(())
+    }
+
+    /// Whether the source raises its event-time floor while the stream has no changes, by
+    /// `change.time.idle.advance` or `event.time.idle.column`.
+    #[must_use]
+    pub(crate) fn advances_idle_event_time(&self) -> bool {
+        self.change_time_idle_advance || self.event_time_idle.is_some()
     }
 
     /// The document timestamp column `event.time.idle.column` names, when set.

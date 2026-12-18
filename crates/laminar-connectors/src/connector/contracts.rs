@@ -174,8 +174,10 @@ pub enum SourceReplayOrder {
 /// Complete source admission contract for a concrete connector configuration.
 ///
 /// Cluster topology certificates hash this serialization, so a new field serializes only when it
-/// differs from its default; otherwise nodes refuse every change certified before it.
+/// differs from its default, and a released connector's hashed fields keep their values; otherwise
+/// nodes refuse every change certified before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent certifications, one of them unhashed.
 pub struct SourceContract {
     /// Recovery and external-progress semantics.
     pub consistency: SourceConsistency,
@@ -199,6 +201,10 @@ pub struct SourceContract {
     /// match after the message changes.
     #[serde(skip)]
     cluster_singleton_refusal: Option<&'static str>,
+    /// Exactly-once certification granted after released cluster topologies hashed this
+    /// connector's contract; unhashed, so their migrations still restore.
+    #[serde(skip)]
+    unhashed_exact_delivery_certified: bool,
 }
 
 impl SourceContract {
@@ -222,6 +228,7 @@ impl SourceContract {
             cluster_exact_delivery_certified: false,
             cluster_singleton_placement: false,
             cluster_singleton_refusal: None,
+            unhashed_exact_delivery_certified: false,
         }
     }
 
@@ -274,10 +281,24 @@ impl SourceContract {
             )
     }
 
-    /// Mark a built-in connector whose exact-delivery suite is an engine release gate.
+    /// Mark a built-in connector whose exact-delivery suite is an engine release gate. Hashed: a
+    /// connector released without it uses [`Self::with_unhashed_exact_delivery_certification`].
+    ///
+    /// Certification asserts that the source's barrier cut is exact: a restart from the cut reads
+    /// every change after it once and none before it. A cut may still fall between the changes of
+    /// one upstream transaction.
     #[must_use]
     pub(crate) const fn with_exact_delivery_certification(mut self) -> Self {
         self.exact_delivery_certified = true;
+        self
+    }
+
+    /// [`Self::with_exact_delivery_certification`] for a connector whose contract released cluster
+    /// topologies hashed before it was certified: the hashed contract stays as they certified it.
+    #[cfg(feature = "mongodb-cdc")]
+    #[must_use]
+    pub(crate) const fn with_unhashed_exact_delivery_certification(mut self) -> Self {
+        self.unhashed_exact_delivery_certified = true;
         self
     }
 
@@ -285,11 +306,12 @@ impl SourceContract {
     #[doc(hidden)]
     #[must_use]
     pub const fn is_exact_delivery_certified(self) -> bool {
-        self.exact_delivery_certified
+        self.exact_delivery_certified || self.unhashed_exact_delivery_certified
     }
 
     /// Mark a built-in connector whose multi-node exact-delivery suite is an engine release gate.
-    /// Cluster exactly-once also requires [`Self::with_exact_delivery_certification`].
+    /// Hashed, like [`Self::with_exact_delivery_certification`]; cluster exactly-once also requires
+    /// exactly-once certification.
     #[must_use]
     pub(crate) const fn with_cluster_exact_delivery_certification(mut self) -> Self {
         self.cluster_exact_delivery_certified = true;

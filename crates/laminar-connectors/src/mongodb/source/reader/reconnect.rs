@@ -1,5 +1,6 @@
 //! Bounded identity verification, cursor opening, and reconnect admission.
 
+use super::super::admission::{admit_deployment_for_delivery, AdmissionRequirements};
 use super::failure::{classify_stream_error, ReadFailure};
 use super::{
     bootstrap_change_stream_options, change_stream_options, namespace, observe_mongodb_admission,
@@ -88,8 +89,7 @@ async fn observe_initial_admission(
 pub(super) async fn prepare_reader_admission(
     db: &mongodb::Database,
     config: &MongoDbSourceConfig,
-    expected_collection_uuid: Option<Uuid>,
-    expected_deployment_identity: Option<MongoDeploymentIdentity>,
+    requirements: AdmissionRequirements,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
     metrics: &MongoDbCdcMetrics,
     ready_tx: &mut ReadyTx,
@@ -106,12 +106,17 @@ pub(super) async fn prepare_reader_admission(
     else {
         return Ok(None);
     };
-    let collection_uuid =
-        expected_collection_uuid.unwrap_or(observation.collection.collection_uuid);
-    let deployment_identity =
-        expected_deployment_identity.unwrap_or_else(|| observation.deployment_identity.clone());
+    let collection_uuid = requirements
+        .collection_uuid
+        .unwrap_or(observation.collection.collection_uuid);
+    let deployment_identity = requirements
+        .deployment_identity
+        .unwrap_or_else(|| observation.deployment_identity.clone());
     if let Err(error) =
         verify_mongodb_admission(config, &deployment_identity, collection_uuid, &observation)
+            .and_then(|()| {
+                admit_deployment_for_delivery(requirements.delivery, &deployment_identity)
+            })
     {
         report_mongo_reader_admission_error(ready_tx, &error);
         return Err(error);

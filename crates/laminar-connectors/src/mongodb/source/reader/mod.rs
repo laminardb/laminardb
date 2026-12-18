@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::super::change_event::ChangeOperation;
 use super::super::config::SourceOutputMode;
+use super::admission::AdmissionRequirements;
 use super::buffering::{buffered_retained_bytes, BufferedMongoPayload, ChangeRecord};
 use super::checkpoint::{
     canonical_resume_token, decode_resume_token, encode_resume_token, MongoCheckpointPosition,
@@ -45,7 +46,7 @@ pub(super) type ReadyTx =
 pub(super) enum MongoResumePosition {
     ResumeAfter(ResumeToken),
     StartAfter(ResumeToken),
-    /// Every event at or after this cluster time (after it, for a changelog).
+    /// Every event after this cluster time, a copy's snapshot time.
     StartAt(Timestamp),
 }
 
@@ -54,9 +55,9 @@ pub(super) enum MongoResumePosition {
 pub(super) enum ReaderStart {
     /// Changes only, from the exclusive post-batch token of an empty initial open.
     FreshChanges,
-    /// Copy the collection at a new snapshot time, then stream from that time.
+    /// Copy the collection at a new snapshot time, then stream every change after it.
     FreshSnapshot,
-    /// Continue a durable snapshot scan, then stream from its snapshot time.
+    /// Continue a durable snapshot scan, then stream every change after its snapshot time.
     Snapshot(SnapshotCut),
     /// Continue streaming from a stored position.
     Stream(MongoResumePosition),
@@ -157,12 +158,7 @@ pub(super) fn change_stream_options(
         Some(MongoResumePosition::ResumeAfter(token)) => options.resume_after = Some(token.clone()),
         Some(MongoResumePosition::StartAfter(token)) => options.start_after = Some(token.clone()),
         Some(MongoResumePosition::StartAt(at)) => {
-            options.start_at_operation_time = Some(match config.output_mode {
-                // These rows add to what the snapshot copied rather than overwrite a key, so the
-                // stream skips the snapshot's own time.
-                SourceOutputMode::Changelog | SourceOutputMode::Insert => next_cluster_time(*at),
-                SourceOutputMode::History | SourceOutputMode::Document => *at,
-            });
+            options.start_at_operation_time = Some(next_cluster_time(*at));
         }
         None => {}
     }
@@ -497,8 +493,7 @@ pub(super) async fn run_change_stream_reader(
     output: ReaderOutput,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     start: ReaderStart,
-    expected_collection_uuid: Option<Uuid>,
-    expected_deployment_identity: Option<MongoDeploymentIdentity>,
+    requirements: AdmissionRequirements,
     ready_tx: tokio::sync::oneshot::Sender<Result<MongoReaderReady, MongoReaderFailure>>,
     snapshot_committed: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ConnectorError> {
@@ -509,8 +504,7 @@ pub(super) async fn run_change_stream_reader(
         output,
         shutdown_rx,
         start,
-        expected_collection_uuid,
-        expected_deployment_identity,
+        requirements,
         Some(ready_tx),
         snapshot_committed,
     )
@@ -573,16 +567,14 @@ async fn run_change_stream_reader_loop(
     output: ReaderOutput,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     start: ReaderStart,
-    expected_collection_uuid: Option<Uuid>,
-    expected_deployment_identity: Option<MongoDeploymentIdentity>,
+    requirements: AdmissionRequirements,
     mut ready_tx: ReadyTx,
     snapshot_committed: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ConnectorError> {
     let Some(admission) = prepare_reader_admission(
         &db,
         &config,
-        expected_collection_uuid,
-        expected_deployment_identity,
+        requirements,
         &mut shutdown_rx,
         &output.metrics,
         &mut ready_tx,
@@ -659,7 +651,7 @@ async fn bootstrap_snapshot(
             ))),
         );
     }
-    // The stream must already be able to start at the snapshot time before any copy.
+    // The stream must already be able to start just after the snapshot time before any copy.
     let probe = MongoResumePosition::StartAt(cut.at);
     loop {
         match control.open(session, Some(&probe), true).await? {

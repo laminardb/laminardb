@@ -32,8 +32,7 @@ pub(super) enum StreamPosition {
     StartAt(Timestamp),
 }
 
-/// Durable initial-snapshot progress. Every event at or after `at` (after it, for a changelog) is
-/// streamed after the scan.
+/// Durable initial-snapshot progress. Every event after `at` is streamed after the scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SnapshotCut {
     pub(super) at: Timestamp,

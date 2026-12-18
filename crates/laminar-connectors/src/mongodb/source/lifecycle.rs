@@ -17,7 +17,7 @@ use crate::connector::{
 use crate::error::ConnectorError;
 
 use super::super::config::{SnapshotMode, SourceOutputMode};
-use super::admission::ReaderLaunch;
+use super::admission::{AdmissionRequirements, ReaderLaunch};
 use super::checkpoint::{decode_resume_token, encode_checkpoint};
 use super::{
     parse_mongodb_checkpoint, reap_mongo_reader, DocumentProjection, EmittedPosition,
@@ -188,7 +188,7 @@ impl SourceConnector for MongoDbCdcSource {
                 actual: self.state.to_string(),
             });
         }
-        let (config, position, _) = request.into_parts();
+        let (config, position, delivery) = request.into_parts();
         let parsed = parsed_config(&self.config, &config)?;
         if matches!(position, SourcePosition::Initialized { .. }) {
             super::sealed_start::require(&parsed)?;
@@ -233,8 +233,11 @@ impl SourceConnector for MongoDbCdcSource {
             config: parsed,
             start,
             restored,
-            expected_collection_uuid,
-            expected_deployment_identity,
+            requirements: AdmissionRequirements {
+                collection_uuid: expected_collection_uuid,
+                deployment_identity: expected_deployment_identity,
+                delivery,
+            },
             projection,
         })
         .await?;
@@ -382,6 +385,13 @@ impl SourceConnector for MongoDbCdcSource {
             SourceOutputMode::Changelog => SourceInputMode::FullChangelog,
         };
         let contract = SourceContract::new(consistency, SourceTopology::Singleton, input_mode);
+        // An idle event-time floor follows when empty reads return, which a replay does not
+        // reproduce.
+        let contract = if parsed.advances_idle_event_time() {
+            contract
+        } else {
+            contract.with_unhashed_exact_delivery_certification()
+        };
         let contract = if parsed.output_mode.projects_documents() {
             contract.with_row_positions(SourceRowPositionCapability::OrderedDeterministic)
         } else {

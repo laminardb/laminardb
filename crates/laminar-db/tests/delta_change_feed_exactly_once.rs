@@ -21,7 +21,7 @@ use laminar_connectors::lakehouse::delta_io::open_or_create_table;
 #[path = "common/killed_pipeline.rs"]
 mod killed_pipeline;
 
-use killed_pipeline::{location, run_until_killed, ChildPipeline};
+use killed_pipeline::{kill_after_progress, location, run_until_killed, ChildPipeline};
 
 const CHILD_DIR: &str = "LAMINAR_DELTA_EXACT_DIR";
 const KILLS: u64 = 4;
@@ -244,35 +244,15 @@ async fn process_kills_commit_every_change_of_the_feed_exactly_once() {
     let dir = tempfile::tempdir().expect("dir");
     let (input, output) = (dir.path().join("input"), dir.path().join("output"));
     create_feed(&input).await;
-    let mut child = spawn_child(dir.path());
     let stop = Arc::new(AtomicBool::new(false));
     let writer = tokio::spawn(write(input.clone(), Arc::clone(&stop)));
-
-    // Each generation commits new changes before it is killed, so every kill follows a committed
-    // epoch while later changes are uncommitted: a broken abort or replay path shows up as a
-    // change committed twice.
-    let mut seen = 0;
-    for kill in 0..KILLS {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let now = loop {
-            child.assert_running();
-            let now = committed(&output).await;
-            if total(&now) > seen {
-                break now;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "generation {kill} committed nothing new"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        assert_committed_once(&now, &feed(&input).await);
-        tokio::time::sleep(Duration::from_millis(100 + 173 * kill % 400)).await;
-        drop(child);
-        // Only what the next generation commits counts as its progress.
-        seen = total(&committed(&output).await);
-        child = spawn_child(dir.path());
-    }
+    let mut child = kill_after_progress(
+        KILLS,
+        || spawn_child(dir.path()),
+        async || total(&committed(&output).await),
+        async || assert_committed_once(&committed(&output).await, &feed(&input).await),
+    )
+    .await;
     stop.store(true, Ordering::Release);
     let commits = writer.await.expect("writer");
 

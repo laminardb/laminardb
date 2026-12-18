@@ -6,6 +6,8 @@ use futures_util::TryStreamExt;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::connector::DeliveryGuarantee;
+
 use super::document::DocumentProjection;
 use super::reader::ReaderOutput;
 use super::{
@@ -22,9 +24,34 @@ pub(super) struct ReaderLaunch {
     pub(super) start: ReaderStart,
     /// Restored emitted progress; `None` for a fresh start.
     pub(super) restored: Option<EmittedPosition>,
-    pub(super) expected_collection_uuid: Option<Uuid>,
-    pub(super) expected_deployment_identity: Option<MongoDeploymentIdentity>,
+    pub(super) requirements: AdmissionRequirements,
     pub(super) projection: Option<DocumentProjection>,
+}
+
+/// What a reader generation's admission must find: the identities a checkpoint or the committed
+/// schema binding recorded, if any, and a deployment the pipeline's delivery level supports.
+pub(super) struct AdmissionRequirements {
+    pub(super) collection_uuid: Option<Uuid>,
+    pub(super) deployment_identity: Option<MongoDeploymentIdentity>,
+    pub(super) delivery: DeliveryGuarantee,
+}
+
+/// Exactly-once is certified on replica sets only: no test covers the order a sharded cluster's
+/// change stream merges its shards in.
+pub(super) fn admit_deployment_for_delivery(
+    delivery: DeliveryGuarantee,
+    deployment: &MongoDeploymentIdentity,
+) -> Result<(), ConnectorError> {
+    if delivery == DeliveryGuarantee::ExactlyOnce
+        && matches!(deployment, MongoDeploymentIdentity::ShardedCluster(_))
+    {
+        return Err(ConnectorError::ConfigurationError(
+            "MongoDB CDC exactly-once delivery supports replica sets only; this collection is on \
+             a sharded cluster, so use at-least-once delivery"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 // ── Feature-gated I/O (real MongoDB driver) ──
@@ -134,8 +161,7 @@ impl MongoDbCdcSource {
             config,
             start,
             restored,
-            expected_collection_uuid,
-            expected_deployment_identity,
+            requirements,
             projection,
         } = launch;
         let max_buffered_bytes = config.max_buffered_bytes;
@@ -182,8 +208,7 @@ impl MongoDbCdcSource {
                     output,
                     shutdown_rx,
                     start,
-                    expected_collection_uuid,
-                    expected_deployment_identity,
+                    requirements,
                     ready_tx,
                     snapshot_committed_rx,
                 )

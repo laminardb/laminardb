@@ -12,6 +12,11 @@ A composition that is not admitted fails at startup; it is never downgraded sile
 - **Exactly-once (EO)**: requires a source certified for exact replay and a sink that publishes
   each checkpoint's output in one fenced, checkpoint-committed step. Committed output appears once.
 
+No source position is durable until a pipeline commits its first checkpoint: a pipeline stopped
+before then starts again from each source's configured initial position, so a source that starts
+at its latest position skips what arrived in between. Under exactly-once delivery such a pipeline
+has published nothing.
+
 Restored state and source positions belong to the definitions the checkpoint was taken with. An
 embedded or single-node database checkpointing to the local filesystem keeps its definitions beside
 its checkpoints and, once one has committed, restores them on every restart. The definitions issued
@@ -66,7 +71,8 @@ key is admitted.
 | Kafka | EO, ALO, BE | EO, ALO |
 | Kafka (Debezium) | EO, ALO, BE | EO, ALO |
 | PostgreSQL CDC | ALO | ALO |
-| MongoDB change stream | ALO, BE | ALO |
+| MongoDB change stream | EO, ALO, BE | ALO |
+| MongoDB change stream (idle event time) | ALO, BE | ALO |
 | Delta Lake change feed | EO, ALO, BE | EO, ALO |
 | Delta Lake change feed (local table) | EO, ALO, BE | rejected |
 | Iceberg (snapshot read) | BE | rejected |
@@ -112,7 +118,8 @@ key is admitted.
 | Kafka | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
 | Kafka (Debezium) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
 | PostgreSQL CDC | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
-| MongoDB change stream | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| MongoDB change stream | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| MongoDB change stream (idle event time) | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
 | Delta Lake change feed | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
 | Delta Lake change feed (local table) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
 | Iceberg (snapshot read) | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
@@ -139,6 +146,7 @@ key is admitted.
 | Kafka (Debezium) | EO | EO | EO | ALO | — | EO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | PostgreSQL CDC | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | MongoDB change stream | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
+| MongoDB change stream (idle event time) | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | Delta Lake change feed | EO | EO | EO | ALO | — | EO | ALO | ALO | ALO | ALO | — | ALO | ALO | ALO | — |
 | Delta Lake change feed (local table) | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | Iceberg (snapshot read) | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
@@ -183,6 +191,8 @@ evidence behind each admitted exactly-once composition and exactly what that evi
 | Kafka → Kafka | Embedded / single-node | `crates/laminar-connectors/tests/kafka_exactly_once.rs`, `crates/laminar-db/tests/kafka_exactly_once_e2e.rs` |
 | FIX → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/fix_source_exactly_once.rs` |
 | Delta Lake change feed → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/delta_change_feed_exactly_once.rs`: a child process forwards a change feed (inserts of several polls each, updates and deletes) through a stream into a local append table and is killed four times; the table must hold every change of the feed, read independently through delta-rs, exactly once. Object-store tables rest on the Delta sink's own certification. The feed carries retractions, so the Iceberg append sink, which takes no changelog, rejects it even where the matrix pairs the contracts. |
+| MongoDB change stream (`changelog` and `history`, with the copy) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/mongodb_exactly_once.rs`: a child process copies a seeded collection of 100,000 documents and follows its change stream into a local append table while the parent inserts, `$inc`-updates and deletes documents and writes multi-document transactions; the parent kills the child four times, the first time inside the copy. Every write makes a new version of a document and ids are never reused, so the table may hold each version, and under `changelog` each retraction, at most once. At the end a `changelog` table's weights must net to the collection, and a `history` table must hold each document's versions without a gap from its copy or insert to its version in the collection or its delete. The `history` leg runs on a three-member replica set and steps the primary down once. Behind it, `crates/laminar-connectors/tests/mongodb_integration.rs` resumes from a checkpoint after every change of a transaction, also of one spanning several oplog entries, at exactly the next change (CI runs MongoDB 8.0; 6.0 and 7.0 were run by hand), and checks that a write at the copy's time arrives once in every output mode. `document` and `insert`, and pipelines without the copy, rest on these gate tests and the same resume path. |
+| MongoDB change stream → Iceberg append (REST + S3), Kafka | Embedded / single-node | Admitted through the sinks' certification (the Kafka → Iceberg and Kafka → Kafka rows); no test writes a MongoDB source to them. |
 | NATS JetStream (replay, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/nats_replay_exactly_once.rs`: while ids are published to a stream, a child process forwards them through a stream into a local append table and is killed four times, unsplit and with `splits = 4` over the stream's subject partitions. After every kill the table may hold no id twice; at the end it must hold every acknowledged id once. Other exactly-once sinks rest on their own certification. |
 | Files (local or object-store directory, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/files_exactly_once.rs`: while JSON-lines files of 2,500 ids are written (eight before the first child starts; local files are renamed in whole), a child process forwards them through a stream into a local append table and is killed four times; every written id must be committed once. Runs over a local directory and over an S3 directory unsplit and with `splits = 4` (SeaweedFS). The same test at at-least-once commits ids twice, the first of them inside a file. |
 | Iceberg (append read, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/iceberg_exactly_once.rs`: while snapshots of 160,000 ids in 16 data files are appended to a REST-catalogue table on S3 (three before the first child starts), a child process forwards an append read through a stream into a local append table and is killed four times, unsplit and with `read.splits = 4`; every appended id must be committed once. The kills land inside the bootstrap and inside appended snapshots. A second test bounds every checkpoint at one second while the bootstrap takes longer to read: the read must commit through it. The same kill test at at-least-once commits ids twice. Other exactly-once sinks rest on their own certification. |

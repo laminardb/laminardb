@@ -80,7 +80,7 @@ fn mongodb_cdc_admission_declares_history_and_document_contracts() {
     assert_eq!(history.input_mode, SourceInputMode::AppendOnly);
     assert_eq!(history.consistency, SourceConsistency::Replayable);
     assert_eq!(history.topology, SourceTopology::Singleton);
-    assert!(!history.is_exact_delivery_certified());
+    assert!(history.is_exact_delivery_certified());
 
     let mut document = config.clone();
     document.set("output.mode", "document");

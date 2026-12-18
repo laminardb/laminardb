@@ -21,45 +21,18 @@ use futures_util::TryStreamExt;
 use laminar_db::{DeliveryGuarantee, LaminarDB};
 use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
 
-const REQUIRE_ENV: &str = "LAMINAR_REQUIRE_MONGODB_CDC";
-const MONGO_URI: &str = "mongodb://127.0.0.1:27117/?directConnection=true&tls=false";
-const MONGO_RS3_URI: &str =
-    "mongodb://127.0.0.1:27201,127.0.0.1:27202,127.0.0.1:27203/?replicaSet=rs3&tls=false";
+#[path = "common/mongodb.rs"]
+mod mongodb_fixture;
+
+use mongodb_fixture::{
+    collection_with_images, mongo, unique, MONGO_RS3_URI, MONGO_URI, REQUIRE_ENV,
+};
+
 const PG_PROPS: &str = "'hostname' = '127.0.0.1', 'port' = '15433', 'database' = 'mirror', \
      'username' = 'laminar', 'password' = '${E2E_PG_PASSWORD}', 'ssl.mode' = 'disable'";
 const PG_CONN: &str =
     "host=127.0.0.1 port=15433 user=laminar password=laminar-test-secret dbname=mirror";
 const CONVERGE: Duration = Duration::from_secs(60);
-
-static NEXT: AtomicU64 = AtomicU64::new(0);
-
-fn unique(name: &str) -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!(
-        "{name}_{:x}_{}",
-        nanos % 0xffff_ffff,
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-async fn mongo(uri: &str) -> Option<mongodb::Client> {
-    let mut options = mongodb::options::ClientOptions::parse(uri).await.unwrap();
-    options.server_selection_timeout = Some(Duration::from_secs(5));
-    let client = mongodb::Client::with_options(options).unwrap();
-    match client.database("admin").run_command(doc! {"ping": 1}).await {
-        Ok(_) => Some(client),
-        Err(error) if std::env::var(REQUIRE_ENV).is_ok_and(|value| value == "1") => {
-            panic!("MongoDB fixture is required by {REQUIRE_ENV}: {error}")
-        }
-        Err(error) => {
-            eprintln!("skipping: MongoDB fixture unreachable: {error}");
-            None
-        }
-    }
-}
 
 async fn postgres() -> tokio_postgres::Client {
     let (client, connection) = tokio_postgres::connect(PG_CONN, tokio_postgres::NoTls)
@@ -84,12 +57,6 @@ async fn open(storage: &Path) -> std::sync::Arc<LaminarDB> {
         .build()
         .await
         .expect("open database")
-}
-
-async fn collection_with_images(db: &mongodb::Database, name: &str) {
-    db.run_command(doc! {"create": name, "changeStreamPreAndPostImages": {"enabled": true}})
-        .await
-        .unwrap();
 }
 
 /// Poll until `check` holds or `timeout` elapses, returning the last observation.
@@ -898,7 +865,7 @@ async fn unsupported_compositions_fail_before_any_data_moves() {
             "mutation source",
         ),
         (
-            vec![source.clone(), pg_sink_on("docs", &table, "")],
+            vec![source, pg_sink_on("docs", &table, "")],
             "changelog.mode=true",
         ),
         (
@@ -938,18 +905,27 @@ async fn unsupported_compositions_fail_before_any_data_moves() {
         expect_start_error(&statements, &case_storage, needle).await;
     }
 
-    // Exactly-once is not certified for MongoDB CDC sources.
+    // Exactly-once is not certified while an idle event-time floor advances the source.
     let exact = LaminarDB::builder()
         .storage_dir(storage.path().join("exact"))
         .checkpoint(laminar_core::streaming::StreamCheckpointConfig::default())
         .delivery_guarantee(DeliveryGuarantee::ExactlyOnce)
-        .config_var("E2E_PG_PASSWORD", "laminar-test-secret")
         .build()
         .await
         .unwrap();
+    let idle = format!(
+        "CREATE SOURCE trades (_id VARCHAR, ts TIMESTAMP NOT NULL, \
+         WATERMARK FOR ts AS ts - INTERVAL '1' SECOND) FROM \"mongodb-cdc\" \
+         ('connection.uri' = '{MONGO_URI}', 'database' = '{database}', 'collection' = 'users', \
+         'output.mode' = 'insert', 'event.time.idle.column' = 'ts', \
+         'event.time.idle.max.lag.ms' = '2000')"
+    );
     let error = first_error(
         &exact,
-        &[source.clone(), pg_sink_on("docs", &table, changelog)],
+        &[
+            idle,
+            "CREATE STREAM idle_ids AS SELECT _id FROM trades".into(),
+        ],
     )
     .await;
     assert!(error.contains("LDB-5037"), "{error}");

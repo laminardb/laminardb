@@ -16,7 +16,7 @@ the running build with its options.
 | [RabbitMQ](#rabbitmq-source) | classic and quorum queues | [yes](#rabbitmq-sink) | | source and sink | at-least-once | `rabbitmq` |
 | [IBM MQ](#ibmmq-source) | yes | [yes](#ibmmq-sink) | | source and sink | at-least-once | `ibmmq` |
 | [PostgreSQL](#postgres-cdc) | logical replication | [yes, with upsert](#postgres-sink) | [yes](#postgres-lookup) | source and sink | at-least-once | default |
-| [MongoDB](#mongodb-cdc) | change streams | [yes, with upsert](#mongodb-sink) | [yes](#mongodb-lookup) | source and sink | at-least-once | default |
+| [MongoDB](#mongodb-cdc) | change streams | [yes, with upsert](#mongodb-sink) | [yes](#mongodb-lookup) | source and sink | exactly-once, one node | default |
 | [Delta Lake](#delta-source) | snapshot and change feed | [yes, with upsert](#delta-sink) | [yes](#delta-lookup) | source and sink | exactly-once | default |
 | [Apache Iceberg](#iceberg-source) | snapshot and append reads | [yes](#iceberg-sink) | [yes](#iceberg-lookup) | source and sink | exactly-once | default |
 | [Files](#file-source) | yes | [yes](#file-sink) | | source | exactly-once source | default |

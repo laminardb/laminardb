@@ -31,7 +31,7 @@ pub(super) enum BufferedMongoPayload {
         token: String,
         requires_start_after: bool,
     },
-    /// The snapshot scan finished; the stream continues from the snapshot time.
+    /// The snapshot scan finished; the stream continues after the snapshot time.
     SnapshotComplete,
 }
 

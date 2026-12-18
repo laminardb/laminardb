@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- MongoDB CDC: exactly-once delivery in embedded and single-node server mode, in every
+  `output.mode`, with or without `snapshot.mode=initial`, into the sinks that publish at
+  checkpoints (Delta Lake, Iceberg append, Kafka with `delivery.guarantee = 'exactly_once'`). A
+  checkpoint's resume token covers exactly the changes emitted before it, so a restart reads every
+  later change once; a checkpoint can fall between the changes of one MongoDB transaction. Replica
+  sets only: on a sharded cluster an exactly-once source refuses to start. With
+  `change.time.idle.advance` or `event.time.idle.column` the source stays at-least-once and an
+  exactly-once pipeline is refused with `LDB-5037`. A cluster still runs the source at-least-once.
+
+### Changed
+
+- MongoDB CDC: with `snapshot.mode=initial`, `output.mode=history` and `document` start the change
+  stream just after the copy's snapshot time, as `changelog` and `insert` already did, so a write
+  committed at that time arrives once, in the copy, instead of again from the stream. At
+  at-least-once too, a `history` pipeline no longer appends such a write twice. Embedded and
+  single-node server.
+
 ## [0.46.0]
 
 Upgrading a cluster: stop every node, then start them all on 0.46.0. Earlier releases only accept

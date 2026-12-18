@@ -1,13 +1,12 @@
 //! Initial collection snapshot tied to the change-stream boundary.
 //!
 //! Protocol: choose a majority snapshot time `T` from the server, prove the change stream can
-//! start at `T`, durably commit `T` before copying anything, copy the collection with
-//! `readConcern: snapshot` at `T` in `_id` order, then stream every change at or after `T`.
-//! A snapshot at `T` contains every write committed at or before `T`, and
-//! `startAtOperationTime: T` returns every change at or after `T`, so no write is missed;
-//! changes at exactly `T` (including whole transactions) are delivered twice, which full-image
-//! puts, deletes, and history consumers tolerate. A changelog would count them twice, so its
-//! stream starts just after `T`. Resume tokens are never decoded.
+//! start just after `T`, durably commit `T` before copying anything, copy the collection with
+//! `readConcern: snapshot` at `T` in `_id` order, then stream every change after `T`.
+//! A snapshot at `T` contains every write committed at or before `T`, and the stream starts at
+//! the first cluster time after `T`, so every write arrives once. Every operation of a
+//! transaction shares its commit time, so no transaction is split between the copy and the
+//! stream. Resume tokens are never decoded.
 
 use futures_util::StreamExt;
 use mongodb::bson::{doc, Bson, RawDocumentBuf, Timestamp};
