@@ -1,24 +1,29 @@
-"""Assemble site/docs/index.html from the reference markdown parts."""
+"""Build the generated regions of site/docs/index.html from the reference markdown parts.
+
+The page's head, styles, header and footer are written by hand, and the brand build rewrites
+its logo, so this script replaces only what lies between the docs:sidebar and docs:content
+markers. Run it after editing a ref-*.md part and commit the page with the part.
+"""
 import html
-import re
 import os
+import re
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from md2html import convert  # noqa: E402
+from checklinks import REPO_URL, target_problem
+from md2html import convert
 
-D = os.path.dirname(os.path.abspath(__file__)) + "/"
-PAGE = os.path.join(D, "..", "site", "docs", "index.html")
+SRC = os.path.dirname(os.path.abspath(__file__))
+PAGE = os.path.join(SRC, "..", "site", "docs", "index.html")
 
 PARTS = [
-    "ref-core-1.md",
+    "ref-getting-started.md",
     "ref-connectors-intro.md",
     "ref-kafka.md",
     "ref-messaging.md",
     "ref-pg-mongo.md",
     "ref-lakehouse.md",
-    "ref-core-2.md",
-    "ref-core-3.md",
+    "ref-operations.md",
+    "ref-monitoring-and-embedding.md",
 ]
 
 SIDEBAR = [
@@ -51,106 +56,41 @@ SIDEBAR = [
     ]),
 ]
 
-EXTRA_CSS = """
-    .breadcrumb { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
-    .breadcrumb a { color: var(--muted); }
-    .docs-content .lede { max-width: 740px; color: var(--muted); margin-bottom: 8px; }
-    .table-scroll { max-width: 100%; overflow-x: auto; margin: 14px 0 18px; }
-    .table-scroll .config-table { margin: 0; }
-    .docs-content .note {
-      margin: 14px 0;
-      padding: 10px 14px;
-      border-left: 2px solid var(--accent);
-      background: var(--surface);
-    }
-    .docs-content ul, .docs-content ol { margin: 10px 0 14px; padding-left: 22px; }
-    .docs-content li + li { margin-top: 6px; }
-    .facts {
-      display: grid;
-      grid-template-columns: max-content minmax(0, 1fr);
-      gap: 4px 16px;
-      max-width: 740px;
-      margin: 12px 0 16px;
-      font-size: 14px;
-    }
-    .facts dt {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      letter-spacing: 0.12em;
-      text-transform: uppercase;
-      color: var(--muted);
-      padding-top: 3px;
-    }
-    .facts dd { margin: 0; }
-    .config-table td:not(:last-child) code { white-space: nowrap; }
-"""
 
-INTRO = """<nav class="breadcrumb" aria-label="Breadcrumb"><a href="../">Home</a> <span aria-hidden="true">&rsaquo;</span> <span>Docs</span></nav>
-<h1 class="docs-title">LaminarDB reference</h1>
-<p class="lede">How to install LaminarDB, connect to it, configure the server and every connector, and run it in production. It describes the latest release; the <a href="https://github.com/laminardb/laminardb/blob/main/CHANGELOG.md">changelog</a> lists what each release changed, and the <a href="https://github.com/laminardb/laminardb/blob/main/docs/SQL_REFERENCE.md">SQL reference</a> covers the query language.</p>
-"""
+def replace_between(page: str, marker: str, content: str) -> str:
+    pattern = re.compile(rf"(<!-- {marker} -->\n).*?(^[ \t]*<!-- /{marker} -->)", re.S | re.M)
+    if not pattern.search(page):
+        sys.exit(f"{PAGE}: missing <!-- {marker} --> markers")
+    return pattern.sub(lambda m: m.group(1) + content + m.group(2), page, count=1)
 
-FOOTER = """  <footer class="site-footer">
-    <div class="wrap">
-      <p>laminardb / Streaming SQL / Apache-2.0</p>
-      <nav aria-label="Footer">
-        <ul>
-          <li><a href="https://github.com/laminardb/laminardb">Source code</a></li>
-          <li><a href="../">Home</a></li>
-          <li><a href="../api/laminar_db/">API reference</a></li>
-          <li><a href="https://github.com/laminardb/laminardb/releases/latest">Latest release</a></li>
-          <li><a href="https://github.com/laminardb/laminardb/blob/main/CONTRIBUTING.md">Contributing</a></li>
-        </ul>
-      </nav>
-    </div>
-  </footer>
-"""
+
+def sidebar() -> str:
+    lines = []
+    for group, items in SIDEBAR:
+        lines.append(f"      <h4>{html.escape(group)}</h4>")
+        lines += [f'      <a href="#{ident}">{html.escape(title)}</a>' for ident, title in items]
+    return "\n".join(lines) + "\n"
 
 
 def main() -> None:
-    page = open(PAGE).read()
-    head = page[: page.index('  <div class="docs-layout">')]
-    script = page[page.index('  <script src="../js/main.js" defer></script>'):]
-
-    desc = ("Install, connect, configure and run LaminarDB in production: server settings, "
-            "every connector option, delivery guarantees, metrics, upgrades and the REST API.")
-    head = re.sub(r'<title>.*?</title>', '<title>Reference — LaminarDB</title>', head)
-    head = re.sub(r'(<meta name="description" content=")[^"]*', r'\g<1>' + desc, head)
-    head = re.sub(r'(<meta property="og:description" content=")[^"]*', r'\g<1>' + desc, head)
-    head = re.sub(r'(<meta property="og:title" content=")[^"]*', r'\g<1>LaminarDB reference', head)
-    head = re.sub(r'("headline": ")[^"]*', r'\g<1>LaminarDB reference', head)
-    head = re.sub(r'("description": "Configuration reference)[^"]*', '"description": "' + desc, head)
-    head = re.sub(r'("dateModified": ")[^"]*', r'\g<1>2026-12-17', head)
-    first_extra = head.find("\n    .breadcrumb {")
-    if first_extra != -1:
-        head = head[:first_extra] + head[head.index("  </style>"):]
-    head = head.replace("  </style>", EXTRA_CSS + "  </style>", 1)
-
-    missing = [p for p in PARTS if not __import__("os").path.exists(D + p)]
-    if missing:
-        sys.exit(f"missing parts: {missing}")
-    body = "\n".join(convert(open(D + p).read()) for p in PARTS)
-
+    body = "\n".join(
+        convert(open(os.path.join(SRC, part), encoding="utf-8").read()) for part in PARTS
+    )
     ids = set(re.findall(r'id="([^"]+)"', body))
-    for _, items in SIDEBAR:
-        for ident, _ in items:
-            if ident not in ids:
-                sys.exit(f"sidebar target missing: {ident}")
-    for ref in set(re.findall(r'href="#([^"]+)"', body)):
-        if ref not in ids:
-            print(f"warning: broken in-page link #{ref}", file=sys.stderr)
+    targets = [ident for _, items in SIDEBAR for ident, _ in items]
+    targets += sorted(set(re.findall(r'href="#([^"]+)"', body)))
+    broken = [f"missing anchor #{ident}" for ident in targets if ident not in ids]
+    repo_links = sorted({url for url in re.findall(r'href="([^"]+)"', body) if REPO_URL.match(url)})
+    broken += [p for p in (target_problem(url, PAGE) for url in repo_links) if p]
+    if broken:
+        sys.exit("broken links:\n" + "\n".join(broken))
 
-    side = ['  <div class="docs-layout">', "",
-            '    <aside class="docs-sidebar" aria-label="Documentation navigation">']
-    for group, items in SIDEBAR:
-        side.append(f"      <h4>{html.escape(group)}</h4>")
-        side += [f'      <a href="#{i}">{html.escape(t)}</a>' for i, t in items]
-    side.append("    </aside>")
-
-    out = (head + "\n".join(side) + "\n\n    <main class=\"docs-content\" id=\"main\">\n      <article>\n"
-           + INTRO + body + "\n      </article>\n    </main>\n  </div>\n\n" + FOOTER + "\n" + script)
-    open(PAGE, "w").write(out)
-    print(f"wrote {PAGE}: {len(out.splitlines())} lines, {len(ids)} ids")
+    page = open(PAGE, encoding="utf-8").read()
+    page = replace_between(page, "docs:sidebar", sidebar())
+    page = replace_between(page, "docs:content", body + "\n")
+    with open(PAGE, "w", encoding="utf-8", newline="\n") as out:
+        out.write(page)
+    print(f"wrote {os.path.normpath(PAGE)}: {len(ids)} anchors")
 
 
 if __name__ == "__main__":

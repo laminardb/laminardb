@@ -75,7 +75,8 @@ type = "VARCHAR"
 
 # ── Pipelines ───────────────────────────────────────────────────────────
 
-# Aggregate first, then enrich: a window over a lookup join is not supported.
+# Aggregate first, then enrich: a window over a lookup join is not supported
+# (see "Lookup tables" in docs/SQL_REFERENCE.md).
 [[pipeline]]
 name = "trades_1m"
 sql = """

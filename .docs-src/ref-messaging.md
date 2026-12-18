@@ -840,13 +840,7 @@ SELECT COUNT(*) AS n, SUM(seq) AS total FROM gen;
 
 Each connector is a Cargo feature. The `laminardb` server and the embedded `laminar-db` library turn on the common connectors by default; RabbitMQ, IBM MQ, FIX and FpML are opt-in. The generator source is always built.
 
-The Docker image is built with the server's default features only. The release binaries are built with these feature sets:
-
-| Release binary | Connectors beyond the default build |
-|---|---|
-| `x86_64-unknown-linux-gnu` | every feature: RabbitMQ, IBM MQ, FIX, FpML, Kafka zstd compression, Iceberg on GCS and Azure |
-| `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` | FIX and FpML |
-| `x86_64-unknown-linux-musl` | none (OpenSSL is compiled in) |
+The Docker image is built with the server's default features only. The [binaries table](#install-binaries) lists the optional connectors in each release archive, and the last columns below show where each feature ships and what it needs to build.
 
 | Feature | Turns on | Default build | Docker image | Release binaries | Native dependencies to build from source |
 |---|---|---|---|---|---|

@@ -393,6 +393,8 @@ DROP LOOKUP TABLE [IF EXISTS] <name>
   [connector schema resolution](SCHEMA_RESOLUTION.md).
 - `CREATE OR REPLACE LOOKUP TABLE` is refused; drop the table and create it again.
 - Embedded and single-node mode only: a cluster refuses `CREATE LOOKUP TABLE`.
+- Aggregate before you enrich: a windowed aggregate over a lookup join is not supported. Put the
+  window in one stream and join that stream's output to the lookup table in the next.
 - A database with checkpointing, which includes every server, refuses a password, token or other
   secret in a lookup table's options or connection URI, even as a `${VAR}` reference. Use a
   database role that needs no password from the LaminarDB host, or a database without
@@ -763,7 +765,7 @@ a second; after a topology migration it keeps the last checkpoint of its own top
 runs the new one. A `SELECT` over pgwire or HTTP on a cluster node reads committed checkpoints in
 the same way unless the session asks for the latest cycle, which a cluster node refuses because
 it holds only its part of each view (see section 8). `SUBSCRIBE` to a view reads committed
-checkpoints in the same way, as described below. [Delivery guarantees](DELIVERY_GUARANTEES.md#materialized-view-reads)
+checkpoints in the same way, as described below. [Delivery guarantees](DELIVERY_GUARANTEES.md#materialised-view-reads)
 lists what a committed read guarantees and the fault soak that checks it.
 
 An append-only view's interval retention follows one event-time frontier per view, committed

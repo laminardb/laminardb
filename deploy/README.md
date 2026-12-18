@@ -174,25 +174,15 @@ Each release has one archive per target and a `SHA256SUMS` file.
 Every archive also has the default connectors listed under [What the image contains](#what-the-image-contains).
 The IBM MQ connector loads the IBM MQ client library at run time, so install that library too.
 
-Archive names carry the release tag (`laminardb-server-<target>-<tag>.tar.gz`, `.zip` on Windows),
-so look the tag up first:
-
-```bash
-TAG=$(curl -fsSL https://api.github.com/repos/laminardb/laminardb/releases/latest \
-  | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
-TARGET=x86_64-unknown-linux-gnu
-ASSET="laminardb-server-$TARGET-$TAG.tar.gz"
-curl -fLO "https://github.com/laminardb/laminardb/releases/download/$TAG/$ASSET"
-curl -fLO "https://github.com/laminardb/laminardb/releases/download/$TAG/SHA256SUMS"
-grep " $ASSET\$" SHA256SUMS | sha256sum -c -    # macOS: shasum -a 256 -c -
-mkdir -p laminardb && tar -xzf "$ASSET" -C laminardb
-./laminardb/laminardb --version
-```
+Archive names carry the release tag (`laminardb-server-<target>-<tag>.tar.gz`, `.zip` on Windows).
+The [install commands in the README](../README.md#install) look the tag up, download the archive
+and `SHA256SUMS`, check the checksum and extract the binary; set `TARGET` to the row above that
+matches the host.
 
 With the GitHub CLI, `gh release download --repo laminardb/laminardb --pattern "laminardb-server-$TARGET-*" --pattern SHA256SUMS`
 fetches the same files from the latest release.
 
-The archive has no top-level folder, which is why the commands extract it into one. It holds the
+The archive has no top-level folder, which is why the install commands extract it into one. It holds the
 `laminardb` binary (`laminardb.exe` on Windows), `README.md`, `LICENSE`, third-party licence
 notices under `licenses/`, and `examples/laminardb.toml`.
 

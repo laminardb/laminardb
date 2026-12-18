@@ -282,7 +282,7 @@ recent level is rejected. A read that passes its 30 second deadline (a `min_epoc
 commits, or no checkpoint yet holding a recent read's records) answers 504; a recent read whose
 source cannot be asked how far it has been written answers 502; other read errors, including a
 recent read of a view over a source that cannot report it, answer 400. See
-[Delivery guarantees](../../docs/DELIVERY_GUARANTEES.md#materialized-view-reads). While a cluster node completes a coordinated recovery round, it keeps answering reads and
+[Delivery guarantees](../../docs/DELIVERY_GUARANTEES.md#materialised-view-reads). While a cluster node completes a coordinated recovery round, it keeps answering reads and
 keeps `/ws/{name}` subscriptions open; other statements and routes answer 503 until it ends.
 
 Supported cluster DDL returns an asynchronous migration receipt. See the main
@@ -290,7 +290,7 @@ README's [topology support and limits](../../README.md#change-a-running-clusters
 
 ## Postgres Wire Protocol
 
-When `[server].pgwire_bind` is set, the server also listens for Postgres clients over the simple and extended query protocols. A cluster node opens the listener when it starts serving and closes it, with every session, when it stops. Like HTTP SQL reads and WebSocket subscriptions, it keeps answering committed reads while the node completes a coordinated recovery round (see [Delivery guarantees](../../docs/DELIVERY_GUARANTEES.md#materialized-view-reads)):
+When `[server].pgwire_bind` is set, the server also listens for Postgres clients over the simple and extended query protocols. A cluster node opens the listener when it starts serving and closes it, with every session, when it stops. Like HTTP SQL reads and WebSocket subscriptions, it keeps answering committed reads while the node completes a coordinated recovery round (see [Delivery guarantees](../../docs/DELIVERY_GUARANTEES.md#materialised-view-reads)):
 
 - `SELECT` reads the database, with the same read levels as `POST /api/v1/sql`, chosen per connection: `SET laminar.read_level = 'latest' | 'committed' | 'recent' | 'default'` and `SET laminar.min_epoch = <n>`. `SHOW laminar.read_epoch` returns the epoch of the connection's last committed or recent read, and later committed and recent reads on the connection read no earlier epoch. A recent read fails with `0A000` when a source behind its views cannot report how far it has been written, `58000` when one cannot be reached, and `57014` when no checkpoint holds every source within 30 seconds. Rows stream as the client reads them; statements with bind parameters are rejected (`0A000`).
 

@@ -211,7 +211,7 @@ completes a recovery round, protected routes answer 503; during recovery, SQL re
 | Route | Returns 200 when | Returns 503 when |
 |---|---|---|
 | `GET /health` | The pipeline is in any state except `Stopped`, including `Faulted` | The pipeline is `Stopped` |
-| `GET /ready` | The node is serving, no recovery round is running, and the pipeline is `Running` | Starting, fenced, recovering, or the pipeline is not `Running` |
+| `GET /ready` | The node is serving, no recovery round is running, and the pipeline is `Running` or a planned cluster topology change is under way | Starting, fenced, recovering, or the pipeline is not `Running` outside a topology change |
 
 A faulted pipeline is healthy but not ready, so a liveness probe on `/health` does not restart it.
 Use `/ready` for readiness and alerting, and `GET /api/v1/pipeline/status` for the fault reason.
@@ -309,7 +309,7 @@ for every pair, and the test evidence behind each exactly-once composition.
 |---|---|---|
 | Interval join | `trades t JOIN orders o ON t.symbol = o.symbol AND o.ts BETWEEN t.ts AND t.ts + INTERVAL '10' SECOND` | Rows of both inputs until the watermarks pass the bound. Both inputs need watermarks. `INNER`, `LEFT`, `RIGHT`, `FULL`, semi and anti joins. |
 | Temporal join | `trades t LEFT JOIN quotes FOR SYSTEM_TIME AS OF t.ts AS q ON t.symbol = q.symbol` | The versions of the right side, keyed by its primary key, bounded by `temporal_join_idle_history_retention`. `INNER` and `LEFT`. |
-| Lookup join | `orders o JOIN customers c ON o.customer_id = c.id`, where `customers` is a lookup table | The whole table (`replicated`) or a bounded cache (`on-demand`). |
+| Lookup join | `orders o JOIN customers c ON o.customer_id = c.id`, where `customers` is a lookup table | The whole table (`replicated`) or a bounded cache (`on-demand`). Window first and join the window's output: a windowed aggregate over a lookup join is not supported. |
 
 The [SQL reference](https://github.com/laminardb/laminardb/blob/main/docs/SQL_REFERENCE.md#joins)
 covers outer and anti joins, chains of interval joins and the cluster rules.

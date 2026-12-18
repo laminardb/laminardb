@@ -219,24 +219,6 @@
       color: var(--accent);
     }
 
-    .config-table .field-type,
-    .config-table .field-default {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--muted);
-    }
-
-    .config-table .field-type { white-space: nowrap; }
-
-    .config-table .field-required {
-      padding: 0 4px;
-      border: 1px solid var(--border-bright);
-      border-radius: 2px;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: var(--yellow);
-    }
-
     .toml-block {
       margin: 16px 0 28px;
       overflow: hidden;
@@ -272,110 +254,6 @@
       color: var(--ink);
     }
 
-    .source-ref {
-      display: inline-flex;
-      flex-wrap: wrap;
-      align-items: center;
-      max-width: 100%;
-      overflow-wrap: anywhere;
-      gap: 4px;
-      margin: 4px 0 16px;
-      padding: 2px 8px;
-      border: 1px solid var(--border);
-      border-radius: 3px;
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      color: var(--muted);
-    }
-
-    .source-ref a { color: var(--muted); }
-
-    .connector-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-      gap: 0 24px;
-      margin: 24px 0;
-    }
-
-    .connector-card {
-      padding: 14px 0;
-      border-top: 1px solid var(--border);
-    }
-
-    .connector-card h3 {
-      margin: 0 0 2px;
-      font-size: 15px;
-      color: var(--ink);
-    }
-
-    .connector-card a {
-      color: inherit;
-      text-decoration: none;
-    }
-
-    .connector-card a:hover h3 {
-      text-decoration: underline;
-      text-underline-offset: 3px;
-    }
-
-    .connector-card .direction {
-      font-size: 13px;
-      color: var(--muted);
-    }
-
-    .connector-card .feature {
-      display: inline-block;
-      margin-top: 6px;
-      padding: 1px 6px;
-      border-radius: 3px;
-      background: var(--accent-dim);
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      color: var(--accent);
-    }
-
-    .endpoint-row {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: baseline;
-      gap: 10px;
-      padding: 7px 0;
-      border-bottom: 1px solid var(--border);
-      font-size: 13.5px;
-    }
-
-    .endpoint-row:last-child { border-bottom: none; }
-
-    .endpoint-method {
-      min-width: 48px;
-      padding: 1px 6px;
-      border-radius: 3px;
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      text-align: center;
-    }
-
-    .method-get {
-      background: var(--accent-dim);
-      color: var(--accent);
-    }
-
-    .method-post {
-      background: var(--surface-subtle);
-      color: var(--ink);
-    }
-
-    .endpoint-path {
-      font-family: var(--font-mono);
-      font-size: 13px;
-      overflow-wrap: anywhere;
-    }
-
-    .endpoint-desc {
-      font-size: 13px;
-      color: var(--muted);
-    }
-
     @media (max-width: 900px) {
       .docs-layout {
         grid-template-columns: minmax(0, 1fr);
@@ -394,8 +272,7 @@
       .docs-sidebar h4 { break-after: avoid; }
 
       .config-table th,
-      .config-table .field-name,
-      .config-table .field-type {
+      .config-table .field-name {
         white-space: normal;
         overflow-wrap: anywhere;
       }
@@ -409,18 +286,12 @@
 
     .breadcrumb { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
     .breadcrumb a { color: var(--muted); }
-    .docs-content .lede { max-width: 740px; color: var(--muted); margin-bottom: 8px; }
+    .docs-content .lede { max-width: 740px; margin-bottom: 8px; }
     .table-scroll { max-width: 100%; overflow-x: auto; margin: 14px 0 18px; }
     .table-scroll .config-table { margin: 0; }
-    .docs-content .note {
-      margin: 14px 0;
-      padding: 10px 14px;
-      border-left: 2px solid var(--accent);
-      background: var(--surface);
-    }
     .docs-content ul, .docs-content ol { margin: 10px 0 14px; padding-left: 22px; }
     .docs-content li + li { margin-top: 6px; }
-    .facts {
+    .fact-list {
       display: grid;
       grid-template-columns: max-content minmax(0, 1fr);
       gap: 4px 16px;
@@ -428,7 +299,7 @@
       margin: 12px 0 16px;
       font-size: 14px;
     }
-    .facts dt {
+    .fact-list dt {
       font-family: var(--font-mono);
       font-size: 11px;
       letter-spacing: 0.12em;
@@ -436,7 +307,7 @@
       color: var(--muted);
       padding-top: 3px;
     }
-    .facts dd { margin: 0; }
+    .fact-list dd { margin: 0; }
     .config-table td:not(:last-child) code { white-space: nowrap; }
   </style>
 </head>
@@ -463,6 +334,7 @@
   <div class="docs-layout">
 
     <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <!-- docs:sidebar -->
       <h4>Get started</h4>
       <a href="#install">Install</a>
       <a href="#connect">Connect</a>
@@ -510,6 +382,7 @@
       <a href="#delivery">Delivery guarantees</a>
       <a href="#joins">Joins</a>
       <a href="#embedded">Embedding in Rust</a>
+      <!-- /docs:sidebar -->
     </aside>
 
     <main class="docs-content" id="main">
@@ -517,6 +390,7 @@
 <nav class="breadcrumb" aria-label="Breadcrumb"><a href="../">Home</a> <span aria-hidden="true">&rsaquo;</span> <span>Docs</span></nav>
 <h1 class="docs-title">LaminarDB reference</h1>
 <p class="lede">How to install LaminarDB, connect to it, configure the server and every connector, and run it in production. It describes the latest release; the <a href="https://github.com/laminardb/laminardb/blob/main/CHANGELOG.md">changelog</a> lists what each release changed, and the <a href="https://github.com/laminardb/laminardb/blob/main/docs/SQL_REFERENCE.md">SQL reference</a> covers the query language.</p>
+<!-- docs:content -->
 <h2 id="install">Install</h2>
 <p>LaminarDB ships as a Docker image, as prebuilt binaries for six targets, as a Helm chart, and as the <code>laminar-db</code> crate for embedding. Every route runs the same engine.</p>
 <h3 id="install-docker">Docker</h3>
@@ -939,7 +813,7 @@ complete = "writer"</code></pre></div>
 <p>Lookup tables run embedded or on a single node; a cluster refuses them. The <a href="#delivery">delivery guarantees</a> section gives each source and sink's guarantee on one node and in a cluster. Formats are described under <a href="#formats">formats</a>, FpML under <a href="#fpml">FpML</a>, and object-store credentials under <a href="#object-storage">object storage</a>.</p>
 <h3 id="kafka-source">Kafka source</h3>
 <p>Reads one or more Kafka topics and turns each message value into one row, for example <code>CREATE SOURCE trades (...) FROM KAFKA ('bootstrap.servers' = '...', 'topic' = 'trades', 'group.id' = '...', 'startup.mode' = 'earliest') FORMAT JSON</code>. Under at-least-once and exactly-once the source assigns partitions itself and keeps the next offset of every partition in the checkpoint, so recovery resumes from the checkpoint and not from the consumer group.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (each partition is read by the node that owns its vnode).</dd><dt>Delivery</dt><dd>exactly-once with an exactly-once sink, <code>isolation.level = read_committed</code> and a fixed start position; at-least-once under the same start rules; best effort in embedded and single-node mode only (a cluster refuses best effort).</dd><dt>Build</dt><dd><code>kafka</code> feature, on by default in the embedded library and the server; included in every release binary and the Docker image.</dd><dt>Formats</dt><dd>JSON (default), CSV, RAW, DEBEZIUM, AVRO, and FPML in builds with the <code>fpml</code> feature (see <a href="#formats">Formats</a>).</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (each partition is read by the node that owns its vnode).</dd><dt>Delivery</dt><dd>exactly-once with an exactly-once sink, <code>isolation.level = read_committed</code> and a fixed start position; at-least-once under the same start rules; best effort in embedded and single-node mode only (a cluster refuses best effort).</dd><dt>Build</dt><dd><code>kafka</code> feature, on by default in the embedded library and the server; included in every release binary and the Docker image.</dd><dt>Formats</dt><dd>JSON (default), CSV, RAW, DEBEZIUM, AVRO, and FPML in builds with the <code>fpml</code> feature (see <a href="#formats">Formats</a>).</dd></dl>
 <p>Options are given in the <code>FROM KAFKA (...)</code> list, or in a server TOML <code>[source.properties]</code> table. The format is the <code>FORMAT</code> clause (TOML <code>format</code>); a <code>'format'</code> option is refused. Keys the connector does not recognise are ignored without an error, so check spelling against the tables below. Values may use <code>${VAR}</code> and <code>${VAR:-default}</code>.</p>
 <h4>Connection</h4>
 <div class="table-scroll"><table class="config-table">
@@ -1087,7 +961,7 @@ complete = "writer"</code></pre></div>
 ) FORMAT JSON;</code></pre></div>
 <h3 id="kafka-sink">Kafka sink</h3>
 <p>Writes each row of a stream or materialised view to a Kafka topic, for example <code>CREATE SINK totals_out FROM totals INTO KAFKA ('bootstrap.servers' = '...', 'topic' = '...') FORMAT JSON</code>. It writes an append log (<code>envelope = 'append'</code>) or a keyed changelog with delete tombstones (<code>envelope = 'upsert'</code>). The producer is always idempotent with <code>acks=all</code>.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (every node writes the rows it produces; an upsert sink needs input placed by its key).</dd><dt>Delivery</dt><dd>exactly-once with <code>commit.topic</code> (and <code>partition.count</code> in a cluster); at-least-once otherwise; best effort in embedded and single-node mode only.</dd><dt>Build</dt><dd><code>kafka</code> feature, on by default; included in every release binary and the Docker image. <code>compression.type = 'zstd'</code> needs the <code>kafka-zstd</code> feature, which only the x86_64 Linux (glibc) release binary has; the Docker image and the other binaries do not.</dd><dt>Formats</dt><dd>JSON (default), CSV, RAW, AVRO. DEBEZIUM and FPML are source-only (see <a href="#formats">Formats</a>).</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (every node writes the rows it produces; an upsert sink needs input placed by its key).</dd><dt>Delivery</dt><dd>exactly-once with <code>commit.topic</code> (and <code>partition.count</code> in a cluster); at-least-once otherwise; best effort in embedded and single-node mode only.</dd><dt>Build</dt><dd><code>kafka</code> feature, on by default; included in every release binary and the Docker image. <code>compression.type = 'zstd'</code> needs the <code>kafka-zstd</code> feature, which only the x86_64 Linux (glibc) release binary has; the Docker image and the other binaries do not.</dd><dt>Formats</dt><dd>JSON (default), CSV, RAW, AVRO. DEBEZIUM and FPML are source-only (see <a href="#formats">Formats</a>).</dd></dl>
 <p>Keys the connector does not recognise are ignored without an error. The delivery guarantee is set for the whole pipeline (<code>[server] delivery</code>, or <code>delivery_guarantee</code> when embedded), not on the sink; a <code>delivery.guarantee</code> option is refused.</p>
 <h4>Connection</h4>
 <div class="table-scroll"><table class="config-table">
@@ -1269,7 +1143,7 @@ CREATE SINK customer_totals_out FROM customer_totals INTO KAFKA (
 ) FORMAT AVRO;</code></pre></div>
 <h3 id="nats-source">NATS source</h3>
 <p>Reads a core NATS subject or a JetStream stream, one row per message: <code>CREATE SOURCE events (...) FROM NATS (...) FORMAT JSON</code>. In JetStream mode the source either reads through a named durable pull consumer, where the broker keeps the position, or with <code>consumer.mode = 'replay'</code> keeps the stream sequence in the LaminarDB checkpoint so that it can replay after a failure.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (replay mode only: an unsplit source runs on one node at a time and moves at a rebalance; with <code>splits</code> each channel is read by its vnode owner).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort with <code>consumer.mode = 'replay'</code>; best effort only in core mode and with a durable consumer, because the broker owns the read position and a checkpoint cannot rewind it.</dd><dt>Build</dt><dd>in every build (<code>nats</code> feature, on by default), including the Docker image and every release binary.</dd><dt>Formats</dt><dd><code>JSON</code> (default), <code>CSV</code>, <code>RAW</code> (alias <code>BYTES</code>), <code>DEBEZIUM</code> (not in replay mode). <code>AVRO</code> and <code>FPML</code> are refused.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (replay mode only: an unsplit source runs on one node at a time and moves at a rebalance; with <code>splits</code> each channel is read by its vnode owner).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort with <code>consumer.mode = 'replay'</code>; best effort only in core mode and with a durable consumer, because the broker owns the read position and a checkpoint cannot rewind it.</dd><dt>Build</dt><dd>in every build (<code>nats</code> feature, on by default), including the Docker image and every release binary.</dd><dt>Formats</dt><dd><code>JSON</code> (default), <code>CSV</code>, <code>RAW</code> (alias <code>BYTES</code>), <code>DEBEZIUM</code> (not in replay mode). <code>AVRO</code> and <code>FPML</code> are refused.</dd></dl>
 <h4>Connection</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -1341,7 +1215,7 @@ CREATE SOURCE orders (
 ) FORMAT JSON;</code></pre></div>
 <h3 id="nats-sink">NATS sink</h3>
 <p>Publishes one NATS message per row: <code>CREATE SINK out FROM enriched INTO NATS (...) FORMAT JSON</code>. In JetStream mode (the default) each publish is acknowledged by the stream, and a checkpoint completes only after every outstanding acknowledgement has arrived. In core mode messages are published without acknowledgement.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (JetStream mode only; every node publishes its own share).</dd><dt>Delivery</dt><dd>at-least-once or best effort in JetStream mode; best effort only in core mode. Exactly-once is refused. With <code>dedup.id.column</code>, the server drops replayed duplicates that arrive inside the stream's duplicate window.</dd><dt>Build</dt><dd>in every build (<code>nats</code> feature, on by default), including the Docker image and every release binary.</dd><dt>Formats</dt><dd><code>JSON</code> (default), <code>CSV</code> (no header), <code>RAW</code> (the query must have exactly one <code>VARCHAR</code> or <code>BYTEA</code> column). <code>DEBEZIUM</code>, <code>AVRO</code> and <code>FPML</code> are refused.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (JetStream mode only; every node publishes its own share).</dd><dt>Delivery</dt><dd>at-least-once or best effort in JetStream mode; best effort only in core mode. Exactly-once is refused. With <code>dedup.id.column</code>, the server drops replayed duplicates that arrive inside the stream's duplicate window.</dd><dt>Build</dt><dd>in every build (<code>nats</code> feature, on by default), including the Docker image and every release binary.</dd><dt>Formats</dt><dd><code>JSON</code> (default), <code>CSV</code> (no header), <code>RAW</code> (the query must have exactly one <code>VARCHAR</code> or <code>BYTEA</code> column). <code>DEBEZIUM</code>, <code>AVRO</code> and <code>FPML</code> are refused.</dd></dl>
 <h4>Target and publishing</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -1392,7 +1266,7 @@ CREATE SINK enriched_out FROM enriched INTO NATS (
 ) FORMAT JSON;</code></pre></div>
 <h3 id="rabbitmq-source">RabbitMQ source</h3>
 <p>Consumes one classic or quorum queue over AMQP 0-9-1 with manual acknowledgements, for example <code>CREATE SOURCE orders (...) FROM RABBITMQ (...) FORMAT JSON</code>. A message is acknowledged only after the checkpoint that contains it is durable; the step-by-step guide is <a href="https://github.com/laminardb/laminardb/blob/main/docs/RABBITMQ.md">RabbitMQ</a>.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (one node at a time, the owner of the source's home vnode; not with <code>FORMAT FPML</code>).</dd><dt>Delivery</dt><dd>at-least-once only, with checkpointing enabled; best effort is refused, and the embedded default is best effort, so set at-least-once explicitly; exactly-once is refused (LDB-5037).</dd><dt>Build</dt><dd><code>rabbitmq</code> feature; not in the Docker image; of the release binaries only x86_64 Linux (glibc) includes it.</dd><dt>Formats</dt><dd>JSON (default), CSV (one message may hold several rows), RAW (alias BYTES; <code>value BYTEA</code> keeps bytes exactly), and FPML with the <code>fpml</code> feature. Avro and Debezium are refused.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (one node at a time, the owner of the source's home vnode; not with <code>FORMAT FPML</code>).</dd><dt>Delivery</dt><dd>at-least-once only, with checkpointing enabled; best effort is refused, and the embedded default is best effort, so set at-least-once explicitly; exactly-once is refused (LDB-5037).</dd><dt>Build</dt><dd><code>rabbitmq</code> feature; not in the Docker image; of the release binaries only x86_64 Linux (glibc) includes it.</dd><dt>Formats</dt><dd>JSON (default), CSV (one message may hold several rows), RAW (alias BYTES; <code>value BYTEA</code> keeps bytes exactly), and FPML with the <code>fpml</code> feature. Avro and Debezium are refused.</dd></dl>
 <h4>Connection</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -1446,7 +1320,7 @@ CREATE SINK enriched_out FROM enriched INTO NATS (
 ) FORMAT JSON;</code></pre></div>
 <h3 id="rabbitmq-sink">RabbitMQ sink</h3>
 <p>Publishes each row as one message to one exchange with publisher confirms, for example <code>CREATE SINK alerts FROM high_value INTO RABBITMQ (...) FORMAT JSON</code>. Each flush, and so each checkpoint, waits until the broker has confirmed every publish; the guide is <a href="https://github.com/laminardb/laminardb/blob/main/docs/RABBITMQ.md">RabbitMQ</a>.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (every node publishes its own share; the sink must read a <code>CREATE STREAM</code>, not a source).</dd><dt>Delivery</dt><dd>at-least-once with <code>delivery.mode = 'persistent'</code> (the default); best effort in embedded and single-node mode; <code>delivery.mode = 'transient'</code> allows best effort only and is refused in a cluster; exactly-once is refused (LDB-5035).</dd><dt>Build</dt><dd><code>rabbitmq</code> feature; not in the Docker image; of the release binaries only x86_64 Linux (glibc) includes it.</dd><dt>Formats</dt><dd>JSON (default), CSV and RAW. FPML, Avro and Debezium are refused.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (every node publishes its own share; the sink must read a <code>CREATE STREAM</code>, not a source).</dd><dt>Delivery</dt><dd>at-least-once with <code>delivery.mode = 'persistent'</code> (the default); best effort in embedded and single-node mode; <code>delivery.mode = 'transient'</code> allows best effort only and is refused in a cluster; exactly-once is refused (LDB-5035).</dd><dt>Build</dt><dd><code>rabbitmq</code> feature; not in the Docker image; of the release binaries only x86_64 Linux (glibc) includes it.</dd><dt>Formats</dt><dd>JSON (default), CSV and RAW. FPML, Avro and Debezium are refused.</dd></dl>
 <h4>Connection</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -1523,7 +1397,7 @@ CREATE SINK out FROM doubled INTO RABBITMQ (
 ) FORMAT JSON;</code></pre></div>
 <h3 id="ibmmq-source">IBM MQ source</h3>
 <p>Gets messages from one local, alias or cluster queue through the MQI under syncpoint, for example <code>CREATE SOURCE payments (...) FROM IBMMQ (...) FORMAT JSON</code>. Each checkpoint's unit of work is committed (<code>MQCMIT</code>) only after the checkpoint is durable, and poison messages follow the queue's own <code>BOTHRESH</code> and <code>BOQNAME</code>; the guide is <a href="https://github.com/laminardb/laminardb/blob/main/docs/IBMMQ.md">IBM MQ</a>.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (one node at a time, the owner of the source's home vnode; only with <code>queue.manager</code> set and not with <code>FORMAT FPML</code>).</dd><dt>Delivery</dt><dd>at-least-once only, with checkpointing enabled; best effort is refused, and the embedded default is best effort, so set at-least-once explicitly; exactly-once is refused (LDB-5037).</dd><dt>Build</dt><dd><code>ibmmq</code> feature; not in the Docker image; of the release binaries only x86_64 Linux (glibc) includes it. The IBM MQ client library must be installed at run time; building needs no IBM software.</dd><dt>Formats</dt><dd>JSON (default), CSV (several rows per message), RAW (alias BYTES; <code>value BYTEA</code> keeps bytes exactly), and FPML with the <code>fpml</code> feature. Avro and Debezium are refused.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (one node at a time, the owner of the source's home vnode; only with <code>queue.manager</code> set and not with <code>FORMAT FPML</code>).</dd><dt>Delivery</dt><dd>at-least-once only, with checkpointing enabled; best effort is refused, and the embedded default is best effort, so set at-least-once explicitly; exactly-once is refused (LDB-5037).</dd><dt>Build</dt><dd><code>ibmmq</code> feature; not in the Docker image; of the release binaries only x86_64 Linux (glibc) includes it. The IBM MQ client library must be installed at run time; building needs no IBM software.</dd><dt>Formats</dt><dd>JSON (default), CSV (several rows per message), RAW (alias BYTES; <code>value BYTEA</code> keeps bytes exactly), and FPML with the <code>fpml</code> feature. Avro and Debezium are refused.</dd></dl>
 <h4>Connection</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -1579,7 +1453,7 @@ CREATE SINK out FROM doubled INTO RABBITMQ (
 ) FORMAT JSON;</code></pre></div>
 <h3 id="ibmmq-sink">IBM MQ sink</h3>
 <p>Puts each row as one message on one queue (local, alias, remote definition or cluster queue) under syncpoint, for example <code>CREATE SINK settled FROM results INTO IBMMQ (...) FORMAT JSON</code>. Every <code>max.uow.messages</code> messages are committed with <code>MQCMIT</code> before the write returns; the guide is <a href="https://github.com/laminardb/laminardb/blob/main/docs/IBMMQ.md">IBM MQ</a>.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (every node puts its own share; the sink must read a <code>CREATE STREAM</code>, not a source).</dd><dt>Delivery</dt><dd>at-least-once with <code>persistence = 'persistent'</code> (the default); best effort in embedded and single-node mode; <code>not-persistent</code> and <code>as-queue-definition</code> allow best effort only and are refused in a cluster; exactly-once is refused (LDB-5035).</dd><dt>Build</dt><dd><code>ibmmq</code> feature; not in the Docker image; of the release binaries only x86_64 Linux (glibc) includes it. The IBM MQ client library must be installed at run time.</dd><dt>Formats</dt><dd>JSON (default), CSV and RAW. FPML, Avro and Debezium are refused.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (every node puts its own share; the sink must read a <code>CREATE STREAM</code>, not a source).</dd><dt>Delivery</dt><dd>at-least-once with <code>persistence = 'persistent'</code> (the default); best effort in embedded and single-node mode; <code>not-persistent</code> and <code>as-queue-definition</code> allow best effort only and are refused in a cluster; exactly-once is refused (LDB-5035).</dd><dt>Build</dt><dd><code>ibmmq</code> feature; not in the Docker image; of the release binaries only x86_64 Linux (glibc) includes it. The IBM MQ client library must be installed at run time.</dd><dt>Formats</dt><dd>JSON (default), CSV and RAW. FPML, Avro and Debezium are refused.</dd></dl>
 <h4>Connection</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -1642,7 +1516,7 @@ CREATE SINK out FROM doubled INTO IBMMQ (
 ) FORMAT JSON;</code></pre></div>
 <h3 id="fix-source">FIX source</h3>
 <p>Connects to a FIX counterparty as an initiator, journals the selected application messages durably on local disk and emits them as typed rows, for example <code>CREATE SOURCE fills (...) FROM FIX (...)</code>. One source owns one session; it sends only session messages (Logon, Heartbeat, ResendRequest, Reject, Logout). The <a href="https://github.com/laminardb/laminardb/blob/main/docs/FIX_SOURCE.md">FIX source guide</a> has the step-by-step setup, the Binance profile and the recovery contract.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded and single-node server. Cluster mode rejects the source before I/O, because its journal and session state live on one node's disk.</dd><dt>Delivery</dt><dd>exactly-once or at-least-once; best effort is refused. Exactly-once also needs every sink in the pipeline to support exactly-once; see each sink's <strong>Delivery</strong> line. Checkpointing must be enabled, because the journal is released only by committed checkpoints.</dd><dt>Build</dt><dd><code>fix</code> feature, off by default. Not in the Docker image. Included in every release binary except x86_64 Linux (musl). Building from source needs CMake and a C++17 compiler, because QuickFIX C++ is vendored and compiled.</dd><dt>Formats</dt><dd>FIX TagValue, decoded natively. A <code>FORMAT</code> clause is rejected. Supported versions are <code>FIX.4.2</code>, <code>FIX.4.4</code> and <code>FIXT.1.1</code> with one FIX 5.0 application version per source.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded and single-node server. Cluster mode rejects the source before I/O, because its journal and session state live on one node's disk.</dd><dt>Delivery</dt><dd>exactly-once or at-least-once; best effort is refused. Exactly-once also needs every sink in the pipeline to support exactly-once; see each sink's <strong>Delivery</strong> line. Checkpointing must be enabled, because the journal is released only by committed checkpoints.</dd><dt>Build</dt><dd><code>fix</code> feature, off by default. Not in the Docker image. Included in every release binary except x86_64 Linux (musl). Building from source needs CMake and a C++17 compiler, because QuickFIX C++ is vendored and compiled.</dd><dt>Formats</dt><dd>FIX TagValue, decoded natively. A <code>FORMAT</code> clause is rejected. Supported versions are <code>FIX.4.2</code>, <code>FIX.4.4</code> and <code>FIXT.1.1</code> with one FIX 5.0 application version per source.</dd></dl>
 <p>Unknown options are rejected before I/O, and no other QuickFIX engine setting can be passed through. Boolean options take exactly <code>true</code> or <code>false</code>.</p>
 <h4>Session</h4>
 <div class="table-scroll"><table class="config-table">
@@ -1801,7 +1675,7 @@ CREATE SINK out FROM doubled INTO IBMMQ (
 );</code></pre></div>
 <h3 id="fpml">FpML format</h3>
 <p>Reads one complete FpML document per file or message, validates it against the pinned FpML 5.13 Recommendation 2 (build 8) confirmation-view schema, checks its internal references and projects it into typed rows through a profile, for example <code>CREATE SOURCE trades FROM FILES (...) FORMAT FPML</code> or <code>CREATE SOURCE messages FROM KAFKA (...) FORMAT FPML</code>. The profile defines the columns, so the source declares none (a watermark may be added). The <a href="https://github.com/laminardb/laminardb/blob/main/docs/FPML_SOURCE.md">FpML guide</a> covers profiles, custom schemas and recovery in detail.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded and single-node server, on these transports: the <a href="#file-source">files source</a> with a local path only (one document per file); the <a href="#kafka-source">Kafka</a>, <a href="#rabbitmq-source">RabbitMQ</a> and <a href="#ibmmq-source">IBM MQ</a> sources (one document per message, one row per document); and <code>fpml.field</code> on the <a href="#fix-source">FIX source</a>. Every transport refuses FpML in a cluster: object-store directories refuse it, Kafka, RabbitMQ and IBM MQ refuse <code>FORMAT FPML</code> there, and the FIX source is node-local.</dd><dt>Delivery</dt><dd>set by the transport, with no extra FpML rule. A local files source or Kafka admits exactly-once, at-least-once and best effort; RabbitMQ and IBM MQ admit at-least-once only; a FIX field admits exactly-once and at-least-once.</dd><dt>Build</dt><dd><code>fpml</code> feature, off by default. Not in the Docker image. Included in every release binary except x86_64 Linux (musl). Building from source needs CMake and a C compiler, because libxml2 is vendored and compiled.</dd><dt>Formats</dt><dd><code>FORMAT FPML</code> on sources only; there is no FpML sink format, and the files sink rejects it. Kafka, RabbitMQ and IBM MQ built without the feature reject <code>FORMAT FPML</code>.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded and single-node server, on these transports: the <a href="#file-source">files source</a> with a local path only (one document per file); the <a href="#kafka-source">Kafka</a>, <a href="#rabbitmq-source">RabbitMQ</a> and <a href="#ibmmq-source">IBM MQ</a> sources (one document per message, one row per document); and <code>fpml.field</code> on the <a href="#fix-source">FIX source</a>. Every transport refuses FpML in a cluster: object-store directories refuse it, Kafka, RabbitMQ and IBM MQ refuse <code>FORMAT FPML</code> there, and the FIX source is node-local.</dd><dt>Delivery</dt><dd>set by the transport, with no extra FpML rule. A local files source or Kafka admits exactly-once, at-least-once and best effort; RabbitMQ and IBM MQ admit at-least-once only; a FIX field admits exactly-once and at-least-once.</dd><dt>Build</dt><dd><code>fpml</code> feature, off by default. Not in the Docker image. Included in every release binary except x86_64 Linux (musl). Building from source needs CMake and a C compiler, because libxml2 is vendored and compiled.</dd><dt>Formats</dt><dd><code>FORMAT FPML</code> on sources only; there is no FpML sink format, and the files sink rejects it. Kafka, RabbitMQ and IBM MQ built without the feature reject <code>FORMAT FPML</code>.</dd></dl>
 <h4>Profile and schema</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -1865,7 +1739,7 @@ CREATE SINK out FROM doubled INTO IBMMQ (
 ) FORMAT FPML;</code></pre></div>
 <h3 id="websocket-source">WebSocket source</h3>
 <p>Connects as a client to one or more <code>ws://</code> or <code>wss://</code> URLs and decodes each text or binary message into rows: <code>CREATE SOURCE feed (...) FROM WEBSOCKET (...) FORMAT JSON</code>. It keeps no read position, so a reconnect can lose or repeat messages.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded and single-node server. A cluster refuses it.</dd><dt>Delivery</dt><dd>best effort only. A server's default <code>at_least_once</code> refuses it, so set <code>[server] delivery = "best_effort"</code>.</dd><dt>Build</dt><dd><code>websocket</code> feature, on by default in the server and the embedded library, including the Docker image and every release binary.</dd><dt>Formats</dt><dd><code>JSON</code> (default, one object per message), <code>CSV</code> (one comma-separated record per message, no header) or <code>BINARY</code> (the whole message into one <code>BYTEA</code> column). Columns must be declared.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded and single-node server. A cluster refuses it.</dd><dt>Delivery</dt><dd>best effort only. A server's default <code>at_least_once</code> refuses it, so set <code>[server] delivery = "best_effort"</code>.</dd><dt>Build</dt><dd><code>websocket</code> feature, on by default in the server and the embedded library, including the Docker image and every release binary.</dd><dt>Formats</dt><dd><code>JSON</code> (default, one object per message), <code>CSV</code> (one comma-separated record per message, no header) or <code>BINARY</code> (the whole message into one <code>BYTEA</code> column). Columns must be declared.</dd></dl>
 <h4>Connection</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -1911,7 +1785,7 @@ CREATE SINK out FROM doubled INTO IBMMQ (
 ) FORMAT JSON;</code></pre></div>
 <h3 id="websocket-sink">WebSocket sink</h3>
 <p>Sends rows as JSON over WebSocket: <code>CREATE SINK live FROM priced INTO WEBSOCKET (...)</code>. In <code>server</code> mode (the default) the sink listens on a TCP port and fans frames out to every subscribed client; in <code>client</code> mode it connects to one external endpoint and sends one JSON text message per row.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded and single-node server. A cluster refuses both modes.</dd><dt>Delivery</dt><dd>best effort only. A server's default <code>at_least_once</code> refuses it, so set <code>[server] delivery = "best_effort"</code>.</dd><dt>Build</dt><dd><code>websocket</code> feature, on by default in the server and the embedded library, including the Docker image and every release binary.</dd><dt>Formats</dt><dd>always JSON. A <code>FORMAT</code> clause is refused.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded and single-node server. A cluster refuses both modes.</dd><dt>Delivery</dt><dd>best effort only. A server's default <code>at_least_once</code> refuses it, so set <code>[server] delivery = "best_effort"</code>.</dd><dt>Build</dt><dd><code>websocket</code> feature, on by default in the server and the embedded library, including the Docker image and every release binary.</dd><dt>Formats</dt><dd>always JSON. A <code>FORMAT</code> clause is refused.</dd></dl>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Option</th>
@@ -1939,7 +1813,7 @@ CREATE SINK live_prices FROM priced INTO WEBSOCKET (
 );</code></pre></div>
 <h3 id="otel-source">OpenTelemetry source</h3>
 <p>Runs an OTLP/gRPC receiver for one signal type (traces, metrics or logs) and turns each export request into rows of a fixed schema: <code>CREATE SOURCE spans FROM OTEL (...)</code>. Run one source, on its own port, per signal. There is no <code>FORMAT</code> clause.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded and single-node server. A cluster refuses it.</dd><dt>Delivery</dt><dd>best effort only. A server's default <code>at_least_once</code> refuses it, so set <code>[server] delivery = "best_effort"</code>.</dd><dt>Build</dt><dd>in every build (<code>otel</code> feature, on by default), including the Docker image and every release binary.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded and single-node server. A cluster refuses it.</dd><dt>Delivery</dt><dd>best effort only. A server's default <code>at_least_once</code> refuses it, so set <code>[server] delivery = "best_effort"</code>.</dd><dt>Build</dt><dd>in every build (<code>otel</code> feature, on by default), including the Docker image and every release binary.</dd></dl>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Option</th>
@@ -1977,7 +1851,7 @@ CREATE SOURCE app_logs FROM OTEL (
 );</code></pre></div>
 <h3 id="generator-source">Generator source</h3>
 <p>Emits a numbered sequence at a fixed rate with no external system, for demonstrations, tests and load: <code>CREATE SOURCE gen FROM GENERATOR (...)</code>. Row <code>i</code> is <code>(seq = i, ts_ms = i * 1000 / rows.per.second, value = 'v' || i)</code>, and the output depends only on the position, so the source replays exactly. The schema is fixed: <code>seq BIGINT NOT NULL</code>, <code>ts_ms BIGINT NOT NULL</code>, <code>value VARCHAR NOT NULL</code>; a declared column list must match it in order and name.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (with <code>splits</code> only; each channel is generated by its vnode owner).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort; in a cluster exactly-once or at-least-once, with <code>splits</code>.</dd><dt>Build</dt><dd>always built in; no feature is needed.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (with <code>splits</code> only; each channel is generated by its vnode owner).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort; in a cluster exactly-once or at-least-once, with <code>splits</code>.</dd><dt>Build</dt><dd>always built in; no feature is needed.</dd></dl>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Option</th>
@@ -2001,16 +1875,7 @@ CREATE MATERIALIZED VIEW totals AS
 SELECT COUNT(*) AS n, SUM(seq) AS total FROM gen;</code></pre></div>
 <h3 id="build-features">Build features</h3>
 <p>Each connector is a Cargo feature. The <code>laminardb</code> server and the embedded <code>laminar-db</code> library turn on the common connectors by default; RabbitMQ, IBM MQ, FIX and FpML are opt-in. The generator source is always built.</p>
-<p>The Docker image is built with the server's default features only. The release binaries are built with these feature sets:</p>
-<div class="table-scroll"><table class="config-table">
-<thead><tr>
-<th scope="col">Release binary</th>
-<th scope="col">Connectors beyond the default build</th>
-</tr></thead><tbody>
-<tr><td class="field-name"><code>x86_64-unknown-linux-gnu</code></td><td>every feature: RabbitMQ, IBM MQ, FIX, FpML, Kafka zstd compression, Iceberg on GCS and Azure</td></tr>
-<tr><td class="field-name"><code>aarch64-unknown-linux-gnu</code>, <code>aarch64-apple-darwin</code>, <code>x86_64-apple-darwin</code>, <code>x86_64-pc-windows-msvc</code></td><td>FIX and FpML</td></tr>
-<tr><td class="field-name"><code>x86_64-unknown-linux-musl</code></td><td>none (OpenSSL is compiled in)</td></tr>
-</tbody></table></div>
+<p>The Docker image is built with the server's default features only. The <a href="#install-binaries">binaries table</a> lists the optional connectors in each release archive, and the last columns below show where each feature ships and what it needs to build.</p>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Feature</th>
@@ -2048,7 +1913,7 @@ SELECT COUNT(*) AS n, SUM(seq) AS total FROM gen;</code></pre></div>
 <p>The server release archives include the QuickFIX, libxml2 and FpML licence notices that the <code>fix</code> and <code>fpml</code> features require.</p>
 <h3 id="postgres-cdc">PostgreSQL CDC source</h3>
 <p>Follows one PostgreSQL table through logical replication (<code>pgoutput</code>) and delivers typed rows, with no broker or Debezium in between. Declare the columns you want and the table's primary key: <code>CREATE SOURCE orders (id BIGINT NOT NULL, ..., PRIMARY KEY (id)) FROM "postgres-cdc" (...)</code>. <code>output.mode = 'upsert'</code> (the default) keeps the current row per key: a change is a full-row put, a delete is a key-only delete, and a primary-key change deletes the old key before writing the new row. <code>output.mode = 'changelog'</code> adds a trailing <code>__weight BIGINT NOT NULL</code> column: <code>+1</code> for an inserted or updated-to row, <code>-1</code> for a deleted or updated-from row, so filters and <code>COUNT</code>/<code>SUM</code>/<code>AVG</code>/<code>MIN</code>/<code>MAX</code> totals stay exact as rows change or disappear.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (one node at a time: the owner of the source's home vnode; a survivor resumes from the committed slot position).</dd><dt>Delivery</dt><dd>at-least-once only, with checkpointing enabled; best effort and exactly-once are rejected at startup.</dd><dt>Build</dt><dd><code>postgres-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (one node at a time: the owner of the source's home vnode; a survivor resumes from the committed slot position).</dd><dt>Delivery</dt><dd>at-least-once only, with checkpointing enabled; best effort and exactly-once are rejected at startup.</dd><dt>Build</dt><dd><code>postgres-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
 <h4>Prerequisites</h4>
 <ul><li>PostgreSQL 17 or newer, with <code>wal_level = logical</code> and a free replication slot (<code>max_replication_slots</code>, <code>max_wal_senders</code>). An older server fails with "requires PostgreSQL 17 or newer".</li><li>A role with <code>REPLICATION</code> and <code>SELECT</code> on every declared column that can execute <code>pg_catalog.pg_control_system()</code> and <code>pg_catalog.pg_control_checkpoint()</code>. Stock PostgreSQL 17 allows this; where an administrator or a managed service has revoked them, grant <code>pg_monitor</code> or <code>EXECUTE</code> on both. The source reads the server's system identifier and timeline to bind its checkpoints to that server, and fails if it cannot.</li><li>A publication created <code>FOR TABLE</code> exactly this one table, publishing <code>insert, update, delete, truncate</code> (the default), with no row filter. A column list is allowed. <code>FOR ALL TABLES</code> is rejected.</li><li>An ordinary table (not partitioned, a view or a foreign table) with <code>REPLICA IDENTITY FULL</code> and a primary key that is not <code>DEFERRABLE</code>.</li><li>With <code>snapshot.mode = 'initial'</code>: a primary server, not a standby; row-level security must not filter the role's reads (use a role with <code>BYPASSRLS</code>, or the table owner without <code>FORCE ROW LEVEL SECURITY</code>); primary-key columns with deterministic collations, the column's own collation in the index, and default operator classes.</li></ul>
 <div class="toml-block"><div class="toml-header">Prepare PostgreSQL</div><pre><code class="language-sql">ALTER TABLE public.orders REPLICA IDENTITY FULL;
@@ -2117,7 +1982,7 @@ GRANT SELECT ON public.orders TO laminar;
 );</code></pre></div>
 <h3 id="postgres-sink">PostgreSQL sink</h3>
 <p>Writes a stream to one PostgreSQL table: <code>CREATE SINK orders_mirror FROM orders INTO "postgres-sink" (...)</code>. <code>write.mode = 'append'</code> writes every row with binary <code>COPY</code>. <code>write.mode = 'upsert'</code> inserts or updates by <code>primary.key</code>; with <code>changelog.mode = 'true'</code> it also applies deletes and retractions, so a keyed copy or a running aggregate stays equal to its input. Each flush is one PostgreSQL transaction.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (every node writes the rows it produces; <code>upsert</code> only on input placed by the sink's key).</dd><dt>Delivery</dt><dd>at-least-once, or best effort outside a cluster; exactly-once is rejected. A replay after a crash can repeat appended rows; keyed writes converge.</dd><dt>Build</dt><dd><code>postgres-sink</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (every node writes the rows it produces; <code>upsert</code> only on input placed by the sink's key).</dd><dt>Delivery</dt><dd>at-least-once, or best effort outside a cluster; exactly-once is rejected. A replay after a crash can repeat appended rows; keyed writes converge.</dd><dt>Build</dt><dd><code>postgres-sink</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
 <h4>Prerequisites</h4>
 <ul><li>The target table exists, or <code>auto.create.table = 'true'</code> and the role may create it.</li><li>Existing tables must match the input exactly: the same column names, compatible types and nullability, no <code>GENERATED ALWAYS</code> or identity-always columns, and no required column without a default that the input does not supply. Timestamp columns use the default precision or 6.</li><li><code>upsert</code> needs a valid unique index (not partial, not on expressions) on exactly the <code>primary.key</code> columns.</li><li>With <code>changelog.mode</code>, other unique or exclusion constraints must be <code>DEFERRABLE</code>; the sink defers them to the end of each flush. In a cluster no unique or exclusion constraint other than the primary key is allowed.</li><li>The role needs <code>INSERT</code>, plus <code>UPDATE</code> and <code>DELETE</code> for <code>upsert</code>, and must be able to take a <code>ROW EXCLUSIVE</code> lock on the table.</li></ul>
 <h4>Connection</h4>
@@ -2169,7 +2034,7 @@ CREATE SINK status_totals_pg FROM status_totals INTO "postgres-sink" (
 );</code></pre></div>
 <h3 id="postgres-lookup">PostgreSQL lookup table</h3>
 <p>Enriches a stream with rows from a PostgreSQL table through a lookup join. With <code>strategy = 'replicated'</code> (the default) LaminarDB loads one consistent snapshot of the table when the pipeline starts. With <code>strategy = 'on-demand'</code> it fetches missing keys from PostgreSQL in one query per probe and keeps hot rows in a byte-bounded cache. The same connector also loads a reference table: <code>CREATE TABLE ... WITH ('connector' = 'postgres', ...)</code>. Columns come from the table's catalogue when you declare only the key.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects lookup joins.</dd><dt>Delivery</dt><dd>a replicated table works under every guarantee and keeps the rows it loaded across a restart from a checkpoint; on-demand lookups are rejected under exactly-once, because lookup results are not checkpointed.</dd><dt>Build</dt><dd><code>postgres-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects lookup joins.</dd><dt>Delivery</dt><dd>a replicated table works under every guarantee and keeps the rows it loaded across a restart from a checkpoint; on-demand lookups are rejected under exactly-once, because lookup results are not checkpointed.</dd><dt>Build</dt><dd><code>postgres-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
 <h4>Prerequisites</h4>
 <ul><li>The role needs <code>SELECT</code> on the table; a snapshot load also takes an <code>ACCESS SHARE</code> lock.</li><li><code>on-demand</code> needs exactly one key column, backed by a valid, ready, non-partial unique index whose only column is that key. Key types: <code>SMALLINT</code>, <code>INT</code>, <code>BIGINT</code>, <code>REAL</code>, <code>DOUBLE</code>, <code>BOOLEAN</code>, <code>VARCHAR</code>.</li><li>A replicated snapshot maps <code>bool</code>, <code>int2</code>/<code>int4</code>/<code>int8</code>, <code>float4</code>/<code>float8</code>, <code>text</code>/<code>varchar</code>/<code>char</code>/<code>name</code>, <code>bytea</code>, <code>date</code>, <code>timestamp</code> and <code>timestamptz</code> (as UTC); declare any other column as <code>VARCHAR</code> to read its text form. <code>numeric</code> is not mapped.</li></ul>
 <div class="table-scroll"><table class="config-table">
@@ -2216,7 +2081,7 @@ CREATE SINK status_totals_pg FROM status_totals INTO "postgres-sink" (
 <tr><td class="field-name"><code>insert</code></td><td>One appended row per inserted document. Deletes are skipped; an update or replace stops the source.</td></tr>
 </tbody></table></div>
 <p>The <code>history</code> schema is <code>event_id</code>, <code>event_version</code>, <code>operation</code>, <code>database</code>, <code>collection</code>, <code>collection_uuid</code>, <code>document_key</code>, <code>full_document</code>, <code>update_description</code>, <code>event_details</code>, <code>resume_token</code>, <code>cluster_time_seconds</code>, <code>cluster_time_increment</code>, <code>wall_time</code>, <code>txn_number</code>, <code>lsid</code>, <code>snapshot_id</code>. Document values are canonical Extended JSON v2, and <code>event_id</code> stays the same when an event is replayed.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>history</code> or <code>document</code> with <code>snapshot.mode = 'never'</code>, one node at a time; <code>changelog</code>, <code>insert</code> and <code>snapshot.mode = 'initial'</code> are rejected).</dd><dt>Delivery</dt><dd>at-least-once; best effort only with <code>snapshot.mode = 'never'</code>; <code>snapshot.mode = 'initial'</code> requires checkpointing; exactly-once is rejected.</dd><dt>Build</dt><dd><code>mongodb-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>history</code> or <code>document</code> with <code>snapshot.mode = 'never'</code>, one node at a time; <code>changelog</code>, <code>insert</code> and <code>snapshot.mode = 'initial'</code> are rejected).</dd><dt>Delivery</dt><dd>at-least-once; best effort only with <code>snapshot.mode = 'never'</code>; <code>snapshot.mode = 'initial'</code> requires checkpointing; exactly-once is rejected.</dd><dt>Build</dt><dd><code>mongodb-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
 <h4>Prerequisites</h4>
 <ul><li>A replica set or sharded cluster running MongoDB 6.0 or later; a standalone server is rejected. Atlas M0 and Flex tiers are not supported, because they refuse <code>replSetGetConfig</code>.</li><li>The collection must exist and must not be a view or a time series collection.</li><li>Privileges: <code>changeStream</code> and <code>find</code> on the collection, <code>listCollections</code> on the database, and <code>replSetGetConfig</code> (replica set) or read on <code>config.version</code> (sharded cluster).</li><li><code>document</code>, <code>changelog</code> and <code>full.document.mode = 'required'</code> need pre- and post-images on the collection: <code>db.runCommand({ collMod: "users", changeStreamPreAndPostImages: { enabled: true } })</code>. <code>changelog</code> reads the pre-image too, so images must outlive the source's lag (<code>expireAfterSeconds</code> in the server's <code>changeStreamOptions</code>).</li><li><code>snapshot.mode = 'initial'</code> works on replica sets only.</li></ul>
 <h4>Connection and capture</h4>
@@ -2266,7 +2131,7 @@ CREATE SINK status_totals_pg FROM status_totals INTO "postgres-sink" (
 );</code></pre></div>
 <h3 id="mongodb-sink">MongoDB sink</h3>
 <p>Writes a stream to one MongoDB collection: <code>CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (...)</code>. <code>write.mode = 'insert'</code> appends documents. <code>write.mode = 'upsert'</code> replaces documents by <code>write.mode.key_fields</code>; when the input is a changelog with <code>__weight</code>, it keeps the last change per key and deletes retracted keys. <code>write.mode = 'cdc_replay'</code> applies MongoDB CDC <code>history</code> records to a copy: inserts, replaces and copied documents replace by document key, updates apply the post-image or the update description, deletes delete by key, metadata events write nothing, and destructive lifecycle events stop the sink. Time series collections take <code>insert</code> only.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>insert</code>, and <code>upsert</code> on input placed by its key; <code>cdc_replay</code> is rejected).</dd><dt>Delivery</dt><dd>at-least-once, or best effort outside a cluster; exactly-once is rejected.</dd><dt>Build</dt><dd><code>mongodb-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>insert</code>, and <code>upsert</code> on input placed by its key; <code>cdc_replay</code> is rejected).</dd><dt>Delivery</dt><dd>at-least-once, or best effort outside a cluster; exactly-once is rejected.</dd><dt>Build</dt><dd><code>mongodb-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
 <h4>Prerequisites</h4>
 <ul><li>MongoDB 8.0 or later: every flush is one ordered client-level <code>bulkWrite</code>.</li><li>A standard collection must exist unless <code>auto.create = 'true'</code>. A time series collection is created with the configured options when missing; an existing one must have the same options.</li><li>A collection validator must be a flat <code>$jsonSchema</code> (<code>bsonType</code>, <code>properties</code>, <code>required</code>, <code>additionalProperties</code>) that the input provably satisfies; other validators are rejected.</li><li><code>cdc_replay</code> input must be MongoDB CDC <code>history</code> records, with no <code>_op</code> or <code>__weight</code> column.</li><li>Input types: <code>BOOLEAN</code>, integers up to <code>BIGINT</code> (unsigned up to 32 bits), <code>REAL</code>, <code>DOUBLE</code>, strings, <code>TIMESTAMP</code> (stored as a BSON date in milliseconds) and nulls. <code>DECIMAL</code>, <code>DATE</code>, <code>BYTEA</code> and nested types are rejected.</li></ul>
 <h4>Connection and writes</h4>
@@ -2315,7 +2180,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 );</code></pre></div>
 <h3 id="mongodb-lookup">MongoDB lookup table</h3>
 <p>Enriches a stream with documents from a MongoDB collection through a lookup join. Only <code>strategy = 'on-demand'</code> is available: missing keys are fetched with one <code>$in</code> query per probe and projected into the declared columns, and hot rows stay in a byte-bounded cache.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects lookup joins.</dd><dt>Delivery</dt><dd>at-least-once or best effort; rejected under exactly-once, because lookup results are not checkpointed.</dd><dt>Build</dt><dd><code>mongodb-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects lookup joins.</dd><dt>Delivery</dt><dd>at-least-once or best effort; rejected under exactly-once, because lookup results are not checkpointed.</dd><dt>Build</dt><dd><code>mongodb-cdc</code> feature, on by default; included in every release binary and the Docker image.</dd></dl>
 <h4>Prerequisites</h4>
 <ul><li>Exactly one <code>PRIMARY KEY</code> column, backed by a unique index on that field that is not hidden, not partial and has no collation, or by the <code>_id</code> index.</li><li>Column types <code>INT</code>, <code>BIGINT</code>, <code>DOUBLE</code>, <code>BOOLEAN</code> and <code>VARCHAR</code> only. Declare the columns, unless the collection has a flat, closed <code>$jsonSchema</code> validator to read them from.</li><li>A sharded cluster reached through <code>mongos</code> is rejected.</li></ul>
 <div class="table-scroll"><table class="config-table">
@@ -2343,7 +2208,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 );</code></pre></div>
 <h3 id="delta-source">Delta Lake source</h3>
 <p>Reads a Delta table and turns it into a stream of changes. With <code>read.mode = 'changes'</code> (the default) it emits the table's current rows and then follows the Delta change data feed, commit by commit. With <code>read.mode = 'snapshot'</code> it emits one snapshot and finishes. Every row carries a <code>__weight BIGINT NOT NULL</code> column: <code>+1</code> for an insert or the new image of an update, <code>-1</code> for a delete or the old image of an update. The SQL shape is <code>CREATE SOURCE orders FROM "delta-lake" ('table.path' = 's3://lake/orders')</code>; omit the columns to take them from the table, or declare them, <code>__weight BIGINT NOT NULL</code> included, in which case each declared column must exist in the table with the same type.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>read.mode = 'changes'</code> on an object-store or Unity Catalog table only, read by one node at a time: the owner of the source's home vnode, with a survivor resuming from the committed version).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort with <code>read.mode = 'changes'</code>; at-least-once or best effort with <code>read.mode = 'snapshot'</code>. A cluster runs at-least-once or exactly-once only. The output is a changelog, so every sink downstream must accept retractions.</dd><dt>Build</dt><dd><code>delta</code> feature, on by default; in every release binary and the Docker image.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>read.mode = 'changes'</code> on an object-store or Unity Catalog table only, read by one node at a time: the owner of the source's home vnode, with a survivor resuming from the committed version).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort with <code>read.mode = 'changes'</code>; at-least-once or best effort with <code>read.mode = 'snapshot'</code>. A cluster runs at-least-once or exactly-once only. The output is a changelog, so every sink downstream must accept retractions.</dd><dt>Build</dt><dd><code>delta</code> feature, on by default; in every release binary and the Docker image.</dd></dl>
 <h4>Table and reading</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -2386,7 +2251,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 );</code></pre></div>
 <h3 id="delta-sink">Delta Lake sink</h3>
 <p>Writes a stream to a Delta table: <code>CREATE SINK orders_lake FROM orders_clean INTO "delta-lake" ('table.path' = 's3://lake/orders')</code>. <code>write.mode = 'append'</code> (the default) adds rows. <code>upsert</code> (alias <code>merge</code>) reduces the changes of each flush to the last change per key and applies them with one Delta <code>MERGE</code>. <code>overwrite</code> replaces the whole table at every flush. Under at-least-once each flush with data is one Delta commit, at most about 5 seconds apart while data arrives; under exactly-once the sink stages Parquet files during each checkpoint and publishes the files of every node in one Delta commit.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>append</code> to an object-store or Unity Catalog table only, every node writing its own rows; <code>upsert</code>, <code>overwrite</code>, local paths and AWS Glue Data Catalog tables are rejected).</dd><dt>Delivery</dt><dd>exactly-once with <code>write.mode = 'append'</code> (in a cluster only on an <code>s3://</code> or <code>s3a://</code> table); at-least-once and best effort in every write mode. A cluster runs at-least-once or exactly-once only.</dd><dt>Build</dt><dd><code>delta</code> feature, on by default; in every release binary and the Docker image.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>append</code> to an object-store or Unity Catalog table only, every node writing its own rows; <code>upsert</code>, <code>overwrite</code>, local paths and AWS Glue Data Catalog tables are rejected).</dd><dt>Delivery</dt><dd>exactly-once with <code>write.mode = 'append'</code> (in a cluster only on an <code>s3://</code> or <code>s3a://</code> table); at-least-once and best effort in every write mode. A cluster runs at-least-once or exactly-once only.</dd><dt>Build</dt><dd><code>delta</code> feature, on by default; in every release binary and the Docker image.</dd></dl>
 <h4>Table and writes</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -2467,7 +2332,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 );</code></pre></div>
 <h3 id="delta-lookup">Delta Lake lookup table</h3>
 <p>Enriches a stream from a Delta table through a lookup join. With <code>strategy = 'replicated'</code> (the default) LaminarDB loads the latest version of the table when the pipeline starts. With <code>strategy = 'on-demand'</code> it fetches missing keys with one key-filtered read per probe, pruned by partition and file statistics, and keeps hot rows in a byte-bounded cache. The same connector loads a reference table: <code>CREATE TABLE instruments (isin VARCHAR PRIMARY KEY, ...) WITH (connector = 'delta-lake', "table.path" = 's3://lake/instruments')</code>.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects <code>CREATE LOOKUP TABLE</code> and connector-backed <code>CREATE TABLE</code>.</dd><dt>Delivery</dt><dd>a replicated table works under every guarantee; on-demand lookups are rejected under exactly-once, because lookup results are not checkpointed.</dd><dt>Build</dt><dd><code>delta</code> feature, on by default; in every release binary and the Docker image.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects <code>CREATE LOOKUP TABLE</code> and connector-backed <code>CREATE TABLE</code>.</dd><dt>Delivery</dt><dd>a replicated table works under every guarantee; on-demand lookups are rejected under exactly-once, because lookup results are not checkpointed.</dd><dt>Build</dt><dd><code>delta</code> feature, on by default; in every release binary and the Docker image.</dd></dl>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Option</th>
@@ -2495,7 +2360,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 );</code></pre></div>
 <h3 id="iceberg-source">Apache Iceberg source</h3>
 <p>Reads one Iceberg table through an Iceberg REST catalogue: <code>CREATE SOURCE events (id BIGINT NOT NULL) FROM ICEBERG (...)</code>. <code>read.mode = 'snapshot'</code> (the default) reads one snapshot and finishes. <code>read.mode = 'append'</code> reads a starting snapshot and then follows each new append-only snapshot, data file by data file. Omit the columns to take them from the table, list them in <code>projection</code>, or declare them; declared columns must exist in the table with the same type, and a column declared <code>NOT NULL</code> must be required in the table.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>read.mode = 'append'</code> with <code>read.splits</code> only; each split is read by the owner of its vnode).</dd><dt>Delivery</dt><dd><code>append</code>: exactly-once, at-least-once or best effort, and in a cluster exactly-once or at-least-once. <code>snapshot</code> (the default): best effort only, so it is rejected under the server's default <code>at_least_once</code>; set <code>read.mode = 'append'</code> for a durable pipeline.</dd><dt>Build</dt><dd><code>iceberg</code> feature, on by default: REST catalogue with S3 and local storage, in every release binary and the Docker image. Google Cloud Storage needs the <code>iceberg-gcs</code> feature and Azure needs <code>iceberg-azure</code>; of the published builds only the x86_64 Linux (glibc) binary has them.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (<code>read.mode = 'append'</code> with <code>read.splits</code> only; each split is read by the owner of its vnode).</dd><dt>Delivery</dt><dd><code>append</code>: exactly-once, at-least-once or best effort, and in a cluster exactly-once or at-least-once. <code>snapshot</code> (the default): best effort only, so it is rejected under the server's default <code>at_least_once</code>; set <code>read.mode = 'append'</code> for a durable pipeline.</dd><dt>Build</dt><dd><code>iceberg</code> feature, on by default: REST catalogue with S3 and local storage, in every release binary and the Docker image. Google Cloud Storage needs the <code>iceberg-gcs</code> feature and Azure needs <code>iceberg-azure</code>; of the published builds only the x86_64 Linux (glibc) binary has them.</dd></dl>
 <h4>Catalogue</h4>
 <p>These options apply to the source, the <a href="#iceberg-sink">sink</a> and <a href="#iceberg-lookup">lookup tables</a>.</p>
 <div class="table-scroll"><table class="config-table">
@@ -2581,7 +2446,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 );</code></pre></div>
 <h3 id="iceberg-sink">Apache Iceberg sink</h3>
 <p>Appends a stream to an Iceberg table through an Iceberg REST catalogue: <code>CREATE SINK orders_lake FROM orders_clean INTO ICEBERG (...)</code>. Each commit is an atomic append of new Parquet data files. Under at-least-once every flush with data commits one snapshot. Under exactly-once the sink stages files during each checkpoint and publishes the files of every node in one catalogue commit. The input must be append-only: there is no upsert, overwrite or delete.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (S3, GCS or Azure warehouse, every node writing its own rows; a local <code>fs</code> warehouse is rejected).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort on one node. In a cluster, exactly-once needs a direct <code>s3://</code> or <code>s3a://</code> warehouse, <code>catalog.auth.type</code> <code>none</code> or <code>bearer</code>, and no secret catalogue property other than <code>catalog.property.token</code>; otherwise at-least-once.</dd><dt>Build</dt><dd><code>iceberg</code> feature, on by default (REST catalogue with S3 and local storage), in every release binary and the Docker image. GCS needs <code>iceberg-gcs</code> and Azure <code>iceberg-azure</code>, available only in the x86_64 Linux (glibc) binary.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (S3, GCS or Azure warehouse, every node writing its own rows; a local <code>fs</code> warehouse is rejected).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort on one node. In a cluster, exactly-once needs a direct <code>s3://</code> or <code>s3a://</code> warehouse, <code>catalog.auth.type</code> <code>none</code> or <code>bearer</code>, and no secret catalogue property other than <code>catalog.property.token</code>; otherwise at-least-once.</dd><dt>Build</dt><dd><code>iceberg</code> feature, on by default (REST catalogue with S3 and local storage), in every release binary and the Docker image. GCS needs <code>iceberg-gcs</code> and Azure <code>iceberg-azure</code>, available only in the x86_64 Linux (glibc) binary.</dd></dl>
 <p>Takes every option in the <a href="#iceberg-source">Catalogue</a> and <a href="#iceberg-source">Storage</a> tables of the Iceberg source; <code>table.ref</code> must be <code>main</code>.</p>
 <h4>Writes</h4>
 <div class="table-scroll"><table class="config-table">
@@ -2636,7 +2501,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 );</code></pre></div>
 <h3 id="iceberg-lookup">Apache Iceberg lookup table</h3>
 <p>Enriches a stream from an Iceberg table through a lookup join. With <code>strategy = 'replicated'</code> (the default) LaminarDB loads one snapshot when the pipeline starts. With <code>strategy = 'on-demand'</code> it fetches missing keys with a key-filtered scan, pruned by manifest statistics, reloading table metadata for each fetch, and keeps hot rows in a byte-bounded cache. The same connector loads a reference table: <code>CREATE TABLE ... WITH (connector = 'iceberg', ...)</code>.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects <code>CREATE LOOKUP TABLE</code> and connector-backed <code>CREATE TABLE</code>.</dd><dt>Delivery</dt><dd>a replicated table works under every guarantee; on-demand lookups are rejected under exactly-once, because lookup results are not checkpointed.</dd><dt>Build</dt><dd><code>iceberg</code> feature, on by default; storage features as for the <a href="#iceberg-source">Iceberg source</a>.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects <code>CREATE LOOKUP TABLE</code> and connector-backed <code>CREATE TABLE</code>.</dd><dt>Delivery</dt><dd>a replicated table works under every guarantee; on-demand lookups are rejected under exactly-once, because lookup results are not checkpointed.</dd><dt>Build</dt><dd><code>iceberg</code> feature, on by default; storage features as for the <a href="#iceberg-source">Iceberg source</a>.</dd></dl>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Option</th>
@@ -2664,7 +2529,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 );</code></pre></div>
 <h3 id="file-source">Files source</h3>
 <p>Reads whole files from one directory and emits their rows: <code>CREATE SOURCE trades (...) FROM FILES ('path' = '/data/in') FORMAT CSV</code>. The directory is a local path, watched through file-system events (or polled on network and FUSE mounts on Linux), or an object-store directory (<code>s3://</code>, <code>s3a://</code>, <code>gs://</code>, <code>gcs://</code>, <code>az://</code>, <code>abfs[s]://</code>, <code>wasb[s]://</code>) listed every <code>poll_interval</code>. Only files directly in the directory are read; there is no recursion. Every file is read once: the paths already read are part of each checkpoint. The format comes from the <code>FORMAT</code> clause, or from the file extension in <code>path</code>; writing a <code>'format'</code> option is an error.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster (an object-store directory with <code>splits</code> only; each split is read by the owner of its vnode).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort, for local and object-store directories; in a cluster exactly-once or at-least-once. Exactly-once also needs an exactly-once sink.</dd><dt>Build</dt><dd><code>files</code> feature, on by default; in every release binary and the Docker image. <code>FORMAT FPML</code> needs the <code>fpml</code> feature, in every release binary except the musl one and not in the Docker image.</dd><dt>Formats</dt><dd>CSV, TSV, JSON (one or more top-level objects per file, JSON Lines included), text (one <code>line</code> column), Parquet, Arrow IPC file format and <a href="#fpml">FpML</a>. Object-store directories accept CSV, JSON and text only. See <a href="#formats">formats</a>.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster (an object-store directory with <code>splits</code> only; each split is read by the owner of its vnode).</dd><dt>Delivery</dt><dd>exactly-once, at-least-once or best effort, for local and object-store directories; in a cluster exactly-once or at-least-once. Exactly-once also needs an exactly-once sink.</dd><dt>Build</dt><dd><code>files</code> feature, on by default; in every release binary and the Docker image. <code>FORMAT FPML</code> needs the <code>fpml</code> feature, in every release binary except the musl one and not in the Docker image.</dd><dt>Formats</dt><dd>CSV, TSV, JSON (one or more top-level objects per file, JSON Lines included), text (one <code>line</code> column), Parquet, Arrow IPC file format and <a href="#fpml">FpML</a>. Object-store directories accept CSV, JSON and text only. See <a href="#formats">formats</a>.</dd></dl>
 <h4>Discovery</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -2706,7 +2571,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 ) FORMAT JSON;</code></pre></div>
 <h3 id="file-sink">Files sink</h3>
 <p>Writes an append-only stream to immutable files in one local directory: <code>CREATE SINK out FROM forwarded INTO FILES ('path' = '/data/out') FORMAT JSON</code>. Rows go to temporary <code>.tmp</code> files, which are synced and then renamed into place at each flush; an existing file is never overwritten. Each flush with data publishes a new generation of files named <code>&lt;prefix&gt;_&lt;generation&gt;_&lt;segment&gt;.&lt;extension&gt;</code>, for example <code>part_000042_000.jsonl</code>. The runtime flushes every 5 seconds, at every checkpoint and at shutdown.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects it.</dd><dt>Delivery</dt><dd>at-least-once or best effort; exactly-once is rejected. A failure can repeat rows in a later generation.</dd><dt>Build</dt><dd><code>files</code> feature, on by default; in every release binary and the Docker image.</dd><dt>Formats</dt><dd>CSV (comma-separated, no header row), JSON (one object per line, <code>.jsonl</code>), text (<code>.txt</code>, each row written as a JSON object), Parquet and Arrow IPC file format (<code>.arrow</code>). FpML is rejected.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server; a cluster rejects it.</dd><dt>Delivery</dt><dd>at-least-once or best effort; exactly-once is rejected. A failure can repeat rows in a later generation.</dd><dt>Build</dt><dd><code>files</code> feature, on by default; in every release binary and the Docker image.</dd><dt>Formats</dt><dd>CSV (comma-separated, no header row), JSON (one object per line, <code>.jsonl</code>), text (<code>.txt</code>, each row written as a JSON object), Parquet and Arrow IPC file format (<code>.arrow</code>). FpML is rejected.</dd></dl>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Option</th>
@@ -2730,7 +2595,7 @@ CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (
 ) FORMAT JSON;</code></pre></div>
 <h3 id="object-storage">Object storage</h3>
 <p>Delta Lake tables, Iceberg warehouses, files source directories and checkpoints can live on S3 or an S3-compatible store, Google Cloud Storage or Azure Blob Storage and ADLS Gen2. Delta Lake, the files source and checkpoints share one set of URL rules and option names; Iceberg uses its own <code>storage.*</code> options, listed with the <a href="#iceberg-source">Iceberg source</a>.</p>
-<dl class="facts"><dt>Runs in</dt><dd>embedded, single-node server, cluster. A cluster keeps its checkpoints and control state in an object store.</dd><dt>Build</dt><dd><code>aws</code>, <code>gcs</code> and <code>azure</code> features, on by default in the server and in every release binary and the Docker image. An embedded build with default features reaches Google Cloud Storage through Delta Lake; enable the <code>aws</code> or <code>azure</code> feature for checkpoints or files directories on S3 or Azure.</dd></dl>
+<dl class="fact-list"><dt>Runs in</dt><dd>embedded, single-node server, cluster. A cluster keeps its checkpoints and control state in an object store.</dd><dt>Build</dt><dd><code>aws</code>, <code>gcs</code> and <code>azure</code> features, on by default in the server and in every release binary and the Docker image. An embedded build with default features reaches Google Cloud Storage through Delta Lake; enable the <code>aws</code> or <code>azure</code> feature for checkpoints or files directories on S3 or Azure.</dd></dl>
 <h4>URL schemes</h4>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
@@ -2916,7 +2781,7 @@ aws_secret_access_key = "${CHECKPOINT_SECRET_KEY}"</code></pre></div>
 <th scope="col">Returns 503 when</th>
 </tr></thead><tbody>
 <tr><td class="field-name"><code>GET /health</code></td><td>The pipeline is in any state except <code>Stopped</code>, including <code>Faulted</code></td><td>The pipeline is <code>Stopped</code></td></tr>
-<tr><td class="field-name"><code>GET /ready</code></td><td>The node is serving, no recovery round is running, and the pipeline is <code>Running</code></td><td>Starting, fenced, recovering, or the pipeline is not <code>Running</code></td></tr>
+<tr><td class="field-name"><code>GET /ready</code></td><td>The node is serving, no recovery round is running, and the pipeline is <code>Running</code> or a planned cluster topology change is under way</td><td>Starting, fenced, recovering, or the pipeline is not <code>Running</code> outside a topology change</td></tr>
 </tbody></table></div>
 <p>A faulted pipeline is healthy but not ready, so a liveness probe on <code>/health</code> does not restart it. Use <code>/ready</code> for readiness and alerting, and <code>GET /api/v1/pipeline/status</code> for the fault reason.</p>
 <h3 id="routes">Routes</h3>
@@ -3014,7 +2879,7 @@ aws_secret_access_key = "${CHECKPOINT_SECRET_KEY}"</code></pre></div>
 </tr></thead><tbody>
 <tr><td>Interval join</td><td><code>trades t JOIN orders o ON t.symbol = o.symbol AND o.ts BETWEEN t.ts AND t.ts + INTERVAL '10' SECOND</code></td><td>Rows of both inputs until the watermarks pass the bound. Both inputs need watermarks. <code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, semi and anti joins.</td></tr>
 <tr><td>Temporal join</td><td><code>trades t LEFT JOIN quotes FOR SYSTEM_TIME AS OF t.ts AS q ON t.symbol = q.symbol</code></td><td>The versions of the right side, keyed by its primary key, bounded by <code>temporal_join_idle_history_retention</code>. <code>INNER</code> and <code>LEFT</code>.</td></tr>
-<tr><td>Lookup join</td><td><code>orders o JOIN customers c ON o.customer_id = c.id</code>, where <code>customers</code> is a lookup table</td><td>The whole table (<code>replicated</code>) or a bounded cache (<code>on-demand</code>).</td></tr>
+<tr><td>Lookup join</td><td><code>orders o JOIN customers c ON o.customer_id = c.id</code>, where <code>customers</code> is a lookup table</td><td>The whole table (<code>replicated</code>) or a bounded cache (<code>on-demand</code>). Window first and join the window's output: a windowed aggregate over a lookup join is not supported.</td></tr>
 </tbody></table></div>
 <p>The <a href="https://github.com/laminardb/laminardb/blob/main/docs/SQL_REFERENCE.md#joins">SQL reference</a> covers outer and anti joins, chains of interval joins and the cluster rules.</p>
 <h2 id="prometheus">Monitoring</h2>
@@ -3165,6 +3030,7 @@ source_idle_timeout = "30s"
 url = "file:///var/lib/laminardb/checkpoints"
 interval = "10s"</code></pre></div>
 <p>A minute is written once the watermark passes its end plus five seconds. A topic partition that receives nothing holds the watermark back until <code>source_idle_timeout</code> marks it idle; the window then closes when the next trade arrives on another partition. After a restart, the server restores the last checkpoint and replays Kafka from the offsets it recorded, so either sink may receive a minute twice: give downstream readers a key of <code>symbol</code> and <code>window_start</code>, or move to exactly-once delivery with the Kafka sink and an append-mode Delta table.</p>
+<!-- /docs:content -->
       </article>
     </main>
   </div>

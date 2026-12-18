@@ -66,30 +66,7 @@ A few common starting points:
 
 ## Feature flags
 
-Each connector is a Cargo feature. Most are on by default in `laminar-db` and `laminar-server`; RabbitMQ, IBM MQ, FIX and FpML are opt-in. The generator source is always built.
-
-| Flag | What it enables | On by default |
-|------|----------------|---------------|
-| `kafka` | Kafka source and sink with Avro and a schema registry | yes |
-| `kafka-zstd` | zstd compression in the Kafka client | no |
-| `postgres-cdc` | PostgreSQL CDC (logical replication) source and PostgreSQL lookups | yes |
-| `postgres-sink` | PostgreSQL sink | yes |
-| `mongodb-cdc` | MongoDB change-stream source, sink and lookups | yes |
-| `delta-lake` | Delta Lake source and sink | yes |
-| `delta` | Delta Lake bundle in the server (local, S3, Azure, GCS, Unity Catalog and Glue); `delta-lake-all` in `laminar-db` | yes |
-| `iceberg` | Apache Iceberg source and sink (REST catalogue, S3 and local storage) | yes |
-| `iceberg-gcs`, `iceberg-azure` | Iceberg on Google Cloud Storage and Azure | no |
-| `nats` | NATS source and sink | yes |
-| `websocket` | WebSocket source and sink | yes (not in `laminar-connectors` itself) |
-| `files` | Files source and sink (Auto Loader style) | yes |
-| `parquet-lookup` | Parquet support for lookup tables | yes |
-| `otel` | OpenTelemetry OTLP/gRPC source (traces, metrics, logs) | yes |
-| `rabbitmq` | RabbitMQ source and sink | no |
-| `ibmmq` | IBM MQ source and sink (client library loaded at run time) | no |
-| `fix` | FIX source (vendored QuickFIX; needs CMake and a C++ compiler) | no |
-| `fpml` | FpML format on the files, Kafka, RabbitMQ, IBM MQ and FIX sources (vendored libxml2) | no |
-| `cluster` | Cluster mode | server only |
-| `ffi` | C FFI layer and Arrow C Data Interface | no |
+Each connector is a Cargo feature. Most are on by default in `laminar-db` and `laminar-server`; RabbitMQ, IBM MQ, FIX and FpML are opt-in, and the generator source is always built. The [build features table](https://laminardb.io/docs/#build-features) lists every feature, what it turns on, which builds include it and the native libraries it needs to compile. `laminar-db` also has an `ffi` feature, off by default, for the C FFI layer and the Arrow C Data Interface.
 
 To run tests with a specific connector:
 
@@ -144,6 +121,7 @@ New functionality needs tests, and a bug fix should come with a regression test.
 - **Format**: `cargo +nightly fmt --all` (we use nightly rustfmt for import grouping)
 - **Lint**: `cargo clippy --workspace --all-features --all-targets -- -D warnings` and `cargo clippy --workspace --no-default-features -- -D warnings` (both must be clean)
 - **Docs**: All public APIs need doc comments. We enforce `#![deny(missing_docs)]`.
+- **Site reference**: `site/docs/index.html` is built from the `ref-*.md` parts in `.docs-src/`. Edit a part, run `just docs-site`, and commit the part with the page; CI fails when the two differ or a markdown link is broken.
 - **Errors**: Use `thiserror` in library crates, `anyhow` in the server binary.
 - **Imports**: Group as std, external crates, then internal modules.
 

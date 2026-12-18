@@ -1,8 +1,8 @@
 """Minimal Markdown subset to HTML for the site reference page.
 
 Supports: ## / ### / #### headings with optional {#id}, paragraphs, fenced code with an
-optional label (```toml title="..."), pipe tables, - lists, 1. lists, > notes, inline code,
-**bold**, *em*, [text](url). Raw lines starting with '<' pass through unchanged.
+optional label (```toml title="..."), pipe tables, - lists, 1. lists, **Term:** fact lists,
+inline code, **bold**, *em*, [text](url). Raw lines starting with '<' pass through unchanged.
 """
 import html
 import re
@@ -37,10 +37,7 @@ def heading(line: str) -> str:
 
 
 def table(rows: list[str]) -> str:
-    cells = [
-        [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", r.strip().strip("|"))]
-        for r in rows
-    ]
+    cells = [[c.strip() for c in r.strip().strip("|").split("|")] for r in rows]
     head, body = cells[0], cells[2:]
     out = ['<div class="table-scroll"><table class="config-table">', "<thead><tr>"]
     out += [f'<th scope="col">{inline(c)}</th>' for c in head]
@@ -104,16 +101,10 @@ def convert(src: str) -> str:
                 m = re.match(r"\*\*([^*]+):\*\* (.*)", lines[i])
                 facts.append(f"<dt>{inline(m.group(1))}</dt><dd>{inline(m.group(2))}</dd>")
                 i += 1
-            out.append('<dl class="facts">' + "".join(facts) + "</dl>")
-        elif line.startswith("> "):
-            para = []
-            while i < len(lines) and lines[i].startswith("> "):
-                para.append(lines[i][2:])
-                i += 1
-            out.append(f'<p class="note">{inline(" ".join(para))}</p>')
+            out.append('<dl class="fact-list">' + "".join(facts) + "</dl>")
         else:
             para = []
-            while i < len(lines) and lines[i].strip() and not re.match(r"(#|\||```|<|- |\d+\. |> |\*\*[^*]+:\*\* )", lines[i]):
+            while i < len(lines) and lines[i].strip() and not re.match(r"(#|\||```|<|- |\d+\. |\*\*[^*]+:\*\* )", lines[i]):
                 para.append(lines[i])
                 i += 1
             out.append(f"<p>{inline(' '.join(para))}</p>")
