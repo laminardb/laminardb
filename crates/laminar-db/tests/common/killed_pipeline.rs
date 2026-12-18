@@ -80,3 +80,38 @@ impl Drop for ChildPipeline {
         let _ = self.0.wait();
     }
 }
+
+/// Start a generation with `spawn` and kill it, `kills` times in all, each once `committed_rows`
+/// counts rows it committed of its own, after `check_committed` reads what is committed; returns
+/// the generation started after the last kill.
+///
+/// Every kill follows a committed epoch while later reads are uncommitted, so a broken abort or
+/// resume shows up as a row committed twice.
+pub async fn kill_after_progress(
+    kills: u64,
+    spawn: impl Fn() -> ChildPipeline,
+    committed_rows: impl AsyncFn() -> u64,
+    check_committed: impl AsyncFn(),
+) -> ChildPipeline {
+    let mut seen = committed_rows().await;
+    let mut child = spawn();
+    for kill in 0..kills {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while committed_rows().await <= seen {
+            child.assert_running();
+            assert!(
+                Instant::now() < deadline,
+                "generation {kill} committed nothing new"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        check_committed().await;
+        tokio::time::sleep(Duration::from_millis(100 + 173 * kill % 400)).await;
+        drop(child);
+        // Only what the next generation commits counts as its progress.
+        seen = committed_rows().await;
+        eprintln!("kill {kill}: {seen} rows committed");
+        child = spawn();
+    }
+    child
+}

@@ -24,6 +24,7 @@ use testcontainers::GenericImage;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+use laminar_connectors::checkpoint::SourceCheckpoint;
 use laminar_connectors::config::{encode_arrow_schema_ipc, ConnectorConfig};
 use laminar_connectors::connector::{
     DeliveryGuarantee, SinkConnector, SourceConnector, SourcePosition, SourceStart,
@@ -31,7 +32,7 @@ use laminar_connectors::connector::{
 use laminar_connectors::mongodb::lookup::{MongoLookupSource, MongoLookupSourceConfig};
 use laminar_connectors::mongodb::{
     CollectionKind, FullDocumentMode, MongoDbCdcSource, MongoDbSink, MongoDbSinkConfig,
-    MongoDbSourceConfig, TimeSeriesConfig, TimeSeriesGranularity, WriteMode,
+    MongoDbSourceConfig, SourceOutputMode, TimeSeriesConfig, TimeSeriesGranularity, WriteMode,
 };
 use testcontainers::ImageExt;
 
@@ -794,99 +795,339 @@ async fn invalidate_checkpoint_rejects_recreated_collection() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_token_can_cut_between_events_from_one_mongodb_transaction() {
-    let (_container, uri) = start_mongo().await;
-    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
-    let db = client.database("test_transaction_resume");
-    db.create_collection("docs").await.unwrap();
-    let coll = db.collection::<mongodb::bson::Document>("docs");
+fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> &'a StringArray {
+    batch
+        .column_by_name(name)
+        .unwrap_or_else(|| panic!("no {name} column"))
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+}
 
-    let connector_config = ConnectorConfig::new("mongodb-cdc");
-    let config = MongoDbSourceConfig::new(&uri, "test_transaction_resume", "docs");
-    let mut source = MongoDbCdcSource::new(config, None);
-    source
-        .start(initial_source_start(&connector_config))
-        .await
-        .unwrap();
+/// A history change the source emitted alone, and the checkpoint taken right after it.
+struct EmittedChange {
+    event_id: String,
+    resume_token: String,
+    checkpoint: SourceCheckpoint,
+}
 
-    let mut session = client.start_session().await.unwrap();
-    session.start_transaction().await.unwrap();
-    coll.insert_one(doc! { "seq": 1_i32 })
-        .session(&mut session)
-        .await
-        .unwrap();
-    coll.insert_one(doc! { "seq": 2_i32 })
-        .session(&mut session)
-        .await
-        .unwrap();
-    session.commit_transaction().await.unwrap();
-
-    let first_checkpoint = timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(batch) = source.poll_batch(1).await.unwrap() {
-                let document = batch
-                    .records
-                    .column_by_name("full_document")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap()
-                    .value(0);
-                assert!(
-                    document.contains(r#""seq":{"$numberInt":"1"}"#),
-                    "{document}"
-                );
-                break source.checkpoint();
+/// Emit `count` changes one poll at a time, checkpointing after each.
+async fn emit_one_by_one(source: &mut MongoDbCdcSource, count: usize) -> Vec<EmittedChange> {
+    timeout(Duration::from_secs(60), async {
+        let mut emitted = Vec::with_capacity(count);
+        while emitted.len() < count {
+            match source.poll_batch(1).await.unwrap() {
+                Some(batch) if batch.num_rows() == 1 => emitted.push(EmittedChange {
+                    event_id: string_column(&batch.records, "event_id").value(0).into(),
+                    resume_token: string_column(&batch.records, "resume_token")
+                        .value(0)
+                        .into(),
+                    checkpoint: source.checkpoint(),
+                }),
+                _ => sleep(Duration::from_millis(20)).await,
             }
-            sleep(Duration::from_millis(20)).await;
         }
+        emitted
     })
     .await
-    .expect("first transaction event was not emitted");
-    assert!(first_checkpoint.get_offset("resume_token").is_some());
-    source.close().await.unwrap();
+    .expect("the source did not emit every change")
+}
 
-    let config = MongoDbSourceConfig::new(&uri, "test_transaction_resume", "docs");
-    let mut resumed = MongoDbCdcSource::new(config, None);
-    resumed
+/// The event ids a history source resumed from `checkpoint` emits until it emits `last`.
+async fn event_ids_resumed_through(
+    uri: &str,
+    database: &str,
+    checkpoint: SourceCheckpoint,
+    last: &str,
+) -> Vec<String> {
+    let config = MongoDbSourceConfig::new(uri, database, "docs");
+    let mut source = MongoDbCdcSource::new(config, None);
+    source
         .start(
             SourceStart::new(
-                connector_config,
+                ConnectorConfig::new("mongodb-cdc"),
                 SourcePosition::Resume {
-                    attempt: laminar_core::checkpoint::CheckpointAttempt::canonical(4),
-                    checkpoint: first_checkpoint,
+                    attempt: laminar_core::checkpoint::CheckpointAttempt::canonical(1),
+                    checkpoint,
                 },
-                DeliveryGuarantee::AtLeastOnce,
+                DeliveryGuarantee::ExactlyOnce,
             )
             .unwrap(),
         )
         .await
         .unwrap();
+    let mut ids = Vec::new();
+    poll_ids_through(&mut source, &mut ids, last, |batch| {
+        let column = string_column(batch, "event_id");
+        (0..batch.num_rows())
+            .map(|row| column.value(row).to_string())
+            .collect()
+    })
+    .await;
+    source.close().await.unwrap();
+    ids
+}
 
-    timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(batch) = resumed.poll_batch(1).await.unwrap() {
-                let document = batch
-                    .records
-                    .column_by_name("full_document")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap()
-                    .value(0);
-                assert!(
-                    document.contains(r#""seq":{"$numberInt":"2"}"#),
-                    "{document}"
-                );
-                return;
+/// Every change has its own resume token, and a source resumed from the checkpoint after any
+/// change emits exactly the changes after it.
+async fn assert_every_cut_resumes_at_the_next_change(
+    uri: &str,
+    database: &str,
+    emitted: &[EmittedChange],
+) {
+    let tokens: std::collections::BTreeSet<_> =
+        emitted.iter().map(|change| &change.resume_token).collect();
+    assert_eq!(tokens.len(), emitted.len(), "changes share a resume token");
+    let last = &emitted.last().expect("changes").event_id;
+    for (cut, change) in emitted.iter().enumerate().take(emitted.len() - 1) {
+        let after: Vec<_> = emitted[cut + 1..]
+            .iter()
+            .map(|change| change.event_id.clone())
+            .collect();
+        assert_eq!(
+            event_ids_resumed_through(uri, database, change.checkpoint.clone(), last).await,
+            after,
+            "resumed after change {cut}"
+        );
+    }
+}
+
+/// Several updates to one document, an insert and a delete in one transaction, then a write
+/// outside it: every cut between two of these changes resumes at exactly the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_cut_inside_a_transaction_resumes_at_the_next_change() {
+    let (_container, uri) = start_mongo().await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let database = "test_transaction_cuts";
+    let coll = client
+        .database(database)
+        .collection::<mongodb::bson::Document>("docs");
+    coll.insert_one(doc! { "_id": "a", "v": 0 }).await.unwrap();
+    let config = MongoDbSourceConfig::new(&uri, database, "docs");
+    let mut source = MongoDbCdcSource::new(config, None);
+    source
+        .start(initial_source_start(&ConnectorConfig::new("mongodb-cdc")))
+        .await
+        .unwrap();
+
+    let mut session = client.start_session().await.unwrap();
+    session.start_transaction().await.unwrap();
+    for v in 1..=3 {
+        coll.update_one(doc! { "_id": "a" }, doc! { "$set": { "v": v } })
+            .session(&mut session)
+            .await
+            .unwrap();
+    }
+    coll.insert_one(doc! { "_id": "b", "v": 0 })
+        .session(&mut session)
+        .await
+        .unwrap();
+    coll.update_one(doc! { "_id": "a" }, doc! { "$set": { "v": 4 } })
+        .session(&mut session)
+        .await
+        .unwrap();
+    coll.delete_one(doc! { "_id": "b" })
+        .session(&mut session)
+        .await
+        .unwrap();
+    session.commit_transaction().await.unwrap();
+    coll.insert_one(doc! { "_id": "after" }).await.unwrap();
+
+    let emitted = emit_one_by_one(&mut source, 7).await;
+    source.close().await.unwrap();
+    assert_every_cut_resumes_at_the_next_change(&uri, database, &emitted).await;
+}
+
+/// A transaction larger than one oplog entry is written as several entries; every cut between
+/// its changes, those at an entry boundary included, resumes at exactly the next change.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_cut_inside_a_transaction_of_several_oplog_entries_resumes_at_the_next_change() {
+    const DOCUMENTS: i32 = 20;
+    let (_container, uri) = start_mongo().await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let database = "test_large_transaction_cuts";
+    let coll = client
+        .database(database)
+        .collection::<mongodb::bson::Document>("docs");
+    client
+        .database(database)
+        .create_collection("docs")
+        .await
+        .unwrap();
+    let config = MongoDbSourceConfig::new(&uri, database, "docs");
+    let mut source = MongoDbCdcSource::new(config, None);
+    source
+        .start(initial_source_start(&ConnectorConfig::new("mongodb-cdc")))
+        .await
+        .unwrap();
+
+    // 20 MiB of inserts: more than one 16 MiB oplog entry holds.
+    let payload = "x".repeat(1024 * 1024);
+    let mut session = client.start_session().await.unwrap();
+    session.start_transaction().await.unwrap();
+    for id in 0..DOCUMENTS {
+        coll.insert_one(doc! { "_id": id, "payload": &payload })
+            .session(&mut session)
+            .await
+            .unwrap();
+    }
+    session.commit_transaction().await.unwrap();
+    coll.insert_one(doc! { "_id": "after" }).await.unwrap();
+    let session_id = session.id().get("id").expect("session id").clone();
+    let entries = client
+        .database("local")
+        .collection::<mongodb::bson::Document>("oplog.rs")
+        .count_documents(doc! { "lsid.id": session_id })
+        .await
+        .unwrap();
+    assert!(entries > 1, "the transaction took {entries} oplog entry");
+
+    let emitted = emit_one_by_one(&mut source, usize::try_from(DOCUMENTS).unwrap() + 1).await;
+    source.close().await.unwrap();
+    assert_every_cut_resumes_at_the_next_change(&uri, database, &emitted).await;
+}
+
+/// A copying source of `mode` over `database.collection`, declaring `_id` and `v`.
+fn copying_source_config(
+    uri: &str,
+    database: &str,
+    collection: &str,
+    mode: SourceOutputMode,
+) -> ConnectorConfig {
+    let mut config = ConnectorConfig::new("mongodb-cdc");
+    for (key, value) in [
+        ("connection.uri", uri),
+        ("database", database),
+        ("collection", collection),
+        ("output.mode", &mode.to_string()),
+        ("snapshot.mode", "initial"),
+    ] {
+        config.set(key, value);
+    }
+    let version = Field::new("v", DataType::Int64, true);
+    let fields = match mode {
+        SourceOutputMode::History => return config,
+        SourceOutputMode::Insert => vec![Field::new("_id", DataType::Utf8, true), version],
+        SourceOutputMode::Document => vec![Field::new("_id", DataType::Utf8, false), version],
+        SourceOutputMode::Changelog => vec![
+            Field::new("_id", DataType::Utf8, false),
+            version,
+            Field::new("__weight", DataType::Int64, false),
+        ],
+    };
+    if mode != SourceOutputMode::Insert {
+        config.set("full.document.mode", "required");
+        config.set("_primary_key_columns", "_id");
+    }
+    config.set(
+        "_arrow_schema",
+        encode_arrow_schema_ipc(&Schema::new(fields)),
+    );
+    config
+}
+
+/// The `_id` of every row in `batch`, read from the document key of a history row.
+fn row_ids(batch: &RecordBatch) -> Vec<String> {
+    if batch.column_by_name("document_key").is_none() {
+        let ids = string_column(batch, "_id");
+        return (0..batch.num_rows())
+            .map(|row| ids.value(row).to_string())
+            .collect();
+    }
+    let keys = string_column(batch, "document_key");
+    (0..batch.num_rows())
+        .map(|row| {
+            let key: serde_json::Value = serde_json::from_str(keys.value(row)).unwrap();
+            key["_id"].as_str().expect("string _id").to_string()
+        })
+        .collect()
+}
+
+/// Poll `source` into `ids`, read from each batch by `ids_of`, until it emitted `last`.
+async fn poll_ids_through(
+    source: &mut MongoDbCdcSource,
+    ids: &mut Vec<String>,
+    last: &str,
+    ids_of: fn(&RecordBatch) -> Vec<String>,
+) {
+    let polled = timeout(Duration::from_secs(60), async {
+        while !ids.iter().any(|id| id == last) {
+            match source.poll_batch(100).await.unwrap() {
+                Some(batch) => ids.extend(ids_of(&batch.records)),
+                None => sleep(Duration::from_millis(20)).await,
             }
-            sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .expect("resumeAfter missed the remaining transaction event");
-    resumed.close().await.unwrap();
+    .await;
+    assert!(polled.is_ok(), "no row of {last} after {ids:?}");
+}
+
+/// The row ids a copying `mode` source emits when the copy's snapshot time is the commit time
+/// of the write before it (`a`), followed by one later write (`b`). Retries on a new collection
+/// when another write moved the snapshot time past `a`.
+async fn ids_around_a_write_at_the_snapshot_time(
+    client: &mongodb::Client,
+    uri: &str,
+    mode: SourceOutputMode,
+) -> Vec<String> {
+    let db = client.database("test_snapshot_handoff");
+    for attempt in 0..5 {
+        let collection = format!("{mode}_{attempt}");
+        db.run_command(doc! {
+            "create": &collection,
+            "changeStreamPreAndPostImages": { "enabled": true },
+        })
+        .await
+        .unwrap();
+        let coll = db.collection::<mongodb::bson::Document>(&collection);
+        let mut session = client.start_session().await.unwrap();
+        coll.insert_one(doc! { "_id": "a", "v": 0_i64 })
+            .session(&mut session)
+            .await
+            .unwrap();
+        let written_at = session.operation_time().expect("write time");
+
+        let config = copying_source_config(uri, db.name(), &collection, mode);
+        let parsed = MongoDbSourceConfig::from_config(&config).unwrap();
+        let mut source = MongoDbCdcSource::new(parsed, None);
+        source.start(initial_source_start(&config)).await.unwrap();
+        let cut = source.checkpoint();
+        let written_at = format!("{}.{}", written_at.time, written_at.increment);
+        if cut.get_offset("snapshot_at") != Some(written_at.as_str()) {
+            source.close().await.unwrap();
+            continue;
+        }
+        source.notify_epoch_committed(1, &cut).await.unwrap();
+        let mut ids = Vec::new();
+        poll_ids_through(&mut source, &mut ids, "a", row_ids).await;
+        coll.insert_one(doc! { "_id": "b", "v": 0_i64 })
+            .await
+            .unwrap();
+        poll_ids_through(&mut source, &mut ids, "b", row_ids).await;
+        source.close().await.unwrap();
+        return ids;
+    }
+    panic!("no {mode} snapshot time fell on the write before it");
+}
+
+/// The copy at its snapshot time already holds every write committed at that time, so no output
+/// mode delivers such a write again from the change stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_at_the_snapshot_time_arrives_once_in_every_output_mode() {
+    let (_container, uri) = start_mongo().await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    for mode in [
+        SourceOutputMode::History,
+        SourceOutputMode::Document,
+        SourceOutputMode::Changelog,
+        SourceOutputMode::Insert,
+    ] {
+        assert_eq!(
+            ids_around_a_write_at_the_snapshot_time(&client, &uri, mode).await,
+            ["a", "b"],
+            "output.mode={mode}"
+        );
+    }
 }
 
 // ── Sink Tests ──

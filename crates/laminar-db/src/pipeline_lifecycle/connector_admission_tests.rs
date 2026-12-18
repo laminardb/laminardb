@@ -1158,7 +1158,7 @@ fn a_mongodb_change_stream_runs_in_cluster_on_one_node_at_least_once() {
         assert!(cluster_assignment_scoped(source.contract(config).unwrap()));
         assert_eq!(admit(config, DeliveryGuarantee::AtLeastOnce), Ok(()));
         let error = admit(config, DeliveryGuarantee::ExactlyOnce).unwrap_err();
-        assert!(error.contains("not production-certified"), "{error}");
+        assert!(error.contains("across cluster nodes"), "{error}");
     }
 
     // The initial copy stays rejected in cluster, in either output mode, naming the setting.

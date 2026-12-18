@@ -1054,7 +1054,6 @@ fn contracts_follow_the_output_and_snapshot_modes() {
     let history = source.contract(&valid_connector_config()).unwrap();
     assert_eq!(history.input_mode, SourceInputMode::AppendOnly);
     assert_eq!(history.consistency, SourceConsistency::Replayable);
-    assert!(!history.is_exact_delivery_certified());
 
     let mut document = valid_connector_config();
     document.set("output.mode", "document");
@@ -1087,6 +1086,83 @@ fn contracts_follow_the_output_and_snapshot_modes() {
         .unwrap_err()
         .to_string()
         .contains("max.poll.records"));
+}
+
+#[test]
+fn exactly_once_is_certified_in_every_output_mode_without_an_idle_event_time() {
+    let source = MongoDbCdcSource::new(MongoDbSourceConfig::default(), None);
+    let configured = |options: &[(&str, &str)]| {
+        let mut config = valid_connector_config();
+        for (key, value) in options {
+            config.set(*key, *value);
+        }
+        config
+    };
+    for options in [
+        &[][..],
+        &[("snapshot.mode", "initial")],
+        &[
+            ("output.mode", "document"),
+            ("full.document.mode", "required"),
+        ],
+        &[
+            ("output.mode", "document"),
+            ("full.document.mode", "required"),
+            ("snapshot.mode", "initial"),
+        ],
+        &[
+            ("output.mode", "changelog"),
+            ("full.document.mode", "required"),
+            ("snapshot.mode", "initial"),
+        ],
+        &[("output.mode", "insert")],
+        &[("output.mode", "insert"), ("snapshot.mode", "initial")],
+    ] {
+        assert!(
+            source
+                .contract(&configured(options))
+                .unwrap()
+                .is_exact_delivery_certified(),
+            "{options:?}"
+        );
+    }
+
+    for options in [
+        &[
+            ("output.mode", "document"),
+            ("full.document.mode", "required"),
+            ("change.time.column", "changed_at"),
+            ("change.time.idle.advance", "true"),
+        ][..],
+        &[
+            ("output.mode", "insert"),
+            ("event.time.idle.column", "ts"),
+            ("event.time.idle.max.lag.ms", "5000"),
+        ],
+    ] {
+        let contract = source.contract(&configured(options)).unwrap();
+        assert!(!contract.is_exact_delivery_certified(), "{options:?}");
+    }
+}
+
+#[test]
+fn exactly_once_refuses_a_sharded_cluster() {
+    use super::admission::admit_deployment_for_delivery;
+    use crate::connector::DeliveryGuarantee;
+
+    let sharded = MongoDeploymentIdentity::ShardedCluster("cluster".into());
+    let error =
+        admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &sharded).unwrap_err();
+    assert!(error.to_string().contains("replica sets only"), "{error}");
+    assert!(!error.is_transient());
+    for delivery in [
+        DeliveryGuarantee::AtLeastOnce,
+        DeliveryGuarantee::BestEffort,
+    ] {
+        assert!(admit_deployment_for_delivery(delivery, &sharded).is_ok());
+    }
+    let replica_set = MongoDeploymentIdentity::ReplicaSet("rs0".into());
+    assert!(admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &replica_set).is_ok());
 }
 
 #[tokio::test]
@@ -1252,23 +1328,8 @@ fn cursor_options_execute_supported_source_configuration() {
         increment: 1,
     };
     let snapshot = change_stream_options(&config, Some(&MongoResumePosition::StartAt(at)));
-    assert_eq!(snapshot.start_at_operation_time, Some(at));
-}
-
-#[test]
-fn a_changelog_cursor_requests_pre_images_and_starts_after_its_snapshot_time() {
-    let at = mongodb::bson::Timestamp {
-        time: 5,
-        increment: 1,
-    };
-    let changelog =
-        change_stream_options(&changelog_config(), Some(&MongoResumePosition::StartAt(at)));
-    assert!(matches!(
-        changelog.full_document_before_change,
-        Some(mongodb::options::FullDocumentBeforeChangeType::Required)
-    ));
     assert_eq!(
-        changelog.start_at_operation_time,
+        snapshot.start_at_operation_time,
         Some(mongodb::bson::Timestamp {
             time: 5,
             increment: 2
@@ -1280,21 +1341,24 @@ fn a_changelog_cursor_requests_pre_images_and_starts_after_its_snapshot_time() {
         increment: u32::MAX,
     };
     assert_eq!(
-        change_stream_options(
-            &changelog_config(),
-            Some(&MongoResumePosition::StartAt(last))
-        )
-        .start_at_operation_time,
+        change_stream_options(&config, Some(&MongoResumePosition::StartAt(last)))
+            .start_at_operation_time,
         Some(mongodb::bson::Timestamp {
             time: 6,
             increment: 0
         })
     );
+}
 
-    let document =
-        change_stream_options(&document_config(), Some(&MongoResumePosition::StartAt(at)));
+#[test]
+fn only_a_changelog_cursor_requests_pre_images() {
+    let changelog = change_stream_options(&changelog_config(), None);
+    assert!(matches!(
+        changelog.full_document_before_change,
+        Some(mongodb::options::FullDocumentBeforeChangeType::Required)
+    ));
+    let document = change_stream_options(&document_config(), None);
     assert!(document.full_document_before_change.is_none());
-    assert_eq!(document.start_at_operation_time, Some(at));
 }
 
 #[test]
@@ -1556,21 +1620,9 @@ fn an_insert_stream_is_append_only_needs_no_images_and_stays_out_of_a_cluster() 
 }
 
 #[test]
-fn an_insert_cursor_starts_after_its_snapshot_time() {
-    let at = mongodb::bson::Timestamp {
-        time: 5,
-        increment: 1,
-    };
-    let options = change_stream_options(&insert_config(), Some(&MongoResumePosition::StartAt(at)));
+fn an_insert_cursor_requests_no_images() {
+    let options = change_stream_options(&insert_config(), None);
     assert!(options.full_document.is_none() && options.full_document_before_change.is_none());
-    assert_eq!(
-        options.start_at_operation_time,
-        Some(mongodb::bson::Timestamp {
-            time: 5,
-            increment: 2
-        }),
-        "an appended copy must not be appended again from the stream"
-    );
 }
 
 // ── Lifecycle, cancellation, and ownership ──

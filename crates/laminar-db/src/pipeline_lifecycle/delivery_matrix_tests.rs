@@ -91,6 +91,20 @@ const SOURCES: &[Variant] = &[
         exact_properties: &[],
     },
     Variant {
+        label: "MongoDB change stream (idle event time)",
+        connector: "mongodb-cdc",
+        properties: &[
+            ("connection.uri", "mongodb://localhost:27017"),
+            ("database", "app"),
+            ("collection", "orders"),
+            ("output.mode", "document"),
+            ("full.document.mode", "required"),
+            ("change.time.column", "changed_at"),
+            ("change.time.idle.advance", "true"),
+        ],
+        exact_properties: &[],
+    },
+    Variant {
         label: "Delta Lake change feed",
         connector: "delta-lake",
         properties: &[("table.path", "s3://lake/orders"), ("read.mode", "changes")],

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use arrow::array::AsArray;
 use arrow::datatypes::Int64Type;
 
-use super::killed_pipeline::{location, ChildPipeline};
+use super::killed_pipeline::{kill_after_progress, location, ChildPipeline};
 
 /// How long the last generation may take to commit every id.
 const CATCH_UP: Duration = Duration::from_secs(120);
@@ -82,41 +82,19 @@ fn assert_committed_once(ids: &Committed) {
     );
 }
 
-/// Start a generation with `spawn` and kill it, `kills` times in all, each once it has committed
-/// ids of its own; returns the generation started after the last kill.
-///
-/// Every kill follows a committed epoch while later reads are uncommitted, so a broken abort or
-/// resume shows up as an id committed twice.
+/// [`kill_after_progress`] over the ids the table under `output` committed.
 pub async fn kill_generations(
     output: &Path,
     kills: u64,
     spawn: impl Fn() -> ChildPipeline,
 ) -> ChildPipeline {
-    let mut child = spawn();
-    let mut seen = 0;
-    for kill in 0..kills {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let now = loop {
-            child.assert_running();
-            let now = committed(output).await;
-            if total(&now) > seen {
-                break now;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "generation {kill} committed nothing new"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        assert_committed_once(&now);
-        tokio::time::sleep(Duration::from_millis(100 + 173 * kill % 400)).await;
-        drop(child);
-        // Only what the next generation commits counts as its progress.
-        seen = total(&committed(output).await);
-        eprintln!("kill {kill}: {seen} ids committed");
-        child = spawn();
-    }
-    child
+    kill_after_progress(
+        kills,
+        spawn,
+        async || total(&committed(output).await),
+        async || assert_committed_once(&committed(output).await),
+    )
+    .await
 }
 
 /// Wait until the table holds every id of `0..written` once and no other id, then read it again

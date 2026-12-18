@@ -231,7 +231,7 @@ Reads one collection's change stream with the official MongoDB driver: `CREATE S
 The `history` schema is `event_id`, `event_version`, `operation`, `database`, `collection`, `collection_uuid`, `document_key`, `full_document`, `update_description`, `event_details`, `resume_token`, `cluster_time_seconds`, `cluster_time_increment`, `wall_time`, `txn_number`, `lsid`, `snapshot_id`. Document values are canonical Extended JSON v2, and `event_id` stays the same when an event is replayed.
 
 **Runs in:** embedded, single-node server, cluster (`history` or `document` with `snapshot.mode = 'never'`, one node at a time; `changelog`, `insert` and `snapshot.mode = 'initial'` are rejected).
-**Delivery:** at-least-once; best effort only with `snapshot.mode = 'never'`; `snapshot.mode = 'initial'` requires checkpointing; exactly-once is rejected.
+**Delivery:** exactly-once in embedded and single-node mode on a replica set, unless `change.time.idle.advance` or `event.time.idle.column` is set; otherwise at-least-once, and at-least-once in a cluster; best effort only with `snapshot.mode = 'never'`; `snapshot.mode = 'initial'` requires checkpointing.
 **Build:** `mongodb-cdc` feature, on by default; included in every release binary and the Docker image.
 
 #### Prerequisites
@@ -278,7 +278,7 @@ Removed keys fail with a reason: `batch.size`, `max.buffered.events`, `max.await
 - A missing pre- or post-image stops the source and is never treated as a delete. A drop, rename or recreate of the collection, or a different deployment behind the URI, stops the source, because checkpoints bind the deployment identity and the collection UUID.
 - Network errors, elections and resumable server errors retry with bounded backoff. Authentication failures, rejected resume tokens, missing images and rejected options stop the source with a specific error.
 - An event larger than 16 MiB, or one larger than `max.buffered.bytes`, fails the source; `$changeStreamSplitLargeEvent` is not supported.
-- The initial copy reads in `_id` order at snapshot time T and must finish within the server's `minSnapshotHistoryWindowInSeconds`; otherwise the source fails and the targets must be emptied. A restart during the copy resumes after the last checkpointed `_id`. Changes at exactly T arrive twice in `history` and `document` (consumers tolerate this); `changelog` and `insert` start immediately after T. Use new or empty targets.
+- The initial copy reads in `_id` order at snapshot time T and must finish within the server's `minSnapshotHistoryWindowInSeconds`; otherwise the source fails and the targets must be emptied. A restart during the copy resumes after the last checkpointed `_id`. Every output mode streams from just after T, so each write arrives once. Use new or empty targets.
 - In a cluster a new source starts at the latest change when its first owner opens it, and a source added by a topology change starts at the position recorded when the change was sealed; that position must still be in the oplog.
 - Metrics: `mongodb_cdc_events_received_total`, `mongodb_cdc_bytes_received_total`, `mongodb_cdc_batches_produced_total`, `mongodb_cdc_inserts_total`, `mongodb_cdc_updates_total`, `mongodb_cdc_replaces_total`, `mongodb_cdc_deletes_total`, `mongodb_cdc_lifecycle_events_total`, `mongodb_cdc_metadata_events_skipped_total`, `mongodb_cdc_reconnects_total`, `mongodb_cdc_errors_total`, `mongodb_cdc_snapshot_documents_total`, `mongodb_cdc_snapshot_in_progress`.
 

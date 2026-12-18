@@ -275,6 +275,10 @@ impl SourceContract {
     }
 
     /// Mark a built-in connector whose exact-delivery suite is an engine release gate.
+    ///
+    /// Certification asserts that the source's barrier cut is exact: a restart from the cut reads
+    /// every change after it once and none before it. A cut may still fall between the changes of
+    /// one upstream transaction.
     #[must_use]
     pub(crate) const fn with_exact_delivery_certification(mut self) -> Self {
         self.exact_delivery_certified = true;
