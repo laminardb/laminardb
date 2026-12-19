@@ -66,7 +66,8 @@ keys, conditional publication, content validation on retry, and a durable visibi
 POSIX rename semantics are not emulated over object storage.
 
 Cluster exact-delivery admission remains limited to Kafka, split generator, Delta Lake change
-feed, NATS JetStream replay, MongoDB change stream (`history` or `document` without the copy),
+feed, NATS JetStream replay, MongoDB change stream (`history` or `document` on a replica
+set, with no copy and no idle advance),
 split object-store files or split Iceberg append input with an S3/S3A append-mode Delta sink, a REST-catalogue Iceberg append sink backed by
 S3/S3A storage (not the change feed, whose changes carry retractions), or a Kafka sink with
 `partition.count` set (change feed input only into an upsert topic). Sink startup probes a custom

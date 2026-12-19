@@ -459,9 +459,10 @@ token's contents.
   taking it resumes from there.
 - Exactly-once as on one node: the cut a survivor or the next owner resumes from holds exactly
   the changes emitted before it.
-- A new source starts at the latest change when its first owner opens it. Until a checkpoint
-  commits its position, a restart starts at the latest change again, as a single node does
-  before its first checkpoint. Under exactly-once, nothing it read before then was published.
+- A source present when the cluster starts begins at the latest change when its first owner
+  opens it. Until a checkpoint commits its position, a restart starts at the latest change again,
+  as a single node does before its first checkpoint. Under exactly-once, nothing it read before
+  then was published.
 - A source that a topology change adds to a running cluster starts at the stream position
   recorded when the change was sealed. That position must still be in the oplog when the owner
   opens the source.
