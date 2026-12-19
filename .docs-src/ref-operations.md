@@ -281,7 +281,7 @@ and sink can honour it, and refuses the pipeline if one cannot. It never downgra
 | Generator | exactly-once | exactly-once with `splits` |
 | FIX | exactly-once | refused |
 | PostgreSQL CDC, RabbitMQ, IBM MQ | at-least-once | at-least-once |
-| MongoDB change stream | exactly-once on a replica set | at-least-once |
+| MongoDB change stream | exactly-once on a replica set, without idle event time | exactly-once on a replica set for `history` or `document`, without the copy or idle event time |
 | Iceberg snapshot read, NATS durable consumer, WebSocket, OpenTelemetry | best effort | refused |
 
 | Sink | One node | Cluster |

@@ -56,6 +56,7 @@ pub(super) fn record_consumers(nodes: &[Node], consumers: &mut BTreeSet<usize>) 
 /// Each node's `metric`, zero where a node does not report it.
 #[cfg(any(
     feature = "delta-lake-s3",
+    feature = "mongodb-cdc",
     feature = "nats",
     all(feature = "postgres-cdc", feature = "postgres-sink")
 ))]
@@ -69,6 +70,7 @@ pub(super) fn per_node(nodes: &[Node], metric: &str) -> Vec<f64> {
 /// The one node whose `metric` grows over `window`, as `what` describes it.
 #[cfg(any(
     feature = "delta-lake-s3",
+    feature = "mongodb-cdc",
     all(feature = "postgres-cdc", feature = "postgres-sink")
 ))]
 pub(super) fn growing_node(
@@ -89,6 +91,7 @@ pub(super) fn growing_node(
 /// describes the wait.
 #[cfg(any(
     feature = "delta-lake-s3",
+    feature = "mongodb-cdc",
     feature = "nats",
     all(feature = "postgres-cdc", feature = "postgres-sink")
 ))]
@@ -399,6 +402,61 @@ fn fault_round(
         eprintln!("soak: resumed stale leader node {victim} fenced itself and exited ({status})");
     }
     rejoin(nodes, live, victim, settings, metric, survived)
+}
+
+/// Freeze the one node reading `input` past its process lease, require a survivor to read it from
+/// the committed cut, then resume the frozen node: it must exit fenced. The reading node is the one
+/// whose ingest grows over `window`. Returns the checkpoint the cluster commits after the node
+/// rejoined.
+#[cfg(any(feature = "delta-lake-s3", feature = "mongodb-cdc"))]
+pub(super) fn paused_reader_round(
+    nodes: &mut [Node],
+    live: &mut dyn FnMut(),
+    settings: &SoakSettings,
+    input: &str,
+    window: Duration,
+    latest: DurableCheckpointStatus,
+) -> DurableCheckpointStatus {
+    let reader = growing_node(
+        nodes,
+        live,
+        settings,
+        EVENTS_INGESTED,
+        window,
+        &format!("one node to read {input}"),
+    );
+    let before = per_node(nodes, EVENTS_INGESTED);
+    let paused = nodes[reader].pause();
+    eprintln!("soak: SIGSTOP delivered to node {reader}, which reads {input}");
+    let survived = wait_for_converged_durable_checkpoint(
+        nodes,
+        Instant::now() + settings.recovery_ceiling,
+        &format!("survivor progress with the reader of {input} paused"),
+        Some(latest),
+    );
+    wait_for(
+        &format!("a survivor to read {input}"),
+        settings.recovery_ceiling,
+        || {
+            live();
+            nodes.iter().any(|node| {
+                node.id != reader
+                    && node
+                        .metric(EVENTS_INGESTED)
+                        .is_some_and(|rows| rows > before[node.id])
+            })
+        },
+    );
+    eprintln!("soak: a survivor reads {input} in place of node {reader}");
+    paused.resume_until_fenced_exit(settings.recovery_ceiling);
+    rejoin(
+        nodes,
+        live,
+        reader,
+        settings,
+        CHECKPOINTS_COMPLETED,
+        survived,
+    )
 }
 
 /// Restart the stopped node `victim`, require it to rejoin and advance `metric`, and return the

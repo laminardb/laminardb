@@ -90,7 +90,9 @@ Embedded and single-node deployments use these contracts within their existing
 delivery constraints. Cluster admission remains fail-closed: whole-node reference
 tables/materialised views and unsupported distributed SQL remain rejected.
 Cluster exactly-once still requires Kafka, split generator, Delta Lake change feed, NATS
-JetStream replay, split object-store files or split Iceberg append input and the certified direct S3/S3A append Delta sink, REST-catalogue/direct-S3
+JetStream replay, MongoDB change stream (`history` or `document` on a replica set, with no
+copy and no idle advance), split
+object-store files or split Iceberg append input and the certified direct S3/S3A append Delta sink, REST-catalogue/direct-S3
 append Iceberg sink, or a Kafka sink with `partition.count` set. Schema discovery alone cannot
 certify any composition.
 

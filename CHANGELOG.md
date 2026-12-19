@@ -11,7 +11,10 @@
   later change once; a checkpoint can fall between the changes of one MongoDB transaction. Replica
   sets only: on a sharded cluster an exactly-once source refuses to start. With
   `change.time.idle.advance` or `event.time.idle.column` the source stays at-least-once and an
-  exactly-once pipeline is refused with `LDB-5037`. A cluster still runs the source at-least-once.
+  exactly-once pipeline is refused with `LDB-5037`. In a cluster, `history` and `document` with
+  `snapshot.mode=never` are exactly-once too: the node that takes the change stream over, after a
+  failure or at a handoff, resumes after the committed resume token. A node of an earlier release
+  refuses such a pipeline, so upgrade every node first.
 
 ### Changed
 

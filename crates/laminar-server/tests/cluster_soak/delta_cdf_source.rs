@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -48,13 +48,12 @@ use deltalake::{DeltaTable, TableProperty};
 
 use super::bucket_view::{bucket_sql, converged_reads, runtime, view_sql, Buckets};
 use super::kill_rejoin::{
-    boot, cluster_nodes, growing_node, kill_round, per_node, record_consumers, rejoin,
-    steady_phase, SoakSettings, CHECKPOINTS_COMPLETED, EVENTS_INGESTED,
+    boot, cluster_nodes, kill_round, paused_reader_round, record_consumers, steady_phase,
+    SoakSettings, CHECKPOINTS_COMPLETED,
 };
 use super::{
     delta_append_sink_config, delta_soak_table_uri, env_u64, scoped_soak_storage_url, soak_run_id,
-    wait_for, wait_for_converged_durable_checkpoint, wait_until, DeltaSoakStorage,
-    DurableCheckpointStatus, JoinDelivery, Node, ResolvedExecutable, NODES,
+    wait_until, DeltaSoakStorage, JoinDelivery, ResolvedExecutable, NODES,
 };
 
 const CHANGES: &str = "cdf_bucket_changes";
@@ -139,7 +138,14 @@ fn run(delivery: JoinDelivery) {
             );
         }
     }
-    latest = paused_reader_round(&mut nodes, &mut live, &settings, latest);
+    latest = paused_reader_round(
+        &mut nodes,
+        &mut live,
+        &settings,
+        "the change feed",
+        COMMIT_INTERVAL * 4,
+        latest,
+    );
     record_consumers(&nodes, &mut consumers);
     steady_phase(
         &mut nodes,
@@ -460,55 +466,4 @@ async fn commit(
             .map(|(delta, _)| delta),
     }
     .map_err(|error| format!("Delta commit {round}: {error}"))
-}
-
-/// Freeze the node reading the table past its process lease, require a survivor to read it from
-/// the committed cut, then resume the frozen node: it must exit fenced. Returns the checkpoint
-/// the cluster commits after the node rejoined.
-fn paused_reader_round(
-    nodes: &mut [Node],
-    live: &mut dyn FnMut(),
-    settings: &SoakSettings,
-    latest: DurableCheckpointStatus,
-) -> DurableCheckpointStatus {
-    let reader = growing_node(
-        nodes,
-        live,
-        settings,
-        EVENTS_INGESTED,
-        COMMIT_INTERVAL * 4,
-        "one node to read the change feed",
-    );
-    let before = per_node(nodes, EVENTS_INGESTED);
-    let paused = nodes[reader].pause();
-    eprintln!("soak: SIGSTOP delivered to node {reader}, which reads the change feed");
-    let survived = wait_for_converged_durable_checkpoint(
-        nodes,
-        Instant::now() + settings.recovery_ceiling,
-        "survivor progress with the change-feed reader paused",
-        Some(latest),
-    );
-    wait_for(
-        "a survivor to read the change feed",
-        settings.recovery_ceiling,
-        || {
-            live();
-            nodes.iter().any(|node| {
-                node.id != reader
-                    && node
-                        .metric(EVENTS_INGESTED)
-                        .is_some_and(|rows| rows > before[node.id])
-            })
-        },
-    );
-    eprintln!("soak: a survivor reads the change feed in place of node {reader}");
-    paused.resume_until_fenced_exit(settings.recovery_ceiling);
-    rejoin(
-        nodes,
-        live,
-        reader,
-        settings,
-        CHECKPOINTS_COMPLETED,
-        survived,
-    )
 }
