@@ -896,7 +896,8 @@ async fn a_seeded_view_refuses_a_fail_policy_start_until_the_migrated_pipeline_c
         .await
         .expect("migrate under the backpressure policy");
     db.shutdown().await.expect("shutdown");
-    let commits_at_migration = committed_epochs(storage.path());
+    let commit_at_migration =
+        decision_head(storage.path()).expect("committed")["latest_commit"].clone();
     let open_failing = async |limit: fn(LaminarDbBuilder) -> LaminarDbBuilder| {
         await_namespace_released(storage.path()).await;
         open_built(
@@ -927,7 +928,11 @@ async fn a_seeded_view_refuses_a_fail_policy_start_until_the_migrated_pipeline_c
         }
         db.shutdown().await.expect("shutdown");
         assert_eq!(version_count(storage.path()), 2);
-        assert_eq!(committed_epochs(storage.path()), commits_at_migration);
+        assert_eq!(
+            decision_head(storage.path()).expect("committed")["latest_commit"],
+            commit_at_migration,
+            "a refused start took no checkpoint"
+        );
     }
 
     await_namespace_released(storage.path()).await;
