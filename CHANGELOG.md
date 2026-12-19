@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.46.1]
+
+Upgrading a cluster: 0.46.1 speaks the same cluster protocol as 0.46.0, so nodes can be replaced one
+at a time.
+
 ### Added
 
 - MongoDB CDC: exactly-once delivery in embedded and single-node server mode, in every
