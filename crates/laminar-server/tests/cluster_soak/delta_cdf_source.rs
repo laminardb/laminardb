@@ -14,8 +14,8 @@
 //! The exactly-once leg runs the same rounds with `delivery = exactly_once` and also writes the
 //! aggregate's `EMIT CHANGES` stream to a Delta append table on S3, which keeps each change's
 //! `__weight`. A change committed twice leaves a row whose weights do not net to zero or one, so
-//! after every round the table's weights must net to one row per bucket, and once the writer
-//! stops those rows must equal the aggregate over the final snapshot.
+//! after every kill round the table's weights must net to one row per bucket, and once the
+//! writer stops those rows must equal the aggregate over the final snapshot.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
