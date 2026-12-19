@@ -2852,7 +2852,7 @@ aws_secret_access_key = "${CHECKPOINT_SECRET_KEY}"</code></pre></div>
 <tr><td>Generator</td><td>exactly-once</td><td>exactly-once with <code>splits</code></td></tr>
 <tr><td>FIX</td><td>exactly-once</td><td>refused</td></tr>
 <tr><td>PostgreSQL CDC, RabbitMQ, IBM MQ</td><td>at-least-once</td><td>at-least-once</td></tr>
-<tr><td>MongoDB change stream</td><td>exactly-once on a replica set</td><td>exactly-once on a replica set, without the copy</td></tr>
+<tr><td>MongoDB change stream</td><td>exactly-once on a replica set, without idle event time</td><td>exactly-once on a replica set for <code>history</code> or <code>document</code>, without the copy or idle event time</td></tr>
 <tr><td>Iceberg snapshot read, NATS durable consumer, WebSocket, OpenTelemetry</td><td>best effort</td><td>refused</td></tr>
 </tbody></table></div>
 <div class="table-scroll"><table class="config-table">
