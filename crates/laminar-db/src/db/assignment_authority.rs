@@ -258,6 +258,84 @@ impl LaminarDB {
         receiver_exact && sender_exact
     }
 
+    /// Wait until every peer of `fence` accepts this process's assignment shuffle mesh; `None`
+    /// means the mesh is ready. A recovery round that starts meanwhile keeps the installed
+    /// certificate with intake closed, as an activation that starts during recovery does.
+    pub(super) async fn await_assignment_mesh(
+        &self,
+        controller: &ClusterController,
+        fence: &CheckpointAssignmentFence,
+        expected_drain_transition: Option<&AssignmentDrainTransition>,
+        expected_revision: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<AssignmentAuthorityActivation>, DbError> {
+        let Some(sender) = self.shuffle_sender.lock().clone() else {
+            return Ok(None);
+        };
+        let current_revision = || {
+            self.assignment_authority_revision
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        let mut retry_delay = Duration::from_millis(25);
+        let mut last_error = String::new();
+        loop {
+            if !controller.process_lease_is_live() {
+                self.revoke_cluster_authority();
+                return Ok(Some(AssignmentAuthorityActivation {
+                    installed: false,
+                    intake_open: false,
+                    revision: current_revision(),
+                }));
+            }
+            if current_revision() != expected_revision
+                || controller
+                    .checkpoint_assignment_fence(fence.assignment_version)
+                    .as_ref()
+                    != Some(fence)
+                || controller.checkpoint_drain_transition().as_ref() != expected_drain_transition
+            {
+                return Ok(Some(AssignmentAuthorityActivation {
+                    installed: false,
+                    intake_open: false,
+                    revision: current_revision(),
+                }));
+            }
+            // The round's stop waits for the execution fence this activation holds, and peers that
+            // moved to the round's generation refuse the mesh until it ends.
+            if controller.is_recovering() {
+                return Ok(Some(AssignmentAuthorityActivation {
+                    installed: true,
+                    intake_open: false,
+                    revision: expected_revision,
+                }));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.withdraw_assignment_authority(controller);
+                return Err(DbError::Checkpoint(format!(
+                    "assignment shuffle mesh did not become ready before the activation deadline{last_error}"
+                )));
+            }
+            match tokio::time::timeout_at(deadline, sender.establish_assignment_mesh(fence)).await {
+                Ok(Ok(())) => return Ok(None),
+                Ok(Err(error)) => last_error = format!("; last error: {error}"),
+                Err(_) => {
+                    self.withdraw_assignment_authority(controller);
+                    return Err(DbError::Checkpoint(format!(
+                        "assignment shuffle mesh readiness timed out{last_error}"
+                    )));
+                }
+            }
+            let wake = tokio::time::Instant::now()
+                .checked_add(retry_delay)
+                .map_or(deadline, |wake| wake.min(deadline));
+            tokio::time::sleep_until(wake).await;
+            retry_delay = retry_delay
+                .checked_mul(2)
+                .unwrap_or(Duration::from_millis(250))
+                .min(Duration::from_millis(250));
+        }
+    }
+
     /// Activate watcher-owned authority, retaining an exact installation made by recovery while
     /// the watcher's original deadline expired waiting for assignment serialization.
     pub(crate) async fn activate_watcher_assignment_authority(

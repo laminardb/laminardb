@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cluster: a node that was connecting to the other nodes for a new vnode assignment when a recovery
+  started held that recovery up until `[checkpoint] timeout` ran out (120 s by default), because the
+  other nodes refuse those connections during recovery. It now stops for the recovery after at most
+  one more connection attempt.
+
 ## [0.46.1]
 
 Upgrading a cluster: 0.46.1 speaks the same cluster protocol as 0.46.0, so nodes can be replaced one
