@@ -801,6 +801,12 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Print NATS placement refusals
+        # A refusal the fixture waits out leaves the leg green, and the metadata leader's reasons
+        # are only in its debug log, which stopping the dependencies deletes.
+        if: always() && contains(matrix.services, 'nats')
+        run: docker compose -f tests/docker/compose.yml logs --no-color nats nats-2 nats-3 | grep 'Peer selection' || true
+
       - name: Print dependency diagnostics on failure
         if: failure()
         env:

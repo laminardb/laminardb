@@ -3109,9 +3109,22 @@ async fn assignment_activation_installs_transport_before_controller_publication(
     assert_eq!(controller.checkpoint_drain_transition(), Some(transition));
 }
 
+/// One process of a two-owner assignment whose peer has not installed the certificate, so an
+/// activation waits for its shuffle mesh until the peer does.
 #[cfg(feature = "cluster")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn assignment_activation_revalidates_recovery_admission_after_mesh_wait() {
+struct MeshWaitActivationFixture {
+    db: Arc<LaminarDB>,
+    controller: Arc<laminar_core::cluster::control::ClusterController>,
+    authority: Arc<FaultAuditStore>,
+    local_sender: Arc<laminar_core::shuffle::ShuffleSender>,
+    local_receiver: Arc<laminar_core::shuffle::ShuffleReceiver>,
+    peer_receiver: Arc<laminar_core::shuffle::ShuffleReceiver>,
+    fence: laminar_core::checkpoint::CheckpointAssignmentFence,
+    owner_map: [u64; 2],
+}
+
+#[cfg(feature = "cluster")]
+async fn mesh_wait_activation_fixture() -> MeshWaitActivationFixture {
     use laminar_core::checkpoint::{CheckpointAssignmentFence, CheckpointParticipant};
     use laminar_core::cluster::control::{ClusterController, ClusterKv, InMemoryKv};
     use laminar_core::cluster::discovery::{NodeId, NodeInfo, NodeMetadata, NodeState};
@@ -3202,59 +3215,129 @@ async fn assignment_activation_revalidates_recovery_admission_after_mesh_wait() 
         .await
         .unwrap();
     db.set_source_gate(true);
-    let revision = db
-        .assignment_authority_revision
-        .load(std::sync::atomic::Ordering::Acquire);
-    let absent_authority_reads = authority.absent_authority_reads();
-    let activation = {
-        let db = Arc::clone(&db);
-        let fence = fence.clone();
-        tokio::spawn(async move {
-            db.activate_assignment_authority(
-                &fence,
-                None,
-                revision,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
-            )
-            .await
-        })
-    };
 
-    // Before its mesh wait, the activation's only authority read is its admission snapshot, whose
-    // empty successor probe fixes the fault set it admits.
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while local_sender.assignment_version() == 0
-            || controller.checkpoint_assignment_fence(1).as_ref() != Some(&fence)
-            || authority.absent_authority_reads() <= absent_authority_reads
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("local transport authority was not published");
-    assert!(!activation.is_finished());
-    assert!(db.cluster_intake_fenced());
-    assert_eq!(local_sender.assignment_version(), 1);
-    assert_eq!(local_receiver.assignment_version(), 1);
+    MeshWaitActivationFixture {
+        db,
+        controller,
+        authority,
+        local_sender,
+        local_receiver,
+        peer_receiver,
+        fence,
+        owner_map: [local_id.0, peer_id.0],
+    }
+}
+
+#[cfg(feature = "cluster")]
+impl MeshWaitActivationFixture {
+    /// Start an activation with `timeout` to spare and return once it waits for the mesh: its
+    /// transport and controller certificate are published and its admission snapshot is read.
+    async fn spawn_waiting_activation(
+        &self,
+        timeout: std::time::Duration,
+    ) -> tokio::task::JoinHandle<Result<AssignmentAuthorityActivation, DbError>> {
+        let revision = self
+            .db
+            .assignment_authority_revision
+            .load(std::sync::atomic::Ordering::Acquire);
+        let absent_authority_reads = self.authority.absent_authority_reads();
+        let activation = {
+            let db = Arc::clone(&self.db);
+            let fence = self.fence.clone();
+            tokio::spawn(async move {
+                db.activate_assignment_authority(
+                    &fence,
+                    None,
+                    revision,
+                    tokio::time::Instant::now() + timeout,
+                )
+                .await
+            })
+        };
+        // Before its mesh wait, the activation's only authority read is its admission snapshot,
+        // whose empty successor probe fixes the fault set it admits.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while self.local_sender.assignment_version() == 0
+                || self.controller.checkpoint_assignment_fence(1).as_ref() != Some(&self.fence)
+                || self.authority.absent_authority_reads() <= absent_authority_reads
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("local transport authority was not published");
+        assert!(!activation.is_finished());
+        activation
+    }
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assignment_activation_revalidates_recovery_admission_after_mesh_wait() {
+    let fixture = mesh_wait_activation_fixture().await;
+    let activation = fixture
+        .spawn_waiting_activation(std::time::Duration::from_secs(2))
+        .await;
+    assert!(fixture.db.cluster_intake_fenced());
+    assert_eq!(fixture.local_sender.assignment_version(), 1);
+    assert_eq!(fixture.local_receiver.assignment_version(), 1);
     assert_eq!(
-        controller.checkpoint_assignment_fence(1),
-        Some(fence.clone())
+        fixture.controller.checkpoint_assignment_fence(1),
+        Some(fixture.fence.clone())
     );
 
-    crate::coordinated_recovery::request_local_fault(&controller, &db.pending_recovery_fault)
-        .await
-        .unwrap();
-    peer_receiver
-        .install_assignment_fence(&fence, &[local_id.0, peer_id.0])
+    crate::coordinated_recovery::request_local_fault(
+        &fixture.controller,
+        &fixture.db.pending_recovery_fault,
+    )
+    .await
+    .unwrap();
+    fixture
+        .peer_receiver
+        .install_assignment_fence(&fixture.fence, &fixture.owner_map)
         .unwrap();
     let activated = activation.await.unwrap().unwrap();
     assert!(!activated.installed);
     assert!(!activated.intake_open);
-    assert!(db.cluster_intake_fenced());
-    assert_eq!(local_sender.assignment_version(), 0);
-    assert_eq!(local_receiver.assignment_version(), 0);
-    assert_eq!(controller.checkpoint_assignment_fence(1), None);
-    assert!(!controller.read_fault_reports().await.unwrap().is_empty());
+    assert!(fixture.db.cluster_intake_fenced());
+    assert_eq!(fixture.local_sender.assignment_version(), 0);
+    assert_eq!(fixture.local_receiver.assignment_version(), 0);
+    assert_eq!(fixture.controller.checkpoint_assignment_fence(1), None);
+    assert!(!fixture
+        .controller
+        .read_fault_reports()
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assignment_activation_stops_its_mesh_wait_when_recovery_starts() {
+    let fixture = mesh_wait_activation_fixture().await;
+    let activation = fixture
+        .spawn_waiting_activation(std::time::Duration::from_secs(60))
+        .await;
+    // Let the wait reach its retry loop, where the peer keeps refusing the mesh.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!activation.is_finished());
+
+    fixture.controller.set_recovering(true);
+    let activated = tokio::time::timeout(std::time::Duration::from_secs(5), activation)
+        .await
+        .expect("the activation kept waiting for the mesh after recovery started")
+        .unwrap()
+        .unwrap();
+    assert!(activated.installed);
+    assert!(!activated.intake_open);
+    assert!(fixture.db.cluster_intake_fenced());
+    assert_eq!(fixture.local_sender.assignment_version(), 1);
+    assert_eq!(
+        fixture.controller.checkpoint_assignment_fence(1),
+        Some(fixture.fence.clone())
+    );
+    // Recovery's stop takes this fence to retire the compute generation.
+    assert!(fixture.db.rotation_execution_fence.try_write().is_ok());
 }
 
 #[cfg(feature = "cluster")]
