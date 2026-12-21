@@ -325,7 +325,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs mongodb-rs
-            candidate: "true"
           - label: Cluster ALO MongoDB document temporal source (gossip)
             test: mongodb_document_source::three_node_mongodb_document_temporal_kill9_soak
             features: cluster,aws,kafka,mongodb-cdc
@@ -356,7 +355,6 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs redpanda mongodb mongodb-rs
-            candidate: "true"
           - label: Cluster ALO Iceberg split source (gossip)
             test: iceberg_source::three_node_iceberg_source_kill9_soak
             features: cluster,aws,kafka,iceberg,mongodb-cdc
