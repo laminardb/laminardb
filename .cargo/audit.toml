@@ -1,7 +1,6 @@
 # Valid only with tools/check_dependency_exceptions.py. See security/dependency-exceptions.md.
 [advisories]
 ignore = [
-    "RUSTSEC-2023-0071",
     "RUSTSEC-2024-0436",
     "RUSTSEC-2026-0173",
     "RUSTSEC-2026-0194",

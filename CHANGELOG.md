@@ -8,6 +8,9 @@
   started held that recovery up until `[checkpoint] timeout` ran out (120 s by default), because the
   other nodes refuse those connections during recovery. It now stops for the recovery after at most
   one more connection attempt.
+- Iceberg storage moves to OpenDAL 0.60, whose S3, GCS and Azure signing uses rsa 0.10.0. That
+  release fixes RUSTSEC-2023-0071, a timing side channel in RSA decryption, so its dependency
+  exception is removed.
 
 ## [0.46.1]
 

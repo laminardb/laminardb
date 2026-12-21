@@ -19,7 +19,6 @@ unsound = "all"
 yanked = "deny"
 # Valid only with tools/check_dependency_exceptions.py; expires 2026-12-30.
 ignore = [
-    "RUSTSEC-2023-0071",
     "RUSTSEC-2024-0436",
     "RUSTSEC-2026-0173",
     "RUSTSEC-2026-0194",

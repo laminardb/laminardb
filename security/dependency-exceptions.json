@@ -4,12 +4,6 @@
   "expires": "2026-12-30",
   "exceptions": [
     {
-      "advisory": "RUSTSEC-2023-0071",
-      "crate": "rsa",
-      "version": "0.9.10",
-      "reason": "Accepted residual timing leakage risk; no patched release, reqsign uses randomized signing for cloud authentication."
-    },
-    {
       "advisory": "RUSTSEC-2024-0436",
       "crate": "paste",
       "version": "1.0.15",
@@ -106,10 +100,10 @@
       "checksum": "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
     },
     {
-      "name": "rsa",
-      "version": "0.9.10",
+      "name": "quick-xml",
+      "version": "0.42.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "b8573f03f5883dcaebdfcf4725caa1ecb9c15b2ef50c43a07b816e06799bb12d"
+      "checksum": "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
     }
   ],
   "publication": {

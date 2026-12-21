@@ -17,7 +17,7 @@ EXPECTED_GENERATIONS = (
     ),
     ("Delta kernel", r"^buoyant_kernel$", ("0.28.1",)),
     ("Iceberg", r"^iceberg(?:$|-)", ("0.11.0",)),
-    ("OpenDAL", r"^opendal(?:$|-)", ("0.58.2",)),
+    ("OpenDAL", r"^opendal(?:$|-)", ("0.60.0",)),
     ("SQLParser", r"^sqlparser$", ("0.62.0",)),
 )
 
