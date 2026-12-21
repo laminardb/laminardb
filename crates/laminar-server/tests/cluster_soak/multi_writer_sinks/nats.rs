@@ -4,9 +4,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use async_nats::jetstream::{self, consumer, stream};
+use async_nats::jetstream::context::CreateStreamErrorKind;
+use async_nats::jetstream::{self, consumer, stream, ErrorCode};
 use futures_util::StreamExt as _;
 
 use super::{block_on, setting, Destination, Observed, Oracle};
@@ -16,6 +17,8 @@ const DUPLICATE_WINDOW: Duration = Duration::from_secs(300);
 /// Longer than a soak, so nothing expires unread, and short enough that a replay source runs its
 /// checks for a stream with replicas and `max_age`.
 const MAX_AGE: Duration = Duration::from_secs(15 * 60);
+/// How long a stream's creation waits out the cluster refusing to place its replicas.
+const PLACEMENT_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub(crate) struct Nats {
@@ -67,19 +70,46 @@ subject = "{subject}"
     /// Its duplicate window outlasts a publisher's retries of one message id, and its messages
     /// expire after `MAX_AGE`.
     fn create_file_stream(&self, config: stream::Config) {
+        let config = stream::Config {
+            storage: stream::StorageType::File,
+            num_replicas: 3,
+            duplicate_window: DUPLICATE_WINDOW,
+            max_age: MAX_AGE,
+            ..config
+        };
         block_on(async {
-            self.context()
-                .await
-                .expect("connect to NATS")
-                .create_stream(stream::Config {
-                    storage: stream::StorageType::File,
-                    num_replicas: 3,
-                    duplicate_window: DUPLICATE_WINDOW,
-                    max_age: MAX_AGE,
-                    ..config
-                })
-                .await
-                .expect("create the stream");
+            let context = self.context().await.expect("connect to NATS");
+            let started = Instant::now();
+            let mut was_refused = false;
+            // A cluster formed long before this create can still refuse placement for a while, for
+            // no known reason, so a refusal is waited out.
+            while let Err(error) = context.create_stream(config.clone()).await {
+                let waited = started.elapsed();
+                let is_placement_refusal = matches!(
+                    error.kind(),
+                    CreateStreamErrorKind::JetStream(refusal)
+                        if refusal.error_code() == ErrorCode::CLUSTER_NO_PEERS
+                );
+                assert!(
+                    is_placement_refusal && waited < PLACEMENT_WAIT,
+                    "create the stream after {waited:?}: {error}"
+                );
+                if !was_refused {
+                    eprintln!(
+                        "soak: NATS refused to place stream {}: {error}; retrying",
+                        config.name
+                    );
+                    was_refused = true;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if was_refused {
+                eprintln!(
+                    "soak: NATS placed stream {} after {:?}",
+                    config.name,
+                    started.elapsed()
+                );
+            }
         });
     }
 }

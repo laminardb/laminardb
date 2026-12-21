@@ -140,11 +140,12 @@ services:
 
   # A three-server JetStream cluster: the NATS sink requires a file-backed stream with three
   # replicas. Clients reach it through `nats` only; `--no_advertise` keeps the other servers'
-  # container addresses away from clients outside the network.
+  # container addresses away from clients outside the network. `-D` makes the metadata leader log
+  # each server it passes over when placing a stream's replicas, and why.
   nats:
     image: nats:2.10-alpine
     container_name: laminardb-nats
-    command: ["-js", "-sd", "/data", "-m", "8222", "--server_name", "nats-1",
+    command: ["-D", "-js", "-sd", "/data", "-m", "8222", "--server_name", "nats-1",
               "--cluster_name", "laminar", "--cluster", "nats://0.0.0.0:6222",
               "--routes", "nats://nats-2:6222,nats://nats-3:6222", "--no_advertise"]
     depends_on: [nats-2, nats-3]
@@ -161,14 +162,14 @@ services:
   nats-2:
     image: nats:2.10-alpine
     container_name: laminardb-nats-2
-    command: ["-js", "-sd", "/data", "--server_name", "nats-2", "--cluster_name", "laminar",
+    command: ["-D", "-js", "-sd", "/data", "--server_name", "nats-2", "--cluster_name", "laminar",
               "--cluster", "nats://0.0.0.0:6222",
               "--routes", "nats://nats:6222,nats://nats-3:6222", "--no_advertise"]
 
   nats-3:
     image: nats:2.10-alpine
     container_name: laminardb-nats-3
-    command: ["-js", "-sd", "/data", "--server_name", "nats-3", "--cluster_name", "laminar",
+    command: ["-D", "-js", "-sd", "/data", "--server_name", "nats-3", "--cluster_name", "laminar",
               "--cluster", "nats://0.0.0.0:6222",
               "--routes", "nats://nats:6222,nats://nats-2:6222", "--no_advertise"]
 
