@@ -10,7 +10,7 @@
   one more connection attempt.
 - Iceberg storage moves to OpenDAL 0.60, whose S3, GCS and Azure signing uses rsa 0.10.0. That
   release fixes RUSTSEC-2023-0071, a timing side channel in RSA decryption, so its dependency
-  exception is removed.
+  exception is removed. The remaining exceptions are renewed to 2027-01-29.
 
 ## [0.46.1]
 
