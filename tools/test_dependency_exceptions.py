@@ -1,6 +1,6 @@
 """Exercise the fail-closed boundary of the temporary advisory policy."""
 
-from datetime import date
+from datetime import date, timedelta
 import json
 from pathlib import Path
 import shutil
@@ -20,22 +20,27 @@ class DependencyExceptions(unittest.TestCase):
             shutil.copytree(source / name, self.root / name, ignore=shutil.ignore_patterns("target"))
         for name in ("Cargo.toml", "Cargo.lock", "deny.toml"):
             shutil.copy2(source / name, self.root / name)
+        policy = json.loads((self.root / "security/dependency-exceptions.json").read_text())
+        self.approved = date.fromisoformat(policy["approved"])
+        self.expires = date.fromisoformat(policy["expires"])
+        self.advisory = policy["exceptions"][0]["advisory"]
+        self.package = next(p for p in policy["packages"] if "checksum" in p)
 
     def check(self):
-        validate(self.root, date(2026, 11, 23))
+        validate(self.root, self.approved)
 
     def test_current_and_expiration_boundary(self):
         self.check()
-        validate(self.root, date(2026, 12, 29))
+        validate(self.root, self.expires - timedelta(days=1))
         with self.assertRaisesRegex(ValueError, "expired"):
-            validate(self.root, date(2026, 12, 30))
+            validate(self.root, self.expires)
 
     def test_scanner_disagreement(self):
         for config in (".cargo/audit.toml", "deny.toml"):
             with self.subTest(config=config):
                 path = self.root / config
                 original = path.read_text()
-                path.write_text(original.replace('    "RUSTSEC-2023-0071",\n', ""))
+                path.write_text(original.replace(f'    "{self.advisory}",\n', ""))
                 with self.assertRaisesRegex(ValueError, "approved set"):
                     self.check()
                 path.write_text(original)
@@ -43,19 +48,21 @@ class DependencyExceptions(unittest.TestCase):
     def test_version_source_checksum_and_duplicate_drift(self):
         path = self.root / "Cargo.lock"
         original = path.read_text()
-        start = original.index('name = "rsa"')
+        name, version = self.package["name"], self.package["version"]
+        drifted = f"{version}-drift"
+        start = original.index(f'name = "{name}"\nversion = "{version}"\n')
         end = original.index("[[package]]", start)
         section = original[start:end]
         for old, new in (
-            ('version = "0.9.10"', 'version = "0.9.11"'),
-            ("registry+https://github.com/rust-lang/crates.io-index", "git+https://example.invalid/rsa"),
+            (f'version = "{version}"', f'version = "{drifted}"'),
+            ("registry+https://github.com/rust-lang/crates.io-index", f"git+https://example.invalid/{name}"),
             ('checksum = "', 'checksum = "00'),
         ):
             with self.subTest(change=old):
                 path.write_text(original[:start] + section.replace(old, new) + original[end:])
                 with self.assertRaisesRegex(ValueError, "drifted"):
                     self.check()
-        path.write_text(original + '\n[[package]]\nname = "rsa"\nversion = "0.9.11"\n')
+        path.write_text(original + f'\n[[package]]\nname = "{name}"\nversion = "{drifted}"\n')
         with self.assertRaisesRegex(ValueError, "drifted"):
             self.check()
 
@@ -86,16 +93,16 @@ class DependencyExceptions(unittest.TestCase):
 
     def test_publication_requires_explicit_xml_risk_acceptance(self):
         self.check()
-        validate(self.root, date(2026, 12, 29), publication=True)
+        validate(self.root, self.expires - timedelta(days=1), publication=True)
         with self.assertRaisesRegex(ValueError, "expired"):
-            validate(self.root, date(2026, 12, 30), publication=True)
+            validate(self.root, self.expires, publication=True)
         path = self.root / "security/dependency-exceptions.json"
         policy = json.loads(path.read_text())
         for acceptance in ({}, {"reason": "accepted", "advisories": ["RUSTSEC-2026-0194"]}):
             policy["publication"] = acceptance
             path.write_text(json.dumps(policy))
             with self.assertRaisesRegex(ValueError, "publication is blocked"):
-                validate(self.root, date(2026, 11, 23), publication=True)
+                validate(self.root, self.approved, publication=True)
 
 
 if __name__ == "__main__":
