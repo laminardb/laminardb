@@ -425,9 +425,9 @@ token's contents.
   restart reads every later change once and the sink publishes it once. A checkpoint can fall
   between the changes of one MongoDB transaction; the rest follow in the next one.
   - Replica sets only: on a sharded cluster the source refuses to start.
-  - Not with `change.time.idle.advance` or `event.time.idle.column`, which keep the source at
-    at-least-once: their idle floors follow when empty reads return, which a replay does not
-    reproduce.
+  - [Idle event time](#quiet-collections) is covered too: a restart resumes it from the
+    checkpoint's resume token, so a closed window stays closed. A document that trails by more
+    than the declared `event.time.idle.max.lag.ms` may be dropped as late or kept.
   - A recovery must fall within the oplog window, the pre- and post-image retention and, during
     a copy, the snapshot history window. Outside them the source stops, as at at-least-once.
 - Checkpoints store the last *emitted* resume token, never the reader's newer position, plus a

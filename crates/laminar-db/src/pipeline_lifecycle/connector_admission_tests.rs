@@ -1154,7 +1154,10 @@ fn a_mongodb_change_stream_runs_in_cluster_on_one_node_exactly_once() {
     let mut document = config.clone();
     document.set("output.mode", "document");
     document.set("full.document.mode", "required");
-    for config in [&config, &document] {
+    let mut idle = document.clone();
+    idle.set("change.time.column", "changed_at");
+    idle.set("change.time.idle.advance", "true");
+    for config in [&config, &document, &idle] {
         assert!(cluster_assignment_scoped(source.contract(config).unwrap()));
         assert_eq!(admit(config, DeliveryGuarantee::AtLeastOnce), Ok(()));
         assert_eq!(admit(config, DeliveryGuarantee::ExactlyOnce), Ok(()));
@@ -1172,14 +1175,6 @@ fn a_mongodb_change_stream_runs_in_cluster_on_one_node_exactly_once() {
         ),
         Ok(())
     );
-
-    // An idle event-time floor follows when empty reads return, on one node or in a cluster.
-    let mut idle = document.clone();
-    idle.set("change.time.column", "changed_at");
-    idle.set("change.time.idle.advance", "true");
-    assert_eq!(admit(&idle, DeliveryGuarantee::AtLeastOnce), Ok(()));
-    let error = admit(&idle, DeliveryGuarantee::ExactlyOnce).unwrap_err();
-    assert!(error.contains("not production-certified"), "{error}");
 
     // The initial copy stays rejected in cluster, in either output mode, naming the setting.
     for base in [&config, &document] {

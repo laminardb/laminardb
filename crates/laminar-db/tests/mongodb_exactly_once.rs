@@ -14,9 +14,8 @@
 //! MongoDB is unreachable unless `LAMINAR_REQUIRE_MONGODB_CDC=1`.
 
 #![cfg(all(feature = "mongodb-cdc", feature = "delta-lake"))]
-#![allow(clippy::disallowed_types)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,11 +28,14 @@ use futures_util::TryStreamExt;
 use mongodb::bson::{doc, Document};
 use mongodb::{Client, Collection};
 
+#[path = "common/delta_table.rs"]
+mod delta_table;
 #[path = "common/killed_pipeline.rs"]
 mod killed_pipeline;
 #[path = "common/mongodb.rs"]
 mod mongodb_fixture;
 
+use delta_table::query_table;
 use killed_pipeline::{kill_after_progress, location, run_until_killed, ChildPipeline};
 use mongodb_fixture::{collection_with_images, mongo, unique, MONGO_RS3_URI, MONGO_URI};
 
@@ -260,29 +262,6 @@ async fn collection_versions(docs: &Collection<Document>) -> BTreeMap<i64, i64> 
         .collect()
 }
 
-/// The result of `query` over the output table, registered as `t`; empty until the sink created
-/// the table.
-async fn query_output(output: &Path, query: &str) -> Vec<RecordBatch> {
-    let ctx = datafusion::prelude::SessionContext::new();
-    if laminar_connectors::lakehouse::delta_table_provider::register_delta_table(
-        &ctx,
-        "t",
-        &location(output),
-        HashMap::new(),
-    )
-    .await
-    .is_err()
-    {
-        return Vec::new();
-    }
-    ctx.sql(query)
-        .await
-        .expect("plan the output scan")
-        .collect()
-        .await
-        .expect("read the output table")
-}
-
 fn strings(batch: &RecordBatch, column: usize) -> Vec<Option<String>> {
     let column = arrow::compute::cast(batch.column(column), &DataType::Utf8).expect("text");
     let column = column.as_string::<i32>();
@@ -307,7 +286,7 @@ async fn streamed_rows(mode: OutputMode, output: &Path) -> u64 {
         OutputMode::Changelog => "__weight < 0",
         OutputMode::History => "operation <> 'snapshot'",
     };
-    query_output(output, &format!("SELECT count(*) FROM t WHERE {streamed}"))
+    query_table(output, &format!("SELECT count(*) FROM t WHERE {streamed}"))
         .await
         .first()
         .map_or(0, |count| {
@@ -330,7 +309,7 @@ impl Committed {
         let mut committed = Self::default();
         match mode {
             OutputMode::Changelog => {
-                for batch in query_output(output, "SELECT _id, v, __weight FROM t").await {
+                for batch in query_table(output, "SELECT _id, v, __weight FROM t").await {
                     let column = |index| batch.column(index).as_primitive::<Int64Type>();
                     let (ids, versions, weights) = (column(0), column(1), column(2));
                     for row in 0..batch.num_rows() {
@@ -341,7 +320,7 @@ impl Committed {
             }
             OutputMode::History => {
                 let query = format!("SELECT {HISTORY_COLUMNS} FROM t");
-                for batch in query_output(output, &query).await {
+                for batch in query_table(output, &query).await {
                     let (operations, keys, images) =
                         (strings(&batch, 0), strings(&batch, 1), strings(&batch, 2));
                     for row in 0..batch.num_rows() {
@@ -467,8 +446,7 @@ async fn kill_inside_the_copy(mut child: ChildPipeline, mode: OutputMode, output
         assert!(Instant::now() < deadline, "the copy committed nothing");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    child.assert_running();
-    drop(child);
+    child.kill();
     let committed = Committed::read(mode, output).await;
     committed.assert_committed_once();
     // Every document is copied before any change is emitted, and the copy holds at least the

@@ -1089,7 +1089,7 @@ fn contracts_follow_the_output_and_snapshot_modes() {
 }
 
 #[test]
-fn exactly_once_is_certified_in_every_output_mode_without_an_idle_event_time() {
+fn exactly_once_is_certified_in_every_output_mode() {
     let source = MongoDbCdcSource::new(MongoDbSourceConfig::default(), None);
     let configured = |options: &[(&str, &str)]| {
         let mut config = valid_connector_config();
@@ -1124,6 +1124,23 @@ fn exactly_once_is_certified_in_every_output_mode_without_an_idle_event_time() {
             ],
             false,
         ),
+        (
+            &[
+                ("output.mode", "document"),
+                ("full.document.mode", "required"),
+                ("change.time.column", "changed_at"),
+                ("change.time.idle.advance", "true"),
+            ],
+            true,
+        ),
+        (
+            &[
+                ("output.mode", "insert"),
+                ("event.time.idle.column", "ts"),
+                ("event.time.idle.max.lag.ms", "5000"),
+            ],
+            false,
+        ),
         (&[("output.mode", "insert")], false),
         (
             &[("output.mode", "insert"), ("snapshot.mode", "initial")],
@@ -1143,27 +1160,6 @@ fn exactly_once_is_certified_in_every_output_mode_without_an_idle_event_time() {
             "{options:?}"
         );
     }
-
-    for options in [
-        &[
-            ("output.mode", "document"),
-            ("full.document.mode", "required"),
-            ("change.time.column", "changed_at"),
-            ("change.time.idle.advance", "true"),
-        ][..],
-        &[
-            ("output.mode", "insert"),
-            ("event.time.idle.column", "ts"),
-            ("event.time.idle.max.lag.ms", "5000"),
-        ],
-    ] {
-        let contract = source.contract(&configured(options)).unwrap();
-        assert!(!contract.is_exact_delivery_certified(), "{options:?}");
-        assert!(
-            !contract.is_cluster_exact_delivery_certified(),
-            "{options:?}"
-        );
-    }
 }
 
 /// Cluster topology certificates hash the serialized contract, so certification leaves it as
@@ -1174,15 +1170,17 @@ fn exactly_once_certification_leaves_the_hashed_contract_as_released() {
     let mut document = valid_connector_config();
     document.set("output.mode", "document");
     document.set("full.document.mode", "required");
+    let mut idle = document.clone();
+    idle.set("change.time.column", "changed_at");
+    idle.set("change.time.idle.advance", "true");
+    let released_document = r#"{"consistency":"replayable","topology":"singleton","input_mode":"keyed_upsert","row_positions":"ordered_deterministic","replay_order":"unspecified","locality":"portable","placement":null,"exact_delivery_certified":false,"cluster_exact_delivery_certified":false,"cluster_singleton_placement":true}"#;
     for (config, released) in [
         (
             valid_connector_config(),
             r#"{"consistency":"replayable","topology":"singleton","input_mode":"append_only","row_positions":"unavailable","replay_order":"unspecified","locality":"portable","placement":null,"exact_delivery_certified":false,"cluster_exact_delivery_certified":false,"cluster_singleton_placement":true}"#,
         ),
-        (
-            document,
-            r#"{"consistency":"replayable","topology":"singleton","input_mode":"keyed_upsert","row_positions":"ordered_deterministic","replay_order":"unspecified","locality":"portable","placement":null,"exact_delivery_certified":false,"cluster_exact_delivery_certified":false,"cluster_singleton_placement":true}"#,
-        ),
+        (document, released_document),
+        (idle, released_document),
     ] {
         let contract = source.contract(&config).unwrap();
         assert!(contract.is_exact_delivery_certified());
@@ -2507,6 +2505,41 @@ fn a_change_behind_its_resume_token_stops_the_source() {
         "{error}"
     );
     assert_eq!(source.event_buffer.len(), 1, "the queue stays intact");
+}
+
+/// A restart must neither fall behind an event time a committed cut already used nor admit a
+/// change below it.
+#[test]
+fn every_cut_restores_the_floors_reported_before_it() {
+    let mut source = idle_insert_source(true);
+    let insert = |id: &str, second: u32| {
+        let token = format!("82{second:08X}000000012B0429296E1404");
+        stamped_insert(&token, id, second, i64::from(second) * 1_000 - 700)
+    };
+    enqueue(&mut source, post_batch(QUIET_AT));
+    enqueue(&mut source, insert("a", QUIET_AT));
+    enqueue(&mut source, insert("b", QUIET_AT + 2));
+    enqueue(&mut source, post_batch(QUIET_AT + 5));
+    enqueue(&mut source, post_batch(QUIET_AT + 6));
+    enqueue(&mut source, insert("c", QUIET_AT + 6));
+
+    let mut reported = 0;
+    while let Some(mut batch) = source.drain_to_batch(1).unwrap() {
+        if let Some(floor) = batch.take_event_time_floor() {
+            assert!(floor.timestamp_ms() > reported, "floors only rise");
+            reported = floor.timestamp_ms();
+        }
+        let cut = &source.emitted.as_ref().unwrap().position;
+        let restored = ClusterTimeFloor::new(&source.config, cut).unwrap();
+        let below = u32::try_from(reported / 1_000).unwrap() - 1;
+        let at = |time| Some(Timestamp { time, increment: 1 });
+        assert!(
+            restored.stamp(at(below), Some(reported - 1)).is_err(),
+            "the cut {cut:?} restores a floor below {reported}"
+        );
+    }
+    assert!(source.event_buffer.is_empty());
+    assert_eq!(reported, i64::from(QUIET_AT + 6) * 1_000);
 }
 
 #[test]

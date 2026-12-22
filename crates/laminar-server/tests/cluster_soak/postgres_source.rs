@@ -39,10 +39,12 @@ use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, rejoin, steady_phase, SoakSettings, CHECKPOINTS_COMPLETED,
 };
 use super::multi_writer_sinks::postgres::Postgres;
-use super::multi_writer_sinks::{block_on, Destination as _};
+use super::multi_writer_sinks::{
+    assert_produced_ids_only, block_on, wait_for_delivery, Destination as _,
+};
 use super::temporal_pricing::{
-    priced_trades, spawn_trader, trades_and_pricing, warm_up, PricedTrades, Worker,
-    HEARTBEAT_EVERY, HEARTBEAT_KEY, KEYS, RATES_SETTLE, RATE_BASE, TRADE_PARTITIONS,
+    rates_owners, spawn_trader, trades_and_pricing, warm_up, Worker, HEARTBEAT_EVERY,
+    HEARTBEAT_KEY, KEYS, RATES_SETTLE, RATE_BASE, TRADE_PARTITIONS,
 };
 use super::{
     kafka_create_topic, scoped_soak_storage_url, soak_run_id, wait_for,
@@ -162,11 +164,11 @@ fn three_node_postgres_temporal_kill9_soak() {
         "steady durable progress",
         Some(latest),
     );
-    let PricedTrades {
-        produced,
-        duplicates,
-        owners,
-    } = priced_trades(&nodes, trader, oracle, &settings);
+    let owners = rates_owners(&nodes);
+    let produced = trader.stop();
+    // The rates' watermark must keep moving until the last trades are priced.
+    let observed = wait_for_delivery(oracle, 0..produced, settings.recovery_ceiling);
+    let duplicates = assert_produced_ids_only(&observed, produced, false);
     heartbeat.stop();
     let slots = block_on(slots_under(&postgres, &capture.slot));
     assert_eq!(

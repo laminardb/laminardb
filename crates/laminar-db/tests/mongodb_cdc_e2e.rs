@@ -905,32 +905,6 @@ async fn unsupported_compositions_fail_before_any_data_moves() {
         expect_start_error(&statements, &case_storage, needle).await;
     }
 
-    // Exactly-once is not certified while an idle event-time floor advances the source.
-    let exact = LaminarDB::builder()
-        .storage_dir(storage.path().join("exact"))
-        .checkpoint(laminar_core::streaming::StreamCheckpointConfig::default())
-        .delivery_guarantee(DeliveryGuarantee::ExactlyOnce)
-        .build()
-        .await
-        .unwrap();
-    let idle = format!(
-        "CREATE SOURCE trades (_id VARCHAR, ts TIMESTAMP NOT NULL, \
-         WATERMARK FOR ts AS ts - INTERVAL '1' SECOND) FROM \"mongodb-cdc\" \
-         ('connection.uri' = '{MONGO_URI}', 'database' = '{database}', 'collection' = 'users', \
-         'output.mode' = 'insert', 'event.time.idle.column' = 'ts', \
-         'event.time.idle.max.lag.ms' = '2000')"
-    );
-    let error = first_error(
-        &exact,
-        &[
-            idle,
-            "CREATE STREAM idle_ids AS SELECT _id FROM trades".into(),
-        ],
-    )
-    .await;
-    assert!(error.contains("LDB-5037"), "{error}");
-    let _ = exact.shutdown().await;
-
     // The initial snapshot needs durable checkpoints to commit its cut before copying.
     let unchecked = LaminarDB::builder()
         .storage_dir(storage.path().join("unchecked"))

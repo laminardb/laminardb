@@ -4,6 +4,11 @@
 //! change arrives, and no later change has an earlier cluster time. The token's second, less the
 //! lag the source allows its event-time column behind the cluster time, is the floor of the
 //! event times to come.
+//!
+//! The exactly-once certification relies on every checkpoint's position being at or after the
+//! tokens whose floors were reported before it. A restart then takes a floor at least as high from
+//! that position, so what an earlier floor closed stays closed, although a replay may report its
+//! floors with other batches.
 
 use std::sync::Arc;
 

@@ -231,7 +231,7 @@ Reads one collection's change stream with the official MongoDB driver: `CREATE S
 The `history` schema is `event_id`, `event_version`, `operation`, `database`, `collection`, `collection_uuid`, `document_key`, `full_document`, `update_description`, `event_details`, `resume_token`, `cluster_time_seconds`, `cluster_time_increment`, `wall_time`, `txn_number`, `lsid`, `snapshot_id`. Document values are canonical Extended JSON v2, and `event_id` stays the same when an event is replayed.
 
 **Runs in:** embedded, single-node server, cluster (`history` or `document` with `snapshot.mode = 'never'`, one node at a time; `changelog`, `insert` and `snapshot.mode = 'initial'` are rejected).
-**Delivery:** exactly-once on a replica set, in every mode the source runs in, unless `change.time.idle.advance` is `true` or `event.time.idle.column` is set; otherwise at-least-once; best effort only with `snapshot.mode = 'never'`; `snapshot.mode = 'initial'` requires checkpointing.
+**Delivery:** exactly-once on a replica set, in every mode the source runs in; otherwise at-least-once; best effort only with `snapshot.mode = 'never'`; `snapshot.mode = 'initial'` requires checkpointing.
 **Build:** `mongodb-cdc` feature, on by default; included in every release binary and the Docker image.
 
 #### Prerequisites
