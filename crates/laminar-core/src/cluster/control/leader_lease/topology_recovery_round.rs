@@ -195,10 +195,13 @@ impl LeaderLeaseStore {
                 .load_record()
                 .await?
                 .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
+            // Only a round bound to a topology migration needs this authority settled. During any
+            // other round the leader's own retention may move it between the two reads.
+            let restores_migration_cut = epoch.is_some() && round.topology_binding().is_some();
             if !Self::recovery_topology_matches(&after, round)
                 || head.commit_head != after.commit_head
                 || !head.keeps_committed_topology(&after)
-                || (epoch.is_some()
+                || (restores_migration_cut
                     && (head.assignment_handoff_pin != after.assignment_handoff_pin
                         || head.active_checkpoint_artifacts != after.active_checkpoint_artifacts
                         || head.artifact_cleanup != after.artifact_cleanup

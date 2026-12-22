@@ -15,6 +15,10 @@
   started held that recovery up until `[checkpoint] timeout` ran out (120 s by default), because the
   other nodes refuse those connections during recovery. It now stops for the recovery after at most
   one more connection attempt.
+- Cluster: a recovery no longer has to start again when the leader deletes the files of old
+  checkpoints while it is starting or releasing the recovered pipeline. The leader took its own
+  cleanup for a change of authority, logged `could not publish recovery Release`, and kept intake
+  closed for one more recovery round.
 - Iceberg storage moves to OpenDAL 0.60, whose S3, GCS and Azure signing uses rsa 0.10.0. That
   release fixes RUSTSEC-2023-0071, a timing side channel in RSA decryption, so its dependency
   exception is removed. The remaining exceptions are renewed to 2027-01-29.
