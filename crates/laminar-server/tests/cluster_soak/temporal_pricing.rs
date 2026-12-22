@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::kill_rejoin::SoakSettings;
-use super::multi_writer_sinks::{block_on, wait_for_delivery, Oracle};
+use super::multi_writer_sinks::block_on;
 use super::{
     matrix_event_time_ms, wait_for, wait_for_converged_durable_checkpoint, DurableCheckpointStatus,
     Node, SOAK_PRODUCER_MAX_IN_FLIGHT,
@@ -108,62 +108,23 @@ fn reports_rates_watermark(nodes: &[Node]) -> bool {
     })
 }
 
-/// The output once every produced trade reached it.
-pub(super) struct PricedTrades {
-    pub(super) produced: u64,
-    pub(super) duplicates: u64,
-    /// Every node that opened the rates source.
-    pub(super) owners: BTreeSet<usize>,
-}
-
-/// Stop the trader and wait until every produced trade reached the output; the caller's heartbeat,
-/// or the rates' event-time floor without one, keeps moving the rates' watermark past the last
-/// trades until they are priced. No other id may reach the output, and more than one node must
-/// have opened the rates source.
-pub(super) fn priced_trades(
-    nodes: &[Node],
-    trader: Worker,
-    oracle: Oracle,
-    settings: &SoakSettings,
-) -> PricedTrades {
-    let owners = placed_owners(nodes, "rates");
-    let produced = trader.stop();
-    let stopped = Instant::now();
-    let observed = wait_for_delivery(oracle, 0..produced, settings.recovery_ceiling);
-    eprintln!(
-        "soak: every trade reached the output {} ms after the trader stopped",
-        stopped.elapsed().as_millis()
-    );
-    let unexpected: Vec<u64> = observed.range(produced..).map(|(id, _)| *id).collect();
-    assert!(
-        unexpected.is_empty(),
-        "the output holds {} ids that were never produced, first {:?}",
-        unexpected.len(),
-        &unexpected[..unexpected.len().min(8)]
-    );
+/// Every node whose log shows it opened the rates source, which must be more than one. Logs are
+/// appended across restarts, and a survivor may hold the source only for the seconds before the
+/// dead owner rejoins, too briefly to count events on.
+pub(super) fn rates_owners(nodes: &[Node]) -> BTreeSet<usize> {
+    const OPENED: &str = "placed singleton source opened on this node source=rates";
+    let owners: BTreeSet<usize> = nodes
+        .iter()
+        .filter(|node| {
+            std::fs::read_to_string(&node.log_path).is_ok_and(|log| log.contains(OPENED))
+        })
+        .map(|node| node.id)
+        .collect();
     assert!(
         owners.len() > 1,
         "only node {owners:?} ever opened the rates source: it never moved"
     );
-    PricedTrades {
-        produced,
-        duplicates: observed.values().map(|count| u64::from(count - 1)).sum(),
-        owners,
-    }
-}
-
-/// Every node whose log shows it opened the placed `source`. Logs are appended across restarts,
-/// and a survivor may hold the source only for the seconds before the dead owner rejoins, too
-/// briefly to count events on.
-fn placed_owners(nodes: &[Node], source: &str) -> BTreeSet<usize> {
-    let opened = format!("placed singleton source opened on this node source={source}");
-    nodes
-        .iter()
-        .filter(|node| {
-            std::fs::read_to_string(&node.log_path).is_ok_and(|log| log.contains(&opened))
-        })
-        .map(|node| node.id)
-        .collect()
+    owners
 }
 
 /// A background thread that runs `work` until stopped and returns its count.

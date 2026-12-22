@@ -72,6 +72,11 @@ impl ChildPipeline {
             panic!("the child pipeline exited: {status}");
         }
     }
+
+    /// Kill the pipeline, which must still run: a generation that exited by itself failed.
+    pub fn kill(mut self) {
+        self.assert_running();
+    }
 }
 
 impl Drop for ChildPipeline {
@@ -107,9 +112,7 @@ pub async fn kill_after_progress(
         }
         check_committed().await;
         tokio::time::sleep(Duration::from_millis(100 + 173 * kill % 400)).await;
-        // A generation that exited by itself failed; only a running one is killed.
-        child.assert_running();
-        drop(child);
+        child.kill();
         // Only what the next generation commits counts as its progress.
         seen = committed_rows().await;
         eprintln!("kill {kill}: {seen} rows committed");

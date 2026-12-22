@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- MongoDB CDC: `change.time.idle.advance` and `event.time.idle.column` run exactly-once in embedded
+  and single-node server mode, and `change.time.idle.advance` with `output.mode=document` in a
+  cluster too. An exactly-once pipeline with either option was refused with `LDB-5037`. A node of an
+  earlier release still refuses it, so upgrade every node first.
+
 ### Fixed
 
 - Cluster: a node that was connecting to the other nodes for a new vnode assignment when a recovery
