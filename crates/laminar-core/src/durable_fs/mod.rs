@@ -232,6 +232,24 @@ pub(crate) fn sync_directory(parent: &Path) -> io::Result<()> {
     std::fs::File::open(parent)?.sync_all()
 }
 
+/// How long a replacement waits for other processes to close the file. Windows refuses it while,
+/// for example, a virus scanner or a backup reads that file.
+#[cfg(windows)]
+const RENAME_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(windows)]
+const RENAME_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+
+#[cfg(windows)]
+fn is_held_open_elsewhere(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+    error
+        .raw_os_error()
+        .and_then(|code| u32::try_from(code).ok())
+        .is_some_and(|code| matches!(code, ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))
+}
+
 #[cfg(windows)]
 fn durable_rename_platform(
     source: &Path,
@@ -255,12 +273,21 @@ fn durable_rename_platform(
         flags |= MOVEFILE_REPLACE_EXISTING;
     }
 
-    // SAFETY: both buffers are NUL-terminated and remain alive for the call.
-    let moved = unsafe { MoveFileExW(source_wide.as_ptr(), destination_wide.as_ptr(), flags) };
-    if moved == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    let deadline = std::time::Instant::now() + RENAME_RETRY_TIMEOUT;
+    loop {
+        // SAFETY: both buffers are NUL-terminated and remain alive for the call.
+        let moved = unsafe { MoveFileExW(source_wide.as_ptr(), destination_wide.as_ptr(), flags) };
+        if moved != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if mode != DurableRenameMode::Replace
+            || !is_held_open_elsewhere(&error)
+            || std::time::Instant::now() >= deadline
+        {
+            return Err(error);
+        }
+        std::thread::sleep(RENAME_RETRY_INTERVAL);
     }
 }
 
