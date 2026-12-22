@@ -7992,6 +7992,134 @@ async fn cluster_artifact_cleanup_advances_only_through_durable_phases() {
         .is_none());
 }
 
+/// Run `operation` while `append` moves the authority under its first read of the head.
+async fn append_during_head_read<T>(
+    store: &LeaderLeaseStore,
+    append: impl std::future::Future<Output = ()>,
+    operation: impl AsyncFnOnce(&LeaderLeaseStore) -> T,
+) -> T {
+    let head = store.load_record().await.unwrap().unwrap();
+    let (raw, stale) =
+        blocking_get_once_with_inner(1_000, Arc::clone(&store.store), lease_path(head.lease.seq));
+    let append = async {
+        raw.entered.acquire().await.unwrap().forget();
+        append.await;
+        raw.release.add_permits(1);
+    };
+    let (outcome, ()) = tokio::join!(operation(&stale), append);
+    assert!(
+        store.load_record().await.unwrap().unwrap().lease.seq > head.lease.seq,
+        "the authority did not move under the operation"
+    );
+    outcome
+}
+
+/// The leader's restarted pipeline queues retention, so its cleanup runs beside Start and Release.
+#[tokio::test]
+async fn retention_cleanup_does_not_supersede_a_recovery_round() {
+    let (store, _incumbent, proof, _fence, references) = artifact_cleanup_chain(1_000, 3).await;
+    let lease = store.load().await.unwrap().unwrap();
+    let round = recovery_release_terminal_after_owner_fault(&store, &lease, 1, 3)
+        .await
+        .round;
+    let audit = async |store: &LeaderLeaseStore| {
+        store
+            .audit_recovery_topology(&round, Some(3), None)
+            .await
+            .unwrap();
+    };
+    let begin = async {
+        store
+            .begin_cluster_artifact_cleanup(
+                &proof,
+                references[2].clone(),
+                accept_recovery_artifacts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    append_during_head_read(&store, begin, &audit).await;
+
+    let data = store.cluster_artifact_cleanup().await.unwrap().unwrap();
+    let delete_data = async {
+        store
+            .mark_cluster_artifact_data_deleted(&proof, &data)
+            .await
+            .unwrap();
+    };
+    append_during_head_read(&store, delete_data, &audit).await;
+
+    let metadata = store.cluster_artifact_cleanup().await.unwrap().unwrap();
+    let delete_metadata = async {
+        store
+            .mark_cluster_artifact_metadata_deleted(&proof, &metadata)
+            .await
+            .unwrap();
+    };
+    append_during_head_read(&store, delete_metadata, &audit).await;
+}
+
+#[tokio::test]
+async fn retention_cleanup_does_not_refuse_a_durable_release() {
+    let (store, _incumbent, proof, _fence, references) = artifact_cleanup_chain(1_000, 3).await;
+    let lease = store.load().await.unwrap().unwrap();
+    let terminal = recovery_release_terminal_after_owner_fault(&store, &lease, 1, 3).await;
+    let reference = store
+        .stage_recovery_release_terminal(&terminal)
+        .await
+        .unwrap();
+    let begin = async {
+        store
+            .begin_cluster_artifact_cleanup(
+                &proof,
+                references[2].clone(),
+                accept_recovery_artifacts,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    let committed = append_during_head_read(&store, begin, async |store: &LeaderLeaseStore| {
+        store
+            .record_recovery_release_commit(&proof, reference.clone())
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(
+        committed,
+        RecordRecoveryReleaseCommitResult::Created(reference)
+    );
+    assert!(
+        store.cluster_artifact_cleanup().await.unwrap().is_some(),
+        "the Release keeps the cleanup cursor"
+    );
+}
+
+#[tokio::test]
+async fn a_newer_commit_supersedes_a_recovery_round() {
+    let (store, _incumbent, proof, fence, _references) = artifact_cleanup_chain(1_000, 3).await;
+    let lease = store.load().await.unwrap().unwrap();
+    let round = recovery_release_terminal_after_owner_fault(&store, &lease, 1, 3)
+        .await
+        .round;
+    let commit = async {
+        assert!(matches!(
+            record_commit(&store, &proof, &fence, 4, 4).await,
+            RecordOutcomeResult::Created(_)
+        ));
+    };
+    let audited = append_during_head_read(&store, commit, async |store: &LeaderLeaseStore| {
+        store.audit_recovery_topology(&round, Some(3), None).await
+    })
+    .await;
+    assert!(matches!(
+        audited,
+        Err(ClusterCheckpointAuthorityError::Fenced)
+    ));
+}
+
 #[tokio::test]
 async fn cluster_artifact_cleanup_resumes_at_the_previous_floor_boundary() {
     let (store, _incumbent, proof, fence, mut references) = artifact_cleanup_chain(1_000, 3).await;
