@@ -93,8 +93,9 @@ impl EventTime {
             ),
             format!(
                 "CREATE STREAM per_second AS SELECT tumble({column}, INTERVAL '1' SECOND) \
-                 AS window_start, MIN(_id) AS first_id, MAX(_id) AS last_id, COUNT(*) AS n \
-                 FROM events GROUP BY tumble({column}, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
+                 AS window_start, MIN(_id) AS first_id, MAX(_id) AS last_id, COUNT(*) AS n, \
+                 SUM(_id) AS id_sum FROM events GROUP BY tumble({column}, INTERVAL '1' SECOND) \
+                 EMIT ON WINDOW CLOSE"
             ),
             "CREATE STREAM forwarded AS SELECT _id FROM events".to_string(),
             append_sink("ids", "forwarded", &ids_table(dir)),
@@ -209,31 +210,34 @@ struct ClosedWindow {
     first_id: i64,
     last_id: i64,
     rows: i64,
+    id_sum: i64,
 }
 
 /// The committed windows by start, then by first id.
 async fn closed_windows(dir: &Path) -> Vec<ClosedWindow> {
     query_table(
         &windows_table(dir),
-        "SELECT to_unixtime(window_start), first_id, last_id, n FROM t ORDER BY 1, 2",
+        "SELECT to_unixtime(window_start), first_id, last_id, n, id_sum FROM t ORDER BY 1, 2",
     )
     .await
     .iter()
     .flat_map(|batch| {
         let column = |index| batch.column(index).as_primitive::<Int64Type>().values();
-        let (starts, first, last, rows) = (column(0), column(1), column(2), column(3));
+        let [starts, first, last, rows, id_sums] = [0, 1, 2, 3, 4].map(column);
         (0..batch.num_rows()).map(|row| ClosedWindow {
             start: starts[row],
             first_id: first[row],
             last_id: last[row],
             rows: rows[row],
+            id_sum: id_sums[row],
         })
     })
     .collect()
 }
 
 /// The ids `windows` counted; each window must be there once, and count a full run of ids that
-/// starts where the previous window's ended.
+/// starts where the previous window's ended. A stream cannot use `COUNT(DISTINCT)`, so the sum
+/// catches a repeated id that makes up for a lost one in the row count.
 fn counted_ids(windows: &[ClosedWindow]) -> Range<i64> {
     let first = windows.first().map_or(0, |window| window.first_id);
     let mut counted = first..first;
@@ -242,7 +246,8 @@ fn counted_ids(windows: &[ClosedWindow]) -> Range<i64> {
         assert!(
             window.start > previous_start
                 && window.first_id == counted.end
-                && window.rows == window.last_id + 1 - window.first_id,
+                && window.rows == window.last_id + 1 - window.first_id
+                && 2 * window.id_sum == (window.first_id + window.last_id) * window.rows,
             "{window:?} does not follow the window at {previous_start}, which ended before id {}",
             counted.end
         );
