@@ -217,8 +217,8 @@ rcgen = "0.13"
 criterion = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
-testcontainers = "0.27"
-testcontainers-modules = { version = "0.15", features = ["postgres"] }
+testcontainers = "0.29.2"
+testcontainers-modules = { version = "0.16", features = ["postgres"] }
 wiremock = "0.6"
 
 [[example]]

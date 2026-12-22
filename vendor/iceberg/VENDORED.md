@@ -2,7 +2,8 @@
 
 Status: adopted 2026-11-09. Remove this fork and `vendor/iceberg-catalog-rest` and
 `vendor/iceberg-storage-opendal` once an upstream `iceberg` release uses the Arrow major that the
-workspace's `deltalake` requires, then restore the `iceberg*` workspace dependencies to crates.io.
+workspace's `deltalake` requires and OpenDAL 0.60 or later, then restore the `iceberg*` workspace
+dependencies to crates.io.
 
 ## Why
 
@@ -23,13 +24,16 @@ All three are upstream git `20eb0feddac8f40bb9e9108a0744b7f356d69480`, Apache-2.
 
 ## Local changes
 
-Manifests only; no source file differs from the crates.io packages.
+Manifests, plus the one `src/s3.rs` call below.
 
 - Package names gain `laminardb-`; library names are unchanged so `iceberg::` paths still resolve.
 - Versions follow the workspace.
 - `arrow-*` and `parquet` requirements move from `58.4` to `59.3`. Upstream made the same move on
   `main` with manifest edits alone (apache/iceberg-rust#2958).
 - The `serde_arrow` dev-dependency feature moves from `arrow-58` to `arrow-59`.
+- `vendor/iceberg-storage-opendal` moves from OpenDAL 0.58 to 0.60 and from `reqsign-aws-v4` and
+  `reqsign-core` 3 to 4 (2026-12-21), which take rsa 0.10; upstream `main` is on OpenDAL 0.59.
+  `src/s3.rs` calls `S3::credential_provider`, OpenDAL 0.60's name for `credential_provider_chain`.
 - `Cargo.lock`, `Cargo.toml.orig` (a reserved name in published packages), `.cargo_vcs_info.json`,
   `DEPENDENCIES.rust.tsv` and `public-api.txt` are not kept.
 

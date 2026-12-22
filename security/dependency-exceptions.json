@@ -1,19 +1,13 @@
 {
   "owner": "LaminarDB maintainers responsible for PR #600",
-  "approved": "2026-11-23",
-  "expires": "2026-12-30",
+  "approved": "2026-12-21",
+  "expires": "2027-01-29",
   "exceptions": [
-    {
-      "advisory": "RUSTSEC-2023-0071",
-      "crate": "rsa",
-      "version": "0.9.10",
-      "reason": "Accepted residual timing leakage risk; no patched release, reqsign uses randomized signing for cloud authentication."
-    },
     {
       "advisory": "RUSTSEC-2024-0436",
       "crate": "paste",
       "version": "1.0.15",
-      "reason": "Accepted unmaintained compile-time dependency through tokenizers 0.21.4 (laminar-db's local feature). Every stable tokenizers release through 0.23.2 requires it directly; the 1.0 release candidates reach it through tk-encode up to rc.2 and no longer from rc.3."
+      "reason": "Accepted unmaintained compile-time dependency through tokenizers 0.21.4 (laminar-db's local feature). Every stable 0.x release requires it directly; tokenizers 1.0.0 drops it but reaches fxhash 0.2.1, itself unmaintained (RUSTSEC-2025-0057), through tk-encode."
     },
     {
       "advisory": "RUSTSEC-2026-0173",
@@ -32,12 +26,6 @@
       "crate": "quick-xml",
       "version": "0.39.4",
       "reason": "Workspace backport is source-verified; registry publication separately accepts the unpatched namespace-allocation denial-of-service risk until expiry."
-    },
-    {
-      "advisory": "RUSTSEC-2026-0440",
-      "crate": "astral-tokio-tar",
-      "version": "0.6.2",
-      "reason": "Unmaintained since 2026-11-03 with no maintained release. Reached only through testcontainers 0.27.2 (the latest, 0.28.0, still requires ^0.6.1), a dev-dependency of laminar-connectors that starts Docker containers for integration tests; no shipped build compiles it."
     },
     {
       "advisory": "RUSTSEC-2026-0542",
@@ -61,16 +49,10 @@
       "advisory": "RUSTSEC-2026-0620",
       "crate": "curve25519-dalek",
       "version": "4.1.3",
-      "reason": "AVX-512 backend scalar multiplication bug on attacker-chosen points (RustSec, 2026-11-29), patched only in 5.1.0. Reached through async-nats, nkeys 0.4.5 and ed25519-dalek 2.2, which requires ^4; every nkeys release requires ed25519-dalek ^2. Version 4.1.3 selects that backend only when built with a nightly compiler and run on an AVX-512 IFMA CPU; the workspace and releases build with stable Rust. A consumer of the published laminar-connectors crate (feature nats) who builds that way does select it, but async-nats uses nkeys only to sign the server's nonce with the user's own key, a fixed-base multiplication, not one on an attacker-chosen point."
+      "reason": "AVX-512 backend scalar multiplication bug on attacker-chosen points (RustSec, 2026-11-29), patched only in 5.1.0. Reached through async-nats, nkeys 0.4.5 and ed25519-dalek 2.2, which requires ^4; nkeys 0.5 and 0.6 move to ed25519-dalek ^3 (curve25519-dalek ^5), but every async-nats release through 0.53.0 requires nkeys ^0.4. Version 4.1.3 selects that backend only when built with a nightly compiler and run on an AVX-512 IFMA CPU; the workspace and releases build with stable Rust. A consumer of the published laminar-connectors crate (feature nats) who builds that way does select it, but async-nats uses nkeys only to sign the server's nonce with the user's own key, a fixed-base multiplication, not one on an attacker-chosen point."
     }
   ],
   "packages": [
-    {
-      "name": "astral-tokio-tar",
-      "version": "0.6.2",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "cb50a7aae84a03bf55b067832bc376f4961b790c97e64d3eacee97d389b90277"
-    },
     {
       "name": "chrono",
       "version": "0.4.45",
@@ -118,10 +100,10 @@
       "checksum": "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
     },
     {
-      "name": "rsa",
-      "version": "0.9.10",
+      "name": "quick-xml",
+      "version": "0.42.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "b8573f03f5883dcaebdfcf4725caa1ecb9c15b2ef50c43a07b816e06799bb12d"
+      "checksum": "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
     }
   ],
   "publication": {
@@ -129,10 +111,10 @@
       "RUSTSEC-2026-0194",
       "RUSTSEC-2026-0195"
     ],
-    "reason": "Explicitly accepted on 2026-09-21 and re-accepted on 2026-10-21 and 2026-10-31 through the policy expiry: Cargo does not propagate the workspace XML patch to registry consumers. object_store 0.13.2 still requires quick-xml ^0.39.0; upgrading the analytical dependency generation is outside this repair. Unpatched registry consumers retain CPU and memory denial-of-service exposure when parsing hostile XML."
+    "reason": "Explicitly accepted on 2026-09-21 and re-accepted at each renewal through the policy expiry: Cargo does not propagate the workspace XML patch to registry consumers. object_store 0.13.2 still requires quick-xml ^0.39.0; upgrading the analytical dependency generation is outside this repair. Unpatched registry consumers retain CPU and memory denial-of-service exposure when parsing hostile XML."
   },
   "backport": {
     "path": "vendor/quick-xml",
-    "sha256": "b0cc2a649400a21d4837c37e96a76c30af325ab67a786f0657205d5a119132db"
+    "sha256": "7fa0a1b6e921c48b2ec6da23a7645223df461cdbd8b5696eb3cc6a6f35f21f4d"
   }
 }

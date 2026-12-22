@@ -1,6 +1,7 @@
 # quick-xml 0.39.4 security backport
 
-Maintained compatibility backport, 2026-09-21; re-reviewed 2026-10-21, 2026-10-31 and 2026-11-23; review/removal due 2026-12-30.
+Maintained compatibility backport, 2026-09-21. It is reviewed, and due for removal, with the dependency
+exceptions in `security/dependency-exceptions.json`.
 
 Base: the crates.io quick-xml 0.39.4 archive, SHA-256
 `cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e`.
@@ -15,7 +16,7 @@ Source changes are the upstream fixes and their regression tests:
 
 Compatibility adjustments: retain the 0.39 imports without the later XmlVersion API;
 add the upstream mutable namespace resolver accessor to the 0.39 reader. No XML limit is raised
-by LaminarDB. Version 0.39.4 is retained to satisfy object_store 0.13/OpenDAL 0.57.
+by LaminarDB. Version 0.39.4 is retained to satisfy object_store 0.13.
 Local regression tests additionally exercise the default cap through both reader APIs and
 Serde response deserialization at 256 and 257 namespace declarations.
 

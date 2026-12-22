@@ -1,26 +1,19 @@
 # Temporary dependency exceptions
 
-Status: approved 2026-09-21, re-approved 2026-10-21, zstd exceptions added 2026-10-27,
-re-approved 2026-10-31, two unmaintained-crate exceptions added 2026-11-05, instant and
-pin-utils exceptions removed 2026-11-10, chrono, chrono-tz and humantime exceptions added
-2026-11-17, re-approved 2026-11-23 with the zstd exceptions removed, a curve25519-dalek exception
-added 2026-11-30; all expire at 2026-12-30 UTC (CI fails on that date).
+Status: approved 2026-09-21, last re-approved 2026-12-21; all expire at 2027-01-29 UTC (CI fails
+on that date). The dated re-reviews below record each change to the set.
 Owner: LaminarDB maintainers responsible for [PR #600](https://github.com/laminardb/laminardb/pull/600).
-The four residual exceptions below were re-reviewed and accepted for this interval under S4; the
-chrono, chrono-tz and humantime exceptions joined them on 2026-11-17, and the curve25519-dalek
-exception on 2026-11-30.
+The exceptions below were re-reviewed and accepted for this interval under S4.
 Machine-readable versions, sources, checksums and reasons are in `dependency-exceptions.json`.
 
 | Advisory | Pinned crate | Accepted residual risk |
 | --- | --- | --- |
-| [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) | rsa 0.9.10 | No patched release. reqsign cloud authentication uses randomized signing rather than RSA decryption, but this does not establish absence of timing leakage or private-key exposure. |
-| [RUSTSEC-2024-0436](https://rustsec.org/advisories/RUSTSEC-2024-0436.html) | paste 1.0.15 | Unmaintained compile-time dependency through tokenizers 0.21.4 (laminar-db's `local` feature). Every stable tokenizers release through 0.23.2 requires it directly; the 1.0 release candidates reach it through tk-encode up to rc.2 and no longer from rc.3. |
+| [RUSTSEC-2024-0436](https://rustsec.org/advisories/RUSTSEC-2024-0436.html) | paste 1.0.15 | Unmaintained compile-time dependency through tokenizers 0.21.4 (laminar-db's `local` feature). Every stable 0.x release requires it directly; tokenizers 1.0.0 drops it but reaches fxhash 0.2.1, itself unmaintained (RUSTSEC-2025-0057), through tk-encode. |
 | [RUSTSEC-2026-0173](https://rustsec.org/advisories/RUSTSEC-2026-0173.html) | proc-macro-error2 2.0.1 | Unmaintained compile-time dependency through validator_derive in Delta Lake. |
-| [RUSTSEC-2026-0440](https://rustsec.org/advisories/RUSTSEC-2026-0440.html) | astral-tokio-tar 0.6.2 | Unmaintained since 2026-11-03, no maintained release. Test-only: reached through testcontainers 0.27.2 (0.28.0 still requires it), a laminar-connectors dev-dependency; no shipped build compiles it. |
 | [RUSTSEC-2026-0542](https://rustsec.org/advisories/RUSTSEC-2026-0542.html) | humantime 2.3.0 | Unmaintained with chrono, no maintained release. Reached through deltalake-core, object_store 0.13 and humantime-serde (laminar-server's duration settings). |
 | [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | chrono 0.4.45 | Unmaintained, no maintained release. A foundational dependency of Arrow, DataFusion, Parquet, iceberg, Delta Lake and the workspace. |
 | [RUSTSEC-2026-0555](https://rustsec.org/advisories/RUSTSEC-2026-0555.html) | chrono-tz 0.10.4 | Unmaintained with chrono, no maintained release. Reached through arrow-array's time-zone support. |
-| [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) | curve25519-dalek 4.1.3 | AVX-512 backend scalar multiplication bug on attacker-chosen points, patched only in 5.1.0. Reached through async-nats, nkeys 0.4.5 and ed25519-dalek 2.2 (`^4`); every nkeys release requires ed25519-dalek `^2`. Version 4.1.3 selects that backend only when built with a nightly compiler and run on an AVX-512 IFMA CPU; the workspace and releases build with stable Rust. A consumer of the published laminar-connectors crate (feature `nats`) who builds that way does select it, but async-nats uses nkeys only to sign the server's nonce with the user's own key, a fixed-base multiplication, not one on an attacker-chosen point. |
+| [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) | curve25519-dalek 4.1.3 | AVX-512 backend scalar multiplication bug on attacker-chosen points, patched only in 5.1.0. Reached through async-nats, nkeys 0.4.5 and ed25519-dalek 2.2 (`^4`); nkeys 0.5 and 0.6 move to ed25519-dalek `^3` (curve25519-dalek `^5`), but every async-nats release through 0.53.0 requires nkeys `^0.4`. Version 4.1.3 selects that backend only when built with a nightly compiler and run on an AVX-512 IFMA CPU; the workspace and releases build with stable Rust. A consumer of the published laminar-connectors crate (feature `nats`) who builds that way does select it, but async-nats uses nkeys only to sign the server's nonce with the user's own key, a fixed-base multiplication, not one on an attacker-chosen point. |
 
 Thirteen zstd advisories published in October 2026 (RUSTSEC-2026-0391 and 0395 to 0406) were
 excepted from 2026-10-27 ([PR #637](https://github.com/laminardb/laminardb/pull/637)) to 2026-11-23,
@@ -54,8 +47,8 @@ is not qualified by this workspace-only repair. The release workflow permits reg
 only while the explicit XML publication exception is current; missing acceptance or expiry still
 blocks upload. `--publication` on the guard checks that exception without uploading anything.
 Remove the patch and XML exceptions when the
-current object_store/OpenDAL generation accepts a fixed release, or after a separately
-validated analytical dependency migration. Revisit the seven residual findings before expiry;
+object_store generation accepts a fixed release, or after a separately
+validated analytical dependency migration. Revisit each finding in the table before expiry;
 there is no automatic extension.
 
 Re-review on 2026-09-21: crates.io still lists object_store 0.13.2 as the latest 0.13 release,
@@ -108,4 +101,17 @@ no longer reach it. Delta Lake 1.1.4 requires validator `^0.19`, whose derive us
 DataFusion 55.2 still requires object_store `^0.13.2`, and object_store 0.13.2 is the last 0.13
 release (quick-xml `^0.39`), so the quick-xml patch and XML exceptions remain. humantime, chrono
 and chrono-tz have no maintained release.
-Keep these exceptions under review before **2026-12-30**, which is the hard CI deadline.
+Re-review on 2026-12-21: OpenDAL 0.60 moves its cloud signing to reqsign-core 4, which takes rsa
+0.10.0, the release that fixes RUSTSEC-2023-0071; the maintained Iceberg storage fork moves to it, so
+rsa 0.9.10 leaves the lockfile and its exception is removed. OpenDAL 0.60 also reads XML with
+quick-xml 0.42.0, a fixed release pinned beside the others. testcontainers 0.29.2 replaces
+astral-tokio-tar with tar, so RUSTSEC-2026-0440 is removed too. tokenizers 1.0.0 no longer uses
+paste, but its new encoder reaches fxhash 0.2.1 (RUSTSEC-2025-0057, also unmaintained) and replaces
+the encoding API the `local` backend uses, so tokenizers stays at 0.21.4 and the paste exception
+stays. DataFusion 56.0 moves to object_store `^0.14.2`, but Delta Lake 1.1.5 still requires
+`^0.13.2`, so the quick-xml patch and XML exceptions remain. Delta Lake 1.1.5 still requires
+validator `^0.19` (proc-macro-error2). nkeys 0.5 and 0.6 move to ed25519-dalek `^3`, but
+async-nats 0.53.0 still requires nkeys `^0.4`, so curve25519-dalek 4.1.3 remains. humantime 2.4.0
+and chrono 0.4.46 are out, but their advisories still list no patched release. The quick-xml
+backport now names the policy for its review dates, so a renewal no longer changes its reviewed
+digest.
