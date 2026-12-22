@@ -787,6 +787,8 @@ struct GraphNode {
     capability: OperatorCapability,
     input_port_count: usize,
     output_routes: Vec<(usize, u8)>,
+    /// An input's frontier changed since this node last passed its own on.
+    frontier_pending: bool,
     removed: bool,
 }
 
@@ -806,6 +808,7 @@ impl GraphNode {
             capability,
             input_port_count,
             output_routes: Vec::new(),
+            frontier_pending: false,
             removed: false,
         }
     }
@@ -1444,6 +1447,7 @@ impl OperatorGraph {
                 node.operator.deferred_work_is_runnable()
                     || !node.operator.wants_input()
                     || self.node_has_buffered_input(node_id)
+                    || self.frontier_step_is_deferred_work(node_id)
             })
     }
 
@@ -1455,8 +1459,26 @@ impl OperatorGraph {
             .any(|(node_id, node)| {
                 !matches!(self.gate_decision(node_id), GateDecision::Skip)
                     && (node.operator.deferred_work_is_runnable()
-                        || (node.operator.wants_input() && self.node_has_buffered_input(node_id)))
+                        || (node.operator.wants_input() && self.node_has_buffered_input(node_id))
+                        || self.frontier_step_is_deferred_work(node_id))
             })
+    }
+
+    /// Whether running this node without rows would pass on event time that its inputs reached.
+    fn frontier_step_due(&self, node_id: usize) -> bool {
+        let node = &self.nodes[node_id];
+        node.frontier_pending && node.operator.wants_input()
+    }
+
+    /// Whether a due frontier step must wake the graph and run before a checkpoint cut. Cluster
+    /// nodes run cycles while quiet, so there the next cycle takes the step. The runnable check and
+    /// the drain must agree on this: a drain would spin on a step that it does not run.
+    fn frontier_step_is_deferred_work(&self, node_id: usize) -> bool {
+        #[cfg(feature = "cluster")]
+        if self.cluster_shuffle.is_some() {
+            return false;
+        }
+        self.frontier_step_due(node_id)
     }
 
     /// Conservatively charged retained Arrow bytes on every live input port. Uses the maintained per-port byte counters
@@ -1507,7 +1529,9 @@ impl OperatorGraph {
             .enumerate()
             .filter(|(_, node)| !node.removed)
             .all(|(node_id, node)| {
-                !self.node_has_buffered_input(node_id) && !node.operator.checkpoint_drain_pending()
+                !self.node_has_buffered_input(node_id)
+                    && !self.frontier_step_is_deferred_work(node_id)
+                    && !node.operator.checkpoint_drain_pending()
             })
     }
 
@@ -1564,6 +1588,7 @@ impl OperatorGraph {
         for (node_id, node) in self.nodes.iter().enumerate() {
             if !node.removed
                 && (self.node_has_buffered_input(node_id)
+                    || self.frontier_step_is_deferred_work(node_id)
                     || node.operator.checkpoint_aligned_replay_pending()
                     || node.operator.checkpoint_drain_pending()
                     || node.operator.owes_deferred_snapshot())
@@ -3169,6 +3194,18 @@ impl OperatorGraph {
         mode: GraphExecutionMode,
     ) -> Result<(), DbError> {
         let accept = self.nodes[node_id].operator.wants_input();
+        // A watermark may cross this operator only after the corresponding input was consumed.
+        // Operators return `wants_input == false` while graph-owned rows remain buffered, so
+        // advancing here would close downstream windows past data that has not run yet.
+        let passes_frontier = accept
+            || self.nodes[node_id]
+                .operator
+                .advances_frontier_without_input();
+        if passes_frontier {
+            // Cleared even if the step fails, so an operator that always fails is not run again
+            // before its input changes.
+            self.nodes[node_id].frontier_pending = false;
+        }
         let (mut inputs, mut input_bytes) = if accept {
             (
                 std::mem::take(&mut self.input_bufs[node_id]),
@@ -3200,6 +3237,7 @@ impl OperatorGraph {
 
         let batches = match output_result {
             Ok(b) => {
+                let consumed_rows = inputs.iter().any(|port| !port.is_empty());
                 // Reuse the Vecs (clear preserves capacity); when !accept, leave buffers intact.
                 if accept {
                     for v in &mut inputs {
@@ -3208,16 +3246,14 @@ impl OperatorGraph {
                     input_bytes.fill(0);
                     self.input_bufs[node_id] = inputs;
                     self.input_buf_bytes[node_id] = input_bytes;
-                    // A watermark may cross this operator only after the corresponding input was
-                    // consumed. Operators return `wants_input == false` while graph-owned rows
-                    // remain buffered, so advancing here would close downstream windows past data
-                    // that has not run yet.
-                    self.propagate_operator_frontier(node_id, &frontiers, current_watermark);
-                } else if self.nodes[node_id]
-                    .operator
-                    .advances_frontier_without_input()
-                {
-                    self.propagate_operator_frontier(node_id, &frontiers, current_watermark);
+                }
+                if passes_frontier {
+                    self.propagate_operator_frontier(
+                        node_id,
+                        &frontiers,
+                        current_watermark,
+                        consumed_rows,
+                    );
                 }
                 b
             }
@@ -3296,6 +3332,7 @@ impl OperatorGraph {
         node_id: usize,
         frontiers: &[InputFrontier],
         current_watermark: i64,
+        consumed_rows: bool,
     ) {
         let is_source = self.source_node_ids.contains(&node_id);
         let input = if is_source {
@@ -3305,8 +3342,18 @@ impl OperatorGraph {
         };
         let output = self.nodes[node_id].operator.output_frontier(input);
         let watermark = self.output_watermarks[node_id].max(output.watermark_or_min());
+        // Consumers read an idle output as active while this node has buffered rows.
+        let changed = watermark != self.output_watermarks[node_id]
+            || output.idle != self.output_idle[node_id]
+            || (output.idle && consumed_rows);
         self.output_watermarks[node_id] = watermark;
         self.output_idle[node_id] = output.idle;
+        if changed {
+            for route in 0..self.nodes[node_id].output_routes.len() {
+                let (target, _) = self.nodes[node_id].output_routes[route];
+                self.nodes[target].frontier_pending = true;
+            }
+        }
         if let Some(ref prom) = self.prom {
             let name = if is_source {
                 self.source_list
@@ -3797,7 +3844,7 @@ impl OperatorGraph {
                 .iter()
                 .any(|port| !port.is_empty());
             let has_internal_work = self.nodes[deferred_id].operator.deferred_work_is_runnable();
-            if !has_input && !has_internal_work {
+            if !has_input && !has_internal_work && !self.frontier_step_due(deferred_id) {
                 continue;
             }
             match self.gate_decision(deferred_id) {

@@ -19,6 +19,10 @@
   checkpoints while it is starting or releasing the recovered pipeline. The leader took its own
   cleanup for a change of authority, logged `could not publish recovery Release`, and kept intake
   closed for one more recovery round.
+- Embedded and single-node: a window could stay open after its source went quiet, and taking more
+  checkpoints did not close it. When a processing cycle ran over its budget (8 ms by default), it
+  forgot the operators that had no new rows but still had event time to pass on. They now get their
+  turn in the following cycles, and before a checkpoint.
 - Windows: a pipeline that keeps its checkpoints on local disk no longer stops because another
   program, such as a virus scanner or a backup, has a checkpoint file open for a moment while the
   pipeline replaces it. The replacement is now tried again for up to a second. If the file stays
