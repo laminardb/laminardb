@@ -175,6 +175,13 @@ async fn tick(db: Database) {
     }
 }
 
+/// The second of the server's cluster time, which no resume token it has given is past.
+async fn cluster_second(db: &Database) -> i64 {
+    let reply = db.run_command(doc! { "ping": 1 }).await.expect("ping");
+    let at = reply.get_timestamp("operationTime").expect("operationTime");
+    i64::from(at.time)
+}
+
 /// The ids committed to the first table; each must be there once, without a gap.
 async fn committed_ids(dir: &Path) -> Range<i64> {
     let batches = query_table(
@@ -197,6 +204,7 @@ async fn committed_ids(dir: &Path) -> Range<i64> {
 /// One committed row of the second table: a closed window and the ids it counted.
 #[derive(Debug)]
 struct ClosedWindow {
+    /// In seconds; the window is one second long.
     start: i64,
     first_id: i64,
     last_id: i64,
@@ -207,7 +215,7 @@ struct ClosedWindow {
 async fn closed_windows(dir: &Path) -> Vec<ClosedWindow> {
     query_table(
         &windows_table(dir),
-        "SELECT CAST(window_start AS BIGINT), first_id, last_id, n FROM t ORDER BY 1, 2",
+        "SELECT to_unixtime(window_start), first_id, last_id, n FROM t ORDER BY 1, 2",
     )
     .await
     .iter()
@@ -303,12 +311,17 @@ async fn process_kills_count_every_insert_once(event_time: EventTime) {
             written += 1;
         }
         committed_up_to(&mut child, written, ids).await;
-        if windows().await.end < written {
-            killed_with_an_open_window += 1;
-        }
         child.kill();
+        let killed_at = cluster_second(&db).await;
         child = spawn();
         committed_up_to(&mut child, written, windows).await;
+        let last_window = closed_windows(dir.path()).await.pop().expect("a window");
+        // A window missing from the table may be closed in a checkpoint whose sink has yet to
+        // publish it. The killed generation saw no floor above `killed_at`, though, and the
+        // watermark trails the floor, so up to the window's end no checkpoint holds it closed.
+        if killed_at <= last_window.start + 1 {
+            killed_with_an_open_window += 1;
+        }
         child.kill();
         child = spawn();
     }
@@ -325,11 +338,11 @@ async fn process_kills_count_every_insert_once(event_time: EventTime) {
     let _ = db.drop().await;
     assert!(
         killed_with_an_open_window > 0,
-        "every window closed before the kill meant to leave it open"
+        "no kill is known to have left its window open"
     );
     eprintln!(
-        "exactly-once windows on {} time: {} kills, {killed_with_an_open_window} with an open \
-         window, ids {first}..{written} counted once",
+        "exactly-once windows on {} time: {} kills, at least {killed_with_an_open_window} with an \
+         open window, ids {first}..{written} counted once",
         event_time.name(),
         2 * BURSTS
     );
