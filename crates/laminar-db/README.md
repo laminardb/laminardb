@@ -140,6 +140,24 @@ frequency bounds their latency. Package drift, live catalogue changes,
 exactly-once process delivery and distributed subscriptions over process output are rejected.
 See the [account activity example](../../examples/process_account).
 
+A delivery larger than `max_input_rows` or `max_input_bytes` is applied in several steps. The
+function takes no new input until the last step is done, and a checkpoint waits for it. The
+output limits hold for one handler call, so size them for `max_batch_rows` activations. One row
+above `max_input_bytes`, or a call above an output limit, is an error.
+
+A row older than the function's watermark is dropped and counted in
+`process_late_rows_total{operator}`; the manifest field `late_event_policy` still reads `reject`.
+Timers fire in event-time order once the watermark reaches them, and before any further row is
+applied or a checkpoint is taken:
+
+- A row may set a timer at any time. A time behind the watermark becomes the watermark.
+- A timer callback may set a timer only later than its own time. A periodic timer therefore fires
+  once for every period that the watermark passes. After a long gap in event time, sources pause
+  until those callbacks have run. Outside a cluster, no checkpoint starts before then. In a
+  cluster, or when the checkpoint had already started, it fails if they outlast its timeout. That is
+  a pipeline fault, and a supervised pipeline restarts from the checkpoint before it. In a cluster
+  the restart can meet the same gap again, so set a checkpoint timeout longer than the catch-up.
+
 Local subscriptions use in-memory replay history. Cluster subscriptions expose committed output
 for materialised views and, partition-ordered, for certified non-windowed keyed aggregates.
 Neither a separate snapshot query followed by a subscription nor a client cursor establishes an

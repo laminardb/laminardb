@@ -50,7 +50,7 @@ impl GraphOperator for ProcessFunctionOperator {
         assignment: &laminar_core::checkpoint::CheckpointAssignmentFence,
         owned_vnodes: &[u32],
     ) -> Result<(), DbError> {
-        if !self.vnode_transition.is_idle() || self.checkpoint_drain_pending() {
+        if !self.vnode_transition.is_idle() || self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
                 "process assignment binding requires drained invocations and no staged transition"
                     .into(),
@@ -119,7 +119,7 @@ impl GraphOperator for ProcessFunctionOperator {
             self.execution,
             super::execution::ProcessExecution::AwaitingAssignment { .. }
         ) || !self.vnode_transition.is_idle()
-            || self.checkpoint_drain_pending()
+            || self.has_unfinished_step()
         {
             return Err(DbError::Checkpoint(
                 "process execution binding requires a private startup graph".into(),
@@ -221,32 +221,16 @@ impl GraphOperator for ProcessFunctionOperator {
                 "process function requires exactly one input frontier".into(),
             ));
         }
-        #[cfg(feature = "cluster")]
-        if matches!(
-            self.execution,
-            super::execution::ProcessExecution::Distributed(_)
-        ) {
-            return self.process_shuffled(inputs, frontiers[0]);
+        let input = inputs.first().map_or(&[][..], Vec::as_slice);
+        if self.wants_input() {
+            self.process_delivery(input, frontiers[0])
+        } else if input.is_empty() {
+            self.process_earlier_work()
+        } else {
+            Err(DbError::StatefulOperatorPartialApply(
+                "process function received input while earlier work was pending".into(),
+            ))
         }
-        #[cfg(feature = "cluster")]
-        let routed = self
-            .route_owned_input(inputs)
-            .map_err(|error| {
-                if error.requires_pipeline_halt()
-                    || error.requires_pipeline_recovery()
-                    || error.is_shuffle_not_ready()
-                {
-                    error
-                } else {
-                    DbError::PipelineTerminal(format!(
-                        "process function rejected routed input: {error}"
-                    ))
-                }
-            })?
-            .map(|batches| [batches]);
-        #[cfg(feature = "cluster")]
-        let inputs = routed.as_ref().map_or(inputs, |ports| ports.as_slice());
-        self.apply_process_step(inputs, frontiers[0])
     }
 
     fn output_frontier(&self, input: InputFrontier) -> InputFrontier {
@@ -255,27 +239,21 @@ impl GraphOperator for ProcessFunctionOperator {
             .shuffle
             .active()
             .map_or(input, super::execution::shuffle::ProcessShuffle::frontier);
-        let mut output = input;
-        #[cfg(feature = "process-remote")]
-        if let Some(held_time_us) = self
-            .remote
-            .as_ref()
-            .and_then(super::remote::RemoteExecution::held_time_us)
-        {
-            output = output.held_at(Some(held_time_us.saturating_sub(1).div_euclid(1_000)));
-        }
-        if let Some((at_us, ..)) = self.due.first() {
-            if *at_us <= self.watermark_us {
-                output.watermark = output
-                    .watermark
-                    .map(|watermark| watermark.min(at_us.saturating_sub(1).div_euclid(1_000)));
-                output.idle = false;
-            }
+        // The graph can offer a frontier whose input still waits for a step. A waiting row behind
+        // the applied watermark will be dropped, so the output may go as far as that watermark.
+        let mut output =
+            input.with_watermark_ceiling(Some(self.applied_watermark_ms().unwrap_or(i64::MIN)));
+        output.idle &= self.wants_input();
+        if let Some(timer) = self.next_due_timer() {
+            output = output.held_at(Some(timer.at_us.saturating_sub(1).div_euclid(1_000)));
         }
         output
     }
 
     fn deferred_work_is_runnable(&self) -> bool {
+        if !self.step_pending() {
+            return !self.wants_input();
+        }
         #[cfg(feature = "cluster")]
         if self
             .shuffle
@@ -284,47 +262,26 @@ impl GraphOperator for ProcessFunctionOperator {
         {
             return true;
         }
-        let due_now = self
-            .due
-            .first()
-            .is_some_and(|timer| timer.0 <= self.watermark_us);
         #[cfg(feature = "process-remote")]
         if let Some(remote) = &self.remote {
-            return remote.is_runnable(due_now);
+            return remote.is_runnable();
         }
-        due_now
+        false
     }
 
+    /// Timers that are due fire before any further row is applied.
     fn wants_input(&self) -> bool {
-        #[cfg(feature = "cluster")]
-        if self
-            .shuffle
-            .active()
-            .is_some_and(super::execution::shuffle::ProcessShuffle::pending)
-        {
-            return false;
-        }
-        #[cfg(feature = "process-remote")]
-        if let Some(remote) = &self.remote {
-            return !remote.is_pending();
-        }
-        true
+        !self.has_unfinished_step() && !self.has_due_timer()
     }
 
     fn checkpoint_drain_pending(&self) -> bool {
-        #[cfg(feature = "cluster")]
-        if self
-            .shuffle
-            .active()
-            .is_some_and(super::execution::shuffle::ProcessShuffle::pending)
-        {
-            return true;
-        }
-        #[cfg(feature = "process-remote")]
-        if let Some(remote) = &self.remote {
-            return remote.is_pending();
-        }
-        false
+        !self.wants_input()
+    }
+
+    /// Every due timer fires inside a checkpoint's drain. A catch-up that outlasts the deadline is
+    /// a recovery, and the recovery replays the input that started the catch-up.
+    fn holds_checkpoint_admission(&self) -> bool {
+        self.has_due_timer()
     }
 
     fn advances_frontier_without_input(&self) -> bool {
@@ -335,8 +292,7 @@ impl GraphOperator for ProcessFunctionOperator {
     fn restored_output_frontier(&self) -> Option<InputFrontier> {
         self.metadata_restored.then(|| {
             self.output_frontier(InputFrontier {
-                watermark: (self.watermark_us != i64::MIN)
-                    .then_some(self.watermark_us.div_euclid(1_000)),
+                watermark: self.applied_watermark_ms(),
                 idle: false,
             })
         })
@@ -365,7 +321,7 @@ impl GraphOperator for ProcessFunctionOperator {
     }
 
     fn checkpoint(&mut self) -> Result<Option<OperatorCheckpoint>, DbError> {
-        if self.checkpoint_drain_pending() {
+        if self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
                 "process input and worker invocations must drain before checkpoint capture".into(),
             ));
@@ -394,7 +350,7 @@ impl GraphOperator for ProcessFunctionOperator {
             || self.next_timer_generation != 0
             || self.live_bytes != 0
             || self.watermark_us != i64::MIN
-            || self.checkpoint_drain_pending()
+            || self.has_unfinished_step()
         {
             return Err(DbError::Checkpoint(
                 "process metadata restore requires a fresh operator before input admission".into(),
@@ -429,7 +385,7 @@ impl GraphOperator for ProcessFunctionOperator {
         vnode_count: u32,
         max_capture_bytes: u64,
     ) -> Result<Option<Vec<CapturedVnodeState>>, DbError> {
-        if self.checkpoint_drain_pending() {
+        if self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
                 "process worker invocation must drain before vnode capture".into(),
             ));
@@ -484,7 +440,7 @@ impl GraphOperator for ProcessFunctionOperator {
         }
         // RECOVERY: vnode bytes do not repeat the descriptor binding. Validate it in the whole
         // frame before installing keyed data, and keep worker proposals outside this restore cut.
-        if !self.metadata_restored || self.checkpoint_drain_pending() {
+        if !self.metadata_restored || self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
                 "process vnode restore requires validated metadata and no pending invocation"
                     .into(),
@@ -582,7 +538,10 @@ impl GraphOperator for ProcessFunctionOperator {
 }
 
 impl ProcessFunctionOperator {
-    #[cfg(feature = "cluster")]
+    fn applied_watermark_ms(&self) -> Option<i64> {
+        (self.watermark_us != i64::MIN).then(|| self.watermark_us.div_euclid(1_000))
+    }
+
     pub(super) fn worker_pending(&self) -> bool {
         #[cfg(feature = "process-remote")]
         if let Some(remote) = &self.remote {
@@ -591,26 +550,62 @@ impl ProcessFunctionOperator {
         false
     }
 
+    /// Whether input the graph handed over is not applied yet, or a call has not returned.
+    pub(super) fn has_unfinished_step(&self) -> bool {
+        !self.backlog.is_empty() || self.step_pending()
+    }
+
+    /// Whether an earlier step still waits for a worker or for the shuffle.
+    pub(super) fn step_pending(&self) -> bool {
+        #[cfg(feature = "cluster")]
+        if self
+            .shuffle
+            .active()
+            .is_some_and(super::execution::shuffle::ProcessShuffle::pending)
+        {
+            return true;
+        }
+        self.worker_pending()
+    }
+
+    /// Route one step's input to the vnodes this process owns, then apply it.
+    pub(super) fn process_step(
+        &mut self,
+        input: &[RecordBatch],
+        frontier: InputFrontier,
+    ) -> Result<Vec<RecordBatch>, DbError> {
+        #[cfg(feature = "cluster")]
+        if matches!(
+            self.execution,
+            super::execution::ProcessExecution::Distributed(_)
+        ) {
+            return self.process_shuffled(input, frontier);
+        }
+        #[cfg(feature = "cluster")]
+        let routed = self.route_owned_input(input)?;
+        #[cfg(feature = "cluster")]
+        let input = routed.as_deref().unwrap_or(input);
+        self.apply_process_step(input, frontier)
+    }
+
     pub(super) fn apply_process_step(
         &mut self,
-        inputs: &[Vec<RecordBatch>],
+        input: &[RecordBatch],
         frontier: InputFrontier,
     ) -> Result<Vec<RecordBatch>, DbError> {
         #[cfg(feature = "process-remote")]
         if matches!(&self.handler, ProcessHandler::Remote(_)) {
-            return self.process_remote(inputs, &[frontier]);
+            return self.process_remote(input, frontier);
         }
         let start_id = self.next_activation_id;
         let old_watermark = self.watermark_us;
         let mut output = Vec::new();
-        let mut rows = 0;
-        let mut bytes = 0;
-        let outcome = (|| {
-            self.process_rows(inputs, &mut output, &mut rows, &mut bytes)?;
+        let outcome = (|| -> Result<(), DbError> {
+            self.process_rows(input, &mut output)?;
             if let Some(watermark_ms) = frontier.watermark {
                 self.watermark_us = self.watermark_us.max(watermark_ms.saturating_mul(1_000));
             }
-            self.fire_due_timers(&mut output, &mut rows, &mut bytes)
+            self.fire_due_timers(&mut output)
         })();
         if let Err(error) = outcome {
             if self.next_activation_id != start_id {

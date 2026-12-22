@@ -84,6 +84,57 @@ fn output_schema() -> Arc<Schema> {
     ]))
 }
 
+/// Rows with `distinct_keys` keys, an amount of one and one event time.
+fn input_rows(schema: &Arc<Schema>, row_count: usize, distinct_keys: usize) -> RecordBatch {
+    let keys = (0..row_count)
+        .map(|row| format!("account-{}", row % distinct_keys))
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(StringArray::from(keys)),
+            Arc::new(Int64Array::from(vec![1; row_count])),
+            Arc::new(TimestampMicrosecondArray::from(vec![1_000_000; row_count])),
+        ],
+    )
+    .unwrap()
+}
+
+/// Push one batch into `events` and wait for every row of `activity`.
+fn measure_round_trips(
+    criterion: &mut Criterion,
+    name: &str,
+    runtime: &tokio::runtime::Runtime,
+    db: &LaminarDB,
+    row_count: usize,
+    distinct_keys: usize,
+) {
+    let source = db.source_untyped("events").unwrap();
+    let mut portal = runtime
+        .block_on(db.open_subscription("activity", None, SubscribeStart::Tail))
+        .unwrap();
+    let batch = input_rows(source.schema(), row_count, distinct_keys);
+    criterion.bench_function(name, |bench| {
+        bench.iter(|| {
+            runtime.block_on(async {
+                source.push_arrow(batch.clone()).unwrap();
+                let mut received = 0;
+                while received < row_count {
+                    match portal.next_frame().await {
+                        Some(PortalFrame::Batch { batch, .. }) => {
+                            received += batch.num_rows();
+                        }
+                        Some(PortalFrame::Barrier { .. }) => {}
+                        other => panic!("process benchmark output unavailable: {other:?}"),
+                    }
+                }
+                assert_eq!(received, row_count);
+                black_box(received)
+            })
+        });
+    });
+}
+
 fn native_end_to_end(
     criterion: &mut Criterion,
     name: &str,
@@ -94,7 +145,7 @@ fn native_end_to_end(
         .enable_all()
         .build()
         .unwrap();
-    let (db, source, mut portal, batch) = runtime.block_on(async {
+    let db = runtime.block_on(async {
         let db = LaminarDB::open().unwrap();
         db.execute(
             "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
@@ -129,44 +180,9 @@ fn native_end_to_end(
         .await
         .unwrap();
         db.start().await.unwrap();
-        let portal = db
-            .open_subscription("activity", None, SubscribeStart::Tail)
-            .await
-            .unwrap();
-        let keys = (0..row_count)
-            .map(|row| format!("account-{}", row % distinct_keys))
-            .collect::<Vec<_>>();
-        let batch = RecordBatch::try_new(
-            source.schema().clone(),
-            vec![
-                Arc::new(StringArray::from(keys)),
-                Arc::new(Int64Array::from(vec![1; row_count])),
-                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000; row_count])),
-            ],
-        )
-        .unwrap();
-        (db, source, portal, batch)
+        db
     });
-
-    criterion.bench_function(name, |bench| {
-        bench.iter(|| {
-            runtime.block_on(async {
-                source.push_arrow(batch.clone()).unwrap();
-                let mut received = 0;
-                while received < row_count {
-                    match portal.next_frame().await {
-                        Some(PortalFrame::Batch { batch, .. }) => {
-                            received += batch.num_rows();
-                        }
-                        Some(PortalFrame::Barrier { .. }) => {}
-                        other => panic!("process benchmark output unavailable: {other:?}"),
-                    }
-                }
-                assert_eq!(received, row_count);
-                black_box(received)
-            })
-        });
-    });
+    measure_round_trips(criterion, name, &runtime, &db, row_count, distinct_keys);
     runtime.block_on(db.shutdown()).unwrap();
 }
 
@@ -179,6 +195,65 @@ fn native_batch_end_to_end(criterion: &mut Criterion) {
     native_end_to_end(criterion, "native_process_64_same_key", 64, 1);
     #[cfg(feature = "benchmark-internals")]
     native_operator_routing(criterion);
+}
+
+/// Runs only when `LAMINAR_PROCESS_PYTHON` names an interpreter that has the worker's dependencies.
+#[cfg(feature = "process-remote")]
+fn python_end_to_end(criterion: &mut Criterion) {
+    use laminar_db::process_function::remote::{LocalPythonWorker, LocalPythonWorkerConfig};
+
+    let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
+        return;
+    };
+    let repository = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let example = repository.join("examples/process_python");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    for (name, row_count, distinct_keys) in [
+        ("python_process_one_row_end_to_end", 1, 1),
+        ("python_process_64_distinct_keys", 64, 64),
+        ("python_process_64_same_key", 64, 1),
+    ] {
+        let (db, worker) = runtime.block_on(async {
+            let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
+                python: python.clone().into(),
+                runtime_root: None,
+                manifest: example.join("manifest.json"),
+                handler_file: example.join("handler.py"),
+                function: "handle".into(),
+                python_paths: vec![repository.join("python/laminardb_process")],
+                max_in_flight: 2,
+                timeout: std::time::Duration::from_secs(5),
+            })
+            .await
+            .unwrap();
+            let db = LaminarDB::open().unwrap();
+            db.execute(
+                "CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+                 ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
+            )
+            .await
+            .unwrap();
+            db.register_remote_process_function(
+                "activity",
+                "events",
+                worker.client().descriptor().clone(),
+                worker.client(),
+            )
+            .await
+            .unwrap();
+            db.start().await.unwrap();
+            (db, worker)
+        });
+        measure_round_trips(criterion, name, &runtime, &db, row_count, distinct_keys);
+        runtime.block_on(async {
+            db.shutdown().await.unwrap();
+            worker.shutdown().await.unwrap();
+        });
+    }
 }
 
 #[cfg(feature = "benchmark-internals")]
@@ -236,19 +311,7 @@ fn native_operator_routing(criterion: &mut Criterion) {
                     mode,
                 ))
                 .unwrap();
-            let batch = RecordBatch::try_new(
-                Arc::clone(&input_schema),
-                vec![
-                    Arc::new(StringArray::from(
-                        (0..rows)
-                            .map(|row| format!("account-{}", row % keys))
-                            .collect::<Vec<_>>(),
-                    )),
-                    Arc::new(Int64Array::from(vec![1; rows])),
-                    Arc::new(TimestampMicrosecondArray::from(vec![1_000_000; rows])),
-                ],
-            )
-            .unwrap();
+            let batch = input_rows(&input_schema, rows, keys);
             criterion.bench_function(&format!("native_operator_{path}_{shape}"), |bench| {
                 bench
                     .iter(|| black_box(runtime.block_on(fixture.step(black_box(&batch))).unwrap()));
@@ -394,18 +457,7 @@ fn native_fixed_replay_cuts(criterion: &mut Criterion) {
                 false,
             ),
         ]));
-        let keys = (0..64)
-            .map(|row| format!("account-{row}"))
-            .collect::<Vec<_>>();
-        let records = RecordBatch::try_new(
-            Arc::clone(&input_schema),
-            vec![
-                Arc::new(StringArray::from(keys)),
-                Arc::new(Int64Array::from(vec![1; 64])),
-                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000; 64])),
-            ],
-        )
-        .unwrap();
+        let records = input_rows(&input_schema, 64, 64);
         let produced = Arc::clone(&available);
         let notified = Arc::clone(&wake);
         let db = LaminarDB::builder()
@@ -504,11 +556,15 @@ fn native_fixed_replay_cuts(criterion: &mut Criterion) {
     runtime.block_on(db.shutdown()).unwrap();
 }
 
+#[cfg(not(feature = "process-remote"))]
+fn python_end_to_end(_: &mut Criterion) {}
+
 criterion_group!(
     benches,
     native_one_row_end_to_end,
     native_batch_end_to_end,
     native_handler_only,
-    native_fixed_replay_cuts
+    native_fixed_replay_cuts,
+    python_end_to_end
 );
 criterion_main!(benches);

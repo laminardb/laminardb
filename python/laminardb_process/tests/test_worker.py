@@ -18,9 +18,10 @@ from pathlib import Path
 import grpc
 import pyarrow as pa
 
-from laminardb_process import Manifest
+from laminardb_process import Activation, ActivationResult, Manifest, TimerSet, ValueState
 from laminardb_process import process_worker_pb2 as wire
-from laminardb_process.worker import ProtocolError, _decode_batch, _encode_batch, _load_bound_module, serve
+from laminardb_process.worker import (
+    ProtocolError, _decode_batch, _encode_batch, _encode_results, _load_bound_module, serve)
 
 
 def manifest_bytes() -> bytes:
@@ -186,6 +187,23 @@ class WorkerBoundaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Manifest.from_bytes(json.dumps(invalid).encode())
 
+    def test_only_a_timer_callback_must_set_a_later_timer(self) -> None:
+        manifest = Manifest.from_bytes(manifest_bytes())
+        request = wire.Open(attempt_id=b"b" * 16)
+
+        def encode(timer_name: str | None, at_us: int) -> list[wire.WorkerFrame]:
+            activation = Activation(id=1, key=b"k", key_text="k", event_time_us=100, input=None,
+                                    timer_name=timer_name, state=ValueState(False, None))
+            result = ActivationResult(1, timers=(TimerSet("flush", at_us),))
+            return _encode_results(request, (activation,), (result,), manifest)
+
+        for timer_name, at_us in ((None, 50), ("flush", 101)):
+            with self.subTest(timer_name=timer_name, at_us=at_us):
+                self.assertEqual(encode(timer_name, at_us)[1].result.timers[0].set.at_us, at_us)
+        with self.assertRaises(ProtocolError) as caught:
+            encode("flush", 100)
+        self.assertEqual(caught.exception.code, grpc.StatusCode.INVALID_ARGUMENT)
+
     def test_plaintext_worker_rejects_nonloopback_bind(self) -> None:
         manifest = Manifest.from_bytes(manifest_bytes())
         with self.assertRaises(ValueError):
@@ -268,9 +286,9 @@ class WorkerBoundaryTests(unittest.TestCase):
             pa.array([123], type=pa.timestamp("us")),
         ], schema=schema)
         raw = _encode_batch(batch, schema)
-        self.assertEqual(_decode_batch(raw, schema, 1, 1024).num_rows, 1)
+        self.assertEqual(_decode_batch(raw, schema).num_rows, 1)
         with self.assertRaises(ProtocolError) as caught:
-            _decode_batch(raw[:len(raw) // 2], schema, 1, 1024)
+            _decode_batch(raw[:len(raw) // 2], schema)
         self.assertEqual(caught.exception.code, grpc.StatusCode.INVALID_ARGUMENT)
 
 

@@ -1,19 +1,31 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::array::RecordBatch;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use super::{ProcessFunctionOperator, StagedResponse};
+use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator_graph::InputFrontier;
 use crate::process_function::remote::{RemoteInvocationScope, RemoteProcessClient};
-use crate::process_function::{
-    ProcessActivation, ProcessActivationResult, ProcessCallback, ProcessHandler,
-};
+use crate::process_function::{ProcessActivation, ProcessActivationResult, ProcessHandler};
+
+/// The assignment and recovery a call was issued under. Its result applies to no other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CallGenerations {
+    pub(super) owner: u64,
+    pub(super) recovery: u64,
+}
+
+impl CallGenerations {
+    pub(super) const LOCAL: Self = Self {
+        owner: 0,
+        recovery: 0,
+    };
+}
 
 struct QueuedInput {
     id: u64,
@@ -24,15 +36,13 @@ struct QueuedInput {
 
 struct CompletedCall {
     activations: Vec<ProcessActivation>,
-    #[cfg(feature = "cluster")]
-    generations: (u64, u64),
+    generations: CallGenerations,
     result: Result<Vec<ProcessActivationResult>, DbError>,
 }
 
 struct CompletionGuard {
     activations: Option<Vec<ProcessActivation>>,
-    #[cfg(feature = "cluster")]
-    generations: (u64, u64),
+    generations: CallGenerations,
     sender: mpsc::Sender<CompletedCall>,
     wake: Arc<Notify>,
     send_failed: Arc<AtomicBool>,
@@ -47,7 +57,6 @@ impl CompletionGuard {
             .sender
             .try_send(CompletedCall {
                 activations,
-                #[cfg(feature = "cluster")]
                 generations: self.generations,
                 result,
             })
@@ -85,9 +94,6 @@ pub(super) struct RemoteExecution {
     running: usize,
     input_pending: bool,
     target_watermark_us: i64,
-    held_time_us: Option<i64>,
-    output_rows: usize,
-    output_bytes: usize,
     timer_callbacks: usize,
 }
 
@@ -113,9 +119,6 @@ impl RemoteExecution {
             running: 0,
             input_pending: false,
             target_watermark_us: i64::MIN,
-            held_time_us: None,
-            output_rows: 0,
-            output_bytes: 0,
             timer_callbacks: 0,
         }
     }
@@ -124,91 +127,29 @@ impl RemoteExecution {
         self.input_pending || self.running != 0 || !self.queued.is_empty()
     }
 
-    pub(super) fn is_runnable(&self, due_now: bool) -> bool {
+    pub(super) fn is_runnable(&self) -> bool {
         self.send_failed.load(Ordering::Acquire)
             || !self.completed_rx.is_empty()
-            || (self.running == 0 && (!self.queued.is_empty() || due_now))
-    }
-
-    pub(super) fn held_time_us(&self) -> Option<i64> {
-        self.held_time_us
+            || (self.running == 0 && !self.queued.is_empty())
     }
 
     fn begin_input(
         &mut self,
         operator: &mut ProcessFunctionOperator,
-        inputs: &[Vec<RecordBatch>],
+        input: &[RecordBatch],
         frontier: InputFrontier,
     ) -> Result<(), DbError> {
-        if self.is_pending() {
-            return Err(DbError::StatefulOperatorPartialApply(
-                "remote process accepted input while an earlier step remained pending".into(),
-            ));
-        }
-        let mut rows = 0usize;
-        let mut bytes = 0usize;
         let mut next_id = operator.next_activation_id;
         let mut queued = VecDeque::new();
-        let mut held_time_us = None;
-        for batch in inputs.iter().flatten() {
-            rows = rows.checked_add(batch.num_rows()).ok_or_else(|| {
-                DbError::BackpressureFail("process input row count overflow".into())
-            })?;
-            bytes = bytes
-                .checked_add(batch.get_array_memory_size())
-                .ok_or_else(|| {
-                    DbError::BackpressureFail("process input byte count overflow".into())
-                })?;
-            if rows > operator.descriptor.limits.max_input_rows
-                || bytes > operator.descriptor.limits.max_input_bytes
-            {
-                return Err(DbError::BackpressureFail(
-                    "process input budget exceeded".into(),
-                ));
-            }
-            if batch.schema().as_ref() != operator.descriptor.input_schema.as_ref() {
-                return Err(DbError::InvalidOperation(
-                    "process function input schema changed after registration".into(),
-                ));
-            }
-            let columns = operator
-                .key_indices
-                .iter()
-                .map(|&index| Arc::clone(batch.column(index)))
-                .collect::<Vec<_>>();
-            let keys = operator
-                .key_codec
-                .encode_columns(&columns)
-                .map_err(|error| {
-                    DbError::InvalidOperation(format!("process function key encoding: {error}"))
-                })?;
-            let time = batch
-                .column(operator.time_index)
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .ok_or_else(|| DbError::InvalidOperation("invalid event-time array".into()))?;
-            for (row, key) in keys.iter().enumerate() {
-                if operator
-                    .key_indices
-                    .iter()
-                    .any(|&index| batch.column(index).is_null(row))
-                {
-                    return Err(DbError::InvalidOperation(
-                        "process function key contains NULL".into(),
-                    ));
-                }
-                if time.is_null(row) || time.value(row) < operator.watermark_us {
-                    return Err(DbError::InvalidOperation(
-                        "process function rejects null or late event time".into(),
-                    ));
-                }
-                held_time_us =
-                    Some(held_time_us.map_or(time.value(row), |old: i64| old.min(time.value(row))));
+        for batch in input {
+            let keyed = operator.key_input(batch)?;
+            operator.count_late_rows(&keyed);
+            for row in keyed.on_time_rows(operator.watermark_us) {
                 queued.push_back(QueuedInput {
                     id: next_id,
-                    key: key.data().to_vec(),
-                    event_time_us: time.value(row),
-                    row: batch.slice(row, 1),
+                    key: row.key.data().to_vec(),
+                    event_time_us: row.event_time_us,
+                    row: batch.slice(row.index, 1),
                 });
                 next_id = next_id.checked_add(1).ok_or_else(|| {
                     DbError::PipelineTerminal("process activation ID exhausted".into())
@@ -219,14 +160,10 @@ impl RemoteExecution {
         Self::reserve_queued_activation_ids(operator, &mut queued)?;
         operator.next_activation_id = next_id;
         self.queued = queued;
-        self.held_time_us = held_time_us;
-        self.input_pending = !self.queued.is_empty();
+        self.input_pending = true;
         self.target_watermark_us = frontier
             .watermark
             .map_or(i64::MIN, |ms| ms.saturating_mul(1_000));
-        if !self.input_pending {
-            operator.watermark_us = operator.watermark_us.max(self.target_watermark_us);
-        }
         Ok(())
     }
 
@@ -301,34 +238,17 @@ impl RemoteExecution {
         while self.running < self.max_in_flight
             && self.timer_callbacks < operator.descriptor.limits.max_timer_callbacks_per_step
         {
-            let Some((at_us, key, name, generation)) = operator
+            let Some(timer) = operator
                 .due
                 .iter()
-                .find(|(at_us, key, ..)| {
-                    *at_us <= operator.watermark_us && !self.busy_keys.contains(key)
-                })
+                .take_while(|timer| timer.at_us <= operator.watermark_us)
+                .find(|timer| !self.busy_keys.contains(&timer.key))
                 .cloned()
             else {
                 break;
             };
-            let state = operator.state_for(&key);
-            if state
-                .timers
-                .get(&name)
-                .is_none_or(|timer| timer.generation != generation || timer.at_us != at_us)
-            {
-                return Err(DbError::StatefulOperatorPartialApply(
-                    "process timer index disagrees with managed state".into(),
-                ));
-            }
-            let activation = ProcessActivation {
-                id: operator.next_activation_id,
-                key: Arc::from(key.clone()),
-                key_text: state.key_text.clone(),
-                event_time_us: at_us,
-                callback: ProcessCallback::Timer { name },
-                state: state.view(),
-            };
+            let key = timer.key.clone();
+            let activation = operator.timer_activation(timer)?;
             let next_id = operator.next_activation_id.checked_add(1).ok_or_else(|| {
                 DbError::PipelineTerminal("process activation ID exhausted".into())
             })?;
@@ -362,26 +282,20 @@ impl RemoteExecution {
         if attempt_id == batch_id {
             attempt_id = Uuid::from_u128(batch_id.as_u128() ^ 1);
         }
-        #[cfg(feature = "cluster")]
-        let (owner_generation, recovery_generation) = operator.execution_generations()?;
-        #[cfg(not(feature = "cluster"))]
-        let (owner_generation, recovery_generation) = (0, 0);
+        let generations = operator.call_generations()?;
         let scope = RemoteInvocationScope {
             operator_id: self.operator_id.clone(),
             vnode,
             vnode_count: operator.vnode_count.get(),
-            owner_generation,
-            recovery_generation,
+            owner_generation: generations.owner,
+            recovery_generation: generations.recovery,
             batch_id,
             attempt_id,
-            input_watermark_us: (operator.watermark_us != i64::MIN)
-                .then_some(operator.watermark_us),
         };
         let client = Arc::clone(client);
         let guard = CompletionGuard {
             activations: Some(activations),
-            #[cfg(feature = "cluster")]
-            generations: (owner_generation, recovery_generation),
+            generations,
             sender: self.completed_tx.clone(),
             wake: Arc::clone(&self.wake),
             send_failed: Arc::clone(&self.send_failed),
@@ -411,8 +325,7 @@ impl RemoteExecution {
             ));
         }
         while let Ok(completed) = self.completed_rx.try_recv() {
-            #[cfg(feature = "cluster")]
-            if operator.execution_generations()? != completed.generations {
+            if operator.call_generations()? != completed.generations {
                 return Err(DbError::StatefulOperatorPartialApply(
                     "process worker response belongs to a stale assignment or recovery generation"
                         .into(),
@@ -428,26 +341,8 @@ impl RemoteExecution {
                     "process worker invocation failed; recover the current graph: {error}"
                 ))
             })?;
-            if response.len() != completed.activations.len() {
-                return Err(DbError::PipelineTerminal(
-                    "process worker response count differs from activation count".into(),
-                ));
-            }
-            let mut by_id = BTreeMap::new();
-            for result in response {
-                if by_id.insert(result.activation_id, result).is_some() {
-                    return Err(DbError::PipelineTerminal(
-                        "process worker repeated an activation ID".into(),
-                    ));
-                }
-            }
-            let mut staged: StagedResponse = operator
-                .stage_results(
-                    &completed.activations,
-                    &mut by_id,
-                    self.output_rows,
-                    self.output_bytes,
-                )
+            operator
+                .accept_results(&completed.activations, response, output)
                 .map_err(|error| {
                     if error.requires_pipeline_halt() || error.requires_pipeline_recovery() {
                         error
@@ -457,16 +352,6 @@ impl RemoteExecution {
                         ))
                     }
                 })?;
-            #[cfg(feature = "cluster")]
-            operator.require_execution_current()?;
-            operator.commit_results(std::mem::take(&mut staged.keys));
-            operator.live_bytes = staged.live_bytes;
-            operator.key_count = staged.key_count;
-            operator.timer_count = staged.timer_count;
-            operator.next_timer_generation = staged.next_generation;
-            self.output_rows = staged.output_rows;
-            self.output_bytes = staged.output_bytes;
-            output.append(&mut staged.output);
             for activation in completed.activations {
                 self.busy_keys.remove(activation.key.as_ref());
             }
@@ -485,30 +370,30 @@ impl RemoteExecution {
         if self.input_pending && self.queued.is_empty() && self.running == 0 {
             operator.watermark_us = operator.watermark_us.max(self.target_watermark_us);
             self.input_pending = false;
-            self.held_time_us = None;
         }
     }
 
     fn finish_step_if_idle(&mut self) {
         if !self.is_pending() {
-            self.output_rows = 0;
-            self.output_bytes = 0;
             self.timer_callbacks = 0;
         }
     }
 }
 
 impl ProcessFunctionOperator {
+    #[cfg_attr(not(feature = "cluster"), allow(clippy::unnecessary_wraps))]
+    fn call_generations(&self) -> Result<CallGenerations, DbError> {
+        #[cfg(feature = "cluster")]
+        return self.execution_generations();
+        #[cfg(not(feature = "cluster"))]
+        Ok(CallGenerations::LOCAL)
+    }
+
     pub(super) fn process_remote(
         &mut self,
-        inputs: &[Vec<RecordBatch>],
-        frontiers: &[InputFrontier],
+        input: &[RecordBatch],
+        frontier: InputFrontier,
     ) -> Result<Vec<RecordBatch>, DbError> {
-        if inputs.len() > 1 || frontiers.len() != 1 {
-            return Err(DbError::InvalidOperation(
-                "process function requires exactly one input frontier".into(),
-            ));
-        }
         let ProcessHandler::Remote(client) = &self.handler else {
             return Err(DbError::Pipeline(
                 "native process entered remote execution".into(),
@@ -522,24 +407,8 @@ impl ProcessFunctionOperator {
         };
         let mut output = Vec::new();
         let result = (|| {
-            if !inputs.iter().all(Vec::is_empty) {
-                remote
-                    .begin_input(self, inputs, frontiers[0])
-                    .map_err(|error| {
-                        if error.requires_pipeline_halt() || error.requires_pipeline_recovery() {
-                            error
-                        } else {
-                            DbError::PipelineTerminal(format!(
-                                "process function rejected an activation: {error}"
-                            ))
-                        }
-                    })?;
-            } else if !remote.is_pending() {
-                let watermark = frontiers[0]
-                    .watermark
-                    .map_or(i64::MIN, |ms| ms.saturating_mul(1_000));
-                remote.target_watermark_us = watermark;
-                self.watermark_us = self.watermark_us.max(watermark);
+            if !remote.is_pending() {
+                remote.begin_input(self, input, frontier)?;
             }
             remote.drain_completed(self, &mut output)?;
             remote.dispatch_input(self, &client)?;

@@ -713,6 +713,13 @@ pub trait PipelineCallback: Send + 'static {
         false
     }
 
+    /// `true` while an operator has work that can outlast a checkpoint's deadline. Periodic and
+    /// manual admission both wait, so a manual request can reach its own deadline. Default
+    /// `false`.
+    fn operators_hold_checkpoint_admission(&self) -> bool {
+        false
+    }
+
     /// `true` if a fatal cycle error should fault for recovery rather than drop-and-continue
     /// (exactly-once, or coordinated recovery). Default `false` (at-least-once drops).
     fn fault_on_cycle_error(&self) -> bool {

@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use laminar_core::shuffle::ShuffleMessage;
-use laminar_core::state::PartitionKeyCodecV1;
 use tokio::task::JoinSet;
 
 use super::{
@@ -22,7 +21,6 @@ pub(super) struct PendingSend {
     tasks: JoinSet<SendOutcome>,
     ready: Arc<AtomicBool>,
     bytes: usize,
-    rows: usize,
 }
 
 struct SendWake {
@@ -41,16 +39,6 @@ impl Drop for SendWake {
 impl PendingSend {
     pub(super) fn retained_bytes(&self) -> usize {
         self.bytes.saturating_add(std::mem::size_of::<Self>())
-    }
-
-    pub(super) fn rows(&self) -> usize {
-        self.rows
-    }
-
-    pub(super) fn hold_ms(&self) -> Option<i64> {
-        self.application
-            .as_ref()
-            .and_then(|application| application.hold_ms)
     }
 
     pub(super) fn runnable(&self) -> bool {
@@ -155,11 +143,11 @@ impl ProcessShuffle {
     pub(super) fn begin_local(
         &mut self,
         operator: &mut ProcessFunctionOperator,
-        inputs: &[Vec<RecordBatch>],
+        input: &[RecordBatch],
         supplied: InputFrontier,
         graph_budget: usize,
     ) -> Result<Vec<RecordBatch>, DbError> {
-        let has_data = inputs.iter().flatten().any(|batch| batch.num_rows() != 0);
+        let has_data = input.iter().any(|batch| batch.num_rows() != 0);
         if supplied.idle && has_data {
             return Err(DbError::ShuffleTerminal(
                 "process received data from an idle local channel".into(),
@@ -175,8 +163,8 @@ impl ProcessShuffle {
             self.local
         };
         super::input::validate_frontier(self.local, frontier)?;
-        let (application, mut outbound, bytes, rows) =
-            self.plan_local(operator, inputs, frontier, graph_budget)?;
+        let (application, mut outbound, bytes) =
+            self.plan_local(operator, input, frontier, graph_budget)?;
         let broadcast = frontier != self.last_broadcast;
         if broadcast {
             for &peer in self.peers.keys() {
@@ -221,7 +209,6 @@ impl ProcessShuffle {
             tasks: JoinSet::new(),
             ready: Arc::new(AtomicBool::new(false)),
             bytes: retained_bytes,
-            rows,
         };
         send.start(operator, self)?;
         self.pending = Some(PendingInput::Send(send));
@@ -231,11 +218,11 @@ impl ProcessShuffle {
     fn plan_local(
         &self,
         operator: &ProcessFunctionOperator,
-        inputs: &[Vec<RecordBatch>],
+        input: &[RecordBatch],
         frontier: InputFrontier,
         graph_budget: usize,
-    ) -> Result<(Application, Outbound, usize, usize), DbError> {
-        let input_bytes = operator.validate_routed_batches(inputs.iter().flatten())?;
+    ) -> Result<(Application, Outbound, usize), DbError> {
+        let input_bytes = operator.step_bytes(input);
         let ProcessExecution::Distributed(authority) = &operator.execution else {
             return Err(DbError::StatefulOperatorPartialApply(
                 "process routing has no distributed authority".into(),
@@ -250,31 +237,11 @@ impl ProcessShuffle {
         let mut outbound = Vec::new();
         let mut local_bytes = 0usize;
         let mut routed_bytes = 0usize;
-        let mut rows = 0usize;
-        let mut earliest_us = None;
-        for batch in inputs
-            .iter()
-            .flatten()
-            .filter(|batch| batch.num_rows() != 0)
-        {
-            let first_us = self.validate_local_time(operator, batch)?;
-            earliest_us = Some(earliest_us.map_or(first_us, |before: i64| before.min(first_us)));
-            let columns = operator
-                .key_indices
-                .iter()
-                .map(|&index| Arc::clone(batch.column(index)))
-                .collect::<Vec<_>>();
-            let keys = operator
-                .key_codec
-                .encode_columns(&columns)
-                .map_err(|error| {
-                    DbError::ShuffleTerminal(format!("process routing keys: {error}"))
-                })?;
-            let vnodes = keys
-                .iter()
-                .map(|key| PartitionKeyCodecV1::vnode_for_encoded(key.data(), operator.vnode_count))
-                .collect::<Vec<_>>();
-            let scratch = keys
+        for batch in input.iter().filter(|batch| batch.num_rows() != 0) {
+            let keyed = operator.key_input(batch)?;
+            let vnodes = keyed.vnodes(operator.vnode_count).collect::<Vec<_>>();
+            let scratch = keyed
+                .keys
                 .size()
                 .saturating_add(vnodes.capacity().saturating_mul(std::mem::size_of::<u32>()));
             if scratch.saturating_add(routed_bytes) > available {
@@ -289,7 +256,6 @@ impl ProcessShuffle {
             .map_err(|error| {
                 crate::operator::shuffle_routing_error("process input routing", &error)
             })?;
-            rows += batch.num_rows();
             for route in plan.local {
                 let bytes = batch_charge(&route.batch);
                 local_bytes = local_bytes.saturating_add(bytes);
@@ -316,50 +282,20 @@ impl ProcessShuffle {
                     ),
                 ));
             }
-            if routed_bytes > operator.descriptor.limits.max_input_bytes
-                || scratch.saturating_add(routed_bytes) > available
-            {
+            if scratch.saturating_add(routed_bytes) > available {
                 return Err(super::input::budget_error());
             }
         }
-        let local_rows = local.iter().map(RecordBatch::num_rows).sum();
         Ok((
             Application {
                 phase: ApplicationPhase::Ready(local),
                 retained: None,
                 local_frontier: Some(frontier),
                 bytes: local_bytes,
-                rows: local_rows,
-                hold_ms: earliest_us.map(|us| us.saturating_sub(1).div_euclid(1_000)),
             },
             outbound,
             routed_bytes,
-            rows,
         ))
-    }
-
-    fn validate_local_time(
-        &self,
-        operator: &ProcessFunctionOperator,
-        batch: &RecordBatch,
-    ) -> Result<i64, DbError> {
-        let time = batch
-            .column(operator.time_index)
-            .as_any()
-            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
-            .ok_or_else(|| {
-                DbError::ShuffleTerminal("process routing has an invalid event-time array".into())
-            })?;
-        if self.local.watermark.is_some_and(|ms| {
-            time.values()
-                .iter()
-                .any(|&us| us < ms.saturating_mul(1_000))
-        }) {
-            return Err(DbError::ShuffleTerminal(
-                "process local data precedes its applied frontier".into(),
-            ));
-        }
-        Ok(time.values().iter().copied().min().unwrap_or(i64::MAX))
     }
 }
 

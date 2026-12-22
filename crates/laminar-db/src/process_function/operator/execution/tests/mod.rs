@@ -7,13 +7,13 @@ use laminar_core::cluster::control::{
     ProcessLeaseManager, ProcessLeaseOutcome,
 };
 use laminar_core::shuffle::{ShuffleReceiver, ShuffleSender};
-use laminar_core::state::{KeyGroupCount, NodeId, VnodeRegistry};
+use laminar_core::state::{KeyGroupCount, NodeId, PartitionKeyCodecV1, VnodeRegistry};
 use uuid::Uuid;
 
 use super::*;
 use crate::operator_graph::{GraphOperator, InputFrontier, OperatorCheckpoint, OperatorGraph};
 use crate::process_function::tests::{
-    activity_rows, descriptor, input_batch, materialize, AccountActivity,
+    activity_rows, descriptor, input_batch, materialize, totals, AccountActivity,
 };
 use crate::process_function::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessFunctionDescriptor,
@@ -225,7 +225,11 @@ fn state_image(operator: &ProcessFunctionOperator) -> serde_json::Value {
         .collect::<BTreeMap<_, _>>();
     serde_json::to_value((
         state.into_iter().collect::<Vec<_>>(),
-        &operator.due,
+        operator
+            .due
+            .iter()
+            .map(|timer| (timer.at_us, &timer.key, &timer.name, timer.generation))
+            .collect::<Vec<_>>(),
         operator.live_bytes,
         operator.key_count,
         operator.timer_count,
@@ -458,30 +462,50 @@ async fn native_process_rejects_natural_lease_expiry_before_timer_progress() {
 }
 
 #[tokio::test]
-async fn routing_rejects_input_and_temporary_budget_overflow_before_state_application() {
-    for temporary in [false, true] {
-        let fixture = Fixture::new(Uuid::from_u128(7), 7, 3, TTL).await;
-        let mut binding = descriptor();
-        if !temporary {
-            binding.limits.max_input_rows = 1;
-        }
-        let mut operator =
-            ProcessFunctionOperator::new(binding, Arc::new(AccountActivity), 4).unwrap();
-        fixture.bind_operator(&mut operator);
-        if temporary {
-            operator.set_managed_state_budget(1);
-        }
-        let before = state_image(&operator);
-        assert!(operator
-            .process_with_frontiers(
-                &[vec![input_batch(&[("a", 1, 100_000), ("b", 2, 100_000)])]],
-                &frontier(100)
-            )
-            .await
-            .unwrap_err()
-            .requires_pipeline_halt());
-        assert_eq!(state_image(&operator), before);
+async fn routing_rejects_temporary_budget_overflow_before_state_application() {
+    let fixture = Fixture::new(Uuid::from_u128(7), 7, 3, TTL).await;
+    let mut operator =
+        ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
+    fixture.bind_operator(&mut operator);
+    operator.set_managed_state_budget(1);
+    let before = state_image(&operator);
+    assert!(operator
+        .process_with_frontiers(
+            &[vec![input_batch(&[("a", 1, 100_000), ("b", 2, 100_000)])]],
+            &frontier(100)
+        )
+        .await
+        .unwrap_err()
+        .requires_pipeline_halt());
+    assert_eq!(state_image(&operator), before);
+}
+
+#[tokio::test]
+async fn single_owner_applies_a_large_delivery_in_steps() {
+    let fixture = Fixture::new(Uuid::from_u128(7), 7, 3, TTL).await;
+    let mut binding = descriptor();
+    binding.limits.max_input_rows = 2;
+    let mut operator = ProcessFunctionOperator::new(binding, Arc::new(AccountActivity), 4).unwrap();
+    fixture.bind_operator(&mut operator);
+    let mut output = operator
+        .process_with_frontiers(
+            &[vec![input_batch(&[("a", 1, 100_000); 5])]],
+            &frontier(100),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.len(), 2);
+    assert_eq!(operator.watermark_us, i64::MIN);
+    while operator.deferred_work_is_runnable() {
+        output.extend(
+            operator
+                .process_with_frontiers(&[], &frontier(200))
+                .await
+                .unwrap(),
+        );
     }
+    assert_eq!(totals(&output), [1, 2, 3, 4, 5]);
+    assert_eq!(operator.watermark_us, 100_000);
 }
 
 #[tokio::test]

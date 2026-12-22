@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::array::RecordBatch;
 use laminar_core::checkpoint::CheckpointAssignmentFence;
 use laminar_core::cluster::control::LeaseDeadline;
 use laminar_core::shuffle::route_checkpointed_batch;
-use laminar_core::state::{NodeId, PartitionKeyCodecV1, VnodeAssignmentSnapshot};
+use laminar_core::state::{NodeId, VnodeAssignmentSnapshot};
 
+#[cfg(feature = "process-remote")]
+use super::remote::CallGenerations;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator::sql_query::ClusterShuffleConfig;
@@ -180,16 +182,16 @@ impl ProcessFunctionOperator {
     }
 
     #[cfg(feature = "process-remote")]
-    pub(super) fn execution_generations(&self) -> Result<(u64, u64), DbError> {
+    pub(super) fn execution_generations(&self) -> Result<CallGenerations, DbError> {
         self.require_execution_current()?;
         match &self.execution {
             ProcessExecution::SingleOwner(authority) | ProcessExecution::Distributed(authority) => {
-                Ok((
-                    authority.assignment.version(),
-                    authority.recovery_generation,
-                ))
+                Ok(CallGenerations {
+                    owner: authority.assignment.version(),
+                    recovery: authority.recovery_generation,
+                })
             }
-            ProcessExecution::Local => Ok((0, 0)),
+            ProcessExecution::Local => Ok(CallGenerations::LOCAL),
             ProcessExecution::AwaitingAssignment { .. } => {
                 unreachable!("unbound execution was rejected")
             }
@@ -198,29 +200,20 @@ impl ProcessFunctionOperator {
 
     pub(super) fn route_owned_input(
         &self,
-        inputs: &[Vec<RecordBatch>],
+        input: &[RecordBatch],
     ) -> Result<Option<Vec<RecordBatch>>, DbError> {
         self.require_execution_current()?;
         let ProcessExecution::SingleOwner(authority) = &self.execution else {
             return Ok(None);
         };
-        let input_bytes = self.validate_routed_batches(inputs.iter().flatten())?;
+        let input_bytes = self.step_bytes(input);
         let mut routed = Vec::new();
         let mut routed_bytes = 0usize;
-        for batch in inputs.iter().flatten() {
-            let columns = self
-                .key_indices
-                .iter()
-                .map(|&index| Arc::clone(batch.column(index)))
-                .collect::<Vec<_>>();
-            let keys = self.key_codec.encode_columns(&columns).map_err(|error| {
-                DbError::InvalidOperation(format!("process function key encoding: {error}"))
-            })?;
-            let vnodes = keys
-                .iter()
-                .map(|key| PartitionKeyCodecV1::vnode_for_encoded(key.data(), self.vnode_count))
-                .collect::<Vec<_>>();
-            let routing_scratch = keys
+        for batch in input {
+            let keyed = self.key_input(batch)?;
+            let vnodes = keyed.vnodes(self.vnode_count).collect::<Vec<_>>();
+            let routing_scratch = keyed
+                .keys
                 .size()
                 .checked_add(
                     vnodes
@@ -265,9 +258,7 @@ impl ProcessFunctionOperator {
                     .ok_or_else(|| {
                         DbError::BackpressureFail("process routed input byte count overflow".into())
                     })?;
-                if routed_bytes > self.descriptor.limits.max_input_bytes
-                    || routed_bytes > temporary_limit
-                {
+                if routed_bytes > temporary_limit {
                     return Err(DbError::BackpressureFail(
                         "process input routing exceeds its temporary state budget".into(),
                     ));
@@ -277,55 +268,6 @@ impl ProcessFunctionOperator {
         }
         self.require_execution_current()?;
         Ok(Some(routed))
-    }
-
-    pub(super) fn validate_routed_batches<'a>(
-        &self,
-        batches: impl IntoIterator<Item = &'a RecordBatch>,
-    ) -> Result<usize, DbError> {
-        let mut rows = 0usize;
-        let mut bytes = 0usize;
-        for batch in batches {
-            rows = rows.checked_add(batch.num_rows()).ok_or_else(|| {
-                DbError::BackpressureFail("process input row count overflow".into())
-            })?;
-            bytes = bytes
-                .checked_add(batch.get_array_memory_size())
-                .ok_or_else(|| {
-                    DbError::BackpressureFail("process input byte count overflow".into())
-                })?;
-            if rows > self.descriptor.limits.max_input_rows
-                || bytes > self.descriptor.limits.max_input_bytes
-            {
-                return Err(DbError::BackpressureFail(
-                    "process input budget exceeded".into(),
-                ));
-            }
-            if batch.schema().as_ref() != self.descriptor.input_schema.as_ref() {
-                return Err(DbError::ShuffleTerminal(
-                    "process function input schema changed after registration".into(),
-                ));
-            }
-            let time = batch
-                .column(self.time_index)
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .ok_or_else(|| DbError::ShuffleTerminal("invalid event-time array".into()))?;
-            for row in 0..batch.num_rows() {
-                if self
-                    .key_indices
-                    .iter()
-                    .any(|&index| batch.column(index).is_null(row))
-                    || time.is_null(row)
-                    || time.value(row) < self.watermark_us
-                {
-                    return Err(DbError::ShuffleTerminal(
-                        "process function rejects null keys, null event time, or late input".into(),
-                    ));
-                }
-            }
-        }
-        Ok(bytes)
     }
 }
 

@@ -7,7 +7,7 @@ impl OperatorGraph {
         &mut self,
         registration: &crate::process_function::ProcessFunctionRegistration,
     ) -> Result<(), DbError> {
-        let operator = match &registration.handler {
+        let mut operator = match &registration.handler {
             crate::process_function::ProcessHandler::Native(handler) => {
                 crate::process_function::ProcessFunctionOperator::new(
                     registration.descriptor.clone(),
@@ -20,10 +20,9 @@ impl OperatorGraph {
                 let runtime = self.main_runtime_handle.clone().ok_or_else(|| {
                     DbError::Config("process worker requires a main runtime handle".into())
                 })?;
-                let wake = Arc::clone(
-                    self.process_work_wake
-                        .get_or_insert_with(|| Arc::new(tokio::sync::Notify::new())),
-                );
+                let wake = self
+                    .work_arrival_wake()
+                    .unwrap_or_else(|| Arc::clone(self.process_work_wake.insert(Arc::default())));
                 crate::process_function::ProcessFunctionOperator::new_remote(
                     registration.descriptor.clone(),
                     client,
@@ -34,21 +33,24 @@ impl OperatorGraph {
                 )?
             }
         };
+        if let Some(prom) = &self.prom {
+            operator.set_late_row_counter(
+                prom.flow
+                    .process_late_rows_total
+                    .with_label_values(&[&registration.output_name]),
+            );
+        }
         #[cfg(feature = "cluster")]
-        let operator = {
-            let mut operator = operator;
-            if let Some(scope) = &self.cluster_shuffle {
-                let runtime = self.main_runtime_handle.clone().ok_or_else(|| {
-                    DbError::Config("process shuffle requires a main runtime handle".into())
-                })?;
-                operator.require_cluster_execution(
-                    &registration.output_name,
-                    runtime,
-                    scope.self_id,
-                )?;
-            }
-            operator
-        };
+        if let Some(scope) = &self.cluster_shuffle {
+            let runtime = self.main_runtime_handle.clone().ok_or_else(|| {
+                DbError::Config("process shuffle requires a main runtime handle".into())
+            })?;
+            operator.require_cluster_execution(
+                &registration.output_name,
+                runtime,
+                scope.self_id,
+            )?;
+        }
         let source = self.ensure_source_node(&registration.source_name);
         let node =
             self.place_prepared_operator_node(&registration.output_name, Box::new(operator), 1);
@@ -63,9 +65,21 @@ impl OperatorGraph {
         Ok(())
     }
 
-    /// Wake for completed remote process calls retained by this graph.
-    #[cfg(feature = "process-remote")]
-    pub(crate) fn process_work_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.process_work_wake.clone()
+    pub(crate) fn holds_checkpoint_admission(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| !node.removed && node.operator.holds_checkpoint_admission())
+    }
+
+    /// The one wake for work that arrives between cycles: shuffle input and finished worker calls.
+    pub(crate) fn work_arrival_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        #[cfg(feature = "cluster")]
+        if let Some(shuffle) = &self.cluster_shuffle {
+            return Some(shuffle.receiver.work_ready_notify());
+        }
+        #[cfg(feature = "process-remote")]
+        return self.process_work_wake.clone();
+        #[cfg(not(feature = "process-remote"))]
+        None
     }
 }

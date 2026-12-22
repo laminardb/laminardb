@@ -69,8 +69,6 @@ struct PeerEvent {
     peer: u64,
     input: PeerInput,
     bytes: usize,
-    rows: usize,
-    hold_ms: Option<i64>,
 }
 
 enum ApplicationPhase {
@@ -84,8 +82,18 @@ struct Application {
     retained: Option<RetainedBatch>,
     local_frontier: Option<InputFrontier>,
     bytes: usize,
-    rows: usize,
-    hold_ms: Option<i64>,
+}
+
+impl Application {
+    /// A step that only advances the frontier and fires timers.
+    fn without_input() -> Self {
+        Self {
+            phase: ApplicationPhase::Ready(Vec::new()),
+            retained: None,
+            local_frontier: None,
+            bytes: 0,
+        }
+    }
 }
 
 enum PendingInput {
@@ -103,7 +111,6 @@ pub(in super::super::super) struct ProcessShuffle {
     peers: BTreeMap<u64, PeerFrontiers>,
     events: VecDeque<PeerEvent>,
     queued_bytes: usize,
-    queued_rows: usize,
     pending: Option<PendingInput>,
     local: InputFrontier,
     last_broadcast: InputFrontier,
@@ -141,7 +148,6 @@ impl ProcessShuffle {
             peers,
             events: VecDeque::new(),
             queued_bytes: 0,
-            queued_rows: 0,
             pending: None,
             local: InputFrontier::default(),
             last_broadcast: InputFrontier::default(),
@@ -165,24 +171,16 @@ impl ProcessShuffle {
         }
     }
 
-    pub(in super::super::super) fn frontier(&self) -> InputFrontier {
-        let pending_hold = match &self.pending {
-            Some(PendingInput::Send(send)) => send.hold_ms(),
-            Some(PendingInput::Apply(application)) => application.hold_ms,
-            None => None,
-        };
-        // Only cached batch metadata is inspected; never revisit retained Arrow rows here.
-        let hold = self
-            .events
-            .iter()
-            .filter_map(|event| event.hold_ms)
-            .chain(pending_hold)
-            .min();
+    /// This node's own input progress, as an active channel.
+    pub(in super::super::super) fn local_frontier(&self) -> InputFrontier {
         InputFrontier {
-            idle: self.effective.idle && !self.pending(),
-            ..self.effective
+            idle: false,
+            ..self.local
         }
-        .held_at(hold)
+    }
+
+    pub(in super::super::super) fn frontier(&self) -> InputFrontier {
+        self.effective
     }
 
     pub(in super::super::super) fn retained_bytes(&self) -> usize {
@@ -207,14 +205,6 @@ impl ProcessShuffle {
             )
             .saturating_add(self.queued_bytes)
             .saturating_add(pending)
-    }
-
-    fn pending_rows(&self) -> usize {
-        match &self.pending {
-            Some(PendingInput::Send(send)) => send.rows(),
-            Some(PendingInput::Apply(apply)) => apply.rows,
-            None => 0,
-        }
     }
 
     fn merged_frontier(&self, local: InputFrontier) -> Result<InputFrontier, DbError> {
@@ -245,16 +235,10 @@ impl ProcessShuffle {
     fn step(
         &mut self,
         operator: &mut ProcessFunctionOperator,
-        inputs: &[Vec<RecordBatch>],
+        input: &[RecordBatch],
         frontier: InputFrontier,
         graph_budget: usize,
     ) -> Result<Vec<RecordBatch>, DbError> {
-        let has_data = inputs.iter().flatten().any(|batch| batch.num_rows() != 0);
-        if self.pending() && has_data {
-            return Err(DbError::StatefulOperatorPartialApply(
-                "process accepted local input before its ordered shuffle cut drained".into(),
-            ));
-        }
         if let Some(pending) = self.pending.take() {
             return match pending {
                 PendingInput::Send(mut send) => {
@@ -269,9 +253,11 @@ impl ProcessShuffle {
                 PendingInput::Apply(application) => self.apply(operator, application, graph_budget),
             };
         }
+        if operator.has_due_timer() {
+            return self.apply(operator, Application::without_input(), graph_budget);
+        }
         if let Some(event) = self.events.pop_front() {
             self.queued_bytes -= event.bytes;
-            self.queued_rows -= event.rows;
             let channel = self.peers.get_mut(&event.peer).ok_or_else(|| {
                 DbError::StatefulOperatorPartialApply(
                     "process retained an unknown shuffle peer".into(),
@@ -288,8 +274,6 @@ impl ProcessShuffle {
                             retained: Some(batch),
                             local_frontier: None,
                             bytes: event.bytes,
-                            rows: event.rows,
-                            hold_ms: event.hold_ms,
                         },
                         graph_budget,
                     )
@@ -297,22 +281,11 @@ impl ProcessShuffle {
                 PeerInput::Frontier(frontier) => {
                     input::validate_frontier(channel.applied, frontier)?;
                     channel.applied = frontier;
-                    self.apply(
-                        operator,
-                        Application {
-                            phase: ApplicationPhase::Ready(Vec::new()),
-                            retained: None,
-                            local_frontier: None,
-                            bytes: 0,
-                            rows: 0,
-                            hold_ms: None,
-                        },
-                        graph_budget,
-                    )
+                    self.apply(operator, Application::without_input(), graph_budget)
                 }
             };
         }
-        self.begin_local(operator, inputs, frontier, graph_budget)
+        self.begin_local(operator, input, frontier, graph_budget)
     }
 
     fn apply(
@@ -341,7 +314,7 @@ impl ProcessShuffle {
             })?;
         let phase = std::mem::replace(&mut application.phase, ApplicationPhase::Running);
         let output = match phase {
-            ApplicationPhase::Ready(input) => operator.apply_process_step(&[input], effective)?,
+            ApplicationPhase::Ready(input) => operator.apply_process_step(&input, effective)?,
             ApplicationPhase::Running => operator.apply_process_step(&[], effective)?,
         };
         operator.require_execution_current()?;
@@ -361,7 +334,7 @@ impl ProcessShuffle {
 impl ProcessFunctionOperator {
     pub(in super::super::super) fn process_shuffled(
         &mut self,
-        inputs: &[Vec<RecordBatch>],
+        input: &[RecordBatch],
         frontier: InputFrontier,
     ) -> Result<Vec<RecordBatch>, DbError> {
         self.require_execution_current()?;
@@ -371,7 +344,7 @@ impl ProcessFunctionOperator {
             ));
         };
         let budget = self.graph_budget;
-        let result = shuffle.step(self, inputs, frontier, budget);
+        let result = shuffle.step(self, input, frontier, budget);
         self.graph_budget = budget;
         self.shuffle = ShuffleState::Active(shuffle);
         result.map_err(|error| {

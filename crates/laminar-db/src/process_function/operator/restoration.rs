@@ -186,9 +186,7 @@ impl ProcessFunctionOperator {
                 ));
             }
             for (name, timer) in &state.timers {
-                restored
-                    .due
-                    .insert((timer.at_us, key.clone(), name.clone(), timer.generation));
+                restored.due.insert(timer.due(key.clone(), name.clone()));
             }
             restored.state.insert(key, state);
         }

@@ -8,9 +8,32 @@
   and single-node server mode, and `change.time.idle.advance` with `output.mode=document` in a
   cluster too. An exactly-once pipeline with either option was refused with `LDB-5037`. A node of an
   earlier release still refuses it, so upgrade every node first.
+- Process functions: `process_late_rows_total` counts, per function, the rows dropped because they
+  were older than its watermark.
+
+### Changed
+
+- Process functions: `max_output_rows` and `max_output_bytes` bound one handler call instead of one
+  engine step, and `max_output_bytes` counts only the rows of a slice, not the buffer it shares.
+- Process functions: a timer that a row sets behind the watermark fires at the watermark. A timer
+  that a timer callback sets must be later than that callback's own time, and it no longer has to be
+  later than the watermark. Both were errors that stopped the pipeline.
+- Process functions: timers that are due fire before the next row is applied and before a checkpoint.
+  With more than `max_timer_callbacks_per_step` timers due, new rows could be applied first. Outside
+  a cluster, no checkpoint starts while timers are due, so a manual one can time out during a long
+  catch-up.
+- Process functions: `RemoteInvocationScope` no longer has `input_watermark_us`, and the engine no
+  longer sends it to workers. Workers of 0.46 keep working.
 
 ### Fixed
 
+- Process functions: a burst of input no longer stops the pipeline. More rows or bytes than
+  `max_input_rows` or `max_input_bytes` in one engine cycle was an error; the function now applies
+  them in several steps and takes no new input until it has finished.
+- Process functions: a row older than the watermark is dropped and counted instead of stopping the
+  pipeline.
+- Process functions: a worker no longer refuses a call within `max_input_bytes` or `max_output_bytes`
+  because it counted the encoding of each row, or a buffer shared by several columns, more than once.
 - Cluster: a node that was connecting to the other nodes for a new vnode assignment when a recovery
   started held that recovery up until `[checkpoint] timeout` ran out (120 s by default), because the
   other nodes refuse those connections during recovery. It now stops for the recovery after at most
