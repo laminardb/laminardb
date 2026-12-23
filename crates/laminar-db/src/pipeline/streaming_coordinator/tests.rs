@@ -1061,6 +1061,7 @@ enum MockLateFilter {
 #[allow(clippy::struct_excessive_bools)]
 struct MockCallback {
     periodic_checkpoints_held: bool,
+    operators_hold_checkpoints: bool,
     cycle_count: u32,
     attempt_to_reserve: CheckpointAttempt,
     reserve_error: Option<String>,
@@ -1200,6 +1201,7 @@ impl MockCallback {
                 assignment_ready: true,
             },
             periodic_checkpoints_held: false,
+            operators_hold_checkpoints: false,
             assignment_fault: None,
             assignment_fence: None,
             assignment_flags: laminar_core::checkpoint::flags::NONE,
@@ -1461,6 +1463,10 @@ impl PipelineCallback for MockCallback {
 
     fn periodic_checkpoints_held(&self) -> bool {
         self.periodic_checkpoints_held
+    }
+
+    fn operators_hold_checkpoint_admission(&self) -> bool {
+        self.operators_hold_checkpoints
     }
 
     async fn checkpoint_assignment_for_admission(
@@ -3766,6 +3772,33 @@ async fn intake_reopen_restarts_periodic_cadence_without_delaying_manual_handoff
         .expect("manual HANDOFF must remain immediately eligible after intake reopens");
     assert!(handoff.manual);
     assert_ne!(handoff.flags & laminar_core::checkpoint::flags::HANDOFF, 0);
+}
+
+#[tokio::test]
+async fn operator_work_defers_periodic_and_manual_admission() {
+    let interval = Duration::from_millis(250);
+    let mut periodic = admission_coordinator(Vec::new());
+    periodic.config.checkpoint_schedule = CheckpointSchedule::Periodic(interval);
+    periodic.last_checkpoint = Instant::now() - interval;
+    let mut manual = admission_coordinator(Vec::new());
+    let (reply_tx, _reply_rx) = crossfire::oneshot::oneshot();
+    let (request, _reservation_wait) = unreserved_manual_request(reply_tx);
+    manual.manual_waiting.push(request);
+    let mut callback = MockCallback::new();
+
+    for coordinator in [&mut periodic, &mut manual] {
+        callback.operators_hold_checkpoints = true;
+        assert!(coordinator
+            .checkpoint_admission(&mut callback)
+            .await
+            .is_none());
+
+        callback.operators_hold_checkpoints = false;
+        assert!(coordinator
+            .checkpoint_admission(&mut callback)
+            .await
+            .is_some());
+    }
 }
 
 #[tokio::test]
