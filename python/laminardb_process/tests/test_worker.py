@@ -38,6 +38,7 @@ def manifest_bytes() -> bytes:
         "partitioning_abi": 2,
         "state_codec_version": 3,
         "late_event_policy": "drop",
+        "record_error_policy": "fail",
         "input_changelog": "append_only",
         "output_changelog": "append_only",
         "value_state_name": "value",
@@ -202,6 +203,17 @@ class WorkerBoundaryTests(unittest.TestCase):
         with self.assertRaises(ProtocolError) as caught:
             encode("flush", 100)
         self.assertEqual(caught.exception.code, grpc.StatusCode.INVALID_ARGUMENT)
+
+    def test_a_record_error_is_sent_with_its_result(self) -> None:
+        manifest = Manifest.from_bytes(manifest_bytes())
+        activation = Activation(id=1, key=b"k", key_text="k", event_time_us=100, input=None,
+                                timer_name="flush", state=ValueState(False, None))
+        for result, error in ((ActivationResult.failed(1, "bad amount"), "bad amount"),
+                              (ActivationResult.failed(1, ""), ""), (ActivationResult(1), None)):
+            with self.subTest(error=error):
+                sent = _encode_results(wire.Open(attempt_id=b"b" * 16), (activation,), (result,), manifest)[1].result
+                self.assertEqual(sent.error if sent.HasField("error") else None, error)
+                self.assertTrue(sent.unchanged)
 
     def test_plaintext_worker_rejects_nonloopback_bind(self) -> None:
         manifest = Manifest.from_bytes(manifest_bytes())

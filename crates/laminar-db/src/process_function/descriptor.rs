@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use super::schema::{schema_from_canonical_fields, CanonicalField};
 use super::{
     canonical_fields, ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime,
-    STATE_CODEC_VERSION,
+    RecordErrorPolicy, STATE_CODEC_VERSION,
 };
 use crate::error::DbError;
 
@@ -37,6 +37,7 @@ struct Manifest {
     event_time_column: String,
     output_event_time_column: String,
     late_event_policy: String,
+    record_error_policy: RecordErrorPolicy,
     input_changelog: String,
     output_changelog: String,
     value_state_name: String,
@@ -82,6 +83,7 @@ impl Manifest {
             event_time_column: descriptor.event_time_column.clone(),
             output_event_time_column: descriptor.output_event_time_column.clone(),
             late_event_policy: LATE_EVENT_POLICY.into(),
+            record_error_policy: descriptor.record_error_policy,
             input_changelog: "append_only".into(),
             output_changelog: "append_only".into(),
             value_state_name: descriptor.value_state_name.clone(),
@@ -127,6 +129,7 @@ impl Manifest {
             value_state_name: self.value_state_name,
             timer_names: self.timer_names,
             limits: self.limits,
+            record_error_policy: self.record_error_policy,
         };
         super::operator::validate_descriptor(&descriptor)?;
         Ok(descriptor)

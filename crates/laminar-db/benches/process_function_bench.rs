@@ -6,7 +6,8 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use criterion::{criterion_group, criterion_main, Criterion};
 use laminar_db::process_function::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, ValueMutation, ValueState, MANIFEST_VERSION,
+    ProcessFunctionDescriptor, ProcessFunctionLimits, RecordErrorPolicy, ValueMutation, ValueState,
+    MANIFEST_VERSION,
 };
 use laminar_db::subscription::{PortalFrame, SubscribeStart};
 use laminar_db::{DbError, LaminarDB};
@@ -57,6 +58,7 @@ impl NativeProcessFunction for RunningTotal {
                     output: vec![output],
                     value: ValueMutation::Set(total),
                     timers: Vec::new(),
+                    error: None,
                 })
             })
             .collect()
@@ -175,6 +177,7 @@ fn native_end_to_end(
                 value_state_name: "total".into(),
                 timer_names: Vec::new(),
                 limits: ProcessFunctionLimits::default(),
+                record_error_policy: RecordErrorPolicy::Fail,
             },
             Arc::new(RunningTotal { output_schema }),
         )
@@ -275,6 +278,7 @@ fn operator_descriptor() -> ProcessFunctionDescriptor {
         value_state_name: "total".into(),
         timer_names: Vec::new(),
         limits: ProcessFunctionLimits::default(),
+        record_error_policy: RecordErrorPolicy::Fail,
     }
 }
 

@@ -19,6 +19,7 @@ impl NativeProcessFunction for ClearingActivity {
                 output: Vec::new(),
                 value: ValueMutation::Clear,
                 timers: Vec::new(),
+                error: None,
             })
             .collect())
     }

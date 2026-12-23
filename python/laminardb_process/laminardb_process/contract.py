@@ -65,6 +65,13 @@ class ActivationResult:
     output: tuple[pa.RecordBatch, ...] = ()
     mutation: Mutation = Mutation()
     timers: tuple[TimerOperation, ...] = ()
+    error: str | None = None
+
+    @classmethod
+    def failed(cls, activation_id: int, error: str) -> ActivationResult:
+        """Report a record that cannot be processed. The manifest's ``record_error_policy`` decides
+        whether the engine skips it or stops the pipeline."""
+        return cls(activation_id, error=error)
 
 
 def _schema(fields: list[dict]) -> pa.Schema:
@@ -138,7 +145,7 @@ class Manifest:
             "version", "protocol_version", "runtime", "function_id", "pipeline_state_id",
             "implementation_digest", "input_schema", "output_schema", "key_columns",
             "partitioning_abi", "event_time_column", "output_event_time_column",
-            "late_event_policy", "input_changelog", "output_changelog", "value_state_name",
+            "late_event_policy", "record_error_policy", "input_changelog", "output_changelog", "value_state_name",
             "state_codec_version", "timer_names", "limits",
         }
         if not isinstance(data, dict):
@@ -153,8 +160,9 @@ class Manifest:
             raise ValueError("worker requires the remote_python protocol v1 manifest")
         if (type(data["partitioning_abi"]) is not int or data["partitioning_abi"] != 2
                 or type(data["state_codec_version"]) is not int or data["state_codec_version"] != 3
-                or data["late_event_policy"] != "drop"):
-            raise ValueError("unsupported process state or late-event policy")
+                or data["late_event_policy"] != "drop"
+                or data["record_error_policy"] not in ("fail", "skip")):
+            raise ValueError("unsupported process state codec, late-event policy or record-error policy")
         if data["input_changelog"] != "append_only" or data["output_changelog"] != "append_only":
             raise ValueError("unsupported process changelog mode")
         identity = (data["function_id"], data["pipeline_state_id"], data["value_state_name"])

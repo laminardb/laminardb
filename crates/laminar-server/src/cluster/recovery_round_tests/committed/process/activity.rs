@@ -43,6 +43,7 @@ pub(in super::super) fn descriptor() -> ProcessFunctionDescriptor {
             max_state_bytes: 1024 * 1024,
             ..ProcessFunctionLimits::default()
         },
+        record_error_policy: laminar_db::process_function::RecordErrorPolicy::Fail,
     }
 }
 
@@ -122,6 +123,7 @@ impl NativeProcessFunction for Activity {
                         at_us: activation.event_time_us + 10_000,
                     }]
                 },
+                error: None,
             });
         }
         Ok(results)

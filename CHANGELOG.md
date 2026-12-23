@@ -13,6 +13,10 @@
   met the earlier requirement, a source with one channel and fixed replay batches. Which rows are
   late is decided again on a replay, so a row that was on time before a crash can be dropped as late
   after it; give the watermark a delay that covers the disorder of the source.
+- Process functions: a handler can report a record that it cannot process, with
+  `ProcessActivationResult::failed` in Rust or `ActivationResult.failed` in Python. The manifest's
+  `record_error_policy` stops the pipeline (`fail`) or drops the record and counts it in
+  `process_skipped_records_total` (`skip`).
 - Process functions: `process_late_rows_total` counts, per function, the rows dropped because they
   were older than its watermark. Rows that are late at their source are dropped before the function
   and counted in `events_dropped_total`.
@@ -24,7 +28,8 @@
   make the rows of an older one late.
 - Process functions: the manifest is now version 2, and a version 1 manifest is refused with a
   message that names both versions. To upgrade a manifest, set `version` to 2, remove `determinism`
-  and `python_environment`, set `late_event_policy` to `drop`, and set `state_codec_version` to 3.
+  and `python_environment`, set `late_event_policy` to `drop`, add
+  `record_error_policy` as `fail` after it, and set `state_codec_version` to 3.
 - Process functions: a checkpoint no longer binds the handler. After a stop, a new handler version
   continues the state of the previous one, with other limits or timer names if needed. The function
   id, `pipeline_state_id`, schemas, key, event-time columns and state name must stay the same, and a

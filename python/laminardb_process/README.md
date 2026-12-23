@@ -166,6 +166,17 @@ period that the watermark passes. Rows older than the watermark do not reach the
 handler. The engine counts them in `events_dropped_total` when they are late at
 the source, and in `process_late_rows_total` when they are late at the function.
 
+Return `ActivationResult.failed(activation.id, "reason")` for a record that the
+handler cannot process. The manifest's `record_error_policy` decides what follows:
+
+- `fail` stops the pipeline and names the record. A restart meets the same record
+  again, so fix the handler first.
+- `skip` drops the row, or the timer that fired, and counts it in
+  `process_skipped_records_total`. State, other timers and output stay as they were.
+
+An exception, a lost worker or an invalid response stops the pipeline under either
+policy, because the engine cannot tell which record caused it.
+
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
 of one handler call, so size them for `max_batch_rows` activations.
@@ -179,8 +190,8 @@ of one handler call, so size them for `max_batch_rows` activations.
 
 After a failure, at-least-once restores state and timers from the last checkpoint and replays the
 input that followed it. Each input row that is not late changes the state once, but output rows can
-be published again. A handler whose results depend on more than the activation and its state, such as the clock,
-a random number or an external service, can publish a different row the second time.
+be published again. A handler whose results depend on more than the activation and its state, such as
+the clock, a random number or an external service, can publish a different row the second time.
 
 A checkpoint is one consistent cut over the source positions, the state and the timers. It does not
 record the order in which rows of different keys, or of different source partitions, arrived. The
@@ -202,8 +213,8 @@ sha256sum handler.py
 ```
 
 Stop the pipeline, deploy the new files and start it again. The new version continues the state and
-the timers of the last checkpoint. It may also change `timer_names` and `limits`, as long as it
-declares every timer that is still stored. The function id, `pipeline_state_id`, schemas, key,
+the timers of the last checkpoint. It may also change `timer_names`, `limits` and
+`record_error_policy`, as long as it declares every timer that is still stored. The function id, `pipeline_state_id`, schemas, key,
 event-time columns and state name must stay the same. To change one of them, start with a new
 checkpoint location.
 

@@ -129,6 +129,7 @@ impl NativeProcessFunction for AccountActivity {
                     output: vec![output],
                     value,
                     timers,
+                    error: None,
                 })
             })
             .collect()

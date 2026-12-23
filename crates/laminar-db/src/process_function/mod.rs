@@ -39,7 +39,7 @@ mod replay_tests;
 pub mod benchmark;
 
 pub use descriptor::MANIFEST_VERSION;
-pub(crate) use operator::ProcessFunctionOperator;
+pub(crate) use operator::{DroppedInputCounters, ProcessFunctionOperator};
 pub(crate) use schema::canonical_fields;
 
 // RECOVERY: v2 binds the complete descriptor; v1 carried only a schema digest.
@@ -54,6 +54,19 @@ pub enum ProcessRuntime {
     RemoteRust,
     /// Python worker over the local loopback transport.
     RemotePython,
+}
+
+/// What a record error does. A handler reports one with [`ProcessActivationResult::failed`]; a
+/// failed call, a lost worker or an invalid response always stops the pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordErrorPolicy {
+    /// Stop the pipeline. A restart meets the same record again.
+    #[default]
+    Fail,
+    /// Drop the row, or the timer that fired, and count it. State, timers and output stay as they
+    /// were.
+    Skip,
 }
 
 /// Immutable, versioned binding for one process function. The initial state codec is an
@@ -87,6 +100,8 @@ pub struct ProcessFunctionDescriptor {
     pub timer_names: Vec<String>,
     /// Hard execution and retained-state limits.
     pub limits: ProcessFunctionLimits,
+    /// What a record error does.
+    pub record_error_policy: RecordErrorPolicy,
 }
 
 /// Per-function bounds, enforced before accepting a handler response.
@@ -219,6 +234,22 @@ pub struct ProcessActivationResult {
     pub value: ValueMutation,
     /// Ordered timer operations for this key.
     pub timers: Vec<TimerOperation>,
+    /// Why the handler could not process this record. The other fields must then propose nothing.
+    pub error: Option<String>,
+}
+
+impl ProcessActivationResult {
+    /// Report a record error, which the function's [`RecordErrorPolicy`] decides on.
+    #[must_use]
+    pub fn failed(activation_id: u64, error: impl Into<String>) -> Self {
+        Self {
+            activation_id,
+            output: Vec::new(),
+            value: ValueMutation::Unchanged,
+            timers: Vec::new(),
+            error: Some(error.into()),
+        }
+    }
 }
 
 /// Trusted, synchronous native handler. A call contains at most one activation for each key.
@@ -229,8 +260,8 @@ pub trait NativeProcessFunction: Send + Sync + 'static {
     /// Compute proposed outputs and mutations without external side effects.
     ///
     /// # Errors
-    /// Return an error for an invalid input or a failed computation. The engine keeps the
-    /// invocation unaccepted and replays from its last committed checkpoint when necessary.
+    /// An error discards the whole call and stops the pipeline. Report a record that cannot be
+    /// processed with [`ProcessActivationResult::failed`] instead.
     fn invoke(
         &self,
         activations: &[ProcessActivation],

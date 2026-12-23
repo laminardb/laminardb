@@ -25,6 +25,8 @@ struct StagedResults {
     key_count: usize,
     timer_count: usize,
     next_timer_generation: u64,
+    skipped_records: u64,
+    first_record_error: Option<String>,
 }
 
 impl ProcessFunctionOperator {
@@ -68,10 +70,17 @@ impl ProcessFunctionOperator {
         let mut generation = self.next_timer_generation;
         let mut key_count = self.key_count;
         let mut timer_count = self.timer_count;
+        let mut skipped_records = 0;
+        let mut first_record_error = None;
         for activation in activations {
             let result = results.remove(&activation.id).ok_or_else(|| {
                 DbError::InvalidOperation("process function omitted an activation ID".into())
             })?;
+            if let Some(message) = &result.error {
+                let error = self.skip_record(activation, &result, message)?;
+                skipped_records += 1;
+                first_record_error.get_or_insert(error);
+            }
             let key = activation.key.to_vec();
             let before = self.state_for(&key).clone();
             let mut after = before.clone();
@@ -131,6 +140,8 @@ impl ProcessFunctionOperator {
             key_count,
             timer_count,
             next_timer_generation: generation,
+            skipped_records,
+            first_record_error,
         })
     }
 
@@ -172,6 +183,9 @@ impl ProcessFunctionOperator {
         self.key_count = staged.key_count;
         self.timer_count = staged.timer_count;
         self.next_timer_generation = staged.next_timer_generation;
+        if let Some(error) = &staged.first_record_error {
+            self.count_skipped_records(staged.skipped_records, error);
+        }
         for item in staged.keys {
             for (name, timer) in item.before.timers {
                 self.due.remove(&timer.due(item.key.clone(), name));

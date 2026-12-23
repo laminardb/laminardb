@@ -77,6 +77,8 @@ message Result {
     int64 set_value = 6;
   }
   repeated TimerOperation timers = 7;
+  // A record error. The result must then propose nothing.
+  optional string error = 8;
 }
 
 message TimerOperation {

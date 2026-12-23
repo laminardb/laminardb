@@ -597,21 +597,23 @@ impl ProcessFunctionOperator {
             self.fire_due_timers(&mut output)
         })();
         if let Err(error) = outcome {
-            if self.next_activation_id != start_id {
-                return Err(DbError::StatefulOperatorPartialApply(format!(
-                    "process function accepted earlier activations before failure; recover from the committed checkpoint: {error}"
-                )));
+            let is_partly_applied = self.next_activation_id != start_id;
+            if !is_partly_applied {
+                self.watermark_us = old_watermark;
             }
-            self.watermark_us = old_watermark;
-            return Err(
-                if error.requires_pipeline_halt() || error.requires_pipeline_recovery() {
-                    error
-                } else {
-                    DbError::PipelineTerminal(format!(
-                        "process function rejected an activation: {error}"
-                    ))
-                },
-            );
+            return Err(if error.requires_pipeline_halt() {
+                error
+            } else if is_partly_applied {
+                DbError::StatefulOperatorPartialApply(format!(
+                    "process function accepted earlier activations before failure; recover from the committed checkpoint: {error}"
+                ))
+            } else if error.requires_pipeline_recovery() {
+                error
+            } else {
+                DbError::PipelineTerminal(format!(
+                    "process function rejected an activation: {error}"
+                ))
+            });
         }
         Ok(output)
     }

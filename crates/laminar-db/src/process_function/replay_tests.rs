@@ -199,6 +199,7 @@ impl NativeProcessFunction for Sum {
                         total,
                         activation.event_time_us,
                     )])],
+                    error: None,
                 })
             })
             .collect()
@@ -509,6 +510,7 @@ impl NativeProcessFunction for SlowTicks {
                         at_us: activation.event_time_us + TICK_US,
                     }],
                     output: Vec::new(),
+                    error: None,
                 }
             })
             .collect())

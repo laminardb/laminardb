@@ -5,11 +5,11 @@ use std::sync::Arc;
 use arrow::array::{RecordBatch, StringArray};
 use arrow_schema::DataType;
 use laminar_core::state::PartitionKeyCodecV1;
-use prometheus::IntCounter;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use self::input::InputBacklog;
+pub(crate) use self::record_errors::DroppedInputCounters;
 use self::timers::{DueTimer, RegisteredTimer};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessCallback, ProcessFunctionDescriptor,
@@ -74,7 +74,8 @@ pub(crate) struct ProcessFunctionOperator {
     activation_sequences: Vec<u64>,
     due: BTreeSet<DueTimer>,
     backlog: InputBacklog,
-    late_rows: Option<IntCounter>,
+    dropped_input: Option<DroppedInputCounters>,
+    skipped_records: u64,
     next_activation_id: u64,
     next_timer_generation: u64,
     watermark_us: i64,
@@ -169,7 +170,8 @@ impl ProcessFunctionOperator {
             activation_sequences: Vec::new(),
             due: BTreeSet::new(),
             backlog: InputBacklog::default(),
-            late_rows: None,
+            dropped_input: None,
+            skipped_records: 0,
             next_activation_id: 0,
             next_timer_generation: 0,
             watermark_us: i64::MIN,
@@ -189,9 +191,8 @@ impl ProcessFunctionOperator {
         })
     }
 
-    /// Count rows dropped as late in `counter`.
-    pub(crate) fn set_late_row_counter(&mut self, counter: IntCounter) {
-        self.late_rows = Some(counter);
+    pub(crate) fn set_dropped_input_counters(&mut self, counters: DroppedInputCounters) {
+        self.dropped_input = Some(counters);
     }
 
     fn state_for(&self, key: &[u8]) -> &KeyState {
@@ -431,6 +432,7 @@ fn validate_time_column(schema: &arrow_schema::Schema, name: &str) -> Result<usi
 mod execution;
 mod graph;
 mod input;
+mod record_errors;
 #[cfg(feature = "process-remote")]
 mod remote;
 mod restoration;

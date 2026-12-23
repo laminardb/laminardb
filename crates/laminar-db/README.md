@@ -120,8 +120,7 @@ the function's state and timers are restored and the input after the checkpoint 
 output row can be published again. A handler that reads a clock, a random number or an external
 service can publish a different row the second time. The replay decides again which rows are late, so
 give the watermark a delay that covers the disorder between partitions or files. `ExactlyOnce` is
-refused, and so is every
-shipped source in a cluster. See the
+refused, and so is every shipped source in a cluster. See the
 [Python worker package](../../python/laminardb_process/README.md) and the
 [account activity example](../../examples/process_account).
 
@@ -130,8 +129,15 @@ function takes no new input until the last step is done, and a checkpoint waits 
 output limits hold for one handler call, so size them for `max_batch_rows` activations. One row
 above `max_input_bytes`, or a call above an output limit, is an error.
 
+A handler returns `ProcessActivationResult::failed` for a record that it cannot process. By default
+the pipeline stops and names the record. With `RecordErrorPolicy::Skip` the function drops the row,
+or the timer that fired, counts it in `process_skipped_records_total{operator}` and goes on. An
+`Err` from the handler, a lost worker or an invalid response stops the pipeline under either policy.
+
 A late row is dropped. Its source counts it in `events_dropped_total`, and a function that finds a
-row older than its own watermark counts it in `process_late_rows_total{operator}`. Timers fire in event-time order once the watermark reaches them. Those that are due fire before the
+row older than its own watermark counts it in `process_late_rows_total{operator}`.
+
+Timers fire in event-time order once the watermark reaches them. Those that are due fire before the
 next step takes rows and before a checkpoint is taken:
 
 - A row may set a timer at any time. A time behind the watermark becomes the watermark. The timer

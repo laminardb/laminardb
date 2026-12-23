@@ -19,8 +19,8 @@ use super::{RemoteInvocationScope, RemoteProcessClient, RustReferenceWorker};
 use crate::error::DbError;
 use crate::process_function::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, TimerOperation,
-    ValueMutation, ValueState,
+    ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
+    TimerOperation, ValueMutation, ValueState,
 };
 
 fn input_schema() -> SchemaRef {
@@ -62,6 +62,7 @@ fn descriptor() -> ProcessFunctionDescriptor {
         value_state_name: "total".into(),
         timer_names: vec!["flush".into()],
         limits: ProcessFunctionLimits::default(),
+        record_error_policy: RecordErrorPolicy::Fail,
     }
 }
 
@@ -163,6 +164,7 @@ impl NativeProcessFunction for ReferenceHandler {
                     output,
                     value,
                     timers,
+                    error: None,
                 })
             })
             .collect()

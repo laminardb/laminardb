@@ -10,8 +10,8 @@ use rustc_hash::FxHashMap;
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
     ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessFunctionOperator,
-    ProcessFunctionRegistration, ProcessHandler, ProcessRuntime, TimerOperation, ValueMutation,
-    ValueState,
+    ProcessFunctionRegistration, ProcessHandler, ProcessRuntime, RecordErrorPolicy, TimerOperation,
+    ValueMutation, ValueState,
 };
 use crate::error::DbError;
 use crate::operator_graph::{GraphOperator, GraphStateCapture, InputFrontier, OperatorGraph};
@@ -59,6 +59,7 @@ pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
         value_state_name: "running_total".into(),
         timer_names: vec!["inactive".into()],
         limits: ProcessFunctionLimits::default(),
+        record_error_policy: RecordErrorPolicy::Fail,
     }
 }
 
@@ -107,6 +108,7 @@ fn state_contract_covers_the_state_and_not_the_handler() {
     upgraded.implementation_digest = "b".repeat(64);
     upgraded.timer_names.push("another_timer".into());
     upgraded.limits.max_output_rows -= 1;
+    upgraded.record_error_policy = RecordErrorPolicy::Skip;
     assert_eq!(upgraded.state_contract_sha256().unwrap(), contract);
 
     let rename_amount = |schema: &SchemaRef| {
@@ -164,6 +166,7 @@ fn manifest_rejects_unknown_or_incompatible_contracts() {
         ("partitioning_abi", serde_json::json!(999)),
         ("state_codec_version", serde_json::json!(999)),
         ("late_event_policy", serde_json::json!("accept")),
+        ("record_error_policy", serde_json::json!("ignore")),
     ] {
         let mut value = original.clone();
         value[field] = replacement;
@@ -469,6 +472,7 @@ impl NativeProcessFunction for AccountActivity {
                     )],
                     value,
                     timers,
+                    error: None,
                 })
             })
             .collect()
@@ -689,6 +693,7 @@ impl NativeProcessFunction for StateEcho {
                     )],
                     value: mutation,
                     timers: Vec::new(),
+                    error: None,
                 })
             })
             .collect()
@@ -1189,6 +1194,7 @@ impl NativeProcessFunction for InvalidSecondResponse {
                     })
                     .into_iter()
                     .collect(),
+                error: None,
             })
             .collect())
     }
