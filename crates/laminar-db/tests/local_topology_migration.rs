@@ -22,13 +22,14 @@ mod local_catalog;
 #[path = "common/local_migration.rs"]
 mod local_migration;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use checkpointed_db::{checkpoint, open, open_built};
 use killed_pipeline::{run_until_killed, ChildPipeline};
 use laminar_connectors::connector::DeliveryGuarantee;
+use laminar_core::checkpoint_decision::{CheckpointDecisionStore, DecisionError};
 use laminar_db::{
     BackpressurePolicy, ExecuteResult, LaminarDB, LaminarDbBuilder, ObjectChange,
     TopologyDeclaration, TopologyMigrationPhase, TopologyMigrationReceipt,
@@ -82,38 +83,32 @@ async fn reopen(storage: &Path) -> Arc<LaminarDB> {
     open(storage, DELIVERY, &[] as &[&str]).await
 }
 
-fn children(directory: PathBuf) -> impl Iterator<Item = PathBuf> {
-    std::fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-}
-
-/// Whether `object` is the index of a committed checkpoint, not the seal that a start leaves in the
-/// place of one that a kill interrupted.
-fn is_committed_index(object: &Path) -> bool {
-    std::fs::read(object)
-        .ok()
-        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
-        .is_some_and(|body| body.get("candidate").is_none())
-}
-
-/// Counts the stored indexes and not their directories, because a kill during retention can leave
-/// the empty directories of an index that it has deleted.
-fn committed_checkpoints(storage: &Path) -> usize {
-    children(storage.join("committed-checkpoints"))
-        .flat_map(children)
-        .flat_map(children)
-        .filter(|object| is_committed_index(object))
-        .count()
+/// Counts the stored committed checkpoints. The seal that a start leaves in the place of an
+/// interrupted checkpoint is not one.
+async fn committed_checkpoints(store: &CheckpointDecisionStore) -> Result<usize, DecisionError> {
+    let mut committed = 0;
+    for checkpoint in store
+        .stored_checkpoints_before(u64::MAX, usize::MAX)
+        .await?
+    {
+        committed += usize::from(store.load_stored_checkpoint(&checkpoint).await?.is_some());
+    }
+    Ok(committed)
 }
 
 /// Waits until retention leaves only the latest committed checkpoint.
 async fn assert_parents_retired(storage: &Path) {
+    let store = CheckpointDecisionStore::local_filesystem(storage).expect("checkpoint store");
     wait_for(
-        "the parent's committed checkpoints remain",
+        "storage does not hold exactly one committed checkpoint",
         Duration::from_millis(100),
-        async || (committed_checkpoints(storage) == 1).then_some(()),
+        async || match committed_checkpoints(&store).await {
+            Ok(committed) => (committed == 1).then_some(()),
+            Err(error) => {
+                eprintln!("read the stored checkpoints: {error}");
+                None
+            }
+        },
     )
     .await;
 }
