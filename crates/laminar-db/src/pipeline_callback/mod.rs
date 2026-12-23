@@ -4213,13 +4213,7 @@ impl ConnectorPipelineCallback {
         self.require_process_authority("checkpoint graph drain")?;
         self.refresh_source_frontiers();
         let watermark = self.effective_pipeline_watermark();
-        #[cfg(feature = "cluster")]
-        let shuffle_work_wake = self
-            .graph
-            .cluster_shuffle_config()
-            .map(|shuffle| shuffle.receiver.work_ready_notify());
-        #[cfg(not(feature = "cluster"))]
-        let shuffle_work_wake: Option<Arc<tokio::sync::Notify>> = None;
+        let work_arrival_wake = self.graph.work_arrival_wake();
         let mut completed_pass = false;
         let mut activity = false;
         while let Some(mode) = self.graph.next_checkpoint_pass(handoff) {
@@ -4253,7 +4247,7 @@ impl ConnectorPipelineCallback {
                     // Continuing re-enters the deadline check above and preserves its diagnostic.
                     () = tokio::time::sleep_until(deadline) => continue,
                     () = async {
-                        match shuffle_work_wake.as_ref() {
+                        match work_arrival_wake.as_ref() {
                             Some(wake) => wake.notified().await,
                             None => std::future::pending().await,
                         }
@@ -5216,6 +5210,12 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
         held
     }
 
+    fn operators_hold_checkpoint_admission(&self) -> bool {
+        // INVARIANT: cluster output pressure stops compute until a checkpoint starts, so held
+        // work could never finish there. A leader cannot see its followers' work either.
+        !self.in_cluster() && self.graph.holds_checkpoint_admission()
+    }
+
     fn fault_on_cycle_error(&self) -> bool {
         use laminar_connectors::connector::DeliveryGuarantee;
         self.delivery_guarantee != DeliveryGuarantee::BestEffort || self.in_cluster()
@@ -5469,21 +5469,7 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
     }
 
     fn shuffle_work_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
-        #[cfg(feature = "process-remote")]
-        if let Some(wake) = self.graph.process_work_wake() {
-            // Local remote functions and cluster shuffle are mutually exclusive at admission.
-            return Some(wake);
-        }
-        #[cfg(feature = "cluster")]
-        {
-            self.graph
-                .cluster_shuffle_config()
-                .map(|shuffle| shuffle.receiver.work_ready_notify())
-        }
-        #[cfg(not(feature = "cluster"))]
-        {
-            None
-        }
+        self.graph.work_arrival_wake()
     }
 
     fn tick_idle_watermark(&mut self) {

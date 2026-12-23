@@ -230,9 +230,10 @@ Local image IDs are daemon-specific; distribute a resolved registry digest when
 moving to another host. The saved images identify this development deployment;
 they do not certify stronger Python replay or delivery guarantees. Native Rust
 runs trusted code in the compute process; Python uses the loopback worker with
-bounded calls. Cluster registration remains closed in both one-node and
-distributed modes. No benchmark or production latency claim is made by this
-small functional example.
+bounded calls. The example runs one embedded database; the
+[library README](../../crates/laminar-db/README.md#stateful-process-functions)
+says which functions a cluster admits. No benchmark or production latency claim
+is made by this small functional example.
 
 ## Verify
 

@@ -38,14 +38,13 @@ pub(super) fn decode_batch(
     bytes: &[u8],
     schema: &SchemaRef,
     max_rows: usize,
-    max_body_bytes: usize,
 ) -> Result<RecordBatch, DbError> {
     if bytes.is_empty() || bytes.len() > MAX_FRAME_BYTES {
         return Err(DbError::InvalidOperation(
             "process worker IPC frame is empty or oversized".into(),
         ));
     }
-    preflight_ipc(bytes, max_rows, max_body_bytes)?;
+    preflight_ipc(bytes, max_rows)?;
     let mut reader = StreamReader::try_new(Cursor::new(bytes), None)
         .map_err(|error| DbError::InvalidOperation(format!("decode process IPC: {error}")))?;
     if reader.schema().as_ref() != schema.as_ref() {
@@ -62,17 +61,13 @@ pub(super) fn decode_batch(
             "process worker IPC must contain exactly one batch".into(),
         ));
     }
-    if batch.num_rows() > max_rows || batch.get_array_memory_size() > max_body_bytes {
-        return Err(DbError::InvalidOperation(
-            "process worker decoded Arrow batch exceeds frame limit".into(),
-        ));
-    }
     Ok(batch)
 }
 
-// The reader allocates from IPC metadata. Check framing, row count, and uncompressed body size
-// before giving it untrusted bytes. The v1 schema contract excludes dictionaries and nesting.
-fn preflight_ipc(bytes: &[u8], max_rows: usize, max_body_bytes: usize) -> Result<(), DbError> {
+// The reader allocates from IPC metadata. Check before giving it untrusted bytes that the body lies
+// inside the bounded frame, is not compressed, and holds no more rows than allowed. The v1 schema
+// contract excludes dictionaries and nesting.
+fn preflight_ipc(bytes: &[u8], max_rows: usize) -> Result<(), DbError> {
     let mut offset = 0usize;
     let mut message_count = 0usize;
     loop {
@@ -113,11 +108,6 @@ fn preflight_ipc(bytes: &[u8], max_rows: usize, max_body_bytes: usize) -> Result
         offset = metadata_end;
         let body_len = usize::try_from(message.bodyLength())
             .map_err(|_| DbError::InvalidOperation("invalid process IPC body length".into()))?;
-        if body_len > max_body_bytes || body_len > MAX_FRAME_BYTES {
-            return Err(DbError::InvalidOperation(
-                "process IPC body exceeds budget".into(),
-            ));
-        }
         offset = offset
             .checked_add(body_len)
             .filter(|end| *end <= bytes.len())
@@ -191,12 +181,7 @@ pub(super) fn decode_activation(
     validate_key(&activation.canonical_key, &activation.key_text)?;
     let callback = match activation.callback {
         Some(wire::activation::Callback::InputIpc(ipc)) => {
-            let batch = decode_batch(
-                &ipc,
-                &descriptor.input_schema,
-                1,
-                descriptor.limits.max_input_bytes,
-            )?;
+            let batch = decode_batch(&ipc, &descriptor.input_schema, 1)?;
             validate_input_row(
                 &batch,
                 descriptor,

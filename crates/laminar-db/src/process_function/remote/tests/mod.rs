@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::codec::{decode_batch, encode_batch};
 use super::wire::{self, host_frame};
-use super::{RemoteInvocationScope, RemoteProcessClient, RustReferenceWorker, MAX_FRAME_BYTES};
+use super::{RemoteInvocationScope, RemoteProcessClient, RustReferenceWorker};
 use crate::error::DbError;
 use crate::process_function::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
@@ -130,7 +130,6 @@ fn scope() -> RemoteInvocationScope {
         recovery_generation: 0,
         batch_id: uuid::Uuid::new_v4(),
         attempt_id: uuid::Uuid::new_v4(),
-        input_watermark_us: Some(900_000),
     }
 }
 
@@ -299,7 +298,7 @@ fn arrow_ipc_round_trips_supported_types_and_rejects_truncation() {
     )
     .unwrap();
     let ipc = encode_batch(&batch, &schema).unwrap();
-    let decoded = decode_batch(&ipc, &schema, 2, MAX_FRAME_BYTES).unwrap();
+    let decoded = decode_batch(&ipc, &schema, 2).unwrap();
     assert_eq!(decoded.num_rows(), 2);
     assert!(decoded
         .column(5)
@@ -327,8 +326,8 @@ fn arrow_ipc_round_trips_supported_types_and_rejects_truncation() {
         1_234_567
     );
     assert!(decoded.columns().iter().all(|column| column.is_null(1)));
-    assert!(decode_batch(&ipc[..ipc.len() / 2], &schema, 2, MAX_FRAME_BYTES).is_err());
-    assert!(decode_batch(&ipc, &input_schema(), 2, MAX_FRAME_BYTES).is_err());
+    assert!(decode_batch(&ipc[..ipc.len() / 2], &schema, 2).is_err());
+    assert!(decode_batch(&ipc, &input_schema(), 2).is_err());
 }
 
 #[tokio::test]
@@ -391,7 +390,6 @@ async fn worker_rejects_manifest_mismatch_and_truncated_ipc() {
             recovery_generation: 0,
             batch_id: invocation.batch_id.as_bytes().to_vec(),
             attempt_id: invocation.attempt_id.as_bytes().to_vec(),
-            input_watermark_us: None,
             deadline_unix_ms,
             vnode_count: 1,
         })),
@@ -491,7 +489,7 @@ async fn cancelled_call_keeps_worker_credit_until_handler_finishes() {
 proptest::proptest! {
     #[test]
     fn malformed_ipc_is_rejected_without_panic(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
-        let _ = decode_batch(&bytes, &output_schema(), 2, 1024);
+        let _ = decode_batch(&bytes, &output_schema(), 2);
     }
 }
 

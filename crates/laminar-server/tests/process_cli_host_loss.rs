@@ -208,7 +208,7 @@ fn http_request(port: u16, method: &str, path: &str) -> Result<String> {
     );
     stream.write_all(request.as_bytes())?;
     let mut response = String::new();
-    stream.take(64 * 1024).read_to_string(&mut response)?;
+    stream.take(1024 * 1024).read_to_string(&mut response)?;
     let (headers, body) = response
         .split_once("\r\n\r\n")
         .context("HTTP response had no header boundary")?;

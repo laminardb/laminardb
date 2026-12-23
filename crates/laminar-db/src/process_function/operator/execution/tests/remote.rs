@@ -87,6 +87,35 @@ async fn drain(
     .unwrap()
 }
 
+#[tokio::test]
+async fn a_worker_result_rings_the_wake_that_shuffle_arrivals_ring() {
+    let fixture = Fixture::new(Uuid::from_u128(7), 7, 3, TTL).await;
+    let mut binding = descriptor();
+    binding.runtime = ProcessRuntime::RemoteRust;
+    let worker = Worker::new(binding.clone(), Arc::new(AccountActivity)).await;
+    let mut graph = fixture
+        .graph(binding, ProcessHandler::Remote(Arc::clone(&worker.client)))
+        .bind_startup_assignment(&fixture.binding, &fixture.controller)
+        .unwrap();
+    let wake = graph.work_arrival_wake().unwrap();
+    assert!(Arc::ptr_eq(
+        &wake,
+        &fixture.scope.receiver.work_ready_notify()
+    ));
+    let input =
+        std::iter::once((Arc::from("events"), vec![input_batch(&[("a", 7, 100_000)])])).collect();
+    graph.execute_cycle(&input, 100, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !graph.has_runnable_deferred_work() {
+            wake.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(graph);
+    worker.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_worker_receives_assignment_and_recovery_for_data_and_timers() {
     let fixture = Fixture::new(Uuid::from_u128(7), 7, 3, TTL).await;

@@ -2256,6 +2256,49 @@ async fn reserve_attempt_uses_durable_order_after_unannounced_leader_crash() {
 }
 
 #[cfg(feature = "cluster")]
+struct CheckpointHoldingOperator;
+
+#[cfg(feature = "cluster")]
+#[async_trait::async_trait]
+impl crate::operator_graph::GraphOperator for CheckpointHoldingOperator {
+    fn cluster_capability(&self) -> crate::operator::capability::OperatorCapability {
+        crate::operator::capability::OperatorCapability::test_probe()
+    }
+
+    async fn process(
+        &mut self,
+        _inputs: &[Vec<RecordBatch>],
+        _watermarks: &[i64],
+    ) -> Result<Vec<RecordBatch>, DbError> {
+        Ok(Vec::new())
+    }
+
+    fn holds_checkpoint_admission(&self) -> bool {
+        true
+    }
+
+    fn checkpoint(&mut self) -> Result<Option<crate::operator_graph::OperatorCheckpoint>, DbError> {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn operators_hold_checkpoint_admission_only_outside_a_cluster() {
+    use crate::pipeline::PipelineCallback as _;
+
+    let mut callback = empty_callback_fixture();
+    assert!(!callback.operators_hold_checkpoint_admission());
+    callback
+        .graph
+        .push_test_node("catch-up", Box::new(CheckpointHoldingOperator));
+    assert!(callback.operators_hold_checkpoint_admission());
+
+    callback.cluster_controller = Some(local_controller());
+    assert!(!callback.operators_hold_checkpoint_admission());
+}
+
+#[cfg(feature = "cluster")]
 #[tokio::test]
 async fn expired_process_lease_rejects_checkpoint_graph_drain() {
     let controller = local_controller();

@@ -111,7 +111,7 @@ async fn delayed_lost_owner_reply_cannot_apply_after_committed_shared_checkpoint
     );
     release.send(()).unwrap();
     tokio::time::timeout(DEADLINE, async {
-        let wake = original[0].process_work_wake().unwrap();
+        let wake = original[0].work_arrival_wake().unwrap();
         wake.notified().await;
     })
     .await

@@ -17,6 +17,8 @@ message HostFrame {
 }
 
 message Open {
+  reserved 9;
+  reserved "input_watermark_us";
   uint32 protocol_version = 1;
   bytes descriptor_sha256 = 2;
   string operator_id = 3;
@@ -25,7 +27,6 @@ message Open {
   uint64 recovery_generation = 6;
   bytes batch_id = 7;
   bytes attempt_id = 8;
-  optional int64 input_watermark_us = 9;
   uint64 deadline_unix_ms = 10;
   uint32 vnode_count = 11;
 }

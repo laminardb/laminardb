@@ -15,7 +15,7 @@ use super::{
 };
 use crate::error::DbError;
 use crate::operator_graph::{GraphOperator, GraphStateCapture, InputFrontier, OperatorGraph};
-use crate::subscription::{PortalFrame, SubscribeStart};
+use crate::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};
 use crate::LaminarDB;
 
 fn input_schema() -> SchemaRef {
@@ -397,7 +397,13 @@ async fn registration_after_a_committed_checkpoint_is_refused() {
     db.shutdown().await.unwrap();
 }
 
-fn output_row(account: &str, kind: &str, total: i64, crossed: bool, ts: i64) -> RecordBatch {
+pub(crate) fn output_row(
+    account: &str,
+    kind: &str,
+    total: i64,
+    crossed: bool,
+    ts: i64,
+) -> RecordBatch {
     RecordBatch::try_new(
         output_schema(),
         vec![
@@ -543,7 +549,7 @@ pub(crate) fn materialize(
     (whole, vnodes)
 }
 
-fn totals(output: &[RecordBatch]) -> Vec<i64> {
+pub(crate) fn totals(output: &[RecordBatch]) -> Vec<i64> {
     output
         .iter()
         .flat_map(|batch| {
@@ -1021,18 +1027,24 @@ async fn assert_native_state_and_timer_budget_across_churn() {
         .map(|key| (key.as_str(), 1, 174_000))
         .chain(std::iter::once(("extra", 1, 174_000)))
         .collect::<Vec<_>>();
+    let frontier = [InputFrontier {
+        watermark: Some(174),
+        idle: false,
+    }];
+    let applied = operator
+        .process_with_frontiers(&[vec![input_batch(&overload_rows)]], &frontier)
+        .await
+        .unwrap();
+    assert_eq!(applied.len(), keys.len());
     let before = operator.managed_state_accounting();
     let error = operator
-        .process_with_frontiers(
-            &[vec![input_batch(&overload_rows)]],
-            &[InputFrontier {
-                watermark: Some(174),
-                idle: false,
-            }],
-        )
+        .process_with_frontiers(&[], &frontier)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("process input budget exceeded"));
+    assert!(error
+        .to_string()
+        .contains("managed state or timer budget exceeded"));
+    assert!(error.requires_pipeline_halt());
     assert_eq!(operator.managed_state_accounting(), before);
 }
 
@@ -1312,6 +1324,65 @@ async fn native_function_emits_through_running_database() {
         .unwrap();
     assert_eq!(forwarded.num_rows(), 1);
     assert_eq!(values.value(0), 60);
+    db.shutdown().await.unwrap();
+}
+
+async fn received_rows(portal: &mut SubscriptionPortal, rows: usize) -> Vec<RecordBatch> {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut batches = Vec::new();
+        while batches.iter().map(RecordBatch::num_rows).sum::<usize>() < rows {
+            match portal.next_frame().await {
+                Some(PortalFrame::Batch { batch, .. }) => batches.push(batch),
+                Some(PortalFrame::Barrier { .. }) => {}
+                other => panic!("process output unavailable: {other:?}"),
+            }
+        }
+        batches
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_burst_of_several_steps_runs_through_the_database() {
+    let db = LaminarDB::open().unwrap();
+    db.execute(
+        "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+         ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
+    )
+    .await
+    .unwrap();
+    db.register_native_process_function(
+        "activity",
+        "events",
+        descriptor(),
+        Arc::new(AccountActivity),
+    )
+    .await
+    .unwrap();
+    db.start().await.unwrap();
+    let mut portal = db
+        .open_subscription("activity", None, SubscribeStart::Tail)
+        .await
+        .unwrap();
+    let accounts = (0..1_000)
+        .map(|index| format!("account-{index}"))
+        .collect::<Vec<_>>();
+    let rows = accounts
+        .iter()
+        .cycle()
+        .take(8_000)
+        .map(|account| (account.as_str(), 1, 100_000))
+        .collect::<Vec<_>>();
+    assert!(rows.len() > descriptor().limits.max_input_rows);
+    db.source_untyped("events")
+        .unwrap()
+        .push_arrow(input_batch(&rows))
+        .unwrap();
+    let received = totals(&received_rows(&mut portal, 8_000).await);
+    assert_eq!(received.len(), 8_000);
+    assert_eq!(received.iter().filter(|&&total| total == 8).count(), 1_000);
+    assert!(db.last_fault().is_none());
     db.shutdown().await.unwrap();
 }
 
@@ -2447,7 +2518,7 @@ mod shared_checkpoint {
 }
 
 #[cfg(feature = "process-remote")]
-mod remote_pipeline {
+pub(crate) mod remote_pipeline {
     use std::path::Path;
     use std::time::Duration;
 
@@ -2468,9 +2539,8 @@ mod remote_pipeline {
     use crate::process_function::remote::{
         LocalPythonWorker, LocalPythonWorkerConfig, RemoteProcessClient, RustReferenceWorker,
     };
-    use crate::subscription::SubscriptionPortal;
 
-    async fn worker_client(
+    pub(crate) async fn worker_client(
         descriptor: ProcessFunctionDescriptor,
         handler: Arc<dyn NativeProcessFunction>,
         timeout: Duration,
@@ -2516,7 +2586,7 @@ mod remote_pipeline {
     }
 
     async fn drain(graph: &mut OperatorGraph, watermark_ms: i64) -> Vec<RecordBatch> {
-        let wake = graph.process_work_wake().unwrap();
+        let wake = graph.work_arrival_wake().unwrap();
         let mut output = Vec::new();
         for _ in 0..32 {
             if !graph.has_runnable_deferred_work() {
@@ -3419,7 +3489,7 @@ def handle(activations):
             .await
             .unwrap();
         assert!(!original.checkpoint_is_quiescent());
-        let old_wake = original.process_work_wake().unwrap();
+        let old_wake = original.work_arrival_wake().unwrap();
 
         let fresh = remote_graph(binding, client, tokio::runtime::Handle::current())
             .initialize_managed_state()
@@ -3500,7 +3570,7 @@ def handle(activations):
             .await
             .unwrap();
         assert!(!graph.checkpoint_is_quiescent());
-        let wake = graph.process_work_wake().unwrap();
+        let wake = graph.work_arrival_wake().unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while !graph.has_runnable_deferred_work() {
                 wake.notified().await;
@@ -3574,7 +3644,7 @@ def handle(activations):
             .execute_cycle(&source(&[("a", 7, 100_000)]), 95, None)
             .await
             .unwrap();
-        let wake = graph.process_work_wake().unwrap();
+        let wake = graph.work_arrival_wake().unwrap();
         tokio::time::timeout(Duration::from_secs(3), wake.notified())
             .await
             .unwrap();
@@ -3733,6 +3803,62 @@ def handle(activations):
         .await
         .unwrap();
         assert_eq!(values, vec![60, 110]);
+        db.shutdown().await.unwrap();
+        worker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn python_worker_takes_a_burst_of_several_steps() {
+        let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
+            return;
+        };
+        let worker = LocalPythonWorker::start(python_config(python))
+            .await
+            .unwrap();
+        let db = LaminarDB::open().unwrap();
+        db.execute(
+            "CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+             ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
+        )
+        .await
+        .unwrap();
+        db.register_remote_process_function(
+            "activity",
+            "events",
+            worker.client().descriptor().clone(),
+            worker.client(),
+        )
+        .await
+        .unwrap();
+        db.start().await.unwrap();
+        let mut portal = db
+            .open_subscription("activity", None, SubscribeStart::Tail)
+            .await
+            .unwrap();
+        assert!(5_000 > worker.client().descriptor().limits.max_input_rows);
+        db.source_untyped("events")
+            .unwrap()
+            .push_arrow(
+                RecordBatch::try_new(
+                    input_schema_for_python(),
+                    vec![
+                        Arc::new(StringArray::from_iter_values(
+                            (0..5_000).map(|index| format!("key-{index}")),
+                        )),
+                        Arc::new(Int64Array::from(vec![1; 5_000])),
+                        Arc::new(TimestampMicrosecondArray::from(vec![100_000; 5_000])),
+                    ],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let rows = received_rows(&mut portal, 5_000)
+            .await
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>();
+        assert_eq!(rows, 5_000);
+        assert!(db.last_fault().is_none());
         db.shutdown().await.unwrap();
         worker.shutdown().await.unwrap();
     }

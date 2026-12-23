@@ -49,6 +49,4 @@ pub struct RemoteInvocationScope {
     pub batch_id: uuid::Uuid,
     /// Unique execution attempt identity.
     pub attempt_id: uuid::Uuid,
-    /// Input watermark, separate from activation event timestamps.
-    pub input_watermark_us: Option<i64>,
 }

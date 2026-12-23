@@ -17,6 +17,7 @@ use super::codec::{decode_activation, encode_batch, encode_mutation, encode_time
 use super::wire::{self, host_frame, worker_frame};
 use super::{MAX_FRAME_BYTES, MAX_INVOCATION_WIRE_BYTES, MAX_IN_FLIGHT, PROTOCOL_VERSION};
 use crate::error::DbError;
+use crate::process_function::batch_budget::BatchBudget;
 use crate::process_function::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessFunctionDescriptor,
     ProcessRuntime,
@@ -132,7 +133,6 @@ impl RustReferenceWorker {
         let vnode_count = NonZeroU32::new(open.vnode_count)
             .ok_or_else(|| Status::invalid_argument("empty process vnode domain"))?;
         let mut total_wire_bytes = first_len;
-        let mut total_input_bytes = 0usize;
         let mut activations = Vec::new();
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
@@ -166,16 +166,6 @@ impl RustReferenceWorker {
                         return Err(Status::invalid_argument(
                             "process batch contains another vnode, repeated key, or repeated ID",
                         ));
-                    }
-                    if let crate::process_function::ProcessCallback::Input(batch) =
-                        &activation.callback
-                    {
-                        total_input_bytes = total_input_bytes
-                            .checked_add(batch.get_array_memory_size())
-                            .filter(|total| *total <= self.descriptor.limits.max_input_bytes)
-                            .ok_or_else(|| {
-                                Status::resource_exhausted("process input byte limit exceeded")
-                            })?;
                     }
                     activations.push(activation);
                 }
@@ -250,8 +240,7 @@ impl RustReferenceWorker {
         });
         let expected = activation_ids.iter().copied().collect::<BTreeSet<_>>();
         let mut seen = BTreeSet::new();
-        let mut output_rows = 0usize;
-        let mut output_bytes = 0usize;
+        let mut output_budget = BatchBudget::call_output(&self.descriptor.limits);
         let mut output_count = 0usize;
         let mut timer_count = 0usize;
         for result in results {
@@ -280,18 +269,11 @@ impl RustReferenceWorker {
                 })),
             });
             for batch in result.output {
-                output_rows = output_rows
-                    .checked_add(batch.num_rows())
-                    .filter(|rows| *rows <= self.descriptor.limits.max_output_rows)
-                    .ok_or_else(|| {
-                        Status::resource_exhausted("process output row limit exceeded")
-                    })?;
-                output_bytes = output_bytes
-                    .checked_add(batch.get_array_memory_size())
-                    .filter(|bytes| *bytes <= self.descriptor.limits.max_output_bytes)
-                    .ok_or_else(|| {
-                        Status::resource_exhausted("process output byte limit exceeded")
-                    })?;
+                if !output_budget.try_charge(&batch) {
+                    return Err(Status::resource_exhausted(
+                        "process output row or byte limit exceeded",
+                    ));
+                }
                 let ipc = encode_batch(&batch, &self.descriptor.output_schema)
                     .map_err(|error| Status::internal(error.to_string()))?;
                 frames.push(wire::WorkerFrame {
