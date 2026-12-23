@@ -345,7 +345,7 @@ impl SourceContract {
     }
 
     /// Let a fixture feed a process function in a cluster.
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub(crate) const fn with_cluster_process_input(mut self) -> Self {
         self.cluster_process_input = true;
