@@ -492,7 +492,7 @@ async fn single_owner_applies_a_large_delivery_in_steps() {
         )
         .await
         .unwrap();
-    assert_eq!(output.len(), 2);
+    assert_eq!(totals(&output).len(), 2);
     assert_eq!(operator.watermark_us, i64::MIN);
     while operator.deferred_work_is_runnable() {
         output.extend(

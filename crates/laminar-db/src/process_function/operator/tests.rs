@@ -216,7 +216,7 @@ async fn a_delivery_larger_than_one_step_is_applied_in_order_with_its_frontier_l
             )
             .await
             .unwrap();
-        assert!(output.len() <= 8, "{}", subject.runtime);
+        assert!(totals(&output).len() <= 8, "{}", subject.runtime);
         assert!(!subject.operator.wants_input());
         assert!(subject.operator.checkpoint().is_err());
         // Neither a newer graph frontier nor the one behind this input is published early.
@@ -236,6 +236,31 @@ async fn a_delivery_larger_than_one_step_is_applied_in_order_with_its_frontier_l
     }
 }
 
+#[tokio::test]
+async fn a_step_merges_its_output_up_to_the_limit_of_one_call() {
+    let binding = ticking_descriptor(ProcessFunctionLimits {
+        max_batch_rows: 2,
+        max_output_rows: 4,
+        ..ProcessFunctionLimits::default()
+    });
+    let mut operator = ProcessFunctionOperator::new(
+        binding,
+        Arc::new(Ticking {
+            period_us: NEVER_US,
+        }),
+        4,
+    )
+    .unwrap();
+    let rows = ["a", "b", "c", "d", "e"].map(|key| (key, NEVER_US, 0));
+    let output = operator
+        .process_with_frontiers(&[vec![input_batch(&rows)]], &[active(0)])
+        .await
+        .unwrap();
+    // Every activation answers with two rows, so a call of two fills the limit.
+    let rows_per_batch = output.iter().map(RecordBatch::num_rows).collect::<Vec<_>>();
+    assert_eq!(rows_per_batch, [4, 4, 2]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timers_wait_for_the_last_row_delivered_ahead_of_their_frontier() {
     let binding = ticking_descriptor(ProcessFunctionLimits {
@@ -252,9 +277,9 @@ async fn timers_wait_for_the_last_row_delivered_ahead_of_their_frontier() {
             .deliver(vec![input_batch(&rows)], 2_000)
             .await
             .unwrap();
-        assert_eq!(output.len(), 7, "{}", subject.runtime);
-        assert_eq!(totals(&output[6..]), [3], "{}", subject.runtime);
-        assert_eq!(event_times(&output[6..]), [2 * SECOND_US]);
+        assert_eq!(totals(&output).len(), 7, "{}", subject.runtime);
+        assert_eq!(totals(&output)[6], 3, "{}", subject.runtime);
+        assert_eq!(event_times(&output)[6], 2 * SECOND_US);
     }
 }
 
@@ -292,7 +317,12 @@ async fn rows_behind_the_watermark_are_dropped_and_counted() {
             .await
             .unwrap();
         let on_time = output_row("on time", "running", 1, false, SECOND_US);
-        assert_eq!(output, vec![on_time; 2], "{}", subject.runtime);
+        assert_eq!(
+            activity_rows(&output),
+            activity_rows(&[on_time.clone(), on_time]),
+            "{}",
+            subject.runtime
+        );
         assert_eq!(subject.dropped.late_rows.get(), 2, "{}", subject.runtime);
         assert_eq!(subject.operator.key_count, 1);
     }
@@ -336,7 +366,7 @@ async fn due_timers_fire_before_the_next_input_and_a_checkpoint() {
             .process_with_frontiers(&[], &[active(5_500)])
             .await
             .unwrap();
-        assert!(ticks.len() <= 2, "{}", subject.runtime);
+        assert!(event_times(&ticks).len() <= 2, "{}", subject.runtime);
         assert!(!subject.operator.wants_input(), "{}", subject.runtime);
         assert!(subject.operator.checkpoint_drain_pending());
 
@@ -353,7 +383,7 @@ async fn due_timers_fire_before_the_next_input_and_a_checkpoint() {
             .deliver(vec![input_batch(&[("a", 0, 5_600_000)])], 5_600)
             .await
             .unwrap();
-        assert_eq!(totals(&output[..1]), [2], "{}", subject.runtime);
+        assert_eq!(totals(&output)[0], 2, "{}", subject.runtime);
     }
 }
 
@@ -373,7 +403,7 @@ async fn a_timer_set_behind_the_watermark_fires_there_after_the_rows_of_its_step
             .await
             .unwrap();
         assert_eq!(totals(&output), [1, 1, 2, 2, 2], "{}", subject.runtime);
-        assert_eq!(event_times(&output[4..]), [2 * SECOND_US]);
+        assert_eq!(event_times(&output)[4], 2 * SECOND_US);
     }
 }
 

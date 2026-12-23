@@ -1020,7 +1020,7 @@ async fn assert_native_state_and_timer_budget_across_churn() {
         .process_with_frontiers(&[vec![input_batch(&overload_rows)]], &frontier)
         .await
         .unwrap();
-    assert_eq!(applied.len(), keys.len());
+    assert_eq!(totals(&applied).len(), keys.len());
     let before = operator.managed_state_accounting();
     let error = operator
         .process_with_frontiers(&[], &frontier)
@@ -1459,7 +1459,7 @@ async fn native_function_restores_from_database_checkpoint() {
             restored.last_fault()
         )
     });
-    assert_eq!(totals(&[timer]), vec![110]);
+    assert_eq!(totals(&[timer]).last(), Some(&110));
     restored.shutdown().await.unwrap();
 }
 

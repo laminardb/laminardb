@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::compute::concat_batches;
 
 use super::{charged_key, KeyState, ProcessFunctionOperator};
 use crate::error::DbError;
@@ -176,6 +177,38 @@ impl ProcessFunctionOperator {
             }
         }
         Ok(())
+    }
+
+    /// Merge a step's output into as few batches as the output limits of one call allow. Handlers
+    /// answer each activation with its own batch, and a sink can wait for its broker per batch.
+    pub(super) fn merge_output(
+        &self,
+        output: Vec<RecordBatch>,
+    ) -> Result<Vec<RecordBatch>, DbError> {
+        if output.len() < 2 {
+            return Ok(output);
+        }
+        let mut merged = Vec::new();
+        let mut start = 0;
+        let mut budget = BatchBudget::call_output(&self.descriptor.limits);
+        for (end, batch) in output.iter().enumerate() {
+            if !budget.try_charge(batch) {
+                merged.push(self.merge_batches(&output[start..end])?);
+                start = end;
+                budget = BatchBudget::call_output(&self.descriptor.limits);
+                budget.try_charge(batch);
+            }
+        }
+        merged.push(self.merge_batches(&output[start..])?);
+        Ok(merged)
+    }
+
+    fn merge_batches(&self, batches: &[RecordBatch]) -> Result<RecordBatch, DbError> {
+        concat_batches(&self.descriptor.output_schema, batches).map_err(|error| {
+            DbError::StatefulOperatorPartialApply(format!(
+                "process function output could not be merged: {error}"
+            ))
+        })
     }
 
     fn commit_results(&mut self, staged: StagedResults) {

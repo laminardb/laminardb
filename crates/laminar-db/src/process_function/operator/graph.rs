@@ -213,7 +213,7 @@ impl GraphOperator for ProcessFunctionOperator {
             ));
         }
         let input = inputs.first().map_or(&[][..], Vec::as_slice);
-        if self.wants_input() {
+        let output = if self.wants_input() {
             self.process_delivery(input, frontiers[0])
         } else if input.is_empty() {
             self.process_earlier_work()
@@ -221,7 +221,8 @@ impl GraphOperator for ProcessFunctionOperator {
             Err(DbError::StatefulOperatorPartialApply(
                 "process function received input while earlier work was pending".into(),
             ))
-        }
+        }?;
+        self.merge_output(output)
     }
 
     fn output_frontier(&self, input: InputFrontier) -> InputFrontier {

@@ -69,6 +69,9 @@
 - Process functions: a burst of input no longer stops the pipeline. More rows or bytes than
   `max_input_rows` or `max_input_bytes` in one engine cycle was an error; the function now applies
   them in several steps and takes no new input until it has finished.
+- Process functions: the output rows of one engine step are published together. Each input row's
+  output was a batch of its own, and a Kafka sink waits for its broker once per batch, so it wrote
+  about 150 rows per second.
 - Process functions: a row older than the watermark is dropped and counted instead of stopping the
   pipeline.
 - Process functions: a worker no longer refuses a call within `max_input_bytes` or `max_output_bytes`
