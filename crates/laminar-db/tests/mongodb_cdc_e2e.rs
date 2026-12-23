@@ -21,12 +21,13 @@ use futures_util::TryStreamExt;
 use laminar_db::{DeliveryGuarantee, LaminarDB};
 use mongodb::bson::{doc, oid::ObjectId, Bson, Document};
 
+#[cfg(feature = "iceberg")]
+#[path = "common/iceberg_table.rs"]
+mod iceberg_table;
 #[path = "common/mongodb.rs"]
 mod mongodb_fixture;
 
-use mongodb_fixture::{
-    collection_with_images, mongo, unique, MONGO_RS3_URI, MONGO_URI, REQUIRE_ENV,
-};
+use mongodb_fixture::{collection_with_images, mongo, unique, MONGO_RS3_URI, MONGO_URI};
 
 const PG_PROPS: &str = "'hostname' = '127.0.0.1', 'port' = '15433', 'database' = 'mirror', \
      'username' = 'laminar', 'password' = '${E2E_PG_PASSWORD}', 'ssl.mode' = 'disable'";
@@ -2340,57 +2341,11 @@ async fn lost_oplog_history_stops_the_source_instead_of_restarting_from_now() {
     let _ = db.shutdown().await;
 }
 
-#[cfg(feature = "iceberg")]
-fn iceberg_options(table: &str, secret: &str) -> Vec<(&'static str, String)> {
-    [
-        ("catalog.uri", "http://localhost:8181"),
-        ("warehouse", "s3://warehouse/wh"),
-        ("storage.type", "s3"),
-        ("namespace", "laminar_mongodb_cdc"),
-        ("auto.create", "true"),
-        ("storage.endpoint", "http://localhost:9000"),
-        ("storage.region", "us-east-1"),
-        ("storage.path_style", "true"),
-        ("storage.property.s3.access-key-id", "minioadmin"),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key, value.to_string()))
-    .chain([
-        ("table.name", table.to_string()),
-        ("storage.property.s3.secret-access-key", secret.to_string()),
-    ])
-    .collect()
-}
-
 /// `(cluster time, operation, event_id)` of every row in an Iceberg history table.
 #[cfg(feature = "iceberg")]
 async fn iceberg_history(table: &str) -> Vec<((i64, i64), String, String)> {
-    use futures_util::StreamExt;
-    use laminar_connectors::lakehouse::{iceberg_config::IcebergSinkConfig, iceberg_io};
-
-    let mut config = laminar_connectors::config::ConnectorConfig::new("iceberg");
-    for (key, value) in iceberg_options(table, "minioadmin") {
-        config.set(key, value);
-    }
-    let config = IcebergSinkConfig::from_config(&config).unwrap();
-    let Ok(catalog) = iceberg_io::build_catalog(&config.catalog, &config.storage).await else {
-        return Vec::new();
-    };
-    let Ok(table) = iceberg_io::load_table(
-        catalog.as_ref(),
-        &config.catalog.namespace,
-        &config.catalog.table_name,
-    )
-    .await
-    else {
-        return Vec::new();
-    };
-    let Ok(mut stream) = table.scan().build().unwrap().to_arrow().await else {
-        return Vec::new();
-    };
     let mut rows = Vec::new();
-    while let Some(batch) = stream.next().await {
-        let batch = batch.unwrap();
+    for batch in iceberg_table::read_table(table).await {
         let text = |name: &str| {
             arrow::compute::cast(
                 batch.column_by_name(name).unwrap(),
@@ -2437,13 +2392,7 @@ async fn history_appends_every_event_to_iceberg() {
     let Some(client) = mongo(MONGO_URI).await else {
         return;
     };
-    let catalog = std::net::SocketAddr::from(([127, 0, 0, 1], 8181));
-    if std::net::TcpStream::connect_timeout(&catalog, Duration::from_secs(2)).is_err() {
-        assert!(
-            std::env::var(REQUIRE_ENV).is_err(),
-            "the Iceberg fixture (tests/docker/iceberg-compose.yml) is required"
-        );
-        eprintln!("skipping: Iceberg REST catalog is not reachable on {catalog}");
+    if !iceberg_table::catalog_is_reachable() {
         return;
     }
     let database = unique("icehist");
@@ -2452,11 +2401,7 @@ async fn history_appends_every_event_to_iceberg() {
     let events = source_db.collection::<Document>("events");
     let storage = tempfile::tempdir().unwrap();
     let table = unique("history");
-    let options = iceberg_options(&table, "${E2E_MINIO_SECRET}")
-        .into_iter()
-        .map(|(key, value)| format!("'{key}' = '{value}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let options = iceberg_table::sink_options(&table, "E2E_MINIO_SECRET");
     let statements = vec![
         history_source("changes", MONGO_URI, &database, "events", ""),
         format!("CREATE SINK changes_lake FROM changes INTO \"iceberg\" ({options})"),

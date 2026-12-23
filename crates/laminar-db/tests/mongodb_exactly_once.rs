@@ -1,17 +1,19 @@
-//! Exactly-once delivery from a MongoDB change stream into a Delta Lake append sink across
-//! process kills. The parent seeds a collection and keeps writing to it (inserts, `$inc` updates,
-//! deletes and multi-document transactions) while a child process (this test binary, re-executed)
-//! runs an exactly-once pipeline that copies the collection, follows its change stream and
-//! forwards every change through a stream into an append table. The parent kills the child without
-//! warning several times, the first time inside the copy. Every write makes a new version
-//! `(_id, v)` of a document, and ids are never reused, so the table may hold each version at most
-//! once, and at the end it must hold every change of the collection. Deletes start once the copy
-//! has committed rows, so every document the writer inserted reaches the table, by the copy or by
-//! the stream, and every acknowledged insert and delete must be in it. This is process-kill
-//! evidence only; it does not model power loss.
+//! Exactly-once delivery from a MongoDB change stream into Delta Lake, Iceberg and Kafka append
+//! sinks across process kills. The parent seeds a collection and keeps writing to it (inserts,
+//! `$inc` updates, deletes and multi-document transactions) while a child process (this test
+//! binary, re-executed) runs an exactly-once pipeline that copies the collection, follows its
+//! change stream and forwards every change through a stream into an append table or topic. The
+//! parent kills the child without warning several times, the first time inside the copy. Every
+//! write makes a new version `(_id, v)` of a document, and ids are never reused, so the output may
+//! hold each version at most once, and at the end it must hold every change of the collection.
+//! Deletes start once the copy has committed rows, so every document the writer inserted reaches
+//! the output, by the copy or by the stream, and every acknowledged insert and delete must be in
+//! it. This is process-kill evidence only; it does not model power loss.
 //!
-//! Needs `docker compose -f tests/docker/mongodb-cdc-compose.yml up -d --wait`. Tests skip when
-//! MongoDB is unreachable unless `LAMINAR_REQUIRE_MONGODB_CDC=1`.
+//! Needs `docker compose -f tests/docker/mongodb-cdc-compose.yml up -d --wait`; the Iceberg test
+//! also needs `tests/docker/iceberg-compose.yml`, and the Kafka test the `redpanda` service of
+//! `tests/docker/compose.yml`. A test skips when its fixture is unreachable, unless
+//! `LAMINAR_REQUIRE_MONGODB_CDC=1`, `LAMINAR_REQUIRE_ICEBERG` or `LAMINAR_KAFKA_BROKERS` is set.
 
 #![cfg(all(feature = "mongodb-cdc", feature = "delta-lake"))]
 
@@ -22,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{DataType, Int64Type};
 use futures_util::TryStreamExt;
 use mongodb::bson::{doc, Document};
@@ -30,6 +32,12 @@ use mongodb::{Client, Collection};
 
 #[path = "common/delta_table.rs"]
 mod delta_table;
+#[cfg(feature = "kafka")]
+#[path = "common/exactly_once_topics.rs"]
+mod exactly_once_topics;
+#[cfg(feature = "iceberg")]
+#[path = "common/iceberg_table.rs"]
+mod iceberg_table;
 #[path = "common/killed_pipeline.rs"]
 mod killed_pipeline;
 #[path = "common/mongodb.rs"]
@@ -40,9 +48,10 @@ use killed_pipeline::{kill_after_progress, location, run_until_killed, ChildPipe
 use mongodb_fixture::{collection_with_images, mongo, unique, MONGO_RS3_URI, MONGO_URI};
 
 const CHILD_DIR: &str = "LAMINAR_MONGODB_EXACT_DIR";
-const CHILD_URI: &str = "LAMINAR_MONGODB_EXACT_URI";
-const CHILD_DATABASE: &str = "LAMINAR_MONGODB_EXACT_DATABASE";
-const CHILD_OUTPUT_MODE: &str = "LAMINAR_MONGODB_EXACT_OUTPUT_MODE";
+/// The child pipeline's SQL statements, as a JSON array.
+const CHILD_STATEMENTS: &str = "LAMINAR_MONGODB_EXACT_STATEMENTS";
+#[cfg(feature = "iceberg")]
+const CHILD_S3_SECRET: &str = "LAMINAR_MONGODB_EXACT_S3_SECRET";
 /// Kills in all, the first inside the copy.
 const KILLS: u64 = 4;
 /// Documents in the collection before the first generation starts: a copy of several commits.
@@ -69,7 +78,7 @@ impl OutputMode {
         }
     }
 
-    fn statements(self, uri: &str, database: &str, output: &Path) -> Vec<String> {
+    fn statements(self, uri: &str, database: &str, sink: &str) -> Vec<String> {
         let options = format!(
             "'connection.uri' = '{uri}', 'database' = '{database}', 'collection' = 'docs', \
              'full.document.mode' = 'required', 'snapshot.mode' = 'initial'"
@@ -91,34 +100,88 @@ impl OutputMode {
         vec![
             source,
             format!("CREATE STREAM changes AS SELECT {columns} FROM docs"),
-            format!(
-                "CREATE SINK out FROM changes INTO \"delta-lake\" ('table.path' = '{}', \
-                 'write.mode' = 'append', 'auto.create' = 'true')",
-                location(output)
-            ),
+            format!("CREATE SINK out FROM changes INTO {sink}"),
         ]
+    }
+}
+
+/// The table or topic the child pipeline's sink commits to.
+enum Output {
+    DeltaChangelog(PathBuf),
+    DeltaHistory(PathBuf),
+    #[cfg(feature = "iceberg")]
+    IcebergHistory(String),
+    #[cfg(feature = "kafka")]
+    KafkaHistory(HistoryTopic),
+}
+
+impl Output {
+    /// The output mode of the source behind the sink.
+    fn mode(&self) -> OutputMode {
+        match self {
+            Self::DeltaChangelog(_) => OutputMode::Changelog,
+            _ => OutputMode::History,
+        }
+    }
+
+    /// What `CREATE SINK` writes into.
+    fn sink(&self) -> String {
+        match self {
+            Self::DeltaChangelog(path) | Self::DeltaHistory(path) => format!(
+                "\"delta-lake\" ('table.path' = '{}', 'write.mode' = 'append', \
+                 'auto.create' = 'true')",
+                location(path)
+            ),
+            #[cfg(feature = "iceberg")]
+            Self::IcebergHistory(table) => format!(
+                "\"iceberg\" ({})",
+                iceberg_table::sink_options(table, CHILD_S3_SECRET)
+            ),
+            #[cfg(feature = "kafka")]
+            Self::KafkaHistory(topic) => format!(
+                "KAFKA ('bootstrap.servers' = '{}', 'topic' = '{}', \
+                 'key.column' = 'document_key', 'key.format' = 'text', 'commit.topic' = '{}') \
+                 FORMAT JSON",
+                topic.brokers, topic.name, topic.commits
+            ),
+        }
+    }
+}
+
+/// A Kafka output topic and the topic its commits are marked in.
+#[cfg(feature = "kafka")]
+struct HistoryTopic {
+    brokers: String,
+    name: String,
+    commits: String,
+}
+
+#[cfg(feature = "kafka")]
+impl HistoryTopic {
+    async fn create(brokers: String) -> Self {
+        let (name, commits) = (unique("history"), unique("commits"));
+        exactly_once_topics::create_topics(&brokers, &[&name], &commits).await;
+        Self {
+            brokers,
+            name,
+            commits,
+        }
     }
 }
 
 /// Child role: run the pipeline until the parent kills this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn exact_child_pipeline() {
-    let (Some(dir), Ok(uri), Ok(database), Ok(mode)) = (
+    let (Some(dir), Ok(statements)) = (
         std::env::var_os(CHILD_DIR).map(PathBuf::from),
-        std::env::var(CHILD_URI),
-        std::env::var(CHILD_DATABASE),
-        std::env::var(CHILD_OUTPUT_MODE),
+        std::env::var(CHILD_STATEMENTS),
     ) else {
         return;
     };
-    let mode = match mode.as_str() {
-        "changelog" => OutputMode::Changelog,
-        "history" => OutputMode::History,
-        other => panic!("unknown output mode {other}"),
-    };
+    let statements: Vec<String> = serde_json::from_str(&statements).expect("statements");
     run_until_killed(
         &dir.join("storage"),
-        &mode.statements(&uri, &database, &dir.join("output")),
+        &statements,
         laminar_db::DeliveryGuarantee::ExactlyOnce,
         None,
     )
@@ -262,8 +325,8 @@ async fn collection_versions(docs: &Collection<Document>) -> BTreeMap<i64, i64> 
         .collect()
 }
 
-fn strings(batch: &RecordBatch, column: usize) -> Vec<Option<String>> {
-    let column = arrow::compute::cast(batch.column(column), &DataType::Utf8).expect("text");
+fn strings(column: &ArrayRef) -> Vec<Option<String>> {
+    let column = arrow::compute::cast(column, &DataType::Utf8).expect("text");
     let column = column.as_string::<i32>();
     (0..column.len())
         .map(|row| column.is_valid(row).then(|| column.value(row).to_string()))
@@ -279,22 +342,7 @@ fn extjson_i64(document: &str, field: &str) -> i64 {
         .unwrap_or_else(|| panic!("no Int64 {field} in {document}"))
 }
 
-/// How many committed rows only the change stream can have emitted: retractions, or history rows
-/// of changes.
-async fn streamed_rows(mode: OutputMode, output: &Path) -> u64 {
-    let streamed = match mode {
-        OutputMode::Changelog => "__weight < 0",
-        OutputMode::History => "operation <> 'snapshot'",
-    };
-    query_table(output, &format!("SELECT count(*) FROM t WHERE {streamed}"))
-        .await
-        .first()
-        .map_or(0, |count| {
-            u64::try_from(count.column(0).as_primitive::<Int64Type>().value(0)).expect("count")
-        })
-}
-
-/// What the output table committed: how often each document version was added and retracted
+/// What the output committed: how often each document version was added and retracted
 /// (changelog) or appeared (history), how often each id was deleted (history), and the ids the
 /// copy emitted (history).
 #[derive(Default)]
@@ -305,42 +353,90 @@ struct Committed {
 }
 
 impl Committed {
-    async fn read(mode: OutputMode, output: &Path) -> Self {
+    async fn read(output: &Output) -> Self {
         let mut committed = Self::default();
-        match mode {
-            OutputMode::Changelog => {
-                for batch in query_table(output, "SELECT _id, v, __weight FROM t").await {
-                    let column = |index| batch.column(index).as_primitive::<Int64Type>();
-                    let (ids, versions, weights) = (column(0), column(1), column(2));
-                    for row in 0..batch.num_rows() {
-                        let version = (ids.value(row), versions.value(row), weights.value(row));
-                        *committed.versions.entry(version).or_default() += 1;
-                    }
+        match output {
+            Output::DeltaChangelog(path) => {
+                for batch in query_table(path, "SELECT _id, v, __weight FROM t").await {
+                    committed.add_changelog(&batch);
                 }
             }
-            OutputMode::History => {
+            Output::DeltaHistory(path) => {
                 let query = format!("SELECT {HISTORY_COLUMNS} FROM t");
-                for batch in query_table(output, &query).await {
-                    let (operations, keys, images) =
-                        (strings(&batch, 0), strings(&batch, 1), strings(&batch, 2));
-                    for row in 0..batch.num_rows() {
-                        let operation = operations[row].as_deref().expect("operation");
-                        let id = extjson_i64(keys[row].as_deref().expect("document key"), "_id");
-                        if operation == "delete" {
-                            *committed.deletes.entry(id).or_default() += 1;
-                            continue;
-                        }
-                        let image = images[row].as_deref().expect("post-image");
-                        let version = (id, extjson_i64(image, "v"), 1);
-                        *committed.versions.entry(version).or_default() += 1;
-                        if operation == "snapshot" {
-                            committed.copied.insert(id);
-                        }
-                    }
+                for batch in query_table(path, &query).await {
+                    committed.add_history(&batch);
+                }
+            }
+            #[cfg(feature = "iceberg")]
+            Output::IcebergHistory(table) => {
+                for batch in iceberg_table::read_table(table).await {
+                    committed.add_history(&batch);
+                }
+            }
+            #[cfg(feature = "kafka")]
+            Output::KafkaHistory(topic) => {
+                let records =
+                    exactly_once_topics::read_topic(&topic.brokers, &topic.name, "read_committed");
+                for (_, value) in records {
+                    let value = value.expect("an append sink writes no tombstone");
+                    let row: serde_json::Value =
+                        serde_json::from_str(&value).expect("history record");
+                    let text = |column: &str| row[column].as_str();
+                    committed.add_history_row(
+                        text("operation").expect("operation"),
+                        text("document_key").expect("document key"),
+                        text("full_document"),
+                    );
                 }
             }
         }
         committed
+    }
+
+    fn add_changelog(&mut self, batch: &RecordBatch) {
+        let column = |index| batch.column(index).as_primitive::<Int64Type>();
+        let (ids, versions, weights) = (column(0), column(1), column(2));
+        for row in 0..batch.num_rows() {
+            let version = (ids.value(row), versions.value(row), weights.value(row));
+            *self.versions.entry(version).or_default() += 1;
+        }
+    }
+
+    fn add_history(&mut self, batch: &RecordBatch) {
+        let text = |name| strings(batch.column_by_name(name).expect("history column"));
+        let (operations, keys, images) = (
+            text("operation"),
+            text("document_key"),
+            text("full_document"),
+        );
+        for row in 0..batch.num_rows() {
+            self.add_history_row(
+                operations[row].as_deref().expect("operation"),
+                keys[row].as_deref().expect("document key"),
+                images[row].as_deref(),
+            );
+        }
+    }
+
+    fn add_history_row(
+        &mut self,
+        operation: &str,
+        document_key: &str,
+        full_document: Option<&str>,
+    ) {
+        let id = extjson_i64(document_key, "_id");
+        if operation == "delete" {
+            *self.deletes.entry(id).or_default() += 1;
+            return;
+        }
+        let image = full_document.expect("post-image");
+        *self
+            .versions
+            .entry((id, extjson_i64(image, "v"), 1))
+            .or_default() += 1;
+        if operation == "snapshot" {
+            self.copied.insert(id);
+        }
     }
 
     fn rows(&self) -> u64 {
@@ -349,6 +445,22 @@ impl Committed {
             .chain(self.deletes.values())
             .map(|count| u64::from(*count))
             .sum()
+    }
+
+    /// How many rows only the change stream can have emitted: retractions, or history rows of
+    /// changes.
+    fn streamed_rows(&self, mode: OutputMode) -> u64 {
+        match mode {
+            OutputMode::Changelog => self
+                .versions
+                .iter()
+                .filter(|((_, _, weight), _)| *weight < 0)
+                .map(|(_, count)| u64::from(*count))
+                .sum(),
+            OutputMode::History => {
+                self.rows() - u64::try_from(self.copied.len()).expect("copied documents")
+            }
+        }
     }
 
     /// No version was added or retracted twice, and no id was deleted twice.
@@ -426,28 +538,29 @@ impl Committed {
     }
 }
 
-fn spawn_child(dir: &Path, uri: &str, database: &str, mode: OutputMode) -> ChildPipeline {
+fn spawn_child(dir: &Path, statements: &[String]) -> ChildPipeline {
+    let statements = serde_json::to_string(statements).expect("statements");
     ChildPipeline::spawn(
         "exact_child_pipeline",
         &[
             (CHILD_DIR, dir.as_os_str()),
-            (CHILD_URI, OsStr::new(uri)),
-            (CHILD_DATABASE, OsStr::new(database)),
-            (CHILD_OUTPUT_MODE, OsStr::new(mode.name())),
+            (CHILD_STATEMENTS, OsStr::new(&statements)),
+            #[cfg(feature = "iceberg")]
+            (CHILD_S3_SECRET, OsStr::new(iceberg_table::S3_SECRET)),
         ],
     )
 }
 
 /// Kill the first generation as soon as it commits copied rows, while the copy still runs.
-async fn kill_inside_the_copy(mut child: ChildPipeline, mode: OutputMode, output: &Path) {
+async fn kill_inside_the_copy(mut child: ChildPipeline, output: &Output) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while Committed::read(mode, output).await.rows() == 0 {
+    while Committed::read(output).await.rows() == 0 {
         child.assert_running();
         assert!(Instant::now() < deadline, "the copy committed nothing");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     child.kill();
-    let committed = Committed::read(mode, output).await;
+    let committed = Committed::read(output).await;
     committed.assert_committed_once();
     // Every document is copied before any change is emitted, and the copy holds at least the
     // seeded ones.
@@ -484,18 +597,15 @@ async fn step_down_later(client: Client) {
 }
 
 /// Seed a collection on `uri`, write to it while killing the child pipeline `KILLS` times, the
-/// first inside the copy, then require the table to hold every change once.
-async fn process_kills_commit_every_change_once(uri: &str, mode: OutputMode, step_down: bool) {
-    if std::env::var_os(CHILD_DIR).is_some() {
-        return;
-    }
+/// first inside the copy, then require `output` to hold every change once.
+async fn process_kills_commit_every_change_once(uri: &str, output: Output, step_down: bool) {
     let Some(client) = mongo(uri).await else {
         return;
     };
+    let mode = output.mode();
     let database = unique(&format!("exact_{}", mode.name()));
     let docs = seeded_collection(&client, &database).await;
     let dir = tempfile::tempdir().expect("dir");
-    let output = dir.path().join("output");
     let deleting = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let writer = tokio::spawn(write(
@@ -504,9 +614,10 @@ async fn process_kills_commit_every_change_once(uri: &str, mode: OutputMode, ste
         Arc::clone(&deleting),
         Arc::clone(&stop),
     ));
-    let spawn = || spawn_child(dir.path(), uri, &database, mode);
+    let statements = mode.statements(uri, &database, &output.sink());
+    let spawn = || spawn_child(dir.path(), &statements);
 
-    kill_inside_the_copy(spawn(), mode, &output).await;
+    kill_inside_the_copy(spawn(), &output).await;
     deleting.store(true, Ordering::Release);
     let election = step_down.then(|| tokio::spawn(step_down_later(client.clone())));
     // Each later generation finishes the copy, if it is not done, and commits changes of its own
@@ -514,8 +625,12 @@ async fn process_kills_commit_every_change_once(uri: &str, mode: OutputMode, ste
     let mut child = kill_after_progress(
         KILLS - 1,
         spawn,
-        async || streamed_rows(mode, &output).await,
-        async || Committed::read(mode, &output).await.assert_committed_once(),
+        async || {
+            let committed = Committed::read(&output).await;
+            committed.assert_committed_once();
+            committed.streamed_rows(mode)
+        },
+        async || {},
     )
     .await;
     if let Some(election) = election {
@@ -528,7 +643,7 @@ async fn process_kills_commit_every_change_once(uri: &str, mode: OutputMode, ste
     let deadline = Instant::now() + CATCH_UP;
     let committed = loop {
         child.assert_running();
-        let committed = Committed::read(mode, &output).await;
+        let committed = Committed::read(&output).await;
         committed.assert_committed_once();
         if committed.matches(mode, &collection, &acknowledged) {
             break committed;
@@ -553,12 +668,36 @@ async fn process_kills_commit_every_change_once(uri: &str, mode: OutputMode, ste
 
 #[tokio::test(flavor = "multi_thread")]
 async fn process_kills_commit_every_change_of_a_copied_collection_once() {
-    process_kills_commit_every_change_once(MONGO_URI, OutputMode::Changelog, false).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let output = Output::DeltaChangelog(dir.path().join("output"));
+    process_kills_commit_every_change_once(MONGO_URI, output, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn process_kills_and_an_election_commit_every_history_change_once() {
-    process_kills_commit_every_change_once(MONGO_RS3_URI, OutputMode::History, true).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let output = Output::DeltaHistory(dir.path().join("output"));
+    process_kills_commit_every_change_once(MONGO_RS3_URI, output, true).await;
+}
+
+#[cfg(feature = "iceberg")]
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_commit_every_history_change_to_iceberg_once() {
+    if !iceberg_table::catalog_is_reachable() {
+        return;
+    }
+    let output = Output::IcebergHistory(unique("history"));
+    process_kills_commit_every_change_once(MONGO_URI, output, false).await;
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_commit_every_history_change_to_kafka_once() {
+    let Some(brokers) = exactly_once_topics::broker() else {
+        return;
+    };
+    let output = Output::KafkaHistory(HistoryTopic::create(brokers).await);
+    process_kills_commit_every_change_once(MONGO_URI, output, false).await;
 }
 
 /// A document inserted and deleted after the copy whose every change is missing leaves the
