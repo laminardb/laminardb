@@ -1,12 +1,10 @@
-use arrow::array::{Array, TimestampMicrosecondArray};
-use laminar_core::state::PartitionKeyCodecV1;
-
 use super::{
     PeerEvent, PeerInput, ProcessExecution, ProcessFunctionOperator, ProcessShuffle, ShuffleState,
 };
 use crate::error::DbError;
 use crate::operator::RetainedBatch;
 use crate::operator_graph::InputFrontier;
+use crate::process_function::batch_budget::batch_bytes;
 
 pub(super) fn validate_frontier(
     previous: InputFrontier,
@@ -40,28 +38,9 @@ impl ProcessShuffle {
             })
     }
 
-    fn retain(
-        &mut self,
-        event: PeerEvent,
-        max_rows: usize,
-        max_bytes: usize,
-        available: usize,
-    ) -> Result<(), DbError> {
-        let rows = self
-            .queued_rows
-            .checked_add(self.pending_rows())
-            .and_then(|rows| rows.checked_add(event.rows))
-            .ok_or_else(budget_error)?;
-        let bytes = self
-            .queued_bytes
-            .checked_add(event.bytes)
-            .ok_or_else(budget_error)?;
-        let max_events = max_rows
-            .saturating_mul(2)
-            .saturating_add(self.peers.len().saturating_mul(2));
-        if rows > max_rows || bytes > max_bytes || self.events.len() >= max_events {
-            return Err(budget_error());
-        }
+    /// Queue peer input behind the step in progress. Transport credits bound the rows a peer can
+    /// have queued; `available` bounds them as managed state.
+    fn retain(&mut self, event: PeerEvent, available: usize) -> Result<(), DbError> {
         self.events.try_reserve(1).map_err(|_| budget_error())?;
         if self
             .retained_bytes()
@@ -79,8 +58,7 @@ impl ProcessShuffle {
             channel.accepted = frontier;
         }
         channel.queued = next_queued;
-        self.queued_bytes = bytes;
-        self.queued_rows += event.rows;
+        self.queued_bytes += event.bytes;
         self.events.push_back(event);
         Ok(())
     }
@@ -114,9 +92,8 @@ impl ProcessFunctionOperator {
             ));
         };
         let accepted = shuffle.require_peer(stage, peer)?;
-        let earliest_us = self.validate_peer_batch(&batch, accepted)?;
-        let rows = batch.num_rows();
-        let bytes = batch.heap_bytes().ok_or_else(budget_error)?;
+        let bytes = batch_bytes(batch.batch());
+        self.validate_peer_batch(&batch, bytes, accepted)?;
         let available = self
             .graph_budget
             .checked_sub(self.live_bytes)
@@ -129,11 +106,7 @@ impl ProcessFunctionOperator {
                 peer,
                 input: PeerInput::Data(batch),
                 bytes,
-                rows,
-                hold_ms: Some(earliest_us.saturating_sub(1).div_euclid(1_000)),
             },
-            self.descriptor.limits.max_input_rows,
-            self.descriptor.limits.max_input_bytes,
             available,
         )?;
         self.require_execution_current()
@@ -142,10 +115,10 @@ impl ProcessFunctionOperator {
     fn validate_peer_batch(
         &self,
         batch: &RetainedBatch,
+        bytes: usize,
         frontier: InputFrontier,
-    ) -> Result<i64, DbError> {
+    ) -> Result<(), DbError> {
         if frontier.idle
-            || batch.num_rows() == 0
             || batch.routed_vnodes().is_empty()
             || batch
                 .routed_vnodes()
@@ -156,7 +129,7 @@ impl ProcessFunctionOperator {
                 "process shuffle data has an idle channel or invalid route set".into(),
             ));
         }
-        self.validate_routed_batches(std::iter::once(batch.batch()))?;
+        let input = self.key_input(batch.batch())?;
         let ProcessExecution::Distributed(authority) = &self.execution else {
             unreachable!("peer validation requires distributed authority");
         };
@@ -167,58 +140,34 @@ impl ProcessFunctionOperator {
                 "process shuffle names a vnode outside local ownership".into(),
             ));
         }
-        let columns = self
-            .key_indices
-            .iter()
-            .map(|&index| std::sync::Arc::clone(batch.column(index)))
-            .collect::<Vec<_>>();
-        let keys = self.key_codec.encode_columns(&columns).map_err(|error| {
-            DbError::ShuffleTerminal(format!("process shuffle key encoding: {error}"))
-        })?;
-        let scratch = keys.size().saturating_add(batch.routed_vnodes().len());
+        let scratch = input
+            .keys
+            .size()
+            .saturating_add(batch.routed_vnodes().len());
         if self
             .live_bytes
             .saturating_add(self.shuffle.retained_bytes())
             .saturating_add(scratch)
-            .saturating_add(batch.heap_bytes().ok_or_else(budget_error)?)
+            .saturating_add(bytes)
             > self.graph_budget
         {
             return Err(budget_error());
         }
-        let time = batch
-            .column(self.time_index)
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .ok_or_else(|| {
-                DbError::ShuffleTerminal("process shuffle has an invalid event-time array".into())
-            })?;
         let mut seen = vec![false; batch.routed_vnodes().len()];
-        let mut earliest_us = i64::MAX;
-        for (row, key) in keys.iter().enumerate() {
-            let vnode = PartitionKeyCodecV1::vnode_for_encoded(key.data(), self.vnode_count);
+        for vnode in input.vnodes(self.vnode_count) {
             let slot = batch.routed_vnodes().binary_search(&vnode).map_err(|_| {
                 DbError::ShuffleTerminal(
                     "process shuffle route set omits a row's canonical vnode".into(),
                 )
             })?;
             seen[slot] = true;
-            earliest_us = earliest_us.min(time.value(row));
-            if time.is_null(row)
-                || frontier
-                    .watermark
-                    .is_some_and(|ms| time.value(row) < ms.saturating_mul(1_000))
-            {
-                return Err(DbError::ShuffleTerminal(
-                    "process shuffle data precedes its accepted frontier".into(),
-                ));
-            }
         }
         if seen.iter().any(|seen| !seen) {
             return Err(DbError::ShuffleTerminal(
                 "process shuffle route set names an absent vnode".into(),
             ));
         }
-        Ok(earliest_us)
+        Ok(())
     }
 
     pub(in super::super::super::super) fn retain_shuffle_frontier(
@@ -272,11 +221,7 @@ impl ProcessFunctionOperator {
                 peer,
                 input: PeerInput::Frontier(frontier),
                 bytes: 0,
-                rows: 0,
-                hold_ms: None,
             },
-            self.descriptor.limits.max_input_rows,
-            self.descriptor.limits.max_input_bytes,
             available,
         )?;
         self.require_execution_current()

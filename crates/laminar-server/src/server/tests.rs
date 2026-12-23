@@ -975,7 +975,10 @@ async fn configured_python_process_limits_worker_slots_and_input_bytes() {
     assert!(held_fault.is_none(), "{held_fault:?}");
     assert_eq!(drained_calls, 32);
     let fault = fault.expect("oversized input did not fault the process pipeline");
-    assert!(fault.contains("process input budget exceeded"), "{fault}");
+    assert!(
+        fault.contains("one process input row exceeds the step"),
+        "{fault}"
+    );
     assert_eq!(process_sink_totals(&root.join("output")), vec![50; 32]);
     assert_eq!(
         std::fs::read_to_string(&entered).unwrap().lines().count(),

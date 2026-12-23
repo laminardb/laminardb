@@ -171,14 +171,12 @@ impl RemoteProcessClient {
                 recovery_generation: scope.recovery_generation,
                 batch_id: scope.batch_id.as_bytes().to_vec(),
                 attempt_id: scope.attempt_id.as_bytes().to_vec(),
-                input_watermark_us: scope.input_watermark_us,
                 deadline_unix_ms,
                 vnode_count: scope.vnode_count,
             })),
         }];
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
-        let mut input_bytes = 0usize;
         for activation in activations {
             if !ids.insert(activation.id)
                 || !keys.insert(activation.key.as_ref())
@@ -190,16 +188,6 @@ impl RemoteProcessClient {
                 ));
             }
             let encoded = encode_activation(activation, &self.descriptor)?;
-            if let Some(wire::activation::Callback::InputIpc(ipc)) = &encoded.callback {
-                // A one-row Arrow slice can retain the parent batch's full buffers. Charge the
-                // bytes actually sent rather than multiplying that allocation by row count.
-                input_bytes = input_bytes
-                    .checked_add(ipc.len())
-                    .filter(|bytes| *bytes <= self.descriptor.limits.max_input_bytes)
-                    .ok_or_else(|| {
-                        DbError::BackpressureFail("process input IPC byte limit exceeded".into())
-                    })?;
-            }
             frames.push(wire::HostFrame {
                 kind: Some(host_frame::Kind::Activation(encoded)),
             });

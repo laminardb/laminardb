@@ -334,10 +334,8 @@ async fn peer_idleness_requires_ordered_revival_before_data() {
     operator
         .stage_checkpointed_shuffle("activity", batch, 100)
         .unwrap();
-    assert_eq!(
-        operator.output_frontier(frontier(100)[0]).watermark,
-        Some(99)
-    );
+    // The queued row is not behind the watermark, so it is still on time downstream.
+    assert_eq!(operator.output_frontier(frontier(100)[0]), frontier(100)[0]);
     let output = drain_local(&mut operator, 100).await;
     assert_eq!(activity_rows(&output)[0].2, 1);
     assert_eq!(operator.watermark_us, 100_000);

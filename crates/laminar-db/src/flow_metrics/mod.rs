@@ -7,11 +7,9 @@
 #[cfg(feature = "cluster")]
 mod shuffle;
 
-#[cfg(feature = "cluster")]
-use prometheus::IntCounterVec;
 use prometheus::{
-    Gauge, Histogram, HistogramOpts, HistogramTimer, HistogramVec, IntGauge, IntGaugeVec, Opts,
-    PullingGauge, Registry,
+    Gauge, Histogram, HistogramOpts, HistogramTimer, HistogramVec, IntCounterVec, IntGauge,
+    IntGaugeVec, Opts, PullingGauge, Registry,
 };
 
 use crate::pipeline::streaming_coordinator::CoordinatorFlowMetrics;
@@ -28,6 +26,9 @@ pub(crate) struct FlowMetrics {
     pub(crate) managed_state_budget_ratio: Gauge,
     /// Each per-node byte budget of the database the metrics are attached to. Label: `area`.
     memory_budget_bytes: IntGaugeVec,
+    /// Rows a process function dropped because they were older than its watermark. Label:
+    /// `operator`.
+    pub(crate) process_late_rows_total: IntCounterVec,
     /// Rows of an aggregate's input owned by another node (`input`) and the rows it put on the
     /// wire for them (`sent`). Labels: `operator`, `form`.
     #[cfg(feature = "cluster")]
@@ -154,6 +155,17 @@ impl FlowMetrics {
                 "Per-node byte budgets by area; per-view, per-table and per-source limits are not included",
                 "area",
             ),
+            process_late_rows_total: register(
+                registry,
+                IntCounterVec::new(
+                    Opts::new(
+                        "process_late_rows_total",
+                        "Rows a process function dropped because they were older than its watermark",
+                    ),
+                    &["operator"],
+                )
+                .unwrap(),
+            ),
             #[cfg(feature = "cluster")]
             aggregate_shuffle_rows_total: register(
                 registry,
@@ -217,6 +229,9 @@ mod tests {
         ] {
             gauge.with_label_values(&["agg"]).set(0);
         }
+        flow.process_late_rows_total
+            .with_label_values(&["process"])
+            .inc();
         #[cfg(feature = "cluster")]
         flow.aggregate_shuffle_rows_total
             .with_label_values(&["agg", "input"])
@@ -235,6 +250,7 @@ mod tests {
             "managed_state_budget_ratio",
             "memory_budget_bytes",
             "subscription_log_bytes",
+            "process_late_rows_total",
             #[cfg(feature = "cluster")]
             "aggregate_shuffle_rows_total",
             "vnode_state_bytes_max",

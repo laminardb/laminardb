@@ -473,6 +473,11 @@ pub(crate) trait GraphOperator: Send {
         false
     }
 
+    /// Whether work that can outlast a checkpoint's deadline must finish before one starts.
+    fn holds_checkpoint_admission(&self) -> bool {
+        false
+    }
+
     /// Whether retained operator work can progress without an external wake.
     fn deferred_work_is_runnable(&self) -> bool {
         !self.wants_input()

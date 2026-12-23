@@ -10,9 +10,7 @@ use super::{
     charged_key, DueTimer, KeyState, OperatorFrame, ProcessFunctionOperator, TIMER_CHARGE,
 };
 use crate::error::DbError;
-use crate::operator_graph::{
-    GraphOperator, InputFrontier, ManagedVnodeTransition, ManagedVnodeTransitionMode,
-};
+use crate::operator_graph::{InputFrontier, ManagedVnodeTransition, ManagedVnodeTransitionMode};
 
 pub(super) enum ProcessVnodeTransition {
     Idle,
@@ -74,7 +72,7 @@ impl ProcessVnodeTransition {
 
 impl ProcessFunctionOperator {
     fn validate_transition(&self, transition: &ManagedVnodeTransition<'_>) -> Result<(), DbError> {
-        if !self.vnode_transition.is_idle() || self.checkpoint_drain_pending() {
+        if !self.vnode_transition.is_idle() || self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
                 "process vnode transition requires finished cleanup and drained invocations".into(),
             ));
@@ -367,8 +365,8 @@ impl ProcessFunctionOperator {
             });
         }
         let retained = || {
-            self.due.iter().filter(|(_, key, ..)| {
-                let vnode = PartitionKeyCodecV1::vnode_for_encoded(key, self.vnode_count);
+            self.due.iter().filter(|timer| {
+                let vnode = PartitionKeyCodecV1::vnode_for_encoded(&timer.key, self.vnode_count);
                 !transition.revoked.contains(&vnode)
             })
         };
@@ -495,11 +493,11 @@ impl ProcessFunctionOperator {
 }
 
 fn due_charge<'a>(timers: impl Iterator<Item = &'a DueTimer>) -> usize {
-    timers.fold(0usize, |bytes, (_, key, name, _)| {
+    timers.fold(0usize, |bytes, timer| {
         bytes
             .saturating_add(TIMER_CHARGE)
-            .saturating_add(key.len())
-            .saturating_add(name.len())
+            .saturating_add(timer.key.len())
+            .saturating_add(timer.name.len())
     })
 }
 

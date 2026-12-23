@@ -520,7 +520,6 @@ async fn python_worker_rejects_manifest_mismatch_and_truncated_ipc() {
             recovery_generation: 0,
             batch_id: invocation.batch_id.as_bytes().to_vec(),
             attempt_id: invocation.attempt_id.as_bytes().to_vec(),
-            input_watermark_us: None,
             deadline_unix_ms,
             vnode_count: 1,
         })),

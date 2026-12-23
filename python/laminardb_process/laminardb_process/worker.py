@@ -41,7 +41,7 @@ def _require(condition: bool, code: grpc.StatusCode, message: str) -> None:
         raise ProtocolError(code, message)
 
 
-def _decode_batch(raw: bytes, schema: pa.Schema, max_rows: int, max_bytes: int) -> pa.RecordBatch:
+def _decode_batch(raw: bytes, schema: pa.Schema) -> pa.RecordBatch:
     _require(0 < len(raw) <= MAX_FRAME_BYTES, grpc.StatusCode.INVALID_ARGUMENT, "invalid Arrow IPC frame size")
     try:
         with pa.ipc.open_stream(pa.py_buffer(raw)) as reader:
@@ -55,8 +55,6 @@ def _decode_batch(raw: bytes, schema: pa.Schema, max_rows: int, max_bytes: int) 
                 raise ProtocolError(grpc.StatusCode.INVALID_ARGUMENT, "Arrow IPC must contain one batch")
     except (pa.ArrowException, StopIteration) as exc:
         raise ProtocolError(grpc.StatusCode.INVALID_ARGUMENT, "invalid or empty Arrow IPC stream") from exc
-    _require(batch.num_rows <= max_rows and batch.nbytes <= max_bytes,
-             grpc.StatusCode.RESOURCE_EXHAUSTED, "decoded Arrow batch exceeds budget")
     return batch
 
 
@@ -89,7 +87,7 @@ def _decode_activation(raw: wire.Activation, manifest: Manifest) -> Activation:
         raise ProtocolError(grpc.StatusCode.INVALID_ARGUMENT, "invalid process state view")
     callback = raw.WhichOneof("callback")
     if callback == "input_ipc":
-        batch = _decode_batch(raw.input_ipc, manifest.input_schema, 1, manifest.limits["max_input_bytes"])
+        batch = _decode_batch(raw.input_ipc, manifest.input_schema)
         _require(batch.num_rows == 1, grpc.StatusCode.INVALID_ARGUMENT, "input activation must contain one row")
         key = batch.column(batch.schema.get_field_index(manifest.key_column))[0].as_py()
         times = _timestamp_values(batch, manifest.event_time_column)
@@ -123,7 +121,6 @@ def _read_request(requests: Iterator[wire.HostFrame], manifest: Manifest) -> tup
     open_frame = first.open
     _validate_open(open_frame, manifest)
     total_wire = first.ByteSize()
-    input_bytes = 0
     activations = []
     ids = set()
     keys = set()
@@ -150,10 +147,6 @@ def _read_request(requests: Iterator[wire.HostFrame], manifest: Manifest) -> tup
                  grpc.StatusCode.INVALID_ARGUMENT, "repeated activation ID or key")
         ids.add(activation.id)
         keys.add(activation.key)
-        if activation.input is not None:
-            input_bytes += activation.input.nbytes
-            _require(input_bytes <= manifest.limits["max_input_bytes"],
-                     grpc.StatusCode.RESOURCE_EXHAUSTED, "process input byte budget exceeded")
         activations.append(activation)
     raise ProtocolError(grpc.StatusCode.INVALID_ARGUMENT, "process invocation ended without completion")
 
@@ -211,9 +204,9 @@ def _encode_results(open_frame: wire.Open, activations: tuple[Activation, ...],
             _require(operation.name in manifest.timer_names,
                      grpc.StatusCode.INVALID_ARGUMENT, "handler used undeclared timer")
             if isinstance(operation, TimerSet):
-                if open_frame.HasField("input_watermark_us"):
-                    _require(operation.at_us > open_frame.input_watermark_us,
-                             grpc.StatusCode.INVALID_ARGUMENT, "timer must exceed input watermark")
+                activation = expected[result.activation_id]
+                _require(activation.timer_name is None or operation.at_us > activation.event_time_us,
+                         grpc.StatusCode.INVALID_ARGUMENT, "timer callback must set a later timer")
                 wire_result.timers.add(set=wire.TimerSet(name=operation.name, at_us=operation.at_us))
             elif isinstance(operation, TimerCancel):
                 wire_result.timers.add(cancel=operation.name)

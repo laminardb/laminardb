@@ -940,6 +940,83 @@ mod tests {
         assert_eq!(probe.starts.lock().as_slice(), &[0, 0, 1]);
     }
 
+    const TICK_US: i64 = 1_000;
+
+    /// One slow timer callback for every period the watermark passes.
+    #[derive(Default)]
+    struct SlowTicks(AtomicU64);
+
+    impl NativeProcessFunction for SlowTicks {
+        fn invoke(
+            &self,
+            activations: &[ProcessActivation],
+        ) -> Result<Vec<ProcessActivationResult>, DbError> {
+            Ok(activations
+                .iter()
+                .map(|activation| {
+                    if matches!(activation.callback, ProcessCallback::Timer { .. }) {
+                        std::thread::sleep(Duration::from_millis(1));
+                        self.0.fetch_add(1, Ordering::AcqRel);
+                    }
+                    ProcessActivationResult {
+                        activation_id: activation.id,
+                        value: ValueMutation::Set(0),
+                        timers: vec![crate::process_function::TimerOperation::Set {
+                            name: "tick".into(),
+                            at_us: activation.event_time_us + TICK_US,
+                        }],
+                        output: Vec::new(),
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_waits_for_a_timer_catch_up_longer_than_its_timeout() {
+        const TICKS: u64 = 1_000;
+        let directory = tempfile::tempdir().unwrap();
+        let mut probe = Probe::new(cut_contract());
+        Arc::get_mut(&mut probe).unwrap().batches = vec![
+            input_batch(&[("a", 1, 0)]),
+            input_batch(&[("b", 1, i64::try_from(TICKS).unwrap() * TICK_US)]),
+        ];
+        probe.available.store(2, Ordering::Release);
+        let db = database(
+            directory.path(),
+            &probe,
+            DeliveryGuarantee::AtLeastOnce,
+            1024,
+        )
+        .await;
+        let mut binding = binding();
+        binding.timer_names = vec!["tick".into()];
+        binding.limits.max_timer_callbacks_per_step = 16;
+        let ticks = Arc::new(SlowTicks::default());
+        db.register_native_process_function("activity", "events", binding, Arc::clone(&ticks) as _)
+            .await
+            .unwrap();
+        db.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ticks.0.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(db
+            .checkpoint_with_timeout(Duration::from_millis(200))
+            .await
+            .is_err());
+        assert!(ticks.0.load(Ordering::Acquire) < TICKS);
+        assert_eq!(db.last_fault(), None);
+
+        assert!(db.checkpoint().await.unwrap().success);
+        assert_eq!(ticks.0.load(Ordering::Acquire), TICKS);
+        db.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn splittable_source_replays_matching_input_and_timer_cuts() {
         let probe = timer_probe();

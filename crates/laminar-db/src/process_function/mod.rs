@@ -18,6 +18,7 @@ use arrow_schema::SchemaRef;
 
 use crate::error::DbError;
 
+mod batch_budget;
 mod catalog;
 mod descriptor;
 mod operator;
@@ -131,13 +132,15 @@ pub struct ProcessFunctionLimits {
     pub max_state_bytes: usize,
     /// Maximum key-distinct activations in one handler call.
     pub max_batch_rows: usize,
-    /// Maximum input rows accepted in one graph step.
+    /// Maximum input rows applied in one graph step. A larger delivery takes several steps.
     pub max_input_rows: usize,
-    /// Maximum Arrow input bytes accepted in one graph step.
+    /// Maximum Arrow input bytes applied in one graph step. A larger delivery takes several
+    /// steps; one row above this limit is an error.
     pub max_input_bytes: usize,
-    /// Maximum output rows in one graph step.
+    /// Maximum output rows returned by one handler call. Size it for `max_batch_rows`
+    /// activations.
     pub max_output_rows: usize,
-    /// Maximum retained Arrow output bytes in one graph step.
+    /// Maximum Arrow output bytes returned by one handler call. A slice counts its own rows.
     pub max_output_bytes: usize,
     /// Maximum timer callbacks in one graph step.
     pub max_timer_callbacks_per_step: usize,
@@ -222,7 +225,8 @@ pub struct ProcessActivation {
 /// Named event-time timer operation, applied with its activation's state transition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimerOperation {
-    /// Register or replace the named timer. The timestamp must exceed the current watermark.
+    /// Register or replace the named timer. A row may set any time; one behind the watermark
+    /// becomes the watermark. A timer callback must set a time later than its own.
     Set {
         /// Declared timer name.
         name: String,

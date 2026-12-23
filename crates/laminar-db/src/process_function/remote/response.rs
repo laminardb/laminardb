@@ -7,6 +7,7 @@ use super::codec::{decode_batch, decode_mutation, decode_timer};
 use super::wire::{self, worker_frame};
 use super::MAX_INVOCATION_WIRE_BYTES;
 use crate::error::DbError;
+use crate::process_function::batch_budget::BatchBudget;
 use crate::process_function::{
     ProcessActivation, ProcessActivationResult, ProcessFunctionDescriptor, TimerOperation,
     ValueMutation,
@@ -24,8 +25,7 @@ struct ResponseAccumulator<'a> {
     expected: BTreeSet<u64>,
     results: BTreeMap<u64, PendingResult>,
     output_count: usize,
-    output_rows: usize,
-    output_bytes: usize,
+    output_budget: BatchBudget,
     timer_count: usize,
     wire_bytes: usize,
 }
@@ -41,8 +41,7 @@ impl<'a> ResponseAccumulator<'a> {
             expected: activations.iter().map(|activation| activation.id).collect(),
             results: BTreeMap::new(),
             output_count: 0,
-            output_rows: 0,
-            output_bytes: 0,
+            output_budget: BatchBudget::call_output(&descriptor.limits),
             timer_count: 0,
             wire_bytes: ack_bytes,
         }
@@ -131,7 +130,6 @@ impl<'a> ResponseAccumulator<'a> {
             &output.arrow_ipc,
             &self.descriptor.output_schema,
             self.descriptor.limits.max_output_rows,
-            self.descriptor.limits.max_output_bytes,
         )?;
         self.output_count = self
             .output_count
@@ -140,18 +138,11 @@ impl<'a> ResponseAccumulator<'a> {
             .ok_or_else(|| {
                 DbError::BackpressureFail("process output batch limit exceeded".into())
             })?;
-        self.output_rows = self
-            .output_rows
-            .checked_add(batch.num_rows())
-            .filter(|rows| *rows <= self.descriptor.limits.max_output_rows)
-            .ok_or_else(|| DbError::BackpressureFail("process output row limit exceeded".into()))?;
-        self.output_bytes = self
-            .output_bytes
-            .checked_add(batch.get_array_memory_size())
-            .filter(|bytes| *bytes <= self.descriptor.limits.max_output_bytes)
-            .ok_or_else(|| {
-                DbError::BackpressureFail("process output byte limit exceeded".into())
-            })?;
+        if !self.output_budget.try_charge(&batch) {
+            return Err(DbError::BackpressureFail(
+                "process output row or byte limit exceeded".into(),
+            ));
+        }
         result.output.push(batch);
         Ok(())
     }
