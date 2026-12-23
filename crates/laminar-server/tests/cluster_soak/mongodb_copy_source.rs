@@ -21,7 +21,8 @@
 //! round checks that. Once the writer stops, every node's committed read of the view must equal the
 //! same aggregate over the collection, and the PostgreSQL table must equal the collection. Exactly
 //! once, the changelog's weights must net to the collection, the history must hold every version of
-//! every document without a gap, and the inserts must hold every id once.
+//! every document without a gap, both must hold a row for every update and deletion MongoDB
+//! reported, and the inserts must hold every id once.
 //!
 //! MongoDB serves a copy's reads only for `minSnapshotHistoryWindowInSeconds` (300 s by default),
 //! so each copy, with the takeover inside it, must end within that window; the soak prints how old
@@ -317,8 +318,9 @@ connector = "postgres-sink"
         );
     }
 
-    /// Wait until the output holds `collection`, whose ids were taken from `0..ids`.
-    fn converge(&self, collection: &Documents, ids: u64) {
+    /// Wait until the output holds `collection`, whose ids were taken from `0..ids` and then updated
+    /// or deleted `revisions` times.
+    fn converge(&self, collection: &Documents, ids: &AtomicU64, revisions: u64) {
         match self {
             Self::Replica { postgres, table } => {
                 let mut replica = Documents::new();
@@ -352,6 +354,7 @@ connector = "postgres-sink"
                      HAVING COUNT(amount) = COUNT(*)",
                     collection,
                 );
+                self.assert_committed_once("the writer stopped", ids);
                 // A document's versions run without a gap from its insert to its last update.
                 let gaps: Vec<[i64; 1]> = block_on(query_table(
                     history,
@@ -365,6 +368,24 @@ connector = "postgres-sink"
                     gaps.is_empty(),
                     "the history misses versions of documents {gaps:?}"
                 );
+                // Neither check above sees a change lost before its document was deleted.
+                let ids = ids.load(Ordering::Acquire);
+                for (uri, rows, expected) in [
+                    (changes, "__weight < 0", revisions),
+                    (history, "true", ids + revisions),
+                ] {
+                    let held: Vec<[i64; 1]> = block_on(query_table(
+                        uri,
+                        storage.options(),
+                        &format!("SELECT COUNT(*) FROM t WHERE {rows}"),
+                    ))
+                    .unwrap_or_else(|error| panic!("count {uri}: {error}"));
+                    assert_eq!(
+                        held,
+                        [[i64::try_from(expected).expect("a row count fits i64")]],
+                        "{uri} must hold a row for each change ({rows})"
+                    );
+                }
                 DeltaOutput::new(inserts.clone(), "id", storage).wait_for_each_once(
                     ids,
                     OUTPUT_SETTLE,
@@ -523,11 +544,12 @@ fn soak(delivery: JoinDelivery) {
         settings.steady,
         CHECKPOINTS_COMPLETED,
     );
-    let written = writer.stop();
+    let revisions = writer.stop();
+    let written = ids.load(Ordering::Acquire);
     let documents = block_on(documents(&source_uri, &changed));
     let expected = buckets(&documents);
     let epoch = converged_reads(&mut nodes, &expected, &settings, latest);
-    output.converge(&documents, written);
+    output.converge(&documents, &ids, revisions);
     let owners: Vec<_> = sources
         .iter()
         .map(|source| (source.name, source_owners(&nodes, source.name)))
@@ -656,8 +678,8 @@ fn document(id: i64) -> Document {
 
 /// Every [`COMMIT_INTERVAL`], insert new ids above the seed, update every seventh recent id, delete
 /// some even recent ones, and update a few seeded ids and delete one, wherever the copy stands.
-/// `inserted` takes the inserts and the deletes only. Returns the ids written, `0..` that count;
-/// `ids` covers an insert before it is sent.
+/// `inserted` takes the inserts and the deletes only. The ids written are `0..ids`, which covers an
+/// insert before it is sent. Returns how many updates and deletions MongoDB made in `changed`.
 fn spawn_writer(
     uri: String,
     changed: String,
@@ -666,7 +688,7 @@ fn spawn_writer(
     rps: u64,
     ids: Arc<AtomicU64>,
 ) -> Worker {
-    let per_insert = i64::try_from(rps).expect("rps fits i64") / 2;
+    let per_insert = (i64::try_from(rps).expect("rps fits i64") / 2).max(1);
     Worker::spawn("collection writer", move |stop| async move {
         let changed = connect(&uri, &changed).await;
         let inserted = match &inserted {
@@ -675,6 +697,7 @@ fn spawn_writer(
         };
         let increment = doc! {"$inc": {"amount": 1_i64}};
         let mut next_id = seed;
+        let mut revisions = 0;
         let mut round = 0_i64;
         while !stop.load(Ordering::Acquire) {
             tokio::time::sleep(COMMIT_INTERVAL).await;
@@ -682,22 +705,23 @@ fn spawn_writer(
             let seeded = (round * 7_919).rem_euclid(seed);
             ids.store((next_id + per_insert).unsigned_abs(), Ordering::Release);
             let new = || (next_id..next_id + per_insert).map(document);
-            let dropped = doc! {"_id": {"$gte": recent, "$mod": [22, round % 11 * 2]}};
-            let dropped_seed = doc! {"_id": (round * 104_729).rem_euclid(seed)};
+            let dropped = doc! {"$or": [
+                {"_id": {"$gte": recent, "$mod": [22, round % 11 * 2]}},
+                {"_id": (round * 104_729).rem_euclid(seed)},
+            ]};
             let written = async {
                 changed.insert_many(new()).await?;
                 for updated in [
                     doc! {"_id": {"$gte": recent, "$mod": [7, round % 7]}},
                     doc! {"_id": {"$gte": seeded, "$lte": seeded + 20}},
                 ] {
-                    changed.update_many(updated, increment.clone()).await?;
+                    let result = changed.update_many(updated, increment.clone()).await?;
+                    revisions += result.modified_count;
                 }
+                revisions += changed.delete_many(dropped.clone()).await?.deleted_count;
                 if let Some(inserted) = &inserted {
                     inserted.insert_many(new()).await?;
-                }
-                for collection in std::iter::once(&changed).chain(&inserted) {
-                    collection.delete_many(dropped.clone()).await?;
-                    collection.delete_one(dropped_seed.clone()).await?;
+                    inserted.delete_many(dropped).await?;
                 }
                 Ok::<_, mongodb::error::Error>(())
             };
@@ -707,7 +731,7 @@ fn spawn_writer(
             next_id += per_insert;
             round += 1;
         }
-        next_id.unsigned_abs()
+        revisions
     })
 }
 
