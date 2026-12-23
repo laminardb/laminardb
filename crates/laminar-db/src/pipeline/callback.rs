@@ -301,6 +301,8 @@ mod source_barrier_tests {
 pub enum SkipReason {
     /// A sink write timed out; skip to keep the replay window intact.
     PreservingReplayWindowAfterSinkTimeout,
+    /// Due timers outlasted the drain; the pipeline goes on and a later attempt takes the cut.
+    TimerCatchUp,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -309,6 +311,7 @@ impl std::fmt::Display for SkipReason {
             SkipReason::PreservingReplayWindowAfterSinkTimeout => {
                 "preserving_replay_window_after_sink_timeout"
             }
+            SkipReason::TimerCatchUp => "timer_catch_up",
         })
     }
 }
@@ -594,6 +597,10 @@ pub trait PipelineCallback: Send + 'static {
     /// graph/output publication, source-barrier ownership, and attempt cleanup. The current
     /// implementation checks its absolute deadline between complete graph passes and inside
     /// sink-publication awaits whose outcomes are consumed before capture.
+    ///
+    /// The drain also succeeds when it leaves work behind for which
+    /// [`Self::operators_hold_checkpoint_admission`] still holds. No cut may be taken then, and
+    /// [`Self::checkpoint_with_barrier`] skips the attempt.
     async fn drain_checkpoint_edges_until(
         &mut self,
         deadline: tokio::time::Instant,

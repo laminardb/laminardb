@@ -1987,6 +1987,41 @@ async fn runnable_deferred_replay_does_not_wait_for_notify() {
         if reason == "injected halt at cycle 1"));
 }
 
+#[tokio::test]
+async fn a_replay_drain_that_gives_way_to_timers_cancels_the_barrier_and_keeps_the_replay() {
+    for holds_checkpoints in [true, false] {
+        let (_source_tx, rx) = test_source_channel(1);
+        let (_control_tx, control_rx) = mpsc::bounded_async::<crate::pipeline::ControlMsg>(1);
+        let mut coordinator = test_coordinator(
+            rx,
+            control_rx,
+            Arc::new(tokio::sync::Notify::new()),
+            DeliveryGuarantee::AtLeastOnce,
+            None,
+        );
+        coordinator.replay_pending = true;
+        coordinator
+            .pending_barrier
+            .reset(CheckpointAttempt::new(7, 7), 1);
+        let mut callback = MockCallback::new();
+        callback.operators_hold_checkpoints = holds_checkpoints;
+        let mut state = idle_run_state();
+
+        assert!(
+            coordinator
+                .drain_replay_before_barrier(&mut callback, &mut state)
+                .await
+        );
+        assert_eq!(state.fault, None);
+        assert_eq!(coordinator.replay_pending, holds_checkpoints);
+        assert_eq!(coordinator.pending_barrier.active, !holds_checkpoints);
+        assert_eq!(
+            callback.abandoned_attempts.lock().len(),
+            usize::from(holds_checkpoints)
+        );
+    }
+}
+
 #[cfg(feature = "cluster")]
 #[tokio::test(start_paused = true)]
 async fn blocked_deferred_replay_waits_for_the_idle_fallback() {
@@ -2305,6 +2340,22 @@ fn test_coordinator(
 fn int_batch(v: i64) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![v]))]).unwrap()
+}
+
+fn idle_run_state() -> CoordinatorRunState {
+    CoordinatorRunState {
+        batch_window: Duration::ZERO,
+        checkpoint_control_wake: None,
+        shuffle_work_wake: None,
+        checkpoint_control_poll_at: tokio::time::Instant::now(),
+        checkpoint_control_pending: false,
+        intake_was_paused: false,
+        barriers: Vec::new(),
+        fault: None,
+        halted: false,
+        halt_reason: None,
+        source_channel_expected: false,
+    }
 }
 
 fn checkpoint_at(position: u64) -> SourceCheckpoint {
@@ -3714,17 +3765,8 @@ async fn intake_reopen_restarts_periodic_cadence_without_delaying_manual_handoff
     coordinator.checkpoint_retry_not_before = Some(Instant::now() - Duration::from_millis(1));
     coordinator.checkpoint_retry_backoff = Duration::from_millis(400);
     let mut state = CoordinatorRunState {
-        batch_window: Duration::ZERO,
-        checkpoint_control_wake: None,
-        shuffle_work_wake: None,
-        checkpoint_control_poll_at: tokio::time::Instant::now(),
-        checkpoint_control_pending: false,
         intake_was_paused: true,
-        barriers: Vec::new(),
-        fault: None,
-        halted: false,
-        halt_reason: None,
-        source_channel_expected: false,
+        ..idle_run_state()
     };
     let mut callback = MockCallback::new();
 
@@ -4170,17 +4212,8 @@ async fn deferred_operator_work_does_not_cancel_due_checkpoint() {
     let mut callback = MockCallback::new();
     callback.attempt_to_reserve = attempt;
     let mut state = CoordinatorRunState {
-        batch_window: Duration::ZERO,
-        checkpoint_control_wake: None,
-        shuffle_work_wake: None,
-        checkpoint_control_poll_at: tokio::time::Instant::now(),
-        checkpoint_control_pending: false,
-        intake_was_paused: false,
-        barriers: Vec::new(),
-        fault: None,
-        halted: false,
-        halt_reason: None,
         source_channel_expected: true,
+        ..idle_run_state()
     };
 
     assert!(
@@ -5070,6 +5103,12 @@ async fn noncommitted_aligned_checkpoint_abandons_exact_attempt_with_correct_cad
         (
             BarrierOutcome::Skipped(SkipReason::PreservingReplayWindowAfterSinkTimeout),
             "preserving_replay_window_after_sink_timeout",
+            false,
+            true,
+        ),
+        (
+            BarrierOutcome::Skipped(SkipReason::TimerCatchUp),
+            "timer_catch_up",
             false,
             true,
         ),

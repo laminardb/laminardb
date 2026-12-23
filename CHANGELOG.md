@@ -50,7 +50,8 @@
 - Process functions: timers that are due fire before the next step takes rows and before a
   checkpoint. With more than `max_timer_callbacks_per_step` timers due, new rows could be applied
   first. Outside a cluster, no checkpoint starts while timers are due, so a manual one can time out
-  during a long catch-up.
+  during a long catch-up. One that had already started is skipped when the timers take more than half
+  of its remaining time. Before, it stopped the pipeline.
 - Process functions: `RemoteInvocationScope` no longer has `input_watermark_us`, and the engine no
   longer sends it to workers.
 

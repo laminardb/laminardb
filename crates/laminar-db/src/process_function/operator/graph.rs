@@ -269,8 +269,8 @@ impl GraphOperator for ProcessFunctionOperator {
         !self.wants_input()
     }
 
-    /// Every due timer fires inside a checkpoint's drain. A catch-up that outlasts the deadline is
-    /// a recovery, and the recovery replays the input that started the catch-up.
+    /// Every due timer fires inside a checkpoint's drain, so a long catch-up would use up the
+    /// time of the attempt.
     fn holds_checkpoint_admission(&self) -> bool {
         self.has_due_timer()
     }

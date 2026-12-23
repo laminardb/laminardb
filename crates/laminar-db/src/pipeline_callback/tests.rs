@@ -2277,6 +2277,15 @@ impl crate::operator_graph::GraphOperator for CheckpointHoldingOperator {
         true
     }
 
+    fn checkpoint_drain_pending(&self) -> bool {
+        true
+    }
+
+    /// Lets the drain sleep between passes, which moves a paused clock.
+    fn deferred_work_is_runnable(&self) -> bool {
+        false
+    }
+
     fn checkpoint(&mut self) -> Result<Option<crate::operator_graph::OperatorCheckpoint>, DbError> {
         Ok(None)
     }
@@ -2296,6 +2305,37 @@ async fn operators_hold_checkpoint_admission_only_outside_a_cluster() {
 
     callback.cluster_controller = Some(local_controller());
     assert!(!callback.operators_hold_checkpoint_admission());
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test(start_paused = true)]
+async fn a_drain_gives_way_to_a_timer_catch_up_only_outside_a_cluster() {
+    use crate::pipeline::{BarrierOutcome, SkipReason};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let mut callback = empty_callback_fixture();
+    callback
+        .graph
+        .push_test_node("catch-up", Box::new(CheckpointHoldingOperator));
+
+    let started = tokio::time::Instant::now();
+    callback
+        .drain_checkpoint_edges_until_inner(started + TIMEOUT)
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= TIMEOUT / 2 && started.elapsed() < TIMEOUT);
+    assert!(callback.checkpoint_fault.lock().is_none());
+    assert!(matches!(
+        callback.admit_checkpoint_cut(&rustc_hash::FxHashMap::default()),
+        Err(BarrierOutcome::Skipped(SkipReason::TimerCatchUp))
+    ));
+
+    callback.cluster_controller = Some(local_controller());
+    let error = callback
+        .drain_checkpoint_edges_until_inner(tokio::time::Instant::now() + TIMEOUT)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("exhausted"), "{error}");
 }
 
 #[cfg(feature = "cluster")]

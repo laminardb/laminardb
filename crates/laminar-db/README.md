@@ -144,10 +144,10 @@ next step takes rows and before a checkpoint is taken:
   fires after the rows of the same step, so a later one of them can still replace or cancel it.
 - A timer callback may set a timer only later than its own time. A periodic timer therefore fires
   once for every period that the watermark passes. After a long gap in event time, sources pause
-  until those callbacks have run. Outside a cluster, no checkpoint starts before then. In a
-  cluster, or when the checkpoint had already started, it fails if they outlast its timeout. That is
-  a pipeline fault, and a supervised pipeline restarts from the checkpoint before it. In a cluster
-  the restart can meet the same gap again, so set a checkpoint timeout longer than the catch-up.
+  until those callbacks have run. Outside a cluster, no checkpoint starts before then, and one that
+  had already started is skipped when they take more than half of its remaining time. In a cluster
+  the checkpoint fails if they outlast its timeout, and the restart can meet the same gap again, so
+  set a checkpoint timeout longer than the catch-up.
 
 Local subscriptions use in-memory replay history. Cluster subscriptions expose committed output
 for materialised views and, partition-ordered, for certified non-windowed keyed aggregates.

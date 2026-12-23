@@ -36,6 +36,7 @@ use crate::error::DbError;
 use crate::operator_graph::ShuffleAlignmentOutcome;
 use crate::operator_graph::{GraphExecutionMode, InputFrontier};
 use crate::pipeline::CheckpointCompletion;
+use checkpoint_publication::catch_up_deadline;
 use state_capture::CapturedOperatorState;
 
 /// Resolution state of a sink WHERE filter.
@@ -4216,16 +4217,18 @@ impl ConnectorPipelineCallback {
         let work_arrival_wake = self.graph.work_arrival_wake();
         let mut completed_pass = false;
         let mut activity = false;
+        let catch_up_deadline = catch_up_deadline(deadline);
         while let Some(mode) = self.graph.next_checkpoint_pass(handoff) {
+            if crate::pipeline::PipelineCallback::operators_hold_checkpoint_admission(self)
+                && tokio::time::Instant::now() >= catch_up_deadline
+            {
+                tracing::warn!("checkpoint gives way to timers that are still catching up");
+                return Ok(activity);
+            }
             #[cfg(feature = "cluster")]
             self.require_process_authority("checkpoint graph execution")?;
             if tokio::time::Instant::now() >= deadline {
-                let error = format!(
-                    "checkpoint graph drain exhausted its end-to-end deadline with {} buffered bytes",
-                    self.graph.checkpoint_pending_input_bytes()
-                );
-                set_checkpoint_fault(&self.checkpoint_fault, error.clone());
-                return Err(crate::pipeline::CycleError::Recovery(error));
+                return Err(self.checkpoint_drain_exhausted());
             }
 
             #[cfg(feature = "cluster")]
@@ -4290,22 +4293,12 @@ impl ConnectorPipelineCallback {
             activity = true;
 
             if tokio::time::Instant::now() >= deadline {
-                let error = format!(
-                    "checkpoint graph drain exhausted its end-to-end deadline with {} buffered bytes",
-                    self.graph.checkpoint_pending_input_bytes()
-                );
-                set_checkpoint_fault(&self.checkpoint_fault, error.clone());
-                return Err(crate::pipeline::CycleError::Recovery(error));
+                return Err(self.checkpoint_drain_exhausted());
             }
             tokio::task::yield_now().await;
         }
         if tokio::time::Instant::now() >= deadline {
-            let error = format!(
-                "checkpoint graph drain exhausted its end-to-end deadline with {} buffered bytes",
-                self.graph.checkpoint_pending_input_bytes()
-            );
-            set_checkpoint_fault(&self.checkpoint_fault, error.clone());
-            return Err(crate::pipeline::CycleError::Recovery(error));
+            return Err(self.checkpoint_drain_exhausted());
         }
         #[cfg(feature = "cluster")]
         self.require_process_authority("checkpoint graph drain completion")?;
@@ -5615,15 +5608,8 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
     ) -> crate::pipeline::BarrierOutcome {
         use crate::pipeline::BarrierOutcome;
 
-        if self.delivery_guarantee != laminar_connectors::connector::DeliveryGuarantee::BestEffort {
-            if let Err(error) = validate_durable_source_checkpoint_roster(
-                &self.checkpoint_source_names,
-                &source_checkpoints,
-            ) {
-                set_checkpoint_fault(&self.checkpoint_fault, error.clone());
-                tracing::warn!(%error, "checkpoint source cut is incomplete");
-                return BarrierOutcome::Failed;
-            }
+        if let Err(outcome) = self.admit_checkpoint_cut(&source_checkpoints) {
+            return outcome;
         }
 
         #[cfg(feature = "cluster")]

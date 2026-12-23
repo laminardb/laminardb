@@ -3,8 +3,21 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use rustc_hash::FxHashMap;
 
-use super::{set_checkpoint_fault, ConnectorPipelineCallback, HandoffCapture};
-use crate::pipeline::{CycleError, PipelineCallback};
+use laminar_connectors::checkpoint::SourceCheckpoint;
+use laminar_connectors::connector::DeliveryGuarantee;
+
+use super::{
+    set_checkpoint_fault, validate_durable_source_checkpoint_roster, ConnectorPipelineCallback,
+    HandoffCapture,
+};
+use crate::pipeline::{BarrierOutcome, CycleError, PipelineCallback, SkipReason};
+
+/// When a drain gives way to due timers. The rest of the attempt's time lets the last pass write
+/// its output to the sinks, which could otherwise run into the deadline and stop the pipeline.
+pub(super) fn catch_up_deadline(deadline: tokio::time::Instant) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now + deadline.saturating_duration_since(now) / 2
+}
 
 impl ConnectorPipelineCallback {
     pub(super) fn capture_terminal_cut(&self, flags: u64) -> Option<HandoffCapture> {
@@ -24,6 +37,36 @@ impl ConnectorPipelineCallback {
             return None;
         }
         Some(HandoffCapture::new(flags, handoff_replay_pending))
+    }
+
+    /// Check that the sources reported a complete cut and that the graph drain reached it.
+    pub(super) fn admit_checkpoint_cut(
+        &self,
+        source_checkpoints: &FxHashMap<String, SourceCheckpoint>,
+    ) -> Result<(), BarrierOutcome> {
+        if self.operators_hold_checkpoint_admission() {
+            return Err(BarrierOutcome::Skipped(SkipReason::TimerCatchUp));
+        }
+        if self.delivery_guarantee != DeliveryGuarantee::BestEffort {
+            if let Err(error) = validate_durable_source_checkpoint_roster(
+                &self.checkpoint_source_names,
+                source_checkpoints,
+            ) {
+                set_checkpoint_fault(&self.checkpoint_fault, error.clone());
+                tracing::warn!(%error, "checkpoint source cut is incomplete");
+                return Err(BarrierOutcome::Failed);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn checkpoint_drain_exhausted(&self) -> CycleError {
+        let reason = format!(
+            "checkpoint graph drain exhausted its end-to-end deadline with {} buffered bytes",
+            self.graph.checkpoint_pending_input_bytes()
+        );
+        set_checkpoint_fault(&self.checkpoint_fault, reason.clone());
+        CycleError::Recovery(reason)
     }
 
     pub(super) fn checkpoint_drain_timeout(&mut self) -> CycleError {
