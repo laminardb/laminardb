@@ -13,6 +13,10 @@ use arrow::datatypes::{DataType, Int64Type};
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_db::LaminarDB;
 
+#[cfg(feature = "iceberg")]
+#[path = "common/iceberg_table.rs"]
+mod iceberg_table;
+
 const ROWS: i64 = 200;
 const CONVERGE: Duration = Duration::from_secs(60);
 
@@ -197,68 +201,9 @@ async fn a_cast_operation_column_upserts_and_deletes_in_delta() {
 }
 
 #[cfg(feature = "iceberg")]
-fn iceberg_options(table: &str, secret: &str) -> Vec<(&'static str, String)> {
-    vec![
-        ("catalog.uri", "http://localhost:8181".into()),
-        ("warehouse", "s3://warehouse/wh".into()),
-        ("storage.type", "s3".into()),
-        ("namespace", "laminar_lakehouse_sink".into()),
-        ("table.name", table.into()),
-        ("auto.create", "true".into()),
-        ("storage.endpoint", "http://localhost:9000".into()),
-        ("storage.region", "us-east-1".into()),
-        ("storage.path_style", "true".into()),
-        ("storage.property.s3.access-key-id", "minioadmin".into()),
-        ("storage.property.s3.secret-access-key", secret.into()),
-    ]
-}
-
-#[cfg(feature = "iceberg")]
-async fn iceberg_rows(table: &str) -> Vec<(i64, String)> {
-    use futures_util::TryStreamExt;
-    use laminar_connectors::lakehouse::iceberg_config::IcebergSinkConfig;
-    use laminar_connectors::lakehouse::iceberg_io;
-
-    let mut config = laminar_connectors::config::ConnectorConfig::new("iceberg");
-    for (key, value) in iceberg_options(table, "minioadmin") {
-        config.set(key, value);
-    }
-    let config = IcebergSinkConfig::from_config(&config).unwrap();
-    let catalog = iceberg_io::build_catalog(&config.catalog, &config.storage)
-        .await
-        .unwrap();
-    let Ok(table) = iceberg_io::load_table(
-        catalog.as_ref(),
-        &config.catalog.namespace,
-        &config.catalog.table_name,
-    )
-    .await
-    else {
-        return Vec::new();
-    };
-    let batches: Vec<RecordBatch> = table
-        .scan()
-        .build()
-        .unwrap()
-        .to_arrow()
-        .await
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap();
-    labelled(&batches)
-}
-
-#[cfg(feature = "iceberg")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cast_string_column_reaches_the_iceberg_sink() {
-    let catalog = std::net::SocketAddr::from(([127, 0, 0, 1], 8181));
-    if std::net::TcpStream::connect_timeout(&catalog, Duration::from_secs(2)).is_err() {
-        assert!(
-            std::env::var("LAMINAR_REQUIRE_ICEBERG").is_err(),
-            "the Iceberg fixture (tests/docker/iceberg-compose.yml) is required"
-        );
-        eprintln!("skipping: Iceberg REST catalog is not reachable on {catalog}");
+    if !iceberg_table::catalog_is_reachable() {
         return;
     }
     let nanos = std::time::SystemTime::now()
@@ -266,12 +211,10 @@ async fn a_cast_string_column_reaches_the_iceberg_sink() {
         .unwrap()
         .as_nanos();
     let table = format!("labelled_{nanos:x}");
-    let options = iceberg_options(&table, "${E2E_MINIO_SECRET}")
-        .iter()
-        .map(|(key, value)| format!("'{key}' = '{value}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rows =
-        write_labelled_rows(&format!("\"iceberg\" ({options})"), || iceberg_rows(&table)).await;
+    let options = iceberg_table::sink_options(&table, "E2E_MINIO_SECRET");
+    let rows = write_labelled_rows(&format!("\"iceberg\" ({options})"), || async {
+        labelled(&iceberg_table::read_table(&table).await)
+    })
+    .await;
     assert_eq!(rows, every_row());
 }
