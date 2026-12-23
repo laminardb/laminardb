@@ -337,16 +337,22 @@ async fn due_timers_fire_before_the_next_input_and_a_checkpoint() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_timer_set_behind_the_watermark_fires_at_the_watermark() {
+async fn a_timer_set_behind_the_watermark_fires_there_after_the_rows_of_its_step() {
     let binding = ticking_descriptor(ProcessFunctionLimits::default());
     for mut subject in Subject::each(binding, NEVER_US).await {
         subject.deliver(Vec::new(), 2_000).await.unwrap();
         let output = subject
-            .deliver(vec![input_batch(&[("a", SECOND_US, 3 * SECOND_US)])], 2_000)
+            .deliver(
+                vec![input_batch(&[
+                    ("a", SECOND_US, 3 * SECOND_US),
+                    ("a", 0, 4 * SECOND_US),
+                ])],
+                2_000,
+            )
             .await
             .unwrap();
-        assert_eq!(output.len(), 3, "{}", subject.runtime);
-        assert_eq!(event_times(&output[2..]), [2 * SECOND_US]);
+        assert_eq!(totals(&output), [1, 1, 2, 2, 2], "{}", subject.runtime);
+        assert_eq!(event_times(&output[4..]), [2 * SECOND_US]);
     }
 }
 

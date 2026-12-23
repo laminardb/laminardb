@@ -269,7 +269,7 @@ impl GraphOperator for ProcessFunctionOperator {
         false
     }
 
-    /// Timers that are due fire before any further row is applied.
+    /// Timers that are due fire before the next step takes rows.
     fn wants_input(&self) -> bool {
         !self.has_unfinished_step() && !self.has_due_timer()
     }

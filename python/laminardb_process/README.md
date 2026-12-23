@@ -165,11 +165,12 @@ zero or more Arrow batches and propose state/timer changes, but the host applies
 only a complete validated response.
 
 A row may set a timer at any time; a time behind the watermark becomes the
-watermark. A timer callback must set a later timer than its own `event_time_us`,
-otherwise the worker rejects the result. A periodic timer therefore fires once
-for every period that the watermark passes. Rows older than the watermark do not
-reach the handler; the engine counts them in `process_late_rows_total`. The
-manifest field `late_event_policy` still reads `reject`.
+watermark, and the timer fires after the rows of the same engine step. A timer
+callback must set a later timer than its own `event_time_us`, otherwise the
+worker rejects the result. A periodic timer therefore fires once for every
+period that the watermark passes. Rows older than the watermark do not reach the
+handler; the engine counts them in `process_late_rows_total`. The manifest field
+`late_event_policy` still reads `reject`.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result

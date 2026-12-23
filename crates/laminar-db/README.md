@@ -147,10 +147,11 @@ above `max_input_bytes`, or a call above an output limit, is an error.
 
 A row older than the function's watermark is dropped and counted in
 `process_late_rows_total{operator}`; the manifest field `late_event_policy` still reads `reject`.
-Timers fire in event-time order once the watermark reaches them, and before any further row is
-applied or a checkpoint is taken:
+Timers fire in event-time order once the watermark reaches them. Those that are due fire before the
+next step takes rows and before a checkpoint is taken:
 
-- A row may set a timer at any time. A time behind the watermark becomes the watermark.
+- A row may set a timer at any time. A time behind the watermark becomes the watermark. The timer
+  fires after the rows of the same step, so a later one of them can still replace or cancel it.
 - A timer callback may set a timer only later than its own time. A periodic timer therefore fires
   once for every period that the watermark passes. After a long gap in event time, sources pause
   until those callbacks have run. Outside a cluster, no checkpoint starts before then. In a

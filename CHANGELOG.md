@@ -15,13 +15,14 @@
 
 - Process functions: `max_output_rows` and `max_output_bytes` bound one handler call instead of one
   engine step, and `max_output_bytes` counts only the rows of a slice, not the buffer it shares.
-- Process functions: a timer that a row sets behind the watermark fires at the watermark. A timer
-  that a timer callback sets must be later than that callback's own time, and it no longer has to be
-  later than the watermark. Both were errors that stopped the pipeline.
-- Process functions: timers that are due fire before the next row is applied and before a checkpoint.
-  With more than `max_timer_callbacks_per_step` timers due, new rows could be applied first. Outside
-  a cluster, no checkpoint starts while timers are due, so a manual one can time out during a long
-  catch-up.
+- Process functions: a timer that a row sets behind the watermark fires at the watermark, after the
+  rows of the same step. A timer that a timer callback sets must be later than that callback's own
+  time, and it no longer has to be later than the watermark. Both were errors that stopped the
+  pipeline.
+- Process functions: timers that are due fire before the next step takes rows and before a
+  checkpoint. With more than `max_timer_callbacks_per_step` timers due, new rows could be applied
+  first. Outside a cluster, no checkpoint starts while timers are due, so a manual one can time out
+  during a long catch-up.
 - Process functions: `RemoteInvocationScope` no longer has `input_watermark_us`, and the engine no
   longer sends it to workers. Workers of 0.46 keep working.
 
