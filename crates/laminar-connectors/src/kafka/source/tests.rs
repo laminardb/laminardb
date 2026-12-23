@@ -1018,7 +1018,6 @@ fn source_contract_is_replayable_and_splittable() {
         contract.replay_order,
         crate::connector::SourceReplayOrder::Unspecified
     );
-    assert!(!contract.supports_fixed_batch_replay());
 }
 
 async fn collect_native_ids(source: &mut KafkaSource, count: usize, poll_limit: usize) -> Vec<i64> {

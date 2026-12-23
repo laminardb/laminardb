@@ -1,7 +1,7 @@
 //! Ordered input retention for the existing graph shuffle lifecycle.
 //!
-//! FIFO order is the order delivered by the graph. This does not certify replay ordering
-//! between independent source channels; admission requires one fixed-batch replay channel.
+//! FIFO order is the order delivered by the graph, which replay does not reproduce between
+//! independent source channels.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;

@@ -4,7 +4,7 @@ use arrow_array::{
 };
 use laminar_connectors::connector::{
     SinkConnector, SinkConsistency, SinkContract, SinkInputMode, SinkTopology, SourcePosition,
-    SourceReplayOrder, SourceRowPositionCapability, SourceRowPositions, WriteResult,
+    SourceRowPositionCapability, SourceRowPositions, WriteResult,
 };
 
 pub(super) fn key(vnode: u32, label: &str) -> String {
@@ -55,13 +55,14 @@ struct ReplaySource {
 #[async_trait::async_trait]
 impl SourceConnector for ReplaySource {
     fn contract(&self, _: &ConnectorConfig) -> Result<SourceContract, ConnectorError> {
-        Ok(SourceContract::new(
-            SourceConsistency::Replayable,
-            SourceTopology::Splittable,
-            SourceInputMode::AppendOnly,
-        )
-        .with_row_positions(SourceRowPositionCapability::OrderedDeterministic)
-        .with_replay_order(SourceReplayOrder::SingleChannelFixedBatches))
+        Ok(laminar_connectors::testing::with_cluster_process_input(
+            SourceContract::new(
+                SourceConsistency::Replayable,
+                SourceTopology::Splittable,
+                SourceInputMode::AppendOnly,
+            )
+            .with_row_positions(SourceRowPositionCapability::OrderedDeterministic),
+        ))
     }
 
     fn set_vnode_assignment(

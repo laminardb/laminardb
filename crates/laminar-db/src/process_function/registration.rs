@@ -34,14 +34,10 @@ impl LaminarDB {
     /// caller must register the same immutable implementation when constructing a replacement
     /// database instance that restores an existing checkpoint.
     ///
-    /// Local at-least-once execution requires checkpointing and a replayable append-only
-    /// connector that reproduces one channel in fixed replay batches with deterministic positions.
-    /// Only one logical source is admitted. Source and sink contracts are verified before startup I/O. A direct
-    /// in-memory source is available only with best-effort delivery.
-    /// Cluster execution admits at-least-once delivery with a splittable fixed-batch source.
-    /// Register the binding on every owner before catalog bootstrap, then include
-    /// `process_function_bootstrap_sql()` after the source in the ordered startup batch.
-    /// Process bindings cannot be changed through live catalog mutations.
+    /// At-least-once execution requires checkpointing and a replayable append-only connector
+    /// source; both are verified before any connector starts. A source that the application pushes
+    /// rows into is available only with best-effort delivery. No connector source may feed a
+    /// process function in a cluster yet.
     /// Native code runs in the compute process and must be trusted and nonblocking.
     ///
     /// # Errors
@@ -67,12 +63,9 @@ impl LaminarDB {
         .await
     }
 
-    /// Register a connected loopback Rust or Python worker. At-least-once Python requires a
-    /// replay-safe descriptor and the live binding supplied by `LocalPythonWorker` on Linux.
-    /// Its complete package must belong to the read-only root image; a standalone connected
-    /// client does not supply that binding. Undeclared Python supports best-effort delivery.
-    /// Source-order and cluster-bootstrap requirements match native registration.
-    /// The caller owns the worker process lifecycle and must keep it available until shutdown.
+    /// Register a connected loopback Rust or Python worker, under the same source and delivery
+    /// rules as [`Self::register_native_process_function`]. The caller owns the worker process and
+    /// must keep it available until shutdown.
     ///
     /// # Errors
     /// Rejects mismatched descriptors, unsupported modes, schemas, or resource limits.
@@ -124,14 +117,6 @@ impl LaminarDB {
                 "process functions do not support exactly-once delivery".into(),
             ));
         }
-        if self.config.delivery_guarantee == DeliveryGuarantee::AtLeastOnce
-            && !handler.supports_replay(&descriptor)
-        {
-            return Err(DbError::Unsupported(
-                "at-least-once Python process functions require immutable dependency binding from a supervised replay-safe worker"
-                    .into(),
-            ));
-        }
         if !valid_name(output_name) || !valid_name(source_name) || output_name == source_name {
             return Err(DbError::InvalidOperation(
                 "process source and output require distinct lowercase SQL identifiers".into(),
@@ -175,7 +160,7 @@ impl LaminarDB {
         let source = self.catalog.get_source(source_name).ok_or_else(|| {
             DbError::InvalidOperation(format!("process source '{source_name}' does not exist"))
         })?;
-        self.validate_process_source_order(
+        self.admit_registered_process_source(
             output_name,
             source_name,
             self.connector_manager.lock().sources(),

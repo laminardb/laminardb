@@ -19,14 +19,6 @@ mod bootstrap;
 mod control_kv;
 mod discovery;
 mod leases;
-#[cfg(all(
-    test,
-    target_os = "linux",
-    feature = "process-remote",
-    feature = "kafka",
-    feature = "aws"
-))]
-mod process_worker_tests;
 #[cfg(all(test, feature = "aws"))]
 mod recovery_round_tests;
 mod services;

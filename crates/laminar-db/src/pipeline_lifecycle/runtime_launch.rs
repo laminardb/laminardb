@@ -685,7 +685,7 @@ impl LaminarDB {
             self.initialize_reference_tables(&table_regs, &stream_regs, restored_reference_tables)
                 .await?;
         }
-        let mut watermarks = self.prepare_pipeline_watermarks(
+        let watermarks = self.prepare_pipeline_watermarks(
             &sources,
             &stream_regs,
             &recovered_channel_progress,
@@ -706,8 +706,6 @@ impl LaminarDB {
             has_external,
             checkpoint_schedule,
             pipeline_checkpoint_timeout,
-            &sources,
-            &mut watermarks,
         )?;
 
         let PreparedPipelineRuntime { runtime } = self

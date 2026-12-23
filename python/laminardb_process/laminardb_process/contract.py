@@ -1,4 +1,4 @@
-"""Typed handler values and the v1 manifest's Arrow schema boundary."""
+"""Typed handler values and the manifest's Arrow schema boundary."""
 
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ def _schema(fields: list[dict]) -> pa.Schema:
 
 @dataclass(frozen=True)
 class Manifest:
-    """Canonical descriptor bytes bind invocations, source and optional environment identity."""
+    """Canonical descriptor bytes bind invocations and the handler source."""
 
     digest: bytes
     implementation_digest: bytes
@@ -125,8 +125,6 @@ class Manifest:
     output_event_time_column: str
     timer_names: frozenset[str]
     limits: dict[str, int]
-    environment_handler: str | None = None
-    replay_safe: bool = False
 
     @classmethod
     def from_bytes(cls, raw: bytes) -> Manifest:
@@ -141,23 +139,22 @@ class Manifest:
             "implementation_digest", "input_schema", "output_schema", "key_columns",
             "partitioning_abi", "event_time_column", "output_event_time_column",
             "late_event_policy", "input_changelog", "output_changelog", "value_state_name",
-            "state_codec_version", "timer_names", "determinism", "limits",
+            "state_codec_version", "timer_names", "limits",
         }
-        if not isinstance(data, dict) or set(data) not in (fields, fields | {"python_environment"}):
+        if not isinstance(data, dict):
+            raise ValueError("process manifest is not an object")
+        version = data.get("version")
+        if type(version) is not int or version != 2:
+            raise ValueError(f"process manifest version {version} is not supported; this worker reads version 2")
+        if set(data) != fields:
             raise ValueError("process manifest fields mismatch")
-        if "python_environment" in data:
-            _validate_environment(data["python_environment"])
-        if type(data["version"]) is not int or data["version"] != 1:
-            raise ValueError("unsupported process manifest version")
         if (type(data["protocol_version"]) is not int or data["protocol_version"] != 1
                 or data["runtime"] != "remote_python"):
             raise ValueError("worker requires the remote_python protocol v1 manifest")
         if (type(data["partitioning_abi"]) is not int or data["partitioning_abi"] != 2
                 or type(data["state_codec_version"]) is not int or data["state_codec_version"] != 2
-                or data["late_event_policy"] != "reject" or data["determinism"] not in ("undeclared", "replay_safe")):
+                or data["late_event_policy"] != "drop"):
             raise ValueError("unsupported process state or late-event policy")
-        if data["determinism"] == "replay_safe" and "python_environment" not in data:
-            raise ValueError("replay-safe Python requires a complete environment binding")
         if data["input_changelog"] != "append_only" or data["output_changelog"] != "append_only":
             raise ValueError("unsupported process changelog mode")
         identity = (data["function_id"], data["pipeline_state_id"], data["value_state_name"])
@@ -201,8 +198,6 @@ class Manifest:
         return cls(
             digest=sha256(raw).digest(),
             implementation_digest=bytes.fromhex(digest),
-            environment_handler=data.get("python_environment", {}).get("handler"),
-            replay_safe=data["determinism"] == "replay_safe",
             input_schema=input_schema,
             output_schema=output_schema,
             key_column=key_column,
@@ -211,26 +206,3 @@ class Manifest:
             timer_names=frozenset(timers),
             limits={name: limits[name] for name in needed},
         )
-
-
-def _validate_environment(environment: dict) -> None:
-    if (not isinstance(environment, dict)
-            or set(environment) != {"version", "executable", "handler", "runtime_sha256", "import_roots_sha256"}
-            or type(environment["version"]) is not int or environment["version"] != 1):
-        raise ValueError("invalid Python environment binding")
-    handler = environment["handler"]
-    if (not isinstance(handler, str) or handler.count(":") != 1
-            or any(not name.isascii() or not name.isidentifier() for name in handler.split(":"))):
-        raise ValueError("invalid Python environment handler")
-    executable = environment["executable"]
-    if (not isinstance(executable, str) or not executable or len(executable.encode("utf-8")) > 1024
-            or any(character in executable for character in ("\\", ":", "\0"))
-            or any(part in ("", ".", "..") for part in executable.split("/"))):
-        raise ValueError("invalid Python environment executable")
-    roots = environment["import_roots_sha256"]
-    if not isinstance(roots, list) or not 1 <= len(roots) <= 16:
-        raise ValueError("invalid Python environment import roots")
-    for digest in (environment["runtime_sha256"], *roots):
-        if (not isinstance(digest, str) or len(digest) != 64
-                or any(character not in "0123456789abcdef" for character in digest)):
-            raise ValueError("invalid Python environment tree digest")

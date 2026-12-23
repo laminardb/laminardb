@@ -345,8 +345,7 @@ fn canonical_source(
         row_positions: canonical_source_row_positions(contract.row_positions),
         replay_order: match contract.replay_order {
             SourceReplayOrder::Unspecified => None,
-            order @ (SourceReplayOrder::SingleChannel
-            | SourceReplayOrder::SingleChannelFixedBatches) => Some(order),
+            order @ SourceReplayOrder::SingleChannel => Some(order),
         },
         placement: contract.placement,
         schema: entry.map(|entry| canonical_schema(&entry.schema)),

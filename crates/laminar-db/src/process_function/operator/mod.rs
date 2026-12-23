@@ -13,7 +13,7 @@ use self::input::InputBacklog;
 use self::timers::{DueTimer, RegisteredTimer};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessCallback, ProcessFunctionDescriptor,
-    ProcessHandler, ValueState,
+    ProcessHandler, ValueState, MANIFEST_VERSION,
 };
 use crate::error::DbError;
 
@@ -358,7 +358,7 @@ pub(super) fn validate_descriptor(
             "process functions require append-only input and output schemas".into(),
         ));
     }
-    if descriptor.version != 1
+    if descriptor.version != MANIFEST_VERSION
         || descriptor.function_id.is_empty()
         || descriptor.pipeline_state_id.is_empty()
         || descriptor.value_state_name.is_empty()
@@ -373,22 +373,6 @@ pub(super) fn validate_descriptor(
         ));
     }
     let limits = descriptor.limits;
-    if descriptor.runtime == super::ProcessRuntime::RemotePython
-        && descriptor.determinism == super::ProcessDeterminism::ReplaySafe
-        && descriptor.python_environment.is_none()
-    {
-        return Err(DbError::Unsupported(
-            "replay-safe Python requires a complete environment binding".into(),
-        ));
-    }
-    if let Some(environment) = &descriptor.python_environment {
-        if descriptor.runtime != super::ProcessRuntime::RemotePython {
-            return Err(DbError::Unsupported(
-                "environment binding requires the Python runtime".into(),
-            ));
-        }
-        environment.validate()?;
-    }
     if limits.max_batch_rows == 0
         || limits.max_input_rows == 0
         || limits.max_input_bytes == 0

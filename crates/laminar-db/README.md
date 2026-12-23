@@ -111,34 +111,17 @@ own admitted paths. Feature flags and checkpoints alone do not give exactly-once
 
 Embedded databases can register a trusted native Rust handler or a connected loopback Rust or
 Python worker before `start()`. Each function consumes one append-only event-time source and
-uses engine-owned keyed state and timers. Local `AtLeastOnce` delivery admits native and remote
-Rust handlers with checkpointing and one append-only connector source declaring
-`SourceReplayOrder::SingleChannelFixedBatches` and deterministic row positions. Singleton and
-splittable placement are admitted locally, with one global physical input channel. Each fixed
-replay batch executes as one input/watermark cut, using its event timestamps and the declared
-out-of-orderness. Poll limits cannot change batch membership. The profile disables coalescing,
-wall-clock idleness, the wall-clock future-skew guard and external watermark advancement;
-inactivity timers therefore need subsequent source input to advance event time.
-Per-partition row positions or raw `SingleChannel` order alone do not qualify; built-in
-connectors leave replay order unspecified. Kafka preserves native partition order;
-FILES discovery order is not retained. Neither qualifies for guaranteed process
-replay. Independent-channel merging belongs to the engine and is not supported. Startup checks
-require durable checkpoint storage and a durable sink when a sink is configured. Replaying input
-after a crash may publish an output again. Supervised Python also admits `AtLeastOnce` in the
-Rust library when reviewed code declares `replay_safe` and its complete package belongs to an
-unprivileged Linux deployment's read-only root image. A separately connected matching client
-does not establish the required lifetime binding. See the
-[Python replay profile](../../python/laminardb_process/README.md#replay-safe-linux-deployment).
-Undeclared Python remains `BestEffort`. Multiple logical sources remain unsupported.
-Single-owner and multi-owner clusters admit native and loopback remote Rust at-least-once with
-splittable placement and the same fixed-batch source profile. Register the deployment binding
-on every owner, then include `process_function_bootstrap_sql()` after source DDL and before
-consumers in the sealed startup catalogue. Qualified supervised Python uses the same state and
-ownership lifecycle. The server installs this binding from `[[process_function]]` and fences
-serving and intake on worker exit. Cluster timers follow committed watermark cuts; checkpoint
-frequency bounds their latency. Package drift, live catalogue changes,
-exactly-once process delivery and distributed subscriptions over process output are rejected.
-See the [account activity example](../../examples/process_account).
+uses engine-owned keyed state and timers.
+
+`AtLeastOnce` delivery needs checkpoints on durable storage, a durable sink if one is configured,
+and an append-only connector source that can be replayed from a checkpoint, such as Kafka or
+`FILES`. A source that the application pushes rows into works only with `BestEffort`. After a crash
+the function's state and timers are restored and the input after the checkpoint is replayed, so an
+output row can be published again. A handler that reads a clock, a random number or an external
+service can publish a different row the second time. `ExactlyOnce` is refused, and so is every
+shipped source in a cluster. See the
+[Python worker package](../../python/laminardb_process/README.md) and the
+[account activity example](../../examples/process_account).
 
 A delivery larger than `max_input_rows` or `max_input_bytes` is applied in several steps. The
 function takes no new input until the last step is done, and a checkpoint waits for it. The
