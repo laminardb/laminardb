@@ -55,7 +55,6 @@ async fn exact_child_pipeline() {
         &dir.join("storage"),
         &statements,
         laminar_db::DeliveryGuarantee::ExactlyOnce,
-        None,
     )
     .await;
 }

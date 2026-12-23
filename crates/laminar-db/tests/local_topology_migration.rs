@@ -560,7 +560,7 @@ async fn run_child(child: &MigratedChild) {
         .iter()
         .map(|&statement| statement.to_owned())
         .collect();
-    run_until_killed(Path::new(&storage), &statements, DELIVERY, None).await;
+    run_until_killed(Path::new(&storage), &statements, DELIVERY).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

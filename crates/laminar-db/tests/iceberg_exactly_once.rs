@@ -8,9 +8,8 @@
 //! Every appended id must be committed to the output exactly once, unsplit and with
 //! `read.splits`. This is process-kill evidence only; it does not model power loss.
 //!
-//! A second check bounds every checkpoint well below the time the bootstrap takes to read: an
-//! exactly-once read must still commit through it, since a barrier waits for one data file at
-//! most.
+//! A second check reads a large bootstrap without kills: its first commit must hold only a part of
+//! it, since a barrier waits for one data file at most.
 //!
 //! The tests are ignored by default: they need the Iceberg REST catalog on localhost:8181 and S3
 //! on localhost:9000, which `tests/docker/iceberg-compose.yml` provides (start it with its own
@@ -41,7 +40,6 @@ use killed_pipeline::{run_until_killed, ChildPipeline};
 
 const CHILD_DIR: &str = "LAMINAR_ICEBERG_EXACT_DIR";
 const CHILD_SOURCE: &str = "LAMINAR_ICEBERG_EXACT_SOURCE";
-const CHILD_CHECKPOINT_TIMEOUT_MS: &str = "LAMINAR_ICEBERG_EXACT_CHECKPOINT_TIMEOUT_MS";
 /// The S3 secret, which durable DDL may name only as a variable.
 const CHILD_S3_SECRET: &str = "LAMINAR_ICEBERG_EXACT_S3_SECRET";
 const S3_SECRET: &str = "minioadmin";
@@ -55,10 +53,9 @@ const ROWS_PER_SNAPSHOT: i64 = 10_000 * BUCKETS;
 /// Snapshots written before the first child starts, which its bootstrap reads.
 const BACKLOG_SNAPSHOTS: i64 = 3;
 const WRITE_INTERVAL: Duration = Duration::from_millis(250);
-/// Snapshots the liveness check's bootstrap reads: hundreds of data files, read for longer than
-/// `LIVENESS_CHECKPOINT_TIMEOUT` many times over.
-const LIVENESS_SNAPSHOTS: i64 = 10;
-const LIVENESS_CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Snapshots the large bootstrap reads: over a hundred data files, read for many checkpoint
+/// intervals.
+const LARGE_BOOTSTRAP_SNAPSHOTS: i64 = 10;
 
 /// Child role: run the pipeline until the parent kills this process.
 #[tokio::test(flavor = "multi_thread")]
@@ -69,9 +66,6 @@ async fn exact_child_pipeline() {
     ) else {
         return;
     };
-    let checkpoint_timeout = std::env::var(CHILD_CHECKPOINT_TIMEOUT_MS)
-        .ok()
-        .map(|millis| Duration::from_millis(millis.parse().expect("checkpoint timeout")));
     let mut statements = vec![format!(
         "CREATE SOURCE events (id BIGINT NOT NULL) FROM ICEBERG ({source_options})"
     )];
@@ -80,7 +74,6 @@ async fn exact_child_pipeline() {
         &dir.join("storage"),
         &statements,
         laminar_db::DeliveryGuarantee::ExactlyOnce,
-        checkpoint_timeout,
     )
     .await;
 }
@@ -197,23 +190,15 @@ impl Writer {
     }
 }
 
-fn spawn_child(
-    dir: &Path,
-    source_options: &str,
-    checkpoint_timeout: Option<Duration>,
-) -> ChildPipeline {
-    let timeout = checkpoint_timeout.map(|timeout| timeout.as_millis().to_string());
-    let mut env = vec![
-        (CHILD_DIR, dir.as_os_str()),
-        (CHILD_SOURCE, OsStr::new(source_options)),
-        (CHILD_S3_SECRET, OsStr::new(S3_SECRET)),
-    ];
-    env.extend(
-        timeout
-            .as_deref()
-            .map(|millis| (CHILD_CHECKPOINT_TIMEOUT_MS, OsStr::new(millis))),
-    );
-    ChildPipeline::spawn("exact_child_pipeline", &env)
+fn spawn_child(dir: &Path, source_options: &str) -> ChildPipeline {
+    ChildPipeline::spawn(
+        "exact_child_pipeline",
+        &[
+            (CHILD_DIR, dir.as_os_str()),
+            (CHILD_SOURCE, OsStr::new(source_options)),
+            (CHILD_S3_SECRET, OsStr::new(S3_SECRET)),
+        ],
+    )
 }
 
 /// Kill the child pipeline `KILLS` times while snapshots are appended, then require every
@@ -227,10 +212,7 @@ async fn process_kills_commit_every_id_once(case: &str, splits: Option<u32>) {
     writer.append_snapshots(BACKLOG_SNAPSHOTS).await;
     let stop = Arc::new(AtomicBool::new(false));
     let writer = tokio::spawn(writer.append_until(Arc::clone(&stop)));
-    let child = kill_generations(&output, KILLS, || {
-        spawn_child(dir.path(), &source_options, None)
-    })
-    .await;
+    let child = kill_generations(&output, KILLS, || spawn_child(dir.path(), &source_options)).await;
     stop.store(true, Ordering::Release);
     let written = writer.await.expect("writer");
     assert_every_id_once(child, &output, written).await;
@@ -285,41 +267,33 @@ fn first_commit_rows(output: &Path) -> i64 {
         .expect("a commit added rows")
 }
 
-/// With every checkpoint bounded well below the time the bootstrap takes to read, an
-/// exactly-once read still commits through it: a barrier waits for one data file at most. A
-/// barrier that waited for the whole bootstrap would time out, fault the pipeline and recover to
-/// the same bootstrap every time.
+/// An exactly-once read commits parts of its bootstrap: a barrier waits for one data file at most.
+/// A barrier that waited for the whole bootstrap would commit all of it at once.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the Iceberg REST catalog on localhost:8181 and S3 on localhost:9000"]
-async fn an_exactly_once_bootstrap_commits_with_checkpoints_bounded_below_its_read_time() {
+async fn an_exactly_once_bootstrap_commits_before_it_is_read_to_the_end() {
     if std::env::var_os(CHILD_DIR).is_some() {
         return;
     }
     let dir = tempfile::tempdir().expect("dir");
     let output = output_table(dir.path());
-    let input = InputTable::new("liveness");
+    let input = InputTable::new("large_bootstrap");
     Writer::open(&input)
         .await
-        .append_snapshots(LIVENESS_SNAPSHOTS)
+        .append_snapshots(LARGE_BOOTSTRAP_SNAPSHOTS)
         .await;
     let started = Instant::now();
-    let child = spawn_child(
-        dir.path(),
-        &input.source_options(None),
-        Some(LIVENESS_CHECKPOINT_TIMEOUT),
-    );
-    let written = LIVENESS_SNAPSHOTS * ROWS_PER_SNAPSHOT;
+    let child = spawn_child(dir.path(), &input.source_options(None));
+    let written = LARGE_BOOTSTRAP_SNAPSHOTS * ROWS_PER_SNAPSHOT;
     assert_every_id_once(child, &output, written).await;
-    // A checkpoint that committed part of the bootstrap completed inside it, whatever the
-    // machine's speed.
     let first_commit = first_commit_rows(&output);
     assert!(
         (1..written).contains(&first_commit),
         "the first commit held {first_commit} of the bootstrap's {written} ids"
     );
     eprintln!(
-        "exactly-once Iceberg bootstrap of {written} ids committed in {:?} with every checkpoint \
-         bounded at {LIVENESS_CHECKPOINT_TIMEOUT:?}, the first commit holding {first_commit}",
+        "exactly-once Iceberg bootstrap of {written} ids committed in {:?}, the first commit \
+         holding {first_commit}",
         started.elapsed()
     );
 }
