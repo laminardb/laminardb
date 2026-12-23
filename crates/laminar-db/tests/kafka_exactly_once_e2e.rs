@@ -13,31 +13,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use laminar_db::{DeliveryGuarantee, LaminarConfig, LaminarDB};
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::message::Message;
 use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
-use rdkafka::{Offset, TopicPartitionList};
 
-const DEFAULT_BROKERS: &str = "127.0.0.1:19092";
-const PARTITIONS: i32 = 3;
+#[path = "common/exactly_once_topics.rs"]
+mod exactly_once_topics;
+
+use exactly_once_topics::{broker, create_topics, read_topic, PARTITIONS};
+
 const GROUPS: i64 = 4;
-
-fn broker() -> Option<String> {
-    let configured = std::env::var("LAMINAR_KAFKA_BROKERS").ok();
-    let brokers = configured.clone().unwrap_or_else(|| DEFAULT_BROKERS.into());
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", &brokers)
-        .create()
-        .expect("probe consumer");
-    match consumer.fetch_metadata(None, Duration::from_secs(10)) {
-        Ok(metadata) if !metadata.brokers().is_empty() => Some(brokers),
-        _ if configured.is_some() => panic!("configured Kafka broker '{brokers}' is unreachable"),
-        _ => None,
-    }
-}
 
 struct Topics {
     brokers: String,
@@ -57,22 +41,12 @@ impl Topics {
             totals: format!("eo-e2e-totals-{suffix}"),
             commits: format!("eo-e2e-commits-{suffix}"),
         };
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-            .set("bootstrap.servers", brokers)
-            .create()
-            .expect("admin");
-        let partitioned = [&topics.input, &topics.copied, &topics.totals]
-            .map(|name| NewTopic::new(name, PARTITIONS, TopicReplication::Fixed(1)));
-        let commits = NewTopic::new(&topics.commits, 1, TopicReplication::Fixed(1))
-            .set("cleanup.policy", "compact");
-        let all = partitioned.iter().chain(std::iter::once(&commits));
-        for result in admin
-            .create_topics(all, &AdminOptions::new())
-            .await
-            .expect("create")
-        {
-            result.expect("create topic");
-        }
+        create_topics(
+            brokers,
+            &[&topics.input, &topics.copied, &topics.totals],
+            &topics.commits,
+        )
+        .await;
         topics
     }
 
@@ -96,42 +70,7 @@ impl Topics {
 
     /// Every record of `topic` read with `isolation`, as `(key, value)` in partition order.
     fn read(&self, topic: &str, isolation: &str) -> Vec<(String, Option<String>)> {
-        let consumer: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", &self.brokers)
-            .set(
-                "group.id",
-                format!("eo-e2e-verify-{}", uuid::Uuid::new_v4()),
-            )
-            .set("enable.auto.commit", "false")
-            .set("enable.partition.eof", "true")
-            .set("isolation.level", isolation)
-            .create()
-            .expect("verifier");
-        let mut assignment = TopicPartitionList::new();
-        for partition in 0..PARTITIONS {
-            assignment
-                .add_partition_offset(topic, partition, Offset::Beginning)
-                .unwrap();
-        }
-        consumer.assign(&assignment).unwrap();
-        let mut records = Vec::new();
-        let mut ended = 0;
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while ended < PARTITIONS {
-            assert!(std::time::Instant::now() < deadline, "verifier timed out");
-            match consumer.poll(Duration::from_millis(200)) {
-                Some(Ok(message)) => records.push((
-                    String::from_utf8_lossy(message.key().unwrap_or_default()).into_owned(),
-                    message
-                        .payload()
-                        .map(|value| String::from_utf8_lossy(value).into_owned()),
-                )),
-                Some(Err(rdkafka::error::KafkaError::PartitionEOF(_))) => ended += 1,
-                Some(Err(error)) => panic!("verifier: {error}"),
-                None => {}
-            }
-        }
-        records
+        read_topic(&self.brokers, topic, isolation)
     }
 
     async fn open(&self, storage: &std::path::Path) -> std::sync::Arc<LaminarDB> {
@@ -238,7 +177,6 @@ async fn cross_partition_aggregate_is_exactly_once_across_a_crash_between_checkp
         .with_test_writer()
         .try_init();
     let Some(brokers) = broker() else {
-        eprintln!("skipping: no Kafka broker at {DEFAULT_BROKERS}");
         return;
     };
     let topics = Topics::create(&brokers).await;
