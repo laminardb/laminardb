@@ -3,14 +3,10 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use rustc_hash::FxHashMap;
 
-use laminar_connectors::checkpoint::SourceCheckpoint;
-use laminar_connectors::connector::DeliveryGuarantee;
-
-use super::{
-    set_checkpoint_fault, validate_durable_source_checkpoint_roster, ConnectorPipelineCallback,
-    HandoffCapture,
-};
-use crate::pipeline::{BarrierOutcome, CycleError, PipelineCallback, SkipReason};
+use super::{set_checkpoint_fault, ConnectorPipelineCallback, HandoffCapture};
+#[cfg(feature = "cluster")]
+use crate::pipeline::CheckpointDrain;
+use crate::pipeline::{CycleError, PipelineCallback};
 
 /// When a drain gives way to due timers. The rest of the attempt's time lets the last pass write
 /// its output to the sinks, which could otherwise run into the deadline and stop the pipeline.
@@ -39,25 +35,23 @@ impl ConnectorPipelineCallback {
         Some(HandoffCapture::new(flags, handoff_replay_pending))
     }
 
-    /// Check that the sources reported a complete cut and that the graph drain reached it.
-    pub(super) fn admit_checkpoint_cut(
-        &self,
-        source_checkpoints: &FxHashMap<String, SourceCheckpoint>,
-    ) -> Result<(), BarrierOutcome> {
-        if self.operators_hold_checkpoint_admission() {
-            return Err(BarrierOutcome::Skipped(SkipReason::TimerCatchUp));
+    /// Drain to a cut that every node of the cluster has to reach. Returns whether the drain had
+    /// anything to do.
+    #[cfg(feature = "cluster")]
+    pub(super) async fn drain_cluster_cut_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+        handoff: bool,
+    ) -> Result<bool, CycleError> {
+        match self
+            .drain_checkpoint_edges_until_mode(deadline, handoff)
+            .await?
+        {
+            CheckpointDrain::Complete { made_progress } => Ok(made_progress),
+            CheckpointDrain::GaveWay(reason) => Err(CycleError::Recovery(format!(
+                "cluster checkpoint drain gave way: {reason}"
+            ))),
         }
-        if self.delivery_guarantee != DeliveryGuarantee::BestEffort {
-            if let Err(error) = validate_durable_source_checkpoint_roster(
-                &self.checkpoint_source_names,
-                source_checkpoints,
-            ) {
-                set_checkpoint_fault(&self.checkpoint_fault, error.clone());
-                tracing::warn!(%error, "checkpoint source cut is incomplete");
-                return Err(BarrierOutcome::Failed);
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn checkpoint_drain_exhausted(&self) -> CycleError {

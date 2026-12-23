@@ -1,9 +1,9 @@
 use super::*;
+use crate::pipeline::PipelineCallback as _;
 
 #[tokio::test]
 async fn mv_quota_failure_in_second_view_preserves_stores_publications_and_metrics() {
     use crate::mv_store::{MvStorageMode, MvStore, ViewKey};
-    use crate::pipeline::PipelineCallback;
     use crate::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema};
@@ -2294,8 +2294,6 @@ impl crate::operator_graph::GraphOperator for CheckpointHoldingOperator {
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn operators_hold_checkpoint_admission_only_outside_a_cluster() {
-    use crate::pipeline::PipelineCallback as _;
-
     let mut callback = empty_callback_fixture();
     assert!(!callback.operators_hold_checkpoint_admission());
     callback
@@ -2310,8 +2308,6 @@ async fn operators_hold_checkpoint_admission_only_outside_a_cluster() {
 #[cfg(feature = "cluster")]
 #[tokio::test(start_paused = true)]
 async fn a_drain_gives_way_to_a_timer_catch_up_only_outside_a_cluster() {
-    use crate::pipeline::{BarrierOutcome, SkipReason};
-
     const TIMEOUT: Duration = Duration::from_secs(10);
     let mut callback = empty_callback_fixture();
     callback
@@ -2319,20 +2315,17 @@ async fn a_drain_gives_way_to_a_timer_catch_up_only_outside_a_cluster() {
         .push_test_node("catch-up", Box::new(CheckpointHoldingOperator));
 
     let started = tokio::time::Instant::now();
-    callback
-        .drain_checkpoint_edges_until_inner(started + TIMEOUT)
+    let drain = callback
+        .drain_checkpoint_edges_until(started + TIMEOUT)
         .await
         .unwrap();
+    assert_eq!(drain, CheckpointDrain::GaveWay(SkipReason::TimerCatchUp));
     assert!(started.elapsed() >= TIMEOUT / 2 && started.elapsed() < TIMEOUT);
     assert!(callback.checkpoint_fault.lock().is_none());
-    assert!(matches!(
-        callback.admit_checkpoint_cut(&rustc_hash::FxHashMap::default()),
-        Err(BarrierOutcome::Skipped(SkipReason::TimerCatchUp))
-    ));
 
     callback.cluster_controller = Some(local_controller());
     let error = callback
-        .drain_checkpoint_edges_until_inner(tokio::time::Instant::now() + TIMEOUT)
+        .drain_checkpoint_edges_until(tokio::time::Instant::now() + TIMEOUT)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("exhausted"), "{error}");
@@ -2351,7 +2344,7 @@ async fn expired_process_lease_rejects_checkpoint_graph_drain() {
     callback.cluster_controller = Some(controller);
 
     let error = callback
-        .drain_checkpoint_edges_until_inner(tokio::time::Instant::now() + Duration::from_secs(1))
+        .drain_checkpoint_edges_until(tokio::time::Instant::now() + Duration::from_secs(1))
         .await
         .expect_err("a fenced process must not drain checkpoint graph work");
 
@@ -2429,7 +2422,7 @@ async fn expired_checkpoint_deadline_rejects_an_already_quiescent_graph() {
     let mut callback = empty_callback_fixture();
 
     let error = callback
-        .drain_checkpoint_edges_until_inner(tokio::time::Instant::now())
+        .drain_checkpoint_edges_until(tokio::time::Instant::now())
         .await
         .expect_err("the final quiescent pass must not overrun the attempt deadline");
 
@@ -2460,7 +2453,7 @@ async fn checkpoint_graph_drain_does_not_pollute_normal_cycle_metrics() {
     assert_eq!(callback.prom.cycles.get(), 0);
     assert_eq!(callback.prom.cycle_duration.get_sample_count(), 0);
     callback
-        .drain_checkpoint_edges_until_inner(tokio::time::Instant::now() + Duration::from_secs(1))
+        .drain_checkpoint_edges_until(tokio::time::Instant::now() + Duration::from_secs(1))
         .await
         .unwrap();
 
@@ -2512,7 +2505,7 @@ async fn handoff_graph_drain_consumes_snapshotable_aligned_replay_and_reports_ac
     );
 
     let active = callback
-        .drain_handoff_edges_until_inner(tokio::time::Instant::now() + Duration::from_secs(1))
+        .drain_cluster_cut_until(tokio::time::Instant::now() + Duration::from_secs(1), true)
         .await
         .expect("handoff drain must execute retained aligned replay");
 
@@ -2521,7 +2514,7 @@ async fn handoff_graph_drain_consumes_snapshotable_aligned_replay_and_reports_ac
     assert!(!aligned_replay_pending.load(std::sync::atomic::Ordering::Acquire));
     assert!(callback.graph.handoff_is_quiescent());
     assert!(!callback
-        .drain_handoff_edges_until_inner(tokio::time::Instant::now() + Duration::from_secs(1),)
+        .drain_cluster_cut_until(tokio::time::Instant::now() + Duration::from_secs(1), true)
         .await
         .unwrap());
 }
@@ -2534,7 +2527,7 @@ async fn handoff_drain_applies_the_queue_then_settles_owed_output_once() {
     let state = DeferringDrainState::install(&mut callback, 3, false);
 
     callback
-        .drain_handoff_edges_until_inner(tokio::time::Instant::now() + Duration::from_secs(1))
+        .drain_cluster_cut_until(tokio::time::Instant::now() + Duration::from_secs(1), true)
         .await
         .expect("handoff drain must settle its owed snapshot");
 
@@ -2557,7 +2550,7 @@ async fn checkpoint_drain_settles_owed_output_and_keeps_queued_replay() {
     let mut callback = empty_callback_fixture();
     let state = DeferringDrainState::install(&mut callback, 2, true);
     callback
-        .drain_checkpoint_edges_until_inner(tokio::time::Instant::now() + Duration::from_secs(1))
+        .drain_checkpoint_edges_until(tokio::time::Instant::now() + Duration::from_secs(1))
         .await
         .expect("checkpoint drain must settle its owed snapshot");
     assert_eq!(
@@ -2573,7 +2566,7 @@ async fn checkpoint_drain_settles_owed_output_and_keeps_queued_replay() {
     let mut callback = empty_callback_fixture();
     let state = DeferringDrainState::install(&mut callback, 2, false);
     callback
-        .drain_checkpoint_edges_until_inner(tokio::time::Instant::now() + Duration::from_secs(1))
+        .drain_checkpoint_edges_until(tokio::time::Instant::now() + Duration::from_secs(1))
         .await
         .unwrap();
     assert_eq!(
@@ -2608,7 +2601,10 @@ async fn handoff_graph_drain_deadline_bounds_rotation_fence_wait() {
     let held_writer = rotation_fence.write_owned().await;
 
     let error = callback
-        .drain_handoff_edges_until_inner(tokio::time::Instant::now() + Duration::from_millis(20))
+        .drain_cluster_cut_until(
+            tokio::time::Instant::now() + Duration::from_millis(20),
+            true,
+        )
         .await
         .expect_err("the absolute attempt deadline must bound a blocked graph pass");
 
@@ -2664,7 +2660,7 @@ async fn checkpoint_graph_timeout_aborts_prepared_subscription_output() {
     );
 
     let error = callback
-        .drain_checkpoint_edges_until_inner(tokio::time::Instant::now() + Duration::from_secs(1))
+        .drain_checkpoint_edges_until(tokio::time::Instant::now() + Duration::from_secs(1))
         .await
         .expect_err("the absolute graph deadline must cancel a pending pass");
 
@@ -2713,7 +2709,7 @@ async fn checkpoint_graph_drain_accepts_snapshotable_aligned_replay() {
 
     assert!(!callback.graph.checkpoint_is_quiescent());
     callback
-        .drain_checkpoint_edges_until_inner(tokio::time::Instant::now() + Duration::from_secs(1))
+        .drain_checkpoint_edges_until(tokio::time::Instant::now() + Duration::from_secs(1))
         .await
         .expect("snapshotable aligned replay must not fault an ordinary checkpoint drain");
 
@@ -2748,9 +2744,7 @@ async fn checkpoint_graph_drain_waits_for_externally_blocked_work() {
 
     let drain = tokio::spawn(async move {
         callback
-            .drain_checkpoint_edges_until_inner(
-                tokio::time::Instant::now() + Duration::from_secs(1),
-            )
+            .drain_checkpoint_edges_until(tokio::time::Instant::now() + Duration::from_secs(1))
             .await
     });
     for _ in 0..16 {
@@ -2799,9 +2793,7 @@ async fn checkpoint_graph_drain_repolls_nonrunnable_completion_after_shuffle_wak
 
     let drain = tokio::spawn(async move {
         callback
-            .drain_checkpoint_edges_until_inner(
-                tokio::time::Instant::now() + Duration::from_secs(5),
-            )
+            .drain_checkpoint_edges_until(tokio::time::Instant::now() + Duration::from_secs(5))
             .await
     });
     for _ in 0..64 {
@@ -2842,9 +2834,7 @@ async fn checkpoint_graph_drain_repolls_nonrunnable_completion_after_idle_fallba
 
     let drain = tokio::spawn(async move {
         callback
-            .drain_checkpoint_edges_until_inner(
-                tokio::time::Instant::now() + Duration::from_secs(5),
-            )
+            .drain_checkpoint_edges_until(tokio::time::Instant::now() + Duration::from_secs(5))
             .await
     });
     for _ in 0..64 {

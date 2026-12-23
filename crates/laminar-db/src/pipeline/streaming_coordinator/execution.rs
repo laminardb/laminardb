@@ -1,12 +1,11 @@
 //! Mechanically extracted coordinator responsibility.
 
 use super::{
-    wait_coordinator_delay, CheckpointCompletion, CheckpointControlWake, CoordinatorRunState,
-    CoordinatorWait, CoordinatorWaitAction, CoordinatorWake, CycleError, ExitReason,
-    ForceCheckpointRequest, Instant, PipelineCallback, SourceHandle, StreamingCoordinator,
-    IDLE_TIMEOUT,
+    wait_coordinator_delay, CheckpointCompletion, CheckpointControlWake, CheckpointDrain,
+    CoordinatorRunState, CoordinatorWait, CoordinatorWaitAction, CoordinatorWake, CycleError,
+    ExitReason, ForceCheckpointRequest, Instant, PipelineCallback, SourceHandle,
+    StreamingCoordinator, IDLE_TIMEOUT,
 };
-use crate::pipeline::SkipReason;
 
 impl StreamingCoordinator {
     /// Run the coordinator loop until shutdown or a fatal cycle fault.
@@ -181,7 +180,8 @@ impl StreamingCoordinator {
         let deadline = self
             .pending_barrier
             .attempt_deadline(self.config.checkpoint_timeout);
-        if let Err(error) = callback.drain_checkpoint_edges_until(deadline).await {
+        let drain = callback.drain_checkpoint_edges_until(deadline).await;
+        if let Err(error) = drain {
             let reason = error.to_string();
             let terminal = matches!(&error, CycleError::Halt(_));
             if terminal {
@@ -210,13 +210,9 @@ impl StreamingCoordinator {
             }
             return false;
         }
-        if callback.operators_hold_checkpoint_admission() {
+        if let Ok(CheckpointDrain::GaveWay(reason)) = drain {
             // The input is still not applied, so its offsets stay pending for later cycles.
-            let reason = SkipReason::TimerCatchUp.to_string();
-            let cancelled = self
-                .cancel_pending_barrier_for_stop(callback, &reason, true)
-                .await;
-            state.fault = cancelled.err();
+            state.fault = self.skip_pending_barrier(callback, reason).await.err();
             return state.fault.is_none();
         }
         if let Err(error) = self.commit_pending_offsets() {

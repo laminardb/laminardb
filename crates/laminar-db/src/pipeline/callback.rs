@@ -316,6 +316,19 @@ impl std::fmt::Display for SkipReason {
     }
 }
 
+/// How a checkpoint drain that met no error ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointDrain {
+    /// Every input that belongs to the cut is applied.
+    Complete {
+        /// Whether the drain had anything to do.
+        made_progress: bool,
+    },
+    /// Work is left behind, so no cut may be taken. Neither a cluster nor an exactly-once pipeline
+    /// gives way: abandoning the attempt would roll back the sinks of the latter.
+    GaveWay(SkipReason),
+}
+
 /// Outcome of a barrier-aligned checkpoint attempt.
 #[derive(Debug)]
 pub enum BarrierOutcome {
@@ -597,14 +610,10 @@ pub trait PipelineCallback: Send + 'static {
     /// graph/output publication, source-barrier ownership, and attempt cleanup. The current
     /// implementation checks its absolute deadline between complete graph passes and inside
     /// sink-publication awaits whose outcomes are consumed before capture.
-    ///
-    /// The drain also succeeds when it leaves work behind for which
-    /// [`Self::operators_hold_checkpoint_admission`] still holds. No cut may be taken then, and
-    /// [`Self::checkpoint_with_barrier`] skips the attempt.
     async fn drain_checkpoint_edges_until(
         &mut self,
         deadline: tokio::time::Instant,
-    ) -> Result<(), CycleError>;
+    ) -> Result<CheckpointDrain, CycleError>;
 
     /// Push cycle results to stream subscriptions.
     ///

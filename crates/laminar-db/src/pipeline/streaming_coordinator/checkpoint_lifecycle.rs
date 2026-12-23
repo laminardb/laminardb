@@ -3,7 +3,7 @@
 use super::{
     Arc, AtomicU64, CheckpointAttempt, CheckpointAttemptRelation, CheckpointBarrier,
     CheckpointCleanupOwner, CheckpointCompletion, DbError, ManualCheckpointAttempt, Ordering,
-    PipelineCallback, StreamingCoordinator, SHUTDOWN_COMPLETION_TICK,
+    PipelineCallback, SkipReason, StreamingCoordinator, SHUTDOWN_COMPLETION_TICK,
 };
 
 impl StreamingCoordinator {
@@ -319,6 +319,41 @@ impl StreamingCoordinator {
         reason: &str,
         release_sources: bool,
     ) -> Result<(), String> {
+        let abandoned = self
+            .abandon_pending_barrier(callback, reason, release_sources)
+            .await?;
+        if let Some(attempt) = abandoned {
+            callback.record_checkpoint_failure(attempt.checkpoint_id, reason);
+            self.fail_manual_attempt(
+                attempt,
+                format!("manual checkpoint was interrupted: {reason}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// Abandon the pending barrier of an attempt that is skipped and did not fail. The checkpoint
+    /// stays due.
+    pub(super) async fn skip_pending_barrier(
+        &mut self,
+        callback: &mut impl PipelineCallback,
+        reason: SkipReason,
+    ) -> Result<(), String> {
+        let abandoned = self
+            .abandon_pending_barrier(callback, &reason.to_string(), true)
+            .await?;
+        if let Some(attempt) = abandoned {
+            self.fail_manual_attempt(attempt, format!("manual checkpoint skipped: {reason}"));
+        }
+        Ok(())
+    }
+
+    async fn abandon_pending_barrier(
+        &mut self,
+        callback: &mut impl PipelineCallback,
+        reason: &str,
+        release_sources: bool,
+    ) -> Result<Option<CheckpointAttempt>, String> {
         let was_active = self.pending_barrier.active;
         let flags = self.pending_barrier.flags;
         let assignment_fence = self.pending_barrier.assignment_fence.clone();
@@ -352,23 +387,16 @@ impl StreamingCoordinator {
                 if release_sources {
                     self.release_source_barrier_attempt(attempt);
                 }
-                callback.record_checkpoint_failure(attempt.checkpoint_id, reason);
-                self.fail_manual_attempt(
-                    attempt,
-                    format!("manual checkpoint was interrupted: {reason}"),
-                );
+                Ok(Some(attempt))
             }
             None if was_active => {
                 callback.record_checkpoint_admission_failure(
                     "active source barrier had no exact reserved attempt during shutdown",
                 );
-                return Err(
-                    "active source barrier had no exact reserved attempt during shutdown".into(),
-                );
+                Err("active source barrier had no exact reserved attempt during shutdown".into())
             }
-            None => {}
+            None => Ok(None),
         }
-        Ok(())
     }
 
     /// Settle every captured durable tail before source or sink lifecycle teardown.
