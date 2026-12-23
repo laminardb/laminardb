@@ -33,6 +33,8 @@ mod source_admission;
 pub(crate) mod cluster_recovery_tests;
 
 #[cfg(test)]
+mod channel_replay_tests;
+#[cfg(test)]
 mod replay_tests;
 
 #[cfg(feature = "benchmark-internals")]
