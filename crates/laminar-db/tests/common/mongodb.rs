@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use mongodb::bson::doc;
 
-pub const REQUIRE_ENV: &str = "LAMINAR_REQUIRE_MONGODB_CDC";
+const REQUIRE_ENV: &str = "LAMINAR_REQUIRE_MONGODB_CDC";
 pub const MONGO_URI: &str = "mongodb://127.0.0.1:27117/?directConnection=true&tls=false";
 pub const MONGO_RS3_URI: &str =
     "mongodb://127.0.0.1:27201,127.0.0.1:27202,127.0.0.1:27203/?replicaSet=rs3&tls=false";
