@@ -18,6 +18,7 @@ struct PendingResult {
     output: Vec<RecordBatch>,
     value: ValueMutation,
     timers: Vec<TimerOperation>,
+    error: Option<String>,
 }
 
 struct ResponseAccumulator<'a> {
@@ -111,6 +112,7 @@ impl<'a> ResponseAccumulator<'a> {
                 output: Vec::new(),
                 value: decode_mutation(result.mutation)?,
                 timers,
+                error: result.error,
             },
         );
         Ok(())
@@ -155,6 +157,7 @@ impl<'a> ResponseAccumulator<'a> {
                 output: result.output,
                 value: result.value,
                 timers: result.timers,
+                error: result.error,
             })
             .collect()
     }

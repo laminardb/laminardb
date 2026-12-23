@@ -96,7 +96,7 @@ struct CanonicalStream {
 struct CanonicalProcess {
     output_name: String,
     source_name: String,
-    descriptor_sha256: String,
+    state_contract_sha256: String,
 }
 
 #[derive(Serialize)]
@@ -345,8 +345,7 @@ fn canonical_source(
         row_positions: canonical_source_row_positions(contract.row_positions),
         replay_order: match contract.replay_order {
             SourceReplayOrder::Unspecified => None,
-            order @ (SourceReplayOrder::SingleChannel
-            | SourceReplayOrder::SingleChannelFixedBatches) => Some(order),
+            order @ SourceReplayOrder::SingleChannel => Some(order),
         },
         placement: contract.placement,
         schema: entry.map(|entry| canonical_schema(&entry.schema)),
@@ -421,7 +420,7 @@ fn canonical_processes(
             Ok(CanonicalProcess {
                 output_name: registration.output_name.clone(),
                 source_name: registration.source_name.clone(),
-                descriptor_sha256: registration.descriptor.binding_sha256()?,
+                state_contract_sha256: registration.descriptor.state_contract_sha256()?,
             })
         })
         .collect::<Result<Vec<_>, DbError>>()?;

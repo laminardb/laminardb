@@ -200,6 +200,9 @@ def _encode_results(open_frame: wire.Open, activations: tuple[Activation, ...],
                  grpc.StatusCode.RESOURCE_EXHAUSTED, "handler result exceeds count budget")
         wire_result = wire.Result(activation_id=result.activation_id, output_count=len(result.output))
         _encode_mutation(result.mutation, wire_result)
+        if result.error is not None:
+            _require(isinstance(result.error, str), grpc.StatusCode.INVALID_ARGUMENT, "invalid handler record error")
+            wire_result.error = result.error
         for operation in result.timers:
             _require(operation.name in manifest.timer_names,
                      grpc.StatusCode.INVALID_ARGUMENT, "handler used undeclared timer")
@@ -343,8 +346,6 @@ def main() -> None:
     if not separator or not module_name or not name:
         parser.error("handler must be module:callable")
     manifest = Manifest.from_bytes(args.manifest.read_bytes())
-    if manifest.environment_handler is not None and (args.handler != manifest.environment_handler or args.handler_file is None):
-        parser.error("environment-bound worker requires the declared handler and verified handler file")
     if args.handler_file is None:
         module = importlib.import_module(module_name)
     else:

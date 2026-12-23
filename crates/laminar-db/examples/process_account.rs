@@ -129,6 +129,7 @@ impl NativeProcessFunction for AccountActivity {
                     output: vec![output],
                     value,
                     timers,
+                    error: None,
                 })
             })
             .collect()
@@ -203,7 +204,6 @@ async fn run_python(mode: &DemoMode) -> Result<(), Box<dyn Error>> {
     let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
         python: std::env::var_os("LAMINAR_PROCESS_PYTHON")
             .map_or_else(|| PathBuf::from("python"), PathBuf::from),
-        runtime_root: None,
         manifest: example.join("manifest.json"),
         handler_file: example.join("handler.py"),
         function: "handle".into(),

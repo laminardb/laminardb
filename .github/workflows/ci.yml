@@ -636,6 +636,35 @@ jobs:
         if: always()
         run: docker compose -p laminardb-iceberg-eo-ci -f tests/docker/iceberg-compose.yml down -v
 
+  # A separate job for the same reason: laminar-db with Kafka alone shares no other job's feature set.
+  process-function-kafka:
+    name: Process function on Kafka across process kills
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: process-function-kafka
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev cmake pkg-config libsasl2-dev mold protobuf-compiler
+      - name: Start Redpanda
+        run: docker compose -p laminardb-process-ci -f tests/docker/compose.yml up -d --wait redpanda
+      - name: Kill a process function between two topics
+        run: cargo test -p laminar-db --no-default-features --features kafka --test process_function_kafka_kill -- --nocapture --test-threads=1
+        env:
+          LAMINAR_REQUIRE_REDPANDA: "1"
+      - name: Capture service logs after failure
+        if: failure()
+        continue-on-error: true
+        run: docker compose -p laminardb-process-ci -f tests/docker/compose.yml logs --no-color redpanda
+      - name: Stop Redpanda
+        if: always()
+        run: docker compose -p laminardb-process-ci -f tests/docker/compose.yml down -v
+
   dependency-generations:
     name: Analytical Dependency Generations
     runs-on: ubuntu-latest
@@ -833,7 +862,7 @@ jobs:
   # ============================================
   ci-success:
     name: CI Success
-    needs: [fmt, clippy, build-and-test, postgres-cdc-integration, mongodb-cdc-integration, rabbitmq-integration, nats-integration, features, iceberg-integration, files-object-store-integration, iceberg-source-exactly-once, dependency-generations, msrv, docs, audit, deny, soak-contract-scaffold]
+    needs: [fmt, clippy, build-and-test, postgres-cdc-integration, mongodb-cdc-integration, rabbitmq-integration, nats-integration, features, iceberg-integration, files-object-store-integration, iceberg-source-exactly-once, process-function-kafka, dependency-generations, msrv, docs, audit, deny, soak-contract-scaffold]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -849,6 +878,7 @@ jobs:
              [[ "${{ needs.iceberg-integration.result }}" != "success" ]] || \
              [[ "${{ needs.files-object-store-integration.result }}" != "success" ]] || \
              [[ "${{ needs.iceberg-source-exactly-once.result }}" != "success" ]] || \
+             [[ "${{ needs.process-function-kafka.result }}" != "success" ]] || \
              [[ "${{ needs.dependency-generations.result }}" != "success" ]] || \
              [[ "${{ needs.msrv.result }}" != "success" ]] || \
              [[ "${{ needs.docs.result }}" != "success" ]] || \

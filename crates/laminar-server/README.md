@@ -59,13 +59,11 @@ curl http://localhost:8080/health
 The [configuration reference](https://laminardb.io/docs/) describes every field. The example below
 shows the common ones.
 
-`[[process_function]]` configures a supervised Python worker and its source. A single-node server
-with best-effort delivery runs it on direct input. Replay-safe Linux packages also run
-at-least-once in single-node and cluster mode, given a qualifying fixed-batch source and durable
-checkpoints. No shipped source provides the required replay-order contract, so an at-least-once
-process composition that uses one fails before intake. See the
-[Python deployment profile](../../python/laminardb_process/README.md#replay-safe-linux-deployment)
-for package, source and worker-loss requirements.
+`[[process_function]]` configures a supervised Python worker and its source on a single-node
+server. Best-effort delivery accepts any append-only source; at-least-once needs a replayable
+connector source and durable checkpoints. A cluster refuses it. See the
+[Python worker package](../../python/laminardb_process/README.md#delivery-guarantees) for source and
+worker-loss requirements.
 
 Set `LAMINAR_CONSOLE_TOKEN` before starting with this configuration. An HTTP bind on any address
 other than loopback requires a console token; local development on loopback can omit it. Send it

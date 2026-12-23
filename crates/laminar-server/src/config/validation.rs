@@ -149,24 +149,11 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
                 .to_string(),
         );
     }
-    match (config.server.mode, config.server.delivery) {
-        (ServerMode::Single, DeliveryGuarantee::BestEffort) => {}
-        (_, DeliveryGuarantee::AtLeastOnce) => {
-            if !cfg!(target_os = "linux")
-                || config
-                    .process_functions
-                    .iter()
-                    .any(|entry| entry.runtime_root.is_none())
-            {
-                errors.push("at_least_once Python process functions require Linux and a bound runtime_root in a read-only image".into());
-            }
-        }
-        (ServerMode::Cluster, DeliveryGuarantee::BestEffort) => {
-            errors.push("cluster process functions require at_least_once delivery".into());
-        }
-        (_, DeliveryGuarantee::ExactlyOnce) => {
-            errors.push("process functions do not support exactly_once delivery".into());
-        }
+    if config.server.mode == ServerMode::Cluster {
+        errors.push("process functions are not supported in cluster mode yet".to_string());
+    }
+    if config.server.delivery == DeliveryGuarantee::ExactlyOnce {
+        errors.push("process functions do not support exactly_once delivery".to_string());
     }
     if !cfg!(feature = "process-remote") {
         errors.push("process functions require the server process-remote feature".to_string());

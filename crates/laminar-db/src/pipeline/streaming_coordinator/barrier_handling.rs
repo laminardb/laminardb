@@ -2,7 +2,8 @@
 
 use super::{
     AlignedCheckpointContext, BarrierOutcome, CheckpointAttempt, CheckpointBarrier,
-    CheckpointCleanupOwner, CycleError, PipelineCallback, SourceCheckpoint, StreamingCoordinator,
+    CheckpointCleanupOwner, CheckpointDrain, CycleError, PipelineCallback, SourceCheckpoint,
+    StreamingCoordinator,
 };
 
 impl StreamingCoordinator {
@@ -62,14 +63,21 @@ impl StreamingCoordinator {
             let flags = self.pending_barrier.flags;
             let assignment_fence = self.pending_barrier.assignment_fence.clone();
             let cleanup_owner = self.pending_barrier.cleanup_owner;
+            let context = AlignedCheckpointContext {
+                cleanup_owner,
+                attempt,
+                started_at: attempt_started,
+                flags,
+                assignment_fence: assignment_fence.clone(),
+            };
             let attempt_deadline = self
                 .pending_barrier
                 .attempt_deadline(self.config.checkpoint_timeout);
             self.pending_barrier.clear();
-            if let Err(error) = callback
+            let drain = callback
                 .drain_checkpoint_edges_until(attempt_deadline)
-                .await
-            {
+                .await;
+            if let Err(error) = drain {
                 let error = match error {
                     CycleError::Halt(error) => CycleError::Halt(error),
                     CycleError::Fatal(error) | CycleError::Recovery(error) => {
@@ -81,13 +89,7 @@ impl StreamingCoordinator {
                     .handle_aligned_checkpoint_outcome(
                         callback,
                         BarrierOutcome::Failed,
-                        AlignedCheckpointContext {
-                            cleanup_owner,
-                            attempt,
-                            started_at: attempt_started,
-                            flags,
-                            assignment_fence,
-                        },
+                        context,
                         &fan_out,
                     )
                     .await;
@@ -100,6 +102,14 @@ impl StreamingCoordinator {
                     });
                 }
                 return Err(error);
+            }
+            if let Ok(CheckpointDrain::GaveWay(reason)) = drain {
+                let outcome = BarrierOutcome::Skipped(reason);
+                self.handle_aligned_checkpoint_outcome(callback, outcome, context, &fan_out)
+                    .await
+                    .map_err(CycleError::Recovery)?;
+                self.release_source_barrier_attempt(attempt);
+                return Ok(());
             }
             tracing::info!(
                 checkpoint_id = attempt.checkpoint_id,
@@ -130,13 +140,7 @@ impl StreamingCoordinator {
                 self.handle_aligned_checkpoint_outcome(
                     callback,
                     BarrierOutcome::Failed,
-                    AlignedCheckpointContext {
-                        cleanup_owner,
-                        attempt,
-                        started_at: attempt_started,
-                        flags,
-                        assignment_fence,
-                    },
+                    context,
                     &fan_out,
                 )
                 .await
@@ -172,24 +176,13 @@ impl StreamingCoordinator {
                     attempt_started,
                     attempt_deadline,
                     flags,
-                    assignment_fence.clone(),
+                    assignment_fence,
                 )
                 .await;
             let topology_cancelled = matches!(&outcome, BarrierOutcome::CancelledBeforeCapture);
             let durable_tail_pending = matches!(&outcome, BarrierOutcome::Async);
             let cleanup = self
-                .handle_aligned_checkpoint_outcome(
-                    callback,
-                    outcome,
-                    AlignedCheckpointContext {
-                        cleanup_owner,
-                        attempt,
-                        started_at: attempt_started,
-                        flags,
-                        assignment_fence,
-                    },
-                    &fan_out,
-                )
+                .handle_aligned_checkpoint_outcome(callback, outcome, context, &fan_out)
                 .await;
             if let Err(cleanup) = cleanup {
                 if let Some(halt) = callback.take_pipeline_halt() {

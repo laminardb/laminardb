@@ -171,7 +171,7 @@ impl LaminarDB {
         for (name, reg) in &sinks {
             tracing::debug!(sink = %name, connector_type = ?reg.connector_type, "Registered sink");
         }
-        self.validate_process_source_orders(&process_functions, &sources)?;
+        self.admit_registered_process_sources(&process_functions, &sources)?;
         let temporal_source_roles =
             self.validate_persisted_temporal_source_contracts(&sources, &sinks, &streams, runtime)?;
         let ordered_interval_admissions = self

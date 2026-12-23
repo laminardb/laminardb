@@ -7,6 +7,8 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use super::results::halt_unless_recoverable;
+use super::step_output::StepOutput;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator_graph::InputFrontier;
@@ -317,7 +319,7 @@ impl RemoteExecution {
     fn drain_completed(
         &mut self,
         operator: &mut ProcessFunctionOperator,
-        output: &mut Vec<RecordBatch>,
+        output: &mut StepOutput,
     ) -> Result<(), DbError> {
         if self.send_failed.load(Ordering::Acquire) {
             return Err(DbError::StatefulOperatorPartialApply(
@@ -344,13 +346,7 @@ impl RemoteExecution {
             operator
                 .accept_results(&completed.activations, response, output)
                 .map_err(|error| {
-                    if error.requires_pipeline_halt() || error.requires_pipeline_recovery() {
-                        error
-                    } else {
-                        DbError::PipelineTerminal(format!(
-                            "process worker returned an invalid result: {error}"
-                        ))
-                    }
+                    halt_unless_recoverable(error, "process worker returned an invalid result")
                 })?;
             for activation in completed.activations {
                 self.busy_keys.remove(activation.key.as_ref());
@@ -405,7 +401,7 @@ impl ProcessFunctionOperator {
                 "process worker scheduler is missing".into(),
             ));
         };
-        let mut output = Vec::new();
+        let mut output = StepOutput::new(&self.descriptor);
         let result = (|| {
             if !remote.is_pending() {
                 remote.begin_input(self, input, frontier)?;
@@ -417,7 +413,7 @@ impl ProcessFunctionOperator {
                 remote.dispatch_timers(self, &client)?;
             }
             remote.finish_step_if_idle();
-            Ok(output)
+            output.into_batches()
         })();
         self.remote = Some(remote);
         result

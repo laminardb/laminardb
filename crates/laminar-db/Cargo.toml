@@ -64,7 +64,7 @@ checkpoint-aws = ["aws"]
 checkpoint-gcs = ["gcs"]
 checkpoint-azure = ["azure"]
 remote = ["dep:reqwest", "dep:governor"]
-process-remote = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:windows-sys", "dep:libc"]
+process-remote = ["dep:tonic", "dep:tonic-prost", "dep:prost"]
 local = ["dep:ort", "dep:tokenizers", "dep:reqwest", "dep:hf-hub"]
 
 [dependencies]
@@ -154,12 +154,8 @@ object_store = { workspace = true }
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 rdkafka = { version = "0.39", features = ["cmake-build", "ssl"], optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = { workspace = true, optional = true }
-
 [target.'cfg(target_os = "windows")'.dependencies]
 rdkafka = { version = "0.39", features = ["cmake-build"], optional = true }
-windows-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
@@ -243,11 +239,6 @@ required-features = ["fix"]
 [[example]]
 name = "process_python"
 path = "examples/process_python.rs"
-required-features = ["process-remote"]
-
-[[example]]
-name = "package_process_python"
-path = "examples/package_process_python.rs"
 required-features = ["process-remote"]
 
 [[bench]]

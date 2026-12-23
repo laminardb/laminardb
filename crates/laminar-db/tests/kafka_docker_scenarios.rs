@@ -25,13 +25,12 @@ use rdkafka::{
 #[path = "common/kafka.rs"]
 mod common;
 use common::{
-    consume_keyed, create_topic, delete_topic, json_i64, kafka_brokers, produce_json_seq,
+    consume_keyed, create_topic, delete_topic, json_i64, kafka_test_brokers, produce_json_seq,
     wait_for_broker, wait_for_broker_unavailable,
 };
 
 mod kafka_saturation;
 
-const REQUIRE_REDPANDA_ENV: &str = "LAMINAR_REQUIRE_REDPANDA";
 const STOPPED_WRITER_STABILITY: Duration = Duration::from_millis(500);
 static NEXT_UNIQUE_ID: AtomicU64 = AtomicU64::new(0);
 static RUN_NONCE: OnceLock<String> = OnceLock::new();
@@ -48,24 +47,6 @@ fn unique(name: &str) -> String {
         "{name}_{nonce}_{}",
         NEXT_UNIQUE_ID.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-fn redpanda_required() -> bool {
-    std::env::var(REQUIRE_REDPANDA_ENV)
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-}
-
-fn kafka_test_brokers() -> Option<&'static str> {
-    match kafka_brokers() {
-        Some(brokers) => Some(brokers),
-        None if redpanda_required() => {
-            panic!("Redpanda is required by {REQUIRE_REDPANDA_ENV} but is not reachable")
-        }
-        None => {
-            eprintln!("skipping: Redpanda not reachable");
-            None
-        }
-    }
 }
 
 fn at_least_once_config(storage: &Path) -> LaminarConfig {

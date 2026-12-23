@@ -4,7 +4,16 @@ use arrow::array::RecordBatch;
 use rustc_hash::FxHashMap;
 
 use super::{set_checkpoint_fault, ConnectorPipelineCallback, HandoffCapture};
+#[cfg(feature = "cluster")]
+use crate::pipeline::CheckpointDrain;
 use crate::pipeline::{CycleError, PipelineCallback};
+
+/// When a drain gives way to due timers. The rest of the attempt's time lets the last pass write
+/// its output to the sinks, which could otherwise run into the deadline and stop the pipeline.
+pub(super) fn catch_up_deadline(deadline: tokio::time::Instant) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now + deadline.saturating_duration_since(now) / 2
+}
 
 impl ConnectorPipelineCallback {
     pub(super) fn capture_terminal_cut(&self, flags: u64) -> Option<HandoffCapture> {
@@ -24,6 +33,34 @@ impl ConnectorPipelineCallback {
             return None;
         }
         Some(HandoffCapture::new(flags, handoff_replay_pending))
+    }
+
+    /// Drain to a cut that every node of the cluster has to reach. Returns whether the drain had
+    /// anything to do.
+    #[cfg(feature = "cluster")]
+    pub(super) async fn drain_cluster_cut_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+        handoff: bool,
+    ) -> Result<bool, CycleError> {
+        match self
+            .drain_checkpoint_edges_until_mode(deadline, handoff)
+            .await?
+        {
+            CheckpointDrain::Complete { made_progress } => Ok(made_progress),
+            CheckpointDrain::GaveWay(reason) => Err(CycleError::Recovery(format!(
+                "cluster checkpoint drain gave way: {reason}"
+            ))),
+        }
+    }
+
+    pub(super) fn checkpoint_drain_exhausted(&self) -> CycleError {
+        let reason = format!(
+            "checkpoint graph drain exhausted its end-to-end deadline with {} buffered bytes",
+            self.graph.checkpoint_pending_input_bytes()
+        );
+        set_checkpoint_fault(&self.checkpoint_fault, reason.clone());
+        CycleError::Recovery(reason)
     }
 
     pub(super) fn checkpoint_drain_timeout(&mut self) -> CycleError {

@@ -204,6 +204,18 @@ evidence behind each admitted exactly-once composition and exactly what that evi
 | Generator (splits) → Delta Lake append, across a topology migration | Embedded / single-node | `crates/laminar-db/tests/local_migration_exactly_once.rs`: a running exactly-once pipeline migrates, keeping one local append table's sink, removing one and adding one. The kept table must hold every id once, and the removed and added tables must split the ids, each once in one of them. `kill -9` of a child process at each point of the live migration (compiling, after its checkpoint, after its record, with the migrated pipeline's first attempt open, after its first commit), and an abandon after a kill with that attempt open, must leave the same. |
 | Generator (splits) → managed state | Embedded / single-node | `local_exact_source_state_kill9_soak` with `LAMINAR_SOAK_SPLITS=4`: `kill -9` inside a checkpoint while the finite source moves and three times after it is exhausted; each recovery must restore the exact aggregate of the finite prefix, from a cursor with one offset per split, without replaying input. `crates/laminar-db/tests/generator_splits.rs` restarts an embedded split generator under exactly-once. |
 
+## Evidence for process functions
+
+A process function runs at-least-once in embedded and single-node server mode over any append-only
+source that can be replayed. Its state, its timers and the source position belong to one
+checkpoint, so a restart adds each replayed row to state that does not hold it yet, while output
+rows can repeat. `crates/laminar-db/tests/process_function_kafka_kill.rs` produces rows into a
+Kafka topic of three partitions while a child process sums them per account into another topic, and
+kills the child four times. A timer publishes the last total of each account, which counts the rows
+as well as adding their ids: it must hold every produced row once. A row that is late is dropped
+and counted; [stateful process functions](../crates/laminar-db/README.md#stateful-process-functions) describes which
+rows can become late on a replay.
+
 ## Evidence for cluster at-least-once sinks
 
 Every node of a cluster writes its own share of a stream to these sinks. One three-node soak,

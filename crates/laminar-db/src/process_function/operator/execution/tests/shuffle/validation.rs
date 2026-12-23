@@ -186,8 +186,7 @@ async fn peer_frontier_validation_preserves_accepted_order() {
 async fn a_peer_row_behind_the_watermark_is_dropped_when_it_is_applied() {
     let pair = Pair::new().await;
     let mut operator = pair.operator(0);
-    let late_rows = prometheus::IntCounter::new("late_rows", "late rows").unwrap();
-    operator.set_late_row_counter(late_rows.clone());
+    let dropped = crate::process_function::operator::tests::count_dropped_input(&mut operator);
     operator
         .stage_checkpointed_shuffle_frontier("activity", 8, frontier(200)[0], 7, 3)
         .unwrap();
@@ -210,7 +209,7 @@ async fn a_peer_row_behind_the_watermark_is_dropped_when_it_is_applied() {
         .unwrap();
     let output = activity_rows(&drain_local(&mut operator, 200).await);
     assert_eq!(output, [(key, "running".into(), 4, false, 200_000)]);
-    assert_eq!(late_rows.get(), 1);
+    assert_eq!(dropped.late_rows.get(), 1);
 }
 
 #[tokio::test]

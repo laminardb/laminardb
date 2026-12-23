@@ -410,8 +410,8 @@ Each structured table becomes one SQL statement, so anything here can also be wr
 ### [[process_function]] {#process-functions}
 
 Binds one source to a Python process function with engine-owned keyed state and timers. At most
-32 entries. At-least-once needs Linux and a `runtime_root` on every entry; exactly-once is
-refused. A process function turns `[supervision]` off.
+32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once
+and cluster mode are refused. A process function turns `[supervision]` off.
 
 | Key | Default | Description |
 |---|---|---|
@@ -422,7 +422,6 @@ refused. A process function turns `[supervision]` off.
 | `handler_file` | required | Python handler file. |
 | `function` | required | Handler function name. |
 | `python` | `"python"` | Interpreter. |
-| `runtime_root` | none | Interpreter installation for an environment-bound manifest. |
 | `python_paths` | empty | Extra import paths. |
 | `max_in_flight` | `2` | Requests in flight to the Python worker, 1 to 32. |
 | `timeout` | `"15s"` | Per-call timeout, 1 ms to 30 s. |
