@@ -1,13 +1,11 @@
 //! Bounded Arrow IPC over a versioned gRPC control stream.
 //!
-//! Each cluster owner connects to its own loopback worker. Replay admission requires the
-//! source-order contract; Python additionally requires a live supervised replay-safe binding.
-//! Authenticated nonlocal worker transport is unsupported.
+//! Each cluster owner connects to its own loopback worker. Authenticated nonlocal worker transport
+//! is unsupported.
 
 mod client;
 mod codec;
 mod local_python;
-mod python_environment;
 mod response;
 mod worker;
 
@@ -17,9 +15,6 @@ mod tests;
 pub use client::RemoteProcessClient;
 pub use local_python::{LocalPythonWorker, LocalPythonWorkerConfig};
 pub use worker::RustReferenceWorker;
-
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) use python_environment::read_only_fixture_config;
 
 #[allow(clippy::doc_markdown, clippy::default_trait_access)] // Generated tonic stubs.
 pub(crate) mod wire {

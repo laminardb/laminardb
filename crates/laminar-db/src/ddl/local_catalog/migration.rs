@@ -362,7 +362,7 @@ impl LaminarDB {
     fn ensure_topology_migration_allowed(&self) -> Result<(), DbError> {
         self.ensure_local_checkpoint("migrating a topology")?;
         let refusal = if !self.connector_manager.lock().process_functions().is_empty() {
-            "process functions, whose bindings are fixed for a checkpoint namespace"
+            "process functions, whose state a migration cannot carry yet"
         } else if self.has_custom_planning_extensions() {
             "custom functions or optimizer rules"
         } else if self.has_injected_decision_store() {

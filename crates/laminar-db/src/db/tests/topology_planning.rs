@@ -77,6 +77,52 @@ async fn isolated_catalog_resolves_installed_process_output_for_sink_admission()
     base.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "kafka")]
+#[tokio::test]
+async fn cluster_refuses_a_process_function_over_kafka_before_broker_io() {
+    use crate::process_function::tests::{descriptor, AccountActivity, KAFKA_SOURCE};
+
+    let base = LaminarDB::builder()
+        .delivery_guarantee(laminar_connectors::connector::DeliveryGuarantee::AtLeastOnce)
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig::default())
+        .build()
+        .await
+        .unwrap();
+    let candidate = base.isolated_topology_catalog().unwrap();
+    assert!(candidate.is_cluster_runtime());
+    candidate
+        .register_native_process_function(
+            "activity",
+            "events",
+            descriptor(),
+            Arc::new(AccountActivity),
+        )
+        .await
+        .unwrap();
+    let binding = candidate
+        .process_function_bootstrap_sql("activity")
+        .unwrap();
+    let bootstrap = async |sql: &str| {
+        let statement = laminar_sql::parse_streaming_sql(sql).unwrap().remove(0);
+        CATALOG_BOOTSTRAP
+            .scope((), candidate.execute_parsed_single(sql, &statement))
+            .await
+    };
+    bootstrap(KAFKA_SOURCE).await.unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(1), bootstrap(&binding))
+        .await
+        .expect("the refusal must precede broker I/O")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("process function in a cluster yet"),
+        "{error}"
+    );
+    candidate.shutdown().await.unwrap();
+    base.shutdown().await.unwrap();
+}
+
 #[derive(Default)]
 struct RestoreValidationControl {
     block: std::sync::atomic::AtomicBool,

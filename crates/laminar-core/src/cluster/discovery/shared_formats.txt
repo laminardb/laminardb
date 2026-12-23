@@ -95,8 +95,9 @@ laminar-db/src/operator/interval_join_input/mod.rs NORMALIZER_CHECKPOINT_VERSION
 laminar-db/src/operator/sql_query/mod.rs AGG_OP_CHECKPOINT_VERSION = 2
 laminar-db/src/operator/temporal_join/mod.rs OPERATOR_CHECKPOINT_VERSION = 2
 laminar-db/src/operator_graph/mod.rs STATE_FRAME_ABI_VERSION = 9
+laminar-db/src/process_function/descriptor.rs MANIFEST_VERSION = 2
 laminar-db/src/process_function/descriptor.rs PROTOCOL_VERSION = 1
-laminar-db/src/process_function/mod.rs STATE_CODEC_VERSION = 2
+laminar-db/src/process_function/mod.rs STATE_CODEC_VERSION = 3
 laminar-db/src/process_function/operator/sequencing.rs CLUSTER_ACTIVATION_ID_ABI = 1
 laminar-db/src/process_function/remote/mod.rs PROTOCOL_VERSION = 1
 laminar-db/src/subscription/cluster/segment.rs SEGMENT_MAGIC = b"LDBSUB01"

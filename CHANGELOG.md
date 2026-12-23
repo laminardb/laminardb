@@ -18,11 +18,43 @@
   upgrade every node first.
 - MongoDB CDC: the source logs when its initial copy starts and finishes, with how old the snapshot
   is.
+- Process functions: at-least-once delivery in embedded and single-node server mode over any
+  append-only connector source that can be replayed, such as Kafka or `FILES`. No shipped source
+  met the earlier requirement, a source with one channel and fixed replay batches. Which rows are
+  late is decided again on a replay, so a row that was on time before a crash can be dropped as late
+  after it; give the watermark a delay that covers the disorder of the source.
+- Process functions: a handler can report a record that it cannot process, with
+  `ProcessActivationResult::failed` in Rust or `ActivationResult.failed` in Python. The manifest's
+  `record_error_policy` stops the pipeline (`fail`) or drops the record and counts it in
+  `process_skipped_records_total` (`skip`).
 - Process functions: `process_late_rows_total` counts, per function, the rows dropped because they
-  were older than its watermark.
+  were older than its watermark. Rows that are late at their source are dropped before the function
+  and counted in `events_dropped_total`.
 
 ### Changed
 
+- Files source: files in a local directory that are ready at the same time are read in path order, as
+  objects in object storage already were. The order was random, so after a restart a newer file could
+  make the rows of an older one late.
+- Process functions: the manifest is now version 2, and a version 1 manifest is refused with a
+  message that names both versions. To upgrade a manifest, set `version` to 2, put
+  `"record_error_policy":"fail"` in the place of `late_event_policy`, and remove `determinism`,
+  `python_environment`, `input_changelog`, `output_changelog` and `state_codec_version`. In Rust,
+  `ProcessFunctionDescriptor` no longer has `version`.
+- Process functions: a checkpoint no longer binds the handler. After a stop, a new handler version
+  continues the state of the previous one, with other limits or timer names if needed. The function
+  id, `pipeline_state_id`, schemas, key, event-time columns and state name must stay the same. The
+  database refuses to start when a stored timer has a name that the new version does not declare, or
+  when the stored state is above the new limits.
+- Process functions: keyed state is checkpointed in a binary format. This release refuses to start
+  from a checkpoint that an earlier one took of a pipeline with a process function, so start such a
+  pipeline with a new checkpoint location.
+- Process functions: an error in a native handler, or state above its limits, stops the pipeline
+  wherever it happens in an engine step. After the first handler call of a step it asked for a
+  recovery, which met the same error again. A call to a worker that fails still asks for a recovery.
+- Process functions: a cluster refuses every shipped source by name, and `[[process_function]]` in
+  cluster mode is a configuration error. Neither worked before: no shipped source met the source
+  requirement.
 - Process functions: `max_output_rows` and `max_output_bytes` bound one handler call instead of one
   engine step, and `max_output_bytes` counts only the rows of a slice, not the buffer it shares.
 - Process functions: a timer that a row sets behind the watermark fires at the watermark, after the
@@ -32,15 +64,28 @@
 - Process functions: timers that are due fire before the next step takes rows and before a
   checkpoint. With more than `max_timer_callbacks_per_step` timers due, new rows could be applied
   first. Outside a cluster, no checkpoint starts while timers are due, so a manual one can time out
-  during a long catch-up.
+  during a long catch-up. One that had already started is skipped when the timers take more than half
+  of its remaining time, and counts in `checkpoints_failed_total`. Before, it stopped the pipeline.
 - Process functions: `RemoteInvocationScope` no longer has `input_watermark_us`, and the engine no
-  longer sends it to workers. Workers of 0.46 keep working.
+  longer sends it to workers.
+
+### Removed
+
+- Process functions: `ProcessDeterminism`, `PythonEnvironmentBinding`, the `runtime_root` setting of
+  `[[process_function]]` and of `LocalPythonWorkerConfig`, and the `package_process_python` example.
+  At-least-once no longer asks a handler to be deterministic, and the engine still checks the
+  SHA-256 of the handler file before it starts a worker.
+- Connectors: `SourceReplayOrder::SingleChannelFixedBatches` and
+  `SourceContract::supports_fixed_batch_replay`.
 
 ### Fixed
 
 - Process functions: a burst of input no longer stops the pipeline. More rows or bytes than
   `max_input_rows` or `max_input_bytes` in one engine cycle was an error; the function now applies
   them in several steps and takes no new input until it has finished.
+- Process functions: the output rows of one engine step are published together. Each input row's
+  output was a batch of its own, and a Kafka sink waits for its broker once per batch, so it wrote
+  about 150 rows per second.
 - Process functions: a row older than the watermark is dropped and counted instead of stopping the
   pipeline.
 - Process functions: a worker no longer refuses a call within `max_input_bytes` or `max_output_bytes`

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::{NativeProcessFunction, ProcessFunctionDescriptor, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator::sql_query::ClusterShuffleConfig;
-use crate::operator_graph::{GraphOperator, InputFrontier};
+use crate::operator_graph::{GraphOperator, InputFrontier, OperatorCheckpoint};
 
 const VNODE_COUNT: u32 = 1_024;
 
@@ -37,6 +37,20 @@ pub struct NativeProcessBenchmark {
 struct BenchmarkPeer {
     operator: ProcessFunctionOperator,
     receiver: Arc<ShuffleReceiver>,
+}
+
+/// One operator's captured metadata and vnode frames.
+pub struct NativeProcessCheckpoint {
+    metadata: Vec<u8>,
+    vnodes: Vec<bytes::Bytes>,
+}
+
+impl NativeProcessCheckpoint {
+    /// Total size of the vnode frames.
+    #[must_use]
+    pub fn vnode_bytes(&self) -> usize {
+        self.vnodes.iter().map(bytes::Bytes::len).sum()
+    }
 }
 
 impl NativeProcessBenchmark {
@@ -118,6 +132,52 @@ impl NativeProcessBenchmark {
                 }],
             )
             .await
+    }
+
+    /// Capture the metadata and every vnode, as the compute thread does for a checkpoint.
+    ///
+    /// # Errors
+    /// Returns the operator's capture errors.
+    pub fn checkpoint(&mut self) -> Result<NativeProcessCheckpoint, DbError> {
+        let missing = || DbError::Checkpoint("benchmark capture is missing a frame".into());
+        let metadata = self.operator.checkpoint()?.ok_or_else(missing)?.data;
+        let vnodes = (0..VNODE_COUNT).collect::<Vec<_>>();
+        let mut staged_bytes = 0;
+        let vnodes = self
+            .operator
+            .checkpoint_vnodes(&vnodes, VNODE_COUNT, u64::MAX)?
+            .ok_or_else(missing)?
+            .into_iter()
+            .map(|captured| {
+                captured
+                    .state
+                    .ok_or_else(missing)?
+                    .materialize(&mut staged_bytes, u64::MAX)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(NativeProcessCheckpoint { metadata, vnodes })
+    }
+
+    /// Restore a local operator from a captured checkpoint.
+    ///
+    /// # Errors
+    /// Rejects a descriptor that differs from the captured one, or an invalid frame.
+    pub fn restore(
+        descriptor: ProcessFunctionDescriptor,
+        handler: Arc<dyn NativeProcessFunction>,
+        checkpoint: &NativeProcessCheckpoint,
+    ) -> Result<Self, DbError> {
+        let mut operator = ProcessFunctionOperator::new(descriptor, handler, VNODE_COUNT)?;
+        operator.restore(OperatorCheckpoint {
+            data: checkpoint.metadata.clone(),
+        })?;
+        for (vnode, frame) in (0..VNODE_COUNT).zip(&checkpoint.vnodes) {
+            operator.restore_vnode(vnode, VNODE_COUNT, frame)?;
+        }
+        Ok(Self {
+            operator,
+            peer: None,
+        })
     }
 
     async fn step_two_owners(&mut self, batch: &RecordBatch) -> Result<Vec<RecordBatch>, DbError> {

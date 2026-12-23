@@ -266,6 +266,7 @@ impl RustReferenceWorker {
                     output_count: output_count_u32,
                     mutation: Some(encode_mutation(result.value)),
                     timers: result.timers.into_iter().map(encode_timer).collect(),
+                    error: result.error,
                 })),
             });
             for batch in result.output {

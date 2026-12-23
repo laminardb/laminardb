@@ -5,22 +5,25 @@ use std::sync::Arc;
 use arrow::array::{RecordBatch, StringArray};
 use arrow_schema::DataType;
 use laminar_core::state::PartitionKeyCodecV1;
-use prometheus::IntCounter;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use self::input::InputBacklog;
+pub(crate) use self::record_errors::DroppedInputCounters;
+use self::record_errors::SKIP_WARNING_INTERVAL;
+use self::step_output::StepOutput;
 use self::timers::{DueTimer, RegisteredTimer};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessCallback, ProcessFunctionDescriptor,
     ProcessHandler, ValueState,
 };
 use crate::error::DbError;
+use crate::log_throttle::LogThrottle;
 
 const KEY_CHARGE: usize = 96;
 const TIMER_CHARGE: usize = 96;
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct KeyState {
     key_text: String,
     value: ValueState,
@@ -41,7 +44,9 @@ impl KeyState {
 #[serde(deny_unknown_fields)]
 struct OperatorFrame {
     codec: u32,
-    descriptor_sha256: String,
+    state_contract_sha256: String,
+    /// The handler that wrote the state. Another one may continue it.
+    implementation_digest: String,
     partitioning_abi: u16,
     vnode_count: u32,
     next_activation_id: u64,
@@ -55,30 +60,10 @@ struct OperatorFrame {
     shuffle: Option<execution::shuffle::Checkpoint>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct VnodeFrame {
-    codec: u32,
-    vnode: u32,
-    #[cfg(feature = "cluster")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    activation_sequence: Option<u64>,
-    entries: Vec<(Vec<u8>, KeyState)>,
-}
-
-#[derive(Serialize)]
-struct VnodeCapture<'a> {
-    codec: u32,
-    vnode: u32,
-    #[cfg(feature = "cluster")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    activation_sequence: Option<u64>,
-    entries: Vec<(&'a Vec<u8>, &'a KeyState)>,
-}
-
 /// Vnode-partitioned authoritative state for one process function.
 pub(crate) struct ProcessFunctionOperator {
     descriptor: ProcessFunctionDescriptor,
-    descriptor_sha256: String,
+    state_contract_sha256: String,
     handler: ProcessHandler,
     #[cfg(feature = "process-remote")]
     remote: Option<remote::RemoteExecution>,
@@ -92,7 +77,8 @@ pub(crate) struct ProcessFunctionOperator {
     activation_sequences: Vec<u64>,
     due: BTreeSet<DueTimer>,
     backlog: InputBacklog,
-    late_rows: Option<IntCounter>,
+    dropped_input: Option<DroppedInputCounters>,
+    skip_warnings: LogThrottle,
     next_activation_id: u64,
     next_timer_generation: u64,
     watermark_us: i64,
@@ -167,13 +153,13 @@ impl ProcessFunctionOperator {
             .ok_or_else(|| DbError::Config("process function requires nonzero vnodes".into()))?;
         let (key_codec, key_indices, time_index, output_time_index) =
             validate_descriptor(&descriptor)?;
-        let descriptor_sha256 = descriptor.binding_sha256()?;
+        let state_contract_sha256 = descriptor.state_contract_sha256()?;
         let count = usize::try_from(vnode_count.get()).map_err(|_| {
             DbError::Config("process function vnode count exceeds addressable memory".into())
         })?;
         Ok(Self {
             descriptor,
-            descriptor_sha256,
+            state_contract_sha256,
             handler,
             #[cfg(feature = "process-remote")]
             remote: None,
@@ -187,7 +173,8 @@ impl ProcessFunctionOperator {
             activation_sequences: Vec::new(),
             due: BTreeSet::new(),
             backlog: InputBacklog::default(),
-            late_rows: None,
+            dropped_input: None,
+            skip_warnings: LogThrottle::every(SKIP_WARNING_INTERVAL),
             next_activation_id: 0,
             next_timer_generation: 0,
             watermark_us: i64::MIN,
@@ -207,9 +194,8 @@ impl ProcessFunctionOperator {
         })
     }
 
-    /// Count rows dropped as late in `counter`.
-    pub(crate) fn set_late_row_counter(&mut self, counter: IntCounter) {
-        self.late_rows = Some(counter);
+    pub(crate) fn set_dropped_input_counters(&mut self, counters: DroppedInputCounters) {
+        self.dropped_input = Some(counters);
     }
 
     fn state_for(&self, key: &[u8]) -> &KeyState {
@@ -250,7 +236,7 @@ impl ProcessFunctionOperator {
     fn process_rows(
         &mut self,
         input: &[RecordBatch],
-        output: &mut Vec<RecordBatch>,
+        output: &mut StepOutput,
     ) -> Result<(), DbError> {
         for batch in input {
             let keyed = self.key_input(batch)?;
@@ -282,7 +268,7 @@ impl ProcessFunctionOperator {
     fn accept_call(
         &mut self,
         activations: &mut [ProcessActivation],
-        output: &mut Vec<RecordBatch>,
+        output: &mut StepOutput,
     ) -> Result<(), DbError> {
         #[cfg(feature = "cluster")]
         self.reserve_native_activation_ids(activations)?;
@@ -297,7 +283,7 @@ impl ProcessFunctionOperator {
     fn invoke_and_apply(
         &mut self,
         activations: &[ProcessActivation],
-        output: &mut Vec<RecordBatch>,
+        output: &mut StepOutput,
     ) -> Result<(), DbError> {
         #[cfg(feature = "cluster")]
         self.require_execution_current()?;
@@ -358,8 +344,7 @@ pub(super) fn validate_descriptor(
             "process functions require append-only input and output schemas".into(),
         ));
     }
-    if descriptor.version != 1
-        || descriptor.function_id.is_empty()
+    if descriptor.function_id.is_empty()
         || descriptor.pipeline_state_id.is_empty()
         || descriptor.value_state_name.is_empty()
         || descriptor.implementation_digest.len() != 64
@@ -369,26 +354,10 @@ pub(super) fn validate_descriptor(
             .all(|b| b.is_ascii_hexdigit())
     {
         return Err(DbError::InvalidOperation(
-            "invalid process function version, identity, state name, or SHA-256 digest".into(),
+            "invalid process function identity, state name, or SHA-256 digest".into(),
         ));
     }
     let limits = descriptor.limits;
-    if descriptor.runtime == super::ProcessRuntime::RemotePython
-        && descriptor.determinism == super::ProcessDeterminism::ReplaySafe
-        && descriptor.python_environment.is_none()
-    {
-        return Err(DbError::Unsupported(
-            "replay-safe Python requires a complete environment binding".into(),
-        ));
-    }
-    if let Some(environment) = &descriptor.python_environment {
-        if descriptor.runtime != super::ProcessRuntime::RemotePython {
-            return Err(DbError::Unsupported(
-                "environment binding requires the Python runtime".into(),
-            ));
-        }
-        environment.validate()?;
-    }
     if limits.max_batch_rows == 0
         || limits.max_input_rows == 0
         || limits.max_input_bytes == 0
@@ -465,14 +434,17 @@ fn validate_time_column(schema: &arrow_schema::Schema, name: &str) -> Result<usi
 mod execution;
 mod graph;
 mod input;
+mod record_errors;
 #[cfg(feature = "process-remote")]
 mod remote;
 mod restoration;
 mod results;
 #[cfg(feature = "cluster")]
 mod sequencing;
+mod step_output;
 #[cfg(test)]
 mod tests;
 mod timers;
 #[cfg(feature = "cluster")]
 mod transition;
+mod vnode_frame;

@@ -1,16 +1,10 @@
-//! Physical source progress and replay-bound watermark cuts.
+//! Physical source progress and event-time watermarks.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::array::{Array, BinaryArray, RecordBatch};
 use laminar_connectors::connector::EventTimeFloor;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WatermarkCutMode {
-    Arrival,
-    FixedBatch,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RecoveredInputChannelProgress {
@@ -122,7 +116,6 @@ pub(crate) struct SourceWatermarkState {
     pub(crate) generator: Box<dyn laminar_core::time::WatermarkGenerator>,
     pub(crate) column: String,
     partitioned: Option<PartitionedSourceWatermarks>,
-    cut_mode: WatermarkCutMode,
 }
 
 impl SourceWatermarkState {
@@ -136,39 +129,7 @@ impl SourceWatermarkState {
             generator,
             column,
             partitioned: None,
-            cut_mode: WatermarkCutMode::Arrival,
         }
-    }
-
-    pub(crate) fn install_replay_batch_cuts(
-        &mut self,
-        out_of_orderness: Duration,
-    ) -> Result<(), String> {
-        use laminar_core::time::{BoundedOutOfOrdernessGenerator, WatermarkGenerator as _};
-
-        let state = self.partitioned.as_ref().ok_or_else(|| {
-            "fixed replay batches require physical input-channel progress".to_string()
-        })?;
-        validate_replay_channel_inventory(state, state.inventory.as_deref().unwrap_or(&[]))?;
-        // RECOVERY: preserve the committed cut while removing clock-dependent advancement.
-        let watermark = self.generator.current_watermark();
-        let mut generator =
-            BoundedOutOfOrdernessGenerator::from_duration(out_of_orderness).with_max_future_skew(0);
-        generator.restore_watermark_for_recovery(watermark);
-        self.generator = Box::new(generator);
-        self.cut_mode = WatermarkCutMode::FixedBatch;
-        if let Some(state) = self.partitioned.as_mut() {
-            state.max_future_skew_ms = 0;
-            state.idle_timeout = None;
-            for channel in state.channels.values_mut() {
-                let watermark = channel.generator.current_watermark();
-                channel.generator =
-                    BoundedOutOfOrdernessGenerator::new(state.max_out_of_orderness_ms)
-                        .with_max_future_skew(0);
-                channel.generator.restore_watermark_for_recovery(watermark);
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn with_input_channels(
@@ -243,9 +204,6 @@ impl SourceWatermarkState {
                     .into(),
             );
         }
-        if self.cut_mode == WatermarkCutMode::FixedBatch {
-            validate_replay_channel_inventory(state, &inventory)?;
-        }
         if state.inventory.as_ref().is_some_and(|installed| {
             Arc::ptr_eq(installed, &inventory) || installed.as_ref() == inventory.as_ref()
         }) {
@@ -290,19 +248,7 @@ impl SourceWatermarkState {
         }
         if initial_install {
             state.recovered.clear();
-            if self.cut_mode == WatermarkCutMode::Arrival {
-                state.recovered_inventory = None;
-            }
-        }
-        if self.cut_mode == WatermarkCutMode::FixedBatch
-            && !inventory.is_empty()
-            && state
-                .recovered_inventory
-                .as_ref()
-                .is_none_or(|cut| cut.is_empty())
-        {
-            // INVARIANT: retain the physical identity through an empty owned inventory.
-            state.recovered_inventory = Some(Arc::clone(&inventory));
+            state.recovered_inventory = None;
         }
         state.inventory = Some(inventory);
         state.channels = channels;
@@ -388,25 +334,17 @@ impl SourceWatermarkState {
             return Ok(observed);
         };
         Ok(self
-            .observe_event_time_floor(floor.timestamp_ms(), admission_floor)?
+            .observe_event_time_floor(floor.timestamp_ms(), admission_floor)
             .or(observed))
     }
 
     /// Advance every input channel as a row at `timestamp_ms` would.
-    fn observe_event_time_floor(
-        &mut self,
-        timestamp_ms: i64,
-        admission_floor: i64,
-    ) -> Result<Option<i64>, String> {
-        // A fixed-batch cut must follow from the replayed rows alone.
-        if self.cut_mode == WatermarkCutMode::FixedBatch {
-            return Err("a fixed-batch replay source reported an event-time floor".into());
-        }
+    fn observe_event_time_floor(&mut self, timestamp_ms: i64, admission_floor: i64) -> Option<i64> {
         let Some(state) = self.partitioned.as_mut() else {
-            return Ok(self
+            return self
                 .generator
                 .on_event(timestamp_ms)
-                .map(|watermark| watermark.timestamp()));
+                .map(|watermark| watermark.timestamp());
         };
         let observed_at = Instant::now();
         let activation_floor = admission_floor.max(self.generator.current_watermark());
@@ -414,16 +352,12 @@ impl SourceWatermarkState {
             channel.observe(Some(timestamp_ms), activation_floor, observed_at);
         }
         let frontier = state.frontier();
-        Ok(self
-            .generator
+        self.generator
             .advance_watermark(frontier)
-            .map(|watermark| watermark.timestamp()))
+            .map(|watermark| watermark.timestamp())
     }
 
     pub(crate) fn advance_external_watermark(&mut self, watermark: i64) -> Option<i64> {
-        if self.cut_mode == WatermarkCutMode::FixedBatch {
-            return None;
-        }
         if let Some(state) = self.partitioned.as_mut() {
             let candidate_floor = state.external_floor.max(watermark);
             let frontier = state.frontier().max(candidate_floor);
@@ -442,9 +376,6 @@ impl SourceWatermarkState {
     }
 
     pub(crate) fn tick_input_channel_idleness(&mut self) -> (Option<i64>, bool) {
-        if self.cut_mode == WatermarkCutMode::FixedBatch {
-            return (None, self.input_channels_all_idle().unwrap_or(false));
-        }
         let Some(state) = self.partitioned.as_mut() else {
             return (
                 self.generator
@@ -520,24 +451,6 @@ impl SourceWatermarkState {
     }
 }
 
-fn validate_replay_channel_inventory(
-    state: &PartitionedSourceWatermarks,
-    inventory: &[Vec<u8>],
-) -> Result<(), String> {
-    if inventory.len() > 1 || state.recovered.len() > 1 {
-        return Err("fixed replay batches require one global physical input channel".into());
-    }
-    if let Some(expected) = state.recovered_inventory.as_deref() {
-        if expected.len() > 1 {
-            return Err("fixed replay checkpoint contains multiple physical input channels".into());
-        }
-        if !expected.is_empty() && !inventory.is_empty() && expected != inventory {
-            return Err("fixed replay source changed its physical input-channel identity".into());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use laminar_connectors::connector::{
@@ -588,27 +501,6 @@ mod tests {
             &mutations,
         )
         .unwrap()
-    }
-
-    #[test]
-    fn fixed_batch_cuts_exclude_wall_clock_idleness_and_external_watermarks() {
-        let mut state = state(rustc_hash::FxHashMap::default(), None);
-        state.install_replay_batch_cuts(Duration::ZERO).unwrap();
-        state
-            .install_input_channels(Some(Arc::from([b"ordered".to_vec()])), i64::MIN)
-            .unwrap();
-        let timestamp = laminar_core::time::now_unix_millis() + 86_400_000;
-        assert_eq!(
-            state
-                .observe_input_channels(&batch(timestamp), i64::MIN)
-                .unwrap(),
-            Some(timestamp)
-        );
-        assert_eq!(state.advance_external_watermark(timestamp + 1_000), None);
-        assert_eq!(state.tick_input_channel_idleness(), (None, false));
-        let progress = state.input_channel_progress().unwrap().unwrap();
-        assert_eq!(progress[0].watermark, Some(timestamp));
-        assert!(!progress[0].idle);
     }
 
     #[test]
@@ -690,69 +582,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_fixed_batch_source_may_not_report_an_event_time_floor() {
-        let mut state = state(rustc_hash::FxHashMap::default(), None);
-        state.install_replay_batch_cuts(Duration::ZERO).unwrap();
-        state
-            .install_input_channels(Some(Arc::from([b"ordered".to_vec()])), i64::MIN)
-            .unwrap();
-        let error = observe_floor(&mut state, "ts", 5_000).unwrap_err();
-        assert!(error.contains("event-time floor"), "{error}");
-    }
-
-    #[test]
-    fn fixed_batch_channel_identity_survives_an_empty_owned_inventory() {
-        let mut state = state(rustc_hash::FxHashMap::default(), None);
-        state.install_replay_batch_cuts(Duration::ZERO).unwrap();
-        let channel = Arc::from([b"ordered".to_vec()]);
-        state
-            .install_input_channels(Some(Arc::clone(&channel)), i64::MIN)
-            .unwrap();
-        state
-            .install_input_channels(Some(Arc::from([])), i64::MIN)
-            .unwrap();
-        assert!(state
-            .install_input_channels(Some(Arc::from([b"different".to_vec()])), i64::MIN)
-            .is_err());
-        assert!(state
-            .install_input_channels(
-                Some(Arc::from([b"ordered".to_vec(), b"other".to_vec()])),
-                i64::MIN
-            )
-            .is_err());
-        state
-            .install_input_channels(Some(channel), i64::MIN)
-            .unwrap();
-    }
-
-    #[test]
-    fn fixed_batch_recovery_rejects_a_changed_channel_or_multiple_channel_cut() {
-        let mut state = state(
-            rustc_hash::FxHashMap::from_iter([(
-                Box::from(&b"ordered"[..]),
-                RecoveredInputChannelProgress {
-                    watermark: Some(100),
-                    idle: false,
-                },
-            )]),
-            Some(Arc::from([b"ordered".to_vec()])),
-        );
-        state.generator.restore_watermark_for_recovery(100);
-        state.install_replay_batch_cuts(Duration::ZERO).unwrap();
-        assert_eq!(state.generator.current_watermark(), 100);
-        assert!(state
-            .install_input_channels(Some(Arc::from([b"different".to_vec()])), i64::MIN)
-            .is_err());
-        state.partitioned.as_mut().unwrap().recovered.insert(
-            Box::from(&b"other"[..]),
-            RecoveredInputChannelProgress {
-                watermark: Some(100),
-                idle: false,
-            },
-        );
-        assert!(state.install_replay_batch_cuts(Duration::ZERO).is_err());
-    }
     #[test]
     fn recovered_input_channels_hold_the_logical_watermark_during_skewed_replay() {
         use arrow::array::{BinaryArray, TimestampMillisecondArray};

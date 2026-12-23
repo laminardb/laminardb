@@ -4,6 +4,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Child, Command};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use laminar_db::{DeliveryGuarantee, LaminarDB};
@@ -21,9 +22,25 @@ pub async fn run_until_killed(
     delivery: DeliveryGuarantee,
     checkpoint_timeout: Option<Duration>,
 ) {
+    let db = open(storage, delivery, checkpoint_timeout).await;
+    for statement in statements {
+        execute(&db, statement).await;
+    }
+    start_until_killed(&db).await;
+}
+
+/// How long a child waits for the checkpoint lock that the previous generation may still hold.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// Open a database that checkpoints every 200 ms under `storage`.
+pub async fn open(
+    storage: &Path,
+    delivery: DeliveryGuarantee,
+    checkpoint_timeout: Option<Duration>,
+) -> Arc<LaminarDB> {
     let timeout_ms = checkpoint_timeout
         .map(|timeout| u64::try_from(timeout.as_millis()).expect("checkpoint timeout in ms"));
-    let db = LaminarDB::builder()
+    LaminarDB::builder()
         .storage_dir(storage)
         .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
             interval_ms: Some(200),
@@ -33,15 +50,20 @@ pub async fn run_until_killed(
         .delivery_guarantee(delivery)
         .build()
         .await
-        .expect("open");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    for statement in statements {
-        // The previous generation may still hold the checkpoint lock briefly.
-        while let Err(error) = db.execute(statement).await {
-            assert!(Instant::now() < deadline, "{statement}: {error}");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        .expect("open")
+}
+
+pub async fn execute(db: &LaminarDB, statement: &str) {
+    let deadline = Instant::now() + LOCK_WAIT;
+    while let Err(error) = db.execute(statement).await {
+        assert!(Instant::now() < deadline, "{statement}: {error}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// Start the pipeline and watch it until the parent kills this process.
+pub async fn start_until_killed(db: &Arc<LaminarDB>) {
+    let deadline = Instant::now() + LOCK_WAIT;
     while let Err(error) = db.start().await {
         assert!(Instant::now() < deadline, "start: {error}");
         tokio::time::sleep(Duration::from_millis(200)).await;

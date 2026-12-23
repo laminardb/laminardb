@@ -145,10 +145,8 @@ pub enum SourceRowPositionCapability {
     OrderedDeterministic,
 }
 
-/// Row order and batch boundaries reproduced when resuming a source cursor.
-///
-/// This is separate from row positions and delivery guarantees. The runtime must enforce
-/// the declared batch boundaries before relying on them for input/timer replay.
+/// Row order reproduced when resuming a source cursor, separate from row positions and delivery
+/// guarantees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceReplayOrder {
@@ -157,18 +155,8 @@ pub enum SourceReplayOrder {
     Unspecified,
     /// One physical input channel reproduces the same ordered suffix from a committed cursor,
     /// including the order of different keys. Poll size and timing must not reorder rows, and
-    /// recovery must retain the channel identity. Independent-channel merging is excluded;
-    /// this raw row-order promise does not reproduce watermark cuts.
+    /// recovery must retain the channel identity. Independent-channel merging is excluded.
     SingleChannel,
-    /// One global physical channel, with the same ordered rows in the same nonempty batches
-    /// after a committed cursor. Poll limits and timing must not change batch membership.
-    /// The channel may move between nodes under splittable placement; independent channels
-    /// are excluded. Deterministic row positions and bounded atomic batches are required.
-    ///
-    /// Process-function execution treats each batch as one input/watermark cut. The engine
-    /// derives event-time progress from that batch and excludes external and wall-clock
-    /// advancement. Transport batching may change within a cut without changing its end.
-    SingleChannelFixedBatches,
 }
 
 /// Complete source admission contract for a concrete connector configuration.
@@ -177,7 +165,7 @@ pub enum SourceReplayOrder {
 /// differs from its default, and a released connector's hashed fields keep their values; otherwise
 /// nodes refuse every change certified before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
-#[allow(clippy::struct_excessive_bools)] // Independent certifications, two of them unhashed.
+#[allow(clippy::struct_excessive_bools)] // Independent certifications, three of them unhashed.
 pub struct SourceContract {
     /// Recovery and external-progress semantics.
     pub consistency: SourceConsistency,
@@ -208,6 +196,9 @@ pub struct SourceContract {
     /// Cluster exactly-once certification granted the same way.
     #[serde(skip)]
     unhashed_cluster_exact_delivery_certified: bool,
+    /// Test fixtures only: no shipped connector may feed a process function in a cluster yet.
+    #[serde(skip)]
+    cluster_process_input: bool,
 }
 
 impl SourceContract {
@@ -233,6 +224,7 @@ impl SourceContract {
             cluster_singleton_refusal: None,
             unhashed_exact_delivery_certified: false,
             unhashed_cluster_exact_delivery_certified: false,
+            cluster_process_input: false,
         }
     }
 
@@ -263,26 +255,6 @@ impl SourceContract {
     pub const fn with_placement(mut self, placement: SourceChannelPlacement) -> Self {
         self.placement = Some(placement);
         self
-    }
-
-    /// Whether the declared source shape supports replay at fixed batch boundaries.
-    /// The runtime must also enforce one physical channel and reproduce its watermark cuts.
-    #[must_use]
-    pub const fn supports_fixed_batch_replay(self) -> bool {
-        self.supports_replay()
-            && matches!(
-                self.topology,
-                SourceTopology::Singleton | SourceTopology::Splittable
-            )
-            && matches!(self.input_mode, SourceInputMode::AppendOnly)
-            && matches!(
-                self.row_positions,
-                SourceRowPositionCapability::OrderedDeterministic
-            )
-            && matches!(
-                self.replay_order,
-                SourceReplayOrder::SingleChannelFixedBatches
-            )
     }
 
     /// Mark a built-in connector whose exact-delivery suite is an engine release gate. Hashed: a
@@ -370,6 +342,21 @@ impl SourceContract {
     #[must_use]
     pub const fn cluster_singleton_refusal(self) -> Option<&'static str> {
         self.cluster_singleton_refusal
+    }
+
+    /// Let a fixture feed a process function in a cluster.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub(crate) const fn with_cluster_process_input(mut self) -> Self {
+        self.cluster_process_input = true;
+        self
+    }
+
+    /// Whether this source may feed a process function in a cluster.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn supports_cluster_process_input(self) -> bool {
+        self.cluster_process_input
     }
 
     /// Whether a persisted source position can be replayed after recovery.

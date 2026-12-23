@@ -15,13 +15,10 @@ pub(in super::super) struct Callback {
 pub(in super::super) fn descriptor() -> ProcessFunctionDescriptor {
     let timestamp = DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
     ProcessFunctionDescriptor {
-        version: 1,
         runtime: ProcessRuntime::NativeRust,
         function_id: "cluster_activity_v1".into(),
         pipeline_state_id: "cluster_activity_state_v1".into(),
         implementation_digest: "c".repeat(64),
-        python_environment: None,
-        determinism: laminar_db::process_function::ProcessDeterminism::Undeclared,
         input_schema: Arc::new(Schema::new(vec![
             Field::new("account", DataType::Utf8, false),
             Field::new("amount", DataType::Int64, false),
@@ -45,6 +42,7 @@ pub(in super::super) fn descriptor() -> ProcessFunctionDescriptor {
             max_state_bytes: 1024 * 1024,
             ..ProcessFunctionLimits::default()
         },
+        record_error_policy: laminar_db::process_function::RecordErrorPolicy::Fail,
     }
 }
 
@@ -124,6 +122,7 @@ impl NativeProcessFunction for Activity {
                         at_us: activation.event_time_us + 10_000,
                     }]
                 },
+                error: None,
             });
         }
         Ok(results)

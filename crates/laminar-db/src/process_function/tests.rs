@@ -10,13 +10,21 @@ use rustc_hash::FxHashMap;
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
     ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessFunctionOperator,
-    ProcessFunctionRegistration, ProcessHandler, ProcessRuntime, TimerOperation, ValueMutation,
-    ValueState,
+    ProcessFunctionRegistration, ProcessHandler, ProcessRuntime, RecordErrorPolicy, TimerOperation,
+    ValueMutation, ValueState,
 };
 use crate::error::DbError;
 use crate::operator_graph::{GraphOperator, GraphStateCapture, InputFrontier, OperatorGraph};
 use crate::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};
 use crate::LaminarDB;
+
+/// A source whose broker does not answer.
+#[cfg(feature = "kafka")]
+pub(crate) const KAFKA_SOURCE: &str =
+    "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+     ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
+     FROM KAFKA ('bootstrap.servers' = '127.0.0.1:1', 'group.id' = 'process-admission', \
+     'topic' = 'events', 'startup.mode' = 'earliest') FORMAT JSON";
 
 fn input_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -46,13 +54,10 @@ fn output_schema() -> SchemaRef {
 
 pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
     ProcessFunctionDescriptor {
-        version: 1,
         runtime: ProcessRuntime::NativeRust,
         function_id: "account_activity".into(),
         pipeline_state_id: "test_pipeline_v1".into(),
         implementation_digest: "a".repeat(64),
-        python_environment: None,
-        determinism: crate::process_function::ProcessDeterminism::Undeclared,
         input_schema: input_schema(),
         output_schema: output_schema(),
         key_columns: vec!["account".into()],
@@ -61,24 +66,8 @@ pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
         value_state_name: "running_total".into(),
         timer_names: vec!["inactive".into()],
         limits: ProcessFunctionLimits::default(),
+        record_error_policy: RecordErrorPolicy::Fail,
     }
-}
-
-#[test]
-fn effects_contract_is_bound_into_manifest_and_checkpoint_identity() {
-    let mut binding = descriptor();
-    let original = binding.to_manifest_json().unwrap();
-    binding.determinism = super::ProcessDeterminism::ReplaySafe;
-    let replay = binding.to_manifest_json().unwrap();
-    assert_ne!(original, replay);
-    assert_eq!(
-        ProcessFunctionDescriptor::from_manifest_json(&replay)
-            .unwrap()
-            .determinism,
-        super::ProcessDeterminism::ReplaySafe
-    );
-    binding.runtime = ProcessRuntime::RemotePython;
-    assert!(binding.to_manifest_json().is_err());
 }
 
 #[test]
@@ -106,36 +95,71 @@ fn manifest_round_trips_supported_arrow_types_and_binds_semantics() {
     assert_eq!(restored.input_schema, descriptor.input_schema);
     assert_eq!(restored.output_schema, descriptor.output_schema);
     assert_eq!(restored.to_manifest_json().unwrap(), bytes);
+    descriptor.runtime = ProcessRuntime::RemoteRust;
+    let bytes = descriptor.to_manifest_json().unwrap();
     assert_eq!(
-        restored.binding_sha256().unwrap(),
-        descriptor.binding_sha256().unwrap()
-    );
-
-    let mut changed = restored.clone();
-    changed.timer_names.push("another_timer".into());
-    assert_ne!(
-        changed.binding_sha256().unwrap(),
-        descriptor.binding_sha256().unwrap()
-    );
-    changed = restored;
-    changed.limits.max_output_rows -= 1;
-    assert_ne!(
-        changed.binding_sha256().unwrap(),
-        descriptor.binding_sha256().unwrap()
-    );
-    let mut remote = descriptor.clone();
-    remote.runtime = ProcessRuntime::RemoteRust;
-    let remote_bytes = remote.to_manifest_json().unwrap();
-    assert_eq!(
-        ProcessFunctionDescriptor::from_manifest_json(&remote_bytes)
+        ProcessFunctionDescriptor::from_manifest_json(&bytes)
             .unwrap()
             .runtime,
         ProcessRuntime::RemoteRust
     );
-    assert_ne!(
-        remote.binding_sha256().unwrap(),
-        descriptor.binding_sha256().unwrap()
-    );
+}
+
+#[test]
+fn state_contract_covers_the_state_and_not_the_handler() {
+    let original = descriptor();
+    let contract = original.state_contract_sha256().unwrap();
+
+    let mut upgraded = original.clone();
+    upgraded.runtime = ProcessRuntime::RemotePython;
+    upgraded.implementation_digest = "b".repeat(64);
+    upgraded.timer_names.push("another_timer".into());
+    upgraded.limits.max_output_rows -= 1;
+    upgraded.record_error_policy = RecordErrorPolicy::Skip;
+    assert_eq!(upgraded.state_contract_sha256().unwrap(), contract);
+
+    let rename_amount = |schema: &SchemaRef| {
+        let mut fields = schema.fields().to_vec();
+        fields[1] = Arc::new(fields[1].as_ref().clone().with_name("renamed"));
+        Arc::new(Schema::new(fields))
+    };
+    let others = [
+        ProcessFunctionDescriptor {
+            function_id: "other".into(),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            pipeline_state_id: "other".into(),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            value_state_name: "other".into(),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            key_columns: vec!["other".into()],
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            event_time_column: "other".into(),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            input_schema: rename_amount(&original.input_schema),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            output_schema: rename_amount(&original.output_schema),
+            ..original
+        },
+    ];
+    for other in others {
+        assert_ne!(
+            other.state_contract_sha256().unwrap(),
+            contract,
+            "{other:?}"
+        );
+    }
 }
 
 #[test]
@@ -147,8 +171,7 @@ fn manifest_rejects_unknown_or_incompatible_contracts() {
         ("protocol_version", serde_json::json!(2)),
         ("runtime", serde_json::json!("unsupported_runtime")),
         ("partitioning_abi", serde_json::json!(999)),
-        ("state_codec_version", serde_json::json!(999)),
-        ("late_event_policy", serde_json::json!("accept")),
+        ("record_error_policy", serde_json::json!("ignore")),
     ] {
         let mut value = original.clone();
         value[field] = replacement;
@@ -160,6 +183,16 @@ fn manifest_rejects_unknown_or_incompatible_contracts() {
         )
         .is_err());
     }
+    let mut earlier = original.clone();
+    earlier["version"] = serde_json::json!(1);
+    earlier["determinism"] = serde_json::json!("undeclared");
+    let error =
+        ProcessFunctionDescriptor::from_manifest_json(&serde_json::to_vec(&earlier).unwrap())
+            .unwrap_err();
+    assert!(
+        error.to_string().contains("version 1 is not supported"),
+        "{error}"
+    );
     let mut unknown = original.clone();
     unknown["unrecognised"] = serde_json::json!(true);
     assert!(
@@ -199,89 +232,44 @@ fn manifest_rejects_unknown_or_incompatible_contracts() {
 }
 
 #[test]
-fn checkpoint_rejects_changed_descriptor_contract() {
+fn checkpoint_rejects_a_changed_state_contract() {
     let mut first =
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     let checkpoint = first.checkpoint().unwrap().unwrap();
     let mut changed = descriptor();
-    changed.timer_names.push("second_timer".into());
+    changed.value_state_name.push('x');
     let mut replacement =
         ProcessFunctionOperator::new(changed, Arc::new(AccountActivity), 4).unwrap();
-    assert!(replacement.restore(checkpoint).is_err());
+    let error = replacement.restore(checkpoint).unwrap_err();
+    assert!(error.to_string().contains("state contract"), "{error}");
 }
 
-#[test]
-fn manifest_binds_python_environment_and_rejects_invalid_inventory_identity() {
+#[tokio::test]
+async fn a_stored_timer_that_the_handler_no_longer_declares_is_named() {
+    let mut original = build_graph(descriptor(), Arc::new(AccountActivity))
+        .initialize_managed_state()
+        .await
+        .unwrap();
+    original
+        .execute_cycle(&source(&[("a", 3, 100_000)]), 100, None)
+        .await
+        .unwrap();
+    let (whole, vnodes) = materialize(original.capture_state(u64::MAX).unwrap());
     let mut binding = descriptor();
-    let legacy = binding.to_manifest_json().unwrap();
-    assert!(!serde_json::from_slice::<serde_json::Value>(&legacy)
+    binding.timer_names = vec!["renamed".into()];
+    let error = build_graph(binding, Arc::new(AccountActivity))
+        .initialize_managed_state()
+        .await
         .unwrap()
-        .as_object()
-        .unwrap()
-        .contains_key("python_environment"));
-    binding.runtime = ProcessRuntime::RemotePython;
-    binding.python_environment = Some(super::PythonEnvironmentBinding {
-        version: 1,
-        executable: "bin/python3.13".into(),
-        handler: "handler:handle".into(),
-        runtime_sha256: "b".repeat(64),
-        import_roots_sha256: vec!["c".repeat(64), "d".repeat(64)],
-    });
-    let raw = binding.to_manifest_json().unwrap();
-    let restored = ProcessFunctionDescriptor::from_manifest_json(&raw).unwrap();
-    assert_eq!(restored.python_environment, binding.python_environment);
-    let original: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    for (field, value) in [
-        ("version", serde_json::json!(2)),
-        ("executable", serde_json::json!("../outside")),
-        ("executable", serde_json::json!("/absolute")),
-        ("executable", serde_json::json!("C:\\python.exe")),
-        ("executable", serde_json::json!("a//b")),
-        ("executable", serde_json::json!("a/./b")),
-        ("handler", serde_json::json!("handler")),
-        ("handler", serde_json::json!("handler:1invalid")),
-        ("handler", serde_json::json!("nested.module:handle")),
-        ("runtime_sha256", serde_json::json!("B".repeat(64))),
-        ("runtime_sha256", serde_json::json!("x".repeat(64))),
-        ("import_roots_sha256", serde_json::json!([])),
-        (
-            "import_roots_sha256",
-            serde_json::json!(vec!["d".repeat(64); 17]),
-        ),
-        ("unexpected", serde_json::json!(true)),
-    ] {
-        let mut invalid = original.clone();
-        invalid["python_environment"][field] = value;
-        assert!(
-            ProcessFunctionDescriptor::from_manifest_json(&serde_json::to_vec(&invalid).unwrap())
-                .is_err(),
-            "{field}"
-        );
-    }
-    let mut invalid = original;
-    invalid["python_environment"] = serde_json::Value::Null;
+        .restore_state_frames(&whole, &vnodes, 256)
+        .err()
+        .unwrap();
     assert!(
-        ProcessFunctionDescriptor::from_manifest_json(&serde_json::to_vec(&invalid).unwrap())
-            .is_err()
+        error
+            .to_string()
+            .contains("no longer declares timer 'inactive'"),
+        "{error}"
     );
-    let mut changed = binding.clone();
-    changed
-        .python_environment
-        .as_mut()
-        .unwrap()
-        .import_roots_sha256
-        .swap(0, 1);
-    assert_ne!(
-        changed.binding_sha256().unwrap(),
-        binding.binding_sha256().unwrap()
-    );
-    changed.python_environment.as_mut().unwrap().executable = "bin/other-python".into();
-    assert_ne!(
-        changed.binding_sha256().unwrap(),
-        binding.binding_sha256().unwrap()
-    );
-    changed.runtime = ProcessRuntime::RemoteRust;
-    assert!(changed.to_manifest_json().is_err());
 }
 
 #[test]
@@ -329,7 +317,7 @@ async fn stronger_delivery_rejects_direct_process_source_and_exactly_once() {
     for (delivery, expected) in [
         (
             DeliveryGuarantee::AtLeastOnce,
-            "replayable connector source",
+            "requires a connector source",
         ),
         (
             DeliveryGuarantee::ExactlyOnce,
@@ -489,6 +477,7 @@ impl NativeProcessFunction for AccountActivity {
                     )],
                     value,
                     timers,
+                    error: None,
                 })
             })
             .collect()
@@ -709,6 +698,7 @@ impl NativeProcessFunction for StateEcho {
                     )],
                     value: mutation,
                     timers: Vec::new(),
+                    error: None,
                 })
             })
             .collect()
@@ -860,15 +850,15 @@ async fn vnode_restore_rejects_missing_descriptor_metadata() {
     let error = restored.err().unwrap();
     assert!(error.to_string().contains("validated metadata"), "{error}");
 
-    // State-only frames must not bypass an immutable implementation binding either.
-    binding.implementation_digest = "f".repeat(64);
+    // State-only frames must not bypass the state contract either.
+    binding.pipeline_state_id.push('x');
     let restored = build_graph(binding, Arc::new(StateEcho))
         .initialize_managed_state()
         .await
         .unwrap()
         .restore_state_frames(&whole, &vnodes, 256);
     let error = restored.err().unwrap();
-    assert!(error.to_string().contains("binding"), "{error}");
+    assert!(error.to_string().contains("state contract"), "{error}");
 }
 
 #[tokio::test]
@@ -879,7 +869,7 @@ async fn metadata_restore_is_single_use_and_rejects_live_state() {
     let mut restored =
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     let mut invalid: serde_json::Value = serde_json::from_slice(&whole).unwrap();
-    invalid["descriptor_sha256"] = serde_json::Value::String("f".repeat(64));
+    invalid["state_contract_sha256"] = serde_json::Value::String("f".repeat(64));
     assert!(restored
         .restore(crate::operator_graph::OperatorCheckpoint {
             data: serde_json::to_vec(&invalid).unwrap(),
@@ -1035,7 +1025,7 @@ async fn assert_native_state_and_timer_budget_across_churn() {
         .process_with_frontiers(&[vec![input_batch(&overload_rows)]], &frontier)
         .await
         .unwrap();
-    assert_eq!(applied.len(), keys.len());
+    assert_eq!(totals(&applied).len(), keys.len());
     let before = operator.managed_state_accounting();
     let error = operator
         .process_with_frontiers(&[], &frontier)
@@ -1062,27 +1052,6 @@ async fn native_state_and_timer_budget_resource_stress() {
 }
 
 #[tokio::test]
-async fn restore_rejects_changed_implementation_binding() {
-    let mut original = build_graph(descriptor(), Arc::new(AccountActivity))
-        .initialize_managed_state()
-        .await
-        .unwrap();
-    original
-        .execute_cycle(&source(&[("a", 1, 100_000)]), 100, None)
-        .await
-        .unwrap();
-    let (whole, vnodes) = materialize(original.capture_state(u64::MAX).unwrap());
-    let mut changed = descriptor();
-    changed.implementation_digest = "b".repeat(64);
-    let result = build_graph(changed, Arc::new(AccountActivity))
-        .initialize_managed_state()
-        .await
-        .unwrap()
-        .restore_state_frames(&whole, &vnodes, 256);
-    assert!(result.is_err());
-}
-
-#[tokio::test]
 async fn restore_rejects_state_over_declared_key_budget() {
     let mut original = build_graph(descriptor(), Arc::new(AccountActivity))
         .initialize_managed_state()
@@ -1100,7 +1069,8 @@ async fn restore_rejects_state_over_declared_key_budget() {
         .await
         .unwrap()
         .restore_state_frames(&whole, &vnodes, 256);
-    assert!(result.is_err());
+    let error = result.err().unwrap();
+    assert!(error.to_string().contains("budget exceeded"), "{error}");
 }
 
 #[tokio::test]
@@ -1203,7 +1173,7 @@ fn vnode_restore_rejects_oversized_frame_before_decoding() {
     let mut operator = ProcessFunctionOperator::new(binding, Arc::new(AccountActivity), 4).unwrap();
     let whole = operator.checkpoint().unwrap().unwrap();
     operator.restore(whole).unwrap();
-    let error = operator.restore_vnode(0, 4, &[b' '; 135]).unwrap_err();
+    let error = operator.restore_vnode(0, 4, &[0; 8 * 1024]).unwrap_err();
     assert!(error.to_string().contains("frame exceeds state budget"));
     assert_eq!(operator.managed_state_accounting().unwrap().live, 0);
 }
@@ -1229,6 +1199,7 @@ impl NativeProcessFunction for InvalidSecondResponse {
                     })
                     .into_iter()
                     .collect(),
+                error: None,
             })
             .collect())
     }
@@ -1327,7 +1298,23 @@ async fn native_function_emits_through_running_database() {
     db.shutdown().await.unwrap();
 }
 
-async fn received_rows(portal: &mut SubscriptionPortal, rows: usize) -> Vec<RecordBatch> {
+pub(super) async fn wait_for_fault(db: &LaminarDB) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(fault) = db.last_fault() {
+                return fault;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pipeline did not fault")
+}
+
+pub(super) async fn received_rows(
+    portal: &mut SubscriptionPortal,
+    rows: usize,
+) -> Vec<RecordBatch> {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let mut batches = Vec::new();
         while batches.iter().map(RecordBatch::num_rows).sum::<usize>() < rows {
@@ -1493,7 +1480,7 @@ async fn native_function_restores_from_database_checkpoint() {
             restored.last_fault()
         )
     });
-    assert_eq!(totals(&[timer]), vec![110]);
+    assert_eq!(totals(&[timer]).last(), Some(&110));
     restored.shutdown().await.unwrap();
 }
 
@@ -1995,7 +1982,7 @@ mod vnode_transition {
                 0 => {
                     let mut metadata: serde_json::Value =
                         serde_json::from_slice(&invalid.donor_metadata).unwrap();
-                    metadata["descriptor_sha256"] = serde_json::json!("f".repeat(64));
+                    metadata["state_contract_sha256"] = serde_json::json!("f".repeat(64));
                     invalid.donor_metadata = serde_json::to_vec(&metadata).unwrap();
                 }
                 1 => invalid.original.last_mut().unwrap().1 = b"{".to_vec(),
@@ -2048,14 +2035,10 @@ mod vnode_transition {
                     whole[1].1 = serde_json::to_vec(&metadata).unwrap();
                 }
                 4 => {
-                    let frame = frames
-                        .iter_mut()
-                        .find(|(slot, _)| *slot == vnode("c"))
-                        .unwrap();
-                    let mut state: serde_json::Value = serde_json::from_slice(&frame.1).unwrap();
-                    state["entries"][0][1]["timers"]["inactive"]["generation"] =
-                        serde_json::json!(2);
-                    frame.1 = serde_json::to_vec(&state).unwrap();
+                    let mut metadata: serde_json::Value =
+                        serde_json::from_slice(&whole[1].1).unwrap();
+                    metadata["next_timer_generation"] = serde_json::json!(0);
+                    whole[1].1 = serde_json::to_vec(&metadata).unwrap();
                 }
                 _ => unreachable!(),
             }
@@ -2470,7 +2453,7 @@ mod shared_checkpoint {
     }
 
     #[tokio::test]
-    async fn one_owner_checkpoint_rejects_changed_authority_roster_and_binding() {
+    async fn one_owner_checkpoint_rejects_changed_authority_roster_and_state_contract() {
         let mut original = build_graph(descriptor(), Arc::new(AccountActivity))
             .initialize_managed_state()
             .await
@@ -2506,13 +2489,13 @@ mod shared_checkpoint {
         assert!(matches!(error, DbError::ManagedStateBudgetExceeded { .. }));
 
         let mut changed = descriptor();
-        changed.implementation_digest = "f".repeat(64);
+        changed.pipeline_state_id.push('x');
         let fresh = build_graph(changed, Arc::new(AccountActivity))
             .initialize_managed_state()
             .await
             .unwrap();
         let error = fixture.restore_graph(fresh).await.err().unwrap();
-        assert!(error.to_string().contains("binding"), "{error}");
+        assert!(error.to_string().contains("state contract"), "{error}");
         assert!(fixture.recover(fixture.target()).await.is_ok());
     }
 }
@@ -2620,7 +2603,6 @@ pub(crate) mod remote_pipeline {
         }
         LocalPythonWorkerConfig {
             python: python.into(),
-            runtime_root: None,
             manifest: example.join("manifest.json"),
             handler_file: example.join("handler.py"),
             function: "handle".into(),
@@ -2878,6 +2860,7 @@ def handle(activations):
                 interval_ms: None,
                 ..Default::default()
             })
+            .delivery_guarantee(DeliveryGuarantee::AtLeastOnce)
             .register_connector(move |registry| source.register(registry))
             .build()
             .await
@@ -2906,11 +2889,10 @@ def handle(activations):
         checkpoint_dir: &Path,
         input_dir: &Path,
         key_column: &str,
-        delivery: DeliveryGuarantee,
     ) -> Arc<LaminarDB> {
         let db = LaminarDB::builder()
             .storage_dir(checkpoint_dir)
-            .delivery_guarantee(delivery)
+            .delivery_guarantee(DeliveryGuarantee::AtLeastOnce)
             .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
                 interval_ms: None,
                 ..Default::default()
@@ -2946,10 +2928,9 @@ def handle(activations):
         input_dir: &Path,
         output_dir: &Path,
         key_column: &str,
-        delivery: DeliveryGuarantee,
         client: Arc<RemoteProcessClient>,
     ) -> Arc<LaminarDB> {
-        let db = file_source_database(checkpoint_dir, input_dir, key_column, delivery).await;
+        let db = file_source_database(checkpoint_dir, input_dir, key_column).await;
         db.register_remote_process_function(
             "activity",
             "events",
@@ -2969,13 +2950,7 @@ def handle(activations):
         output_dir: &Path,
         handler: Arc<dyn NativeProcessFunction>,
     ) -> Arc<LaminarDB> {
-        let db = file_source_database(
-            checkpoint_dir,
-            input_dir,
-            "account",
-            DeliveryGuarantee::BestEffort,
-        )
-        .await;
+        let db = file_source_database(checkpoint_dir, input_dir, "account").await;
         db.register_native_process_function("activity", "events", descriptor(), handler)
             .await
             .unwrap();
@@ -3106,7 +3081,6 @@ def handle(activations):
                 &input_dir,
                 &output_dir,
                 "account",
-                DeliveryGuarantee::BestEffort,
                 Arc::clone(client),
             )
             .await
@@ -3705,46 +3679,6 @@ def handle(activations):
         worker.await.unwrap().unwrap();
     }
 
-    #[tokio::test]
-    async fn python_at_least_once_requires_bound_dependencies() {
-        let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
-            return;
-        };
-        let worker = LocalPythonWorker::start(python_config(python))
-            .await
-            .unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let db = LaminarDB::builder()
-            .storage_dir(directory.path())
-            .checkpoint(laminar_core::streaming::StreamCheckpointConfig::default())
-            .delivery_guarantee(DeliveryGuarantee::AtLeastOnce)
-            .build()
-            .await
-            .unwrap();
-        db.execute(
-            "CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, \
-             ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
-        )
-        .await
-        .unwrap();
-        let error = db
-            .register_remote_process_function(
-                "activity",
-                "events",
-                worker.client().descriptor().clone(),
-                worker.client(),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("immutable dependency binding"),
-            "{error}"
-        );
-        assert!(db.process_functions().is_empty());
-        db.shutdown().await.unwrap();
-        worker.shutdown().await.unwrap();
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn supervised_python_worker_emits_through_running_database() {
         let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
@@ -3945,506 +3879,73 @@ def handle(activations):
         );
     }
 
-    fn environment_bound_python_config(
-        python: &str,
-        runtime: &Path,
-        directory: &Path,
-    ) -> LocalPythonWorkerConfig {
-        let handler_directory = directory.join("handlers");
-        std::fs::create_dir(&handler_directory).unwrap();
-        let repository = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut source =
-            std::fs::read_to_string(repository.join("examples/process_python/handler.py")).unwrap();
-        source.push_str("\nfrom environment_helper import check_runtime\ncheck_runtime()\n");
-        std::fs::write(handler_directory.join("environment_helper.py"),
-            "import sys\ndef check_runtime():\n    assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode\n").unwrap();
-        std::fs::write(
-            handler_directory.join("sitecustomize.py"),
-            "raise RuntimeError('site imports are forbidden')\n",
-        )
-        .unwrap();
-        let mut config = python_test_handler_config(python, &handler_directory, &source);
-        let manifest = directory.join("manifest.json");
-        std::fs::rename(&config.manifest, &manifest).unwrap();
-        config.manifest = manifest;
-        config.runtime_root = Some(runtime.to_path_buf());
-        repackage_python_environment(&config);
-        config
-    }
-
-    fn repackage_python_environment(config: &LocalPythonWorkerConfig) {
-        let mut descriptor = ProcessFunctionDescriptor::from_manifest_json(
-            &std::fs::read(&config.manifest).unwrap(),
-        )
-        .unwrap();
-        descriptor.implementation_digest = format!(
-            "{:x}",
-            Sha256::digest(std::fs::read(&config.handler_file).unwrap())
-        );
-        let mut roots = vec![config.handler_file.parent().unwrap().to_path_buf()];
-        roots.extend(config.python_paths.iter().cloned());
-        descriptor.python_environment = Some(
-            super::super::PythonEnvironmentBinding::capture(
-                config.runtime_root.as_ref().unwrap(),
-                &config.python,
-                &format!(
-                    "{}:{}",
-                    config.handler_file.file_stem().unwrap().to_str().unwrap(),
-                    config.function
-                ),
-                &roots,
-            )
-            .unwrap(),
-        );
-        std::fs::write(&config.manifest, descriptor.to_manifest_json().unwrap()).unwrap();
-    }
-
-    #[cfg(windows)]
-    fn bytecode_test_runtime(
-        python: &str,
-        runtime: &Path,
-        destination: &Path,
-    ) -> std::path::PathBuf {
-        let script = r#"
-from pathlib import Path
-import os
-import py_compile
-import shutil
-import sys
-
-runtime, executable, destination = map(Path, sys.argv[1:])
-destination.mkdir()
-shutil.copy2(executable, destination / executable.name)
-for library in runtime.glob('*.dll'):
-    shutil.copy2(library, destination / library.name)
-for name in ('Lib', 'DLLs'):
-    shutil.copytree(runtime / name, destination / name,
-                    ignore=shutil.ignore_patterns('site-packages', '__pycache__'))
-
-# encodings is imported before the interpreter executes -c or our bootstrap.
-source = destination / 'Lib' / 'encodings' / '__init__.py'
-original = source.read_bytes()
-poison = b"raise RuntimeError('early timestamp cache executed')\n"
-source.write_bytes(poison.ljust(len(original), b'\n'))
-os.utime(source, (1500000000, 1500000000))
-py_compile.compile(str(source), doraise=True,
-                   invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
-source.write_bytes(original)
-os.utime(source, (1500000000, 1500000000))
-"#;
-        let output = std::process::Command::new(python)
-            .args(["-I", "-S", "-B", "-c", script])
-            .arg(runtime)
-            .arg(python)
-            .arg(destination)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        destination.join(Path::new(python).file_name().unwrap())
-    }
-
-    #[cfg(windows)]
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn environment_bound_python_ignores_source_caches_before_and_after_startup() {
-        let (Ok(python), Some(runtime)) = (
-            std::env::var("LAMINAR_PROCESS_PYTHON"),
-            std::env::var_os("LAMINAR_PROCESS_PYTHON_RUNTIME_ROOT"),
-        ) else {
+    async fn a_worker_that_does_not_become_ready_is_reaped() {
+        let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
             return;
         };
-        let package = tempfile::tempdir().unwrap();
-        let runtime_copy = package.path().join("runtime");
-        let copied_python = bytecode_test_runtime(&python, Path::new(&runtime), &runtime_copy);
-        let control = std::process::Command::new(&copied_python)
-            .args(["-I", "-S", "-B", "-c", "pass"])
-            .output()
-            .unwrap();
-        assert!(!control.status.success());
-        assert!(String::from_utf8_lossy(&control.stderr).contains("early timestamp cache executed"));
-
-        let config = environment_bound_python_config(
-            copied_python.to_str().unwrap(),
-            &runtime_copy,
-            package.path(),
-        );
-        let handlers = config.handler_file.parent().unwrap();
-        let lazy = handlers.join("lazy_module.py");
-        let script = r#"
-from pathlib import Path
-import os
-import py_compile
-import sys
-
-root = Path(sys.argv[1])
-helper = root / 'environment_helper.py'
-original = helper.read_bytes()
-helper.write_bytes(b"raise RuntimeError('eager timestamp cache executed')\n"
-                  .ljust(len(original), b'\n'))
-os.utime(helper, (1500000000, 1500000000))
-py_compile.compile(str(helper), doraise=True,
-                   invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
-helper.write_bytes(original)
-os.utime(helper, (1500000000, 1500000000))
-
-for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
-                   ('unchecked_module', py_compile.PycInvalidationMode.UNCHECKED_HASH)]:
-    source = root / (name + '.py')
-    source.write_bytes(b'VALUE = 9\n')
-    os.utime(source, (1500000000, 1500000000))
-    py_compile.compile(str(source), doraise=True, invalidation_mode=mode)
-    source.write_bytes(b'VALUE = 1\n')
-    os.utime(source, (1500000001, 1500000001))
-"#;
-        let setup = std::process::Command::new(&python)
-            .args(["-I", "-S", "-B", "-c", script])
-            .arg(handlers)
-            .output()
-            .unwrap();
-        assert!(setup.status.success(), "{setup:?}");
-        let mut source = std::fs::read_to_string(&config.handler_file).unwrap();
-        source.push_str("\nimport unchecked_module\nassert unchecked_module.VALUE == 1\nbase_handle = handle\ndef handle(activations):\n    import lazy_module\n    assert lazy_module.VALUE == 1\n    return base_handle(activations)\n");
-        std::fs::write(&config.handler_file, source).unwrap();
-        repackage_python_environment(&config);
-        let descriptor = ProcessFunctionDescriptor::from_manifest_json(
-            &std::fs::read(&config.manifest).unwrap(),
-        )
-        .unwrap();
-        let worker = LocalPythonWorker::start(config.clone()).await.unwrap();
-
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
-        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
-        let attributes = std::fs::OpenOptions::new()
-            .access_mode(FILE_WRITE_ATTRIBUTES)
-            .open(&lazy)
-            .unwrap();
-        attributes
-            .set_times(std::fs::FileTimes::new().set_modified(modified))
-            .unwrap();
-        assert_eq!(
-            std::fs::metadata(&lazy).unwrap().modified().unwrap(),
-            modified
-        );
-        let mut roots = vec![handlers.to_path_buf()];
-        roots.extend(config.python_paths.iter().cloned());
-        let expected = descriptor.python_environment.unwrap();
-        let recaptured = super::super::PythonEnvironmentBinding::capture(
-            &runtime_copy,
-            &copied_python,
-            &expected.handler,
-            &roots,
-        )
-        .unwrap();
-        assert_eq!(expected, recaptured);
-
-        let storage = tempfile::tempdir().unwrap();
-        let db = checkpointed_python_database(storage.path(), &worker).await;
-        let mut portal = db
-            .open_subscription("activity", None, SubscribeStart::Tail)
-            .await
-            .unwrap();
-        db.source_untyped("events")
-            .unwrap()
-            .push_arrow(python_input("a", 60, 100_000))
-            .unwrap();
-        assert_eq!(next_process_total(&mut portal).await, 60);
-        db.shutdown().await.unwrap();
-        worker.shutdown().await.unwrap();
-    }
-
-    #[cfg(windows)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn environment_bound_python_blocks_file_edits_through_shutdown() {
-        let (Ok(python), Some(runtime)) = (
-            std::env::var("LAMINAR_PROCESS_PYTHON"),
-            std::env::var_os("LAMINAR_PROCESS_PYTHON_RUNTIME_ROOT"),
-        ) else {
-            return;
+        let is_running = |process_id: &str| {
+            std::process::Command::new("kill")
+                .args(["-0", process_id])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
         };
-        let package = tempfile::tempdir().unwrap();
-        let deployment = package.path().join("deployment");
-        std::fs::create_dir(&deployment).unwrap();
-        let config = environment_bound_python_config(&python, Path::new(&runtime), &deployment);
-        let lazy_module = config.handler_file.parent().unwrap().join("lazy_module.py");
-        std::fs::write(&lazy_module, b"VALUE = 1\n").unwrap();
-        let mut source = std::fs::read_to_string(&config.handler_file).unwrap();
-        source.push_str("\nbase_handle = handle\ndef handle(activations):\n    import lazy_module\n    assert lazy_module.VALUE == 1\n    return base_handle(activations)\n");
-        std::fs::write(&config.handler_file, &source).unwrap();
-        repackage_python_environment(&config);
-
-        let alias = package.path().join("alias");
-        let link = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&alias)
-            .arg(&deployment)
-            .output()
-            .unwrap();
-        assert!(link.status.success());
-        let mut linked_manifest = config.clone();
-        linked_manifest.manifest = alias.join("manifest.json");
-        let mut linked_handler = config.clone();
-        linked_handler.handler_file = alias
-            .join("handlers")
-            .join(config.handler_file.file_name().unwrap());
-        for linked in [linked_manifest, linked_handler] {
-            let error = LocalPythonWorker::start(linked).await.err().unwrap();
-            assert!(error.to_string().contains("unsupported"), "{error}");
-        }
-
-        let worker = LocalPythonWorker::start(config.clone()).await.unwrap();
-        for file in [&config.handler_file, &config.manifest, &lazy_module] {
-            assert_eq!(
-                std::fs::write(file, b"changed").unwrap_err().raw_os_error(),
-                Some(32)
-            );
-            assert!(std::fs::remove_file(file).is_err());
-        }
-        assert!(std::fs::rename(
-            config.handler_file.parent().unwrap(),
-            package.path().join("moved_handlers")
-        )
-        .is_err());
-        let moved = package.path().join("moved");
-        assert!(std::fs::rename(&deployment, &moved).is_err());
-        let storage = tempfile::tempdir().unwrap();
-        let db = checkpointed_python_database(storage.path(), &worker).await;
-        let mut portal = db
-            .open_subscription("activity", None, SubscribeStart::Tail)
-            .await
-            .unwrap();
-        db.source_untyped("events")
-            .unwrap()
-            .push_arrow(python_input("a", 60, 100_000))
-            .unwrap();
-        assert_eq!(next_process_total(&mut portal).await, 60);
-        db.shutdown().await.unwrap();
-        drop(portal);
-        drop(db);
-        worker.shutdown().await.unwrap();
-        std::fs::write(&lazy_module, b"VALUE = 2\n").unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&config.manifest)
-            .unwrap();
-        std::fs::rename(&deployment, &moved).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[derive(Clone, Copy)]
-    enum PythonStartupFailure {
-        Cancelled,
-        ReadinessTimeout,
-        HandlerError,
-    }
-
-    #[cfg(windows)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn environment_bound_python_reaps_failed_startup_before_releasing_guards() {
-        let (Ok(python), Some(runtime)) = (
-            std::env::var("LAMINAR_PROCESS_PYTHON"),
-            std::env::var_os("LAMINAR_PROCESS_PYTHON_RUNTIME_ROOT"),
-        ) else {
-            return;
-        };
-        for failure in [
-            PythonStartupFailure::Cancelled,
-            PythonStartupFailure::ReadinessTimeout,
-            PythonStartupFailure::HandlerError,
+        let patient = Duration::from_secs(15);
+        for (action, timeout, expected) in [
+            (
+                "raise RuntimeError('startup')",
+                patient,
+                Some("closed before readiness"),
+            ),
+            (
+                "time.sleep(25)",
+                Duration::from_secs(3),
+                Some("readiness timed out"),
+            ),
+            ("time.sleep(25)", patient, None),
         ] {
-            let package = tempfile::tempdir().unwrap();
-            let deployment = package.path().join("deployment");
-            std::fs::create_dir(&deployment).unwrap();
-            let mut config =
-                environment_bound_python_config(&python, Path::new(&runtime), &deployment);
-            let (timeout, action, expected) = match failure {
-                PythonStartupFailure::ReadinessTimeout => (
-                    Duration::from_secs(5),
-                    "time.sleep(25)",
-                    "readiness timed out",
-                ),
-                PythonStartupFailure::Cancelled => {
-                    (Duration::from_secs(30), "time.sleep(25)", "cancelled")
-                }
-                PythonStartupFailure::HandlerError => (
-                    Duration::from_secs(30),
-                    "raise RuntimeError('startup fixture failed')",
-                    "closed before readiness",
-                ),
-            };
-            config.timeout = timeout;
-            let marker = package.path().join("startup_pid");
+            let directory = tempfile::tempdir().unwrap();
+            let marker = directory.path().join("process-id");
             let marker_literal = serde_json::to_string(&marker.to_string_lossy()).unwrap();
-            std::fs::write(&config.handler_file, format!(
-                "import os, time\nfrom pathlib import Path\nPath({marker_literal}).write_text(str(os.getpid()))\n{action}\ndef handle(_activations):\n    return ()\n"
-            )).unwrap();
-            repackage_python_environment(&config);
-            let startup = tokio::spawn(LocalPythonWorker::start(config.clone()));
-            tokio::time::timeout(Duration::from_secs(15), async {
-                while !marker.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+            let mut config = python_test_handler_config(
+                &python,
+                directory.path(),
+                &format!(
+                    "import os, time\nfrom pathlib import Path\n\
+                     Path({marker_literal}).write_text(str(os.getpid()))\n{action}\n\
+                     def handle(_activations):\n    return ()\n"
+                ),
+            );
+            config.timeout = timeout;
+            let startup = tokio::spawn(LocalPythonWorker::start(config));
+            let process_id = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match std::fs::read_to_string(&marker) {
+                        Ok(process_id) if !process_id.is_empty() => break process_id,
+                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
                 }
             })
             .await
             .unwrap();
-            match failure {
-                PythonStartupFailure::Cancelled => {
-                    assert_eq!(
-                        std::fs::write(&config.handler_file, b"changed")
-                            .unwrap_err()
-                            .raw_os_error(),
-                        Some(32)
-                    );
-                    startup.abort();
-                    assert!(startup.await.err().unwrap().is_cancelled());
-                }
-                PythonStartupFailure::ReadinessTimeout | PythonStartupFailure::HandlerError => {
-                    let error = startup.await.unwrap().err().unwrap();
-                    assert!(error.to_string().contains(expected), "{error}");
-                }
+            if let Some(expected) = expected {
+                let error = startup.await.unwrap().err().unwrap();
+                assert!(error.to_string().contains(expected), "{error}");
+            } else {
+                startup.abort();
+                assert!(startup.await.err().unwrap().is_cancelled());
             }
             tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&config.handler_file)
-                        .is_ok()
-                    {
-                        break;
-                    }
+                while is_running(&process_id) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
-            .unwrap();
-            let process_id: u32 = std::fs::read_to_string(&marker).unwrap().parse().unwrap();
-            let status = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command"])
-                .arg(format!(
-                    "if (Get-Process -Id {process_id} -ErrorAction SilentlyContinue) {{ exit 1 }}"
-                ))
-                .status()
-                .unwrap();
-            assert!(
-                status.success(),
-                "startup worker {process_id} was not reaped"
-            );
-            std::fs::write(&config.handler_file, b"released").unwrap();
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&config.manifest)
-                .unwrap();
-            std::fs::rename(&deployment, package.path().join("released")).unwrap();
+            .expect("the startup worker was not reaped");
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn environment_bound_python_restores_and_rejects_dependency_drift() {
-        let (Ok(python), Some(runtime)) = (
-            std::env::var("LAMINAR_PROCESS_PYTHON"),
-            std::env::var_os("LAMINAR_PROCESS_PYTHON_RUNTIME_ROOT"),
-        ) else {
-            return;
-        };
-        let package = tempfile::tempdir().unwrap();
-        let config = environment_bound_python_config(&python, Path::new(&runtime), package.path());
-        let storage = tempfile::tempdir().unwrap();
-        for (amount, expected) in [(60, 60), (50, 110)] {
-            let worker = LocalPythonWorker::start(config.clone()).await.unwrap();
-            let db = checkpointed_python_database(storage.path(), &worker).await;
-            let mut portal = db
-                .open_subscription("activity", None, SubscribeStart::Tail)
-                .await
-                .unwrap();
-            db.source_untyped("events")
-                .unwrap()
-                .push_arrow(python_input("a", amount, 100_000))
-                .unwrap();
-            assert_eq!(next_process_total(&mut portal).await, expected);
-            db.checkpoint().await.unwrap();
-            db.shutdown().await.unwrap();
-            drop(portal);
-            drop(db);
-            worker.shutdown().await.unwrap();
-        }
-        assert!(!config
-            .handler_file
-            .parent()
-            .unwrap()
-            .join("__pycache__")
-            .exists());
-        let original = ProcessFunctionDescriptor::from_manifest_json(
-            &std::fs::read(&config.manifest).unwrap(),
-        )
-        .unwrap();
-        let helper = config
-            .handler_file
-            .parent()
-            .unwrap()
-            .join("environment_helper.py");
-        let mut source = std::fs::read(&helper).unwrap();
-        source.extend_from_slice(b"\n# Dependency rebuild\n");
-        std::fs::write(helper, source).unwrap();
-        let error = LocalPythonWorker::start(config.clone())
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("environment differs"), "{error}");
-        repackage_python_environment(&config);
-        let worker = LocalPythonWorker::start(config).await.unwrap();
-        assert_eq!(
-            original.implementation_digest,
-            worker.client().descriptor().implementation_digest
-        );
-        assert_ne!(
-            original.python_environment,
-            worker.client().descriptor().python_environment
-        );
-        let db = LaminarDB::builder()
-            .storage_dir(storage.path())
-            .checkpoint(laminar_core::streaming::StreamCheckpointConfig::default())
-            .build()
-            .await
-            .unwrap();
-        db.execute("CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)").await.unwrap();
-        db.register_remote_process_function(
-            "activity",
-            "events",
-            worker.client().descriptor().clone(),
-            worker.client(),
-        )
-        .await
-        .unwrap();
-        let error = db.start().await.unwrap_err();
-        assert!(
-            error.to_string().contains("checkpoint pipeline identity"),
-            "{error}"
-        );
-        db.shutdown().await.unwrap();
-        drop(db);
-        let stronger = tempfile::tempdir().unwrap();
-        let db = LaminarDB::builder()
-            .storage_dir(stronger.path())
-            .checkpoint(laminar_core::streaming::StreamCheckpointConfig::default())
-            .delivery_guarantee(DeliveryGuarantee::AtLeastOnce)
-            .build()
-            .await
-            .unwrap();
-        db.execute("CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)").await.unwrap();
-        let error = db
-            .register_remote_process_function(
-                "activity",
-                "events",
-                worker.client().descriptor().clone(),
-                worker.client(),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("immutable dependency binding"),
-            "{error}"
-        );
-        db.shutdown().await.unwrap();
-        worker.shutdown().await.unwrap();
     }
 
     #[cfg(any(unix, windows))]
@@ -4528,16 +4029,7 @@ for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
             .expect("Python worker did not exit during the uncheckpointed invocation");
         assert!(!crash_marker.exists());
         assert!(worker.shutdown().await.is_err());
-        let fault = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(fault) = first.last_fault() {
-                    break fault;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("database did not observe the failed worker invocation");
+        let fault = super::wait_for_fault(&first).await;
         assert!(
             fault.contains("process worker invocation failed"),
             "{fault}"
@@ -4589,7 +4081,6 @@ for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
             &input_dir,
             &output_dir,
             "key",
-            DeliveryGuarantee::BestEffort,
             worker.client(),
         )
         .await;
@@ -4620,13 +4111,7 @@ for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
             .expect("Python worker did not exit during the pending file input");
         assert!(!crash_marker.exists());
         assert!(worker.shutdown().await.is_err());
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while first.last_fault().is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("database did not observe the failed worker invocation");
+        super::wait_for_fault(&first).await;
         assert!(first.shutdown().await.is_err());
         drop(portal);
         drop(first);
@@ -4637,7 +4122,6 @@ for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
             &input_dir,
             &output_dir,
             "key",
-            DeliveryGuarantee::BestEffort,
             replacement.client(),
         )
         .await;
@@ -4737,7 +4221,6 @@ for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
                 &input_dir,
                 &output_dir,
                 "account",
-                DeliveryGuarantee::BestEffort,
                 Arc::clone(client),
             )
             .await
@@ -4766,44 +4249,44 @@ for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
 
     #[cfg(feature = "files")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn best_effort_file_source_and_sink_replay_same_activation_after_host_termination() {
+    async fn file_source_and_sink_replay_the_same_activation_after_host_termination() {
         assert_file_replay_after_host_termination(
             HostFailureCut::PendingInvocation,
             FileHostRuntime::RemoteRust,
-            "process_function::tests::remote_pipeline::best_effort_file_source_and_sink_replay_same_activation_after_host_termination",
+            "process_function::tests::remote_pipeline::file_source_and_sink_replay_the_same_activation_after_host_termination",
         )
         .await;
     }
 
     #[cfg(feature = "files")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn best_effort_file_sink_republishes_after_uncheckpointed_host_termination() {
+    async fn file_sink_republishes_after_uncheckpointed_host_termination() {
         assert_file_replay_after_host_termination(
             HostFailureCut::PublishedOutput,
             FileHostRuntime::RemoteRust,
-            "process_function::tests::remote_pipeline::best_effort_file_sink_republishes_after_uncheckpointed_host_termination",
+            "process_function::tests::remote_pipeline::file_sink_republishes_after_uncheckpointed_host_termination",
         )
         .await;
     }
 
     #[cfg(feature = "files")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn best_effort_native_replays_pending_file_after_host_termination() {
+    async fn native_function_replays_pending_file_after_host_termination() {
         assert_file_replay_after_host_termination(
             HostFailureCut::PendingInvocation,
             FileHostRuntime::NativeRust,
-            "process_function::tests::remote_pipeline::best_effort_native_replays_pending_file_after_host_termination",
+            "process_function::tests::remote_pipeline::native_function_replays_pending_file_after_host_termination",
         )
         .await;
     }
 
     #[cfg(feature = "files")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn best_effort_native_republishes_file_after_host_termination() {
+    async fn native_function_republishes_file_after_host_termination() {
         assert_file_replay_after_host_termination(
             HostFailureCut::PublishedOutput,
             FileHostRuntime::NativeRust,
-            "process_function::tests::remote_pipeline::best_effort_native_republishes_file_after_host_termination",
+            "process_function::tests::remote_pipeline::native_function_republishes_file_after_host_termination",
         )
         .await;
     }
@@ -4830,7 +4313,6 @@ for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
             &input_dir,
             &output_dir,
             "key",
-            DeliveryGuarantee::BestEffort,
             Arc::new(client),
         )
         .await;
@@ -4964,7 +4446,6 @@ for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
             &input_dir,
             &output_dir,
             "key",
-            DeliveryGuarantee::BestEffort,
             replacement.client(),
         )
         .await;
@@ -5023,7 +4504,6 @@ for name, mode in [('lazy_module', py_compile.PycInvalidationMode.TIMESTAMP),
         bytes.extend_from_slice(b"\n# changed after packaging\n");
         std::fs::write(&changed, bytes).unwrap();
         let error = LocalPythonWorker::start(LocalPythonWorkerConfig {
-            runtime_root: None,
             python: "python".into(),
             manifest: example.join("manifest.json"),
             handler_file: changed,
