@@ -22,7 +22,7 @@ mod local_catalog;
 #[path = "common/local_migration.rs"]
 mod local_migration;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,8 +82,30 @@ async fn reopen(storage: &Path) -> Arc<LaminarDB> {
     open(storage, DELIVERY, &[] as &[&str]).await
 }
 
-fn committed_epochs(storage: &Path) -> usize {
-    std::fs::read_dir(storage.join("committed-checkpoints")).map_or(0, Iterator::count)
+fn children(directory: PathBuf) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+}
+
+/// Whether `object` is the index of a committed checkpoint, not the seal that a start leaves in the
+/// place of one that a kill interrupted.
+fn is_committed_index(object: &Path) -> bool {
+    std::fs::read(object)
+        .ok()
+        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+        .is_some_and(|body| body.get("candidate").is_none())
+}
+
+/// Counts the stored indexes and not their directories, because a kill during retention can leave
+/// the empty directories of an index that it has deleted.
+fn committed_checkpoints(storage: &Path) -> usize {
+    children(storage.join("committed-checkpoints"))
+        .flat_map(children)
+        .flat_map(children)
+        .filter(|object| is_committed_index(object))
+        .count()
 }
 
 /// Waits until retention leaves only the latest committed checkpoint.
@@ -91,7 +113,7 @@ async fn assert_parents_retired(storage: &Path) {
     wait_for(
         "the parent's committed checkpoints remain",
         Duration::from_millis(100),
-        async || (committed_epochs(storage) <= 1).then_some(()),
+        async || (committed_checkpoints(storage) == 1).then_some(()),
     )
     .await;
 }
