@@ -5,8 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{Array as _, Int64Array};
-use arrow_schema::DataType;
+use arrow_array::Int64Array;
 
 use super::{wait_until, DeltaSoakStorage};
 
@@ -31,12 +30,16 @@ impl DeltaOutput {
         }
     }
 
-    /// Require no id twice and none outside `0..rows` after kill round `round`, with `rows` read
-    /// once the scan has returned, so it covers every id the scan saw.
-    pub fn assert_round_once(&self, round: u64, rows: impl FnOnce() -> u64) -> Seen {
+    /// Require no id twice and none outside `0..rows` after `round`, with `rows` read once the scan
+    /// has returned, so it covers every id the scan saw.
+    pub fn assert_round_once(
+        &self,
+        round: impl std::fmt::Display,
+        rows: impl FnOnce() -> u64,
+    ) -> Seen {
         let seen = self
             .counts(rows)
-            .unwrap_or_else(|error| panic!("read the Delta output after round {round}: {error}"));
+            .unwrap_or_else(|error| panic!("read the Delta output after {round}: {error}"));
         seen.assert_no_duplicates();
         seen
     }
@@ -68,44 +71,67 @@ impl DeltaOutput {
 
     /// Every committed id, as often as the table holds it.
     fn ids(&self) -> Result<Vec<i64>, String> {
-        let batches = self.runtime.block_on(async {
-            let uri = deltalake::ensure_table_uri(&self.table_uri)
-                .map_err(|error| format!("invalid Delta table URI: {error}"))?;
-            let table = deltalake::open_table_with_storage_options(uri, self.options.clone())
-                .await
-                .map_err(|error| format!("open Delta output: {error}"))?;
-            let context = deltalake::datafusion::prelude::SessionContext::new();
-            table
-                .update_datafusion_session(&context.state())
-                .map_err(|error| format!("register Delta object store: {error}"))?;
-            let provider = table
-                .table_provider()
-                .build()
-                .await
-                .map_err(|error| format!("build Delta table provider: {error}"))?;
-            context
-                .register_table("delta_output", Arc::new(provider))
-                .map_err(|error| format!("register Delta output: {error}"))?;
-            context
-                .sql(&format!("SELECT {} FROM delta_output", self.column))
-                .await
-                .map_err(|error| format!("plan Delta scan: {error}"))?
-                .collect()
-                .await
-                .map_err(|error| format!("scan Delta output: {error}"))
-        })?;
-        let mut ids = Vec::new();
-        for batch in batches {
-            let column = arrow_cast::cast(batch.column(0), &DataType::Int64)
-                .map_err(|error| format!("cast Delta {}: {error}", self.column))?;
-            let column = column
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or("Delta id column did not cast to Int64")?;
-            ids.extend((0..column.len()).map(|row| column.value(row)));
-        }
-        Ok(ids)
+        let sql = format!("SELECT CAST({} AS BIGINT) FROM t", self.column);
+        let rows = self.runtime.block_on(query_table::<1>(
+            &self.table_uri,
+            self.options.clone(),
+            &sql,
+        ))?;
+        Ok(rows.into_iter().map(|[id]| id).collect())
     }
+}
+
+pub(super) async fn open_table(
+    uri: &str,
+    options: HashMap<String, String>,
+) -> Result<deltalake::DeltaTable, String> {
+    let location = deltalake::ensure_table_uri(uri)
+        .map_err(|error| format!("invalid Delta table URI: {error}"))?;
+    deltalake::open_table_with_storage_options(location, options)
+        .await
+        .map_err(|error| format!("open {uri}: {error}"))
+}
+
+/// The BIGINT rows that `sql` returns over the current snapshot of the Delta table at `uri`,
+/// registered as `t`.
+pub(super) async fn query_table<const N: usize>(
+    uri: &str,
+    options: HashMap<String, String>,
+    sql: &str,
+) -> Result<Vec<[i64; N]>, String> {
+    let table = open_table(uri, options).await?;
+    let context = deltalake::datafusion::prelude::SessionContext::new();
+    table
+        .update_datafusion_session(&context.state())
+        .map_err(|error| format!("register the Delta object store: {error}"))?;
+    let provider = table
+        .table_provider()
+        .build()
+        .await
+        .map_err(|error| format!("Delta table provider: {error}"))?;
+    context
+        .register_table("t", Arc::new(provider))
+        .map_err(|error| format!("register {uri}: {error}"))?;
+    let batches = context
+        .sql(sql)
+        .await
+        .map_err(|error| format!("plan {sql}: {error}"))?
+        .collect()
+        .await
+        .map_err(|error| format!("scan {uri}: {error}"))?;
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| column.as_any().downcast_ref::<Int64Array>())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("{sql} returned a column that is not BIGINT"))?;
+        rows.extend(
+            (0..batch.num_rows()).map(|row| std::array::from_fn(|i| columns[i].value(row))),
+        );
+    }
+    Ok(rows)
 }
 
 /// How often the table holds each id of the input's ids `0..rows`.

@@ -3,7 +3,6 @@
 //! with the wall time, and a filter keeps only the trades priced with their key's rate, so a wrong
 //! or missing join shows as a lost id.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -106,25 +105,6 @@ fn reports_rates_watermark(nodes: &[Node]) -> bool {
         node.metric_with_labels("laminardb_source_watermark_ms", &["source=\"rates\""])
             .is_some_and(|watermark| watermark > 0.0)
     })
-}
-
-/// Every node whose log shows it opened the rates source, which must be more than one. Logs are
-/// appended across restarts, and a survivor may hold the source only for the seconds before the
-/// dead owner rejoins, too briefly to count events on.
-pub(super) fn rates_owners(nodes: &[Node]) -> BTreeSet<usize> {
-    const OPENED: &str = "placed singleton source opened on this node source=rates";
-    let owners: BTreeSet<usize> = nodes
-        .iter()
-        .filter(|node| {
-            std::fs::read_to_string(&node.log_path).is_ok_and(|log| log.contains(OPENED))
-        })
-        .map(|node| node.id)
-        .collect();
-    assert!(
-        owners.len() > 1,
-        "only node {owners:?} ever opened the rates source: it never moved"
-    );
-    owners
 }
 
 /// A background thread that runs `work` until stopped and returns its count.

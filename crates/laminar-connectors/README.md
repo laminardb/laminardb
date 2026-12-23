@@ -15,7 +15,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 |-----------|-------------|----------|--------|
 | Kafka | `kafka` | Replayable ALO with typed record metadata; exact-certified input for coordinated EO pipelines | Implemented |
 | PostgreSQL CDC | `postgres-cdc` | Logical replication of one table as typed keyed upserts or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and in a cluster on one node at a time | Implemented |
-| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations, a retractable changelog or typed rows of inserted documents; optional initial snapshot; exactly-once on a replica set; in a cluster `history` and `document` without a snapshot, on one node at a time (`document` as a temporal join's right side) | Implemented |
+| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations, a retractable changelog or typed rows of inserted documents; optional initial snapshot; exactly-once on a replica set; in a cluster, on one node at a time (`document` as a temporal join's right side) | Implemented |
 | NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence and the source is exactly-once certified, embedded/single-node, and in a cluster on one node at a time, or with `splits` one channel per subject partition on its vnode owner ([replay](#nats-jetstream-replay)) | Implemented |
 | RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time except with `FORMAT FPML` ([guide](../../docs/RABBITMQ.md)) | Implemented |
 | IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set and a format other than FPML ([guide](../../docs/IBMMQ.md)) | Implemented |
@@ -35,9 +35,8 @@ composition before any connector I/O.
 
 `mongodb-cdc` reads one collection's change stream with the official Rust driver and delivers it
 straight to sinks: MongoDB → LaminarDB → destinations, with no broker in between. It runs in
-embedded and single-node server mode. A cluster runs `history` or `document` with
-`snapshot.mode=never` on one node at a time ([Cluster](#cluster)), and rejects the initial copy,
-which `changelog` needs, and `insert`.
+embedded and single-node server mode, and in a cluster on one node at a time
+([Cluster](#cluster)).
 
 New to it? [Try it locally](#try-mongodb-cdc-locally) first.
 
@@ -323,7 +322,7 @@ GROUP BY symbol, TUMBLE(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE;
   because a copied document carries no insert time.
 - At-least-once, a replay after a crash can append a document again, and its `_id` identifies
   it; [exactly-once](#delivery-recovery-and-failures) into an exactly-once sink appends each
-  document once. Embedded and single-node only; a cluster rejects it.
+  document once.
 
 #### Quiet collections
 
@@ -357,8 +356,8 @@ FROM "mongodb-cdc" ('connection.uri' = '...', 'database' = 'market', 'collection
   cannot read, it logs a warning once and the change time advances only with changes.
 - It needs `change.time.column`, so `output.mode=document`, or `insert` with
   `snapshot.mode=never`. In embedded and single-node mode, set it when the source is created: a
-  checkpointed pipeline refuses a changed source definition. A cluster runs it with
-  `output.mode=document` ([Cluster](#cluster)).
+  checkpointed pipeline refuses a changed source definition. A cluster runs it only with
+  `output.mode=document` and `snapshot.mode=never` ([Cluster](#cluster)).
 
 A timestamp held in each inserted document, such as a trade's execution time, can advance the
 same way. `event.time.idle.column` names it and `event.time.idle.max.lag.ms` declares the most a
@@ -404,6 +403,12 @@ token's contents.
 - The copy must finish within the server's `minSnapshotHistoryWindowInSeconds` (default 300 s)
   and the oplog must still hold *T*; otherwise the source fails and names the recovery
   action: empty the targets and restart with fresh pipeline state.
+- The window runs from *T* and includes every restart and failover during the copy, so size it
+  for the copy plus those. For example, on each member that serves the copy:
+  `db.adminCommand({ setParameter: 1, minSnapshotHistoryWindowInSeconds: 3600 })`. A longer
+  window keeps more history on the server's disk. The source logs `MongoDB CDC initial copy
+  started` and `MongoDB CDC initial copy finished` with `snapshot_age_secs`, the part of the
+  window used so far.
 - Supported on replica sets only, because `_id` need not be unique across shards. It needs
   checkpointing and at-least-once or exactly-once delivery. With manual checkpoints (no
   interval), the copy starts after the first `checkpoint()` and logs that it is waiting.
@@ -463,21 +468,28 @@ token's contents.
   opens it. Until a checkpoint commits its position, a restart starts at the latest change again,
   as a single node does before its first checkpoint. Under exactly-once, nothing it read before
   then was published.
-- A source that a topology change adds to a running cluster starts at the stream position
-  recorded when the change was sealed. That position must still be in the oplog when the owner
-  opens the source.
-- A position MongoDB refuses, such as one the oplog no longer holds or one of a recreated
-  collection, faults the source. Cluster recovery restores the same checkpoint, so the cluster
-  keeps retrying recovery until the source is reset.
-- `output.mode=document` runs the same way. In a cluster an upsert source may only be a
+- With `snapshot.mode=initial` the owner copies the collection first. When it fails or the
+  source moves during the copy, the next owner continues after the last checkpointed `_id` at the
+  same snapshot time, and the time that takes counts towards the
+  [snapshot window](#initial-snapshot).
+- A source that a topology change adds to a running cluster needs `snapshot.mode=never` and
+  starts at the stream position recorded when the change was sealed. That position must still be
+  in the oplog when the owner opens the source. A `changelog` source always copies, so it has to
+  be there when the cluster first starts.
+- A failure that a restart cannot clear stops the source: a position MongoDB refuses, such as one
+  the oplog no longer holds or one of a recreated collection, a copy that outlasts the snapshot
+  window, or an update that `output.mode=insert` meets. Cluster recovery restores the same
+  checkpoint, so the cluster keeps retrying recovery until the pipeline is reset. After a copy,
+  reset it onto empty targets.
+- Every output mode runs. With `output.mode=document`, an upsert source, a cluster allows only a
   temporal join's right side, with the watermark on `change.time.column`, or an interval join's
   input when its `PRIMARY KEY` holds every join column and the watermarked event-time column
-  (such as a `TIMESTAMP` `_id`). The initial copy is rejected in a cluster, so a document joins
-  only once a change after the source's start emits it.
-- [`change.time.idle.advance`](#quiet-collections) runs with `output.mode=document`: the node
-  that follows the change stream reports the time.
-- `snapshot.mode=initial`, `output.mode=insert` and the MongoDB sink's `write.mode=cdc_replay`
-  are rejected in a cluster.
+  (such as a `TIMESTAMP` `_id`). With `snapshot.mode=never` a document joins only once a change
+  after the source's start emits it.
+- [`change.time.idle.advance`](#quiet-collections) needs `output.mode=document` with
+  `snapshot.mode=never`: the node that follows the change stream reports the time.
+  `event.time.idle.column` and the MongoDB sink's `write.mode=cdc_replay` are rejected in a
+  cluster.
 
 ### PostgreSQL CDC
 

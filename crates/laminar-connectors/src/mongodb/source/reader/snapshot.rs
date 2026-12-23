@@ -52,6 +52,12 @@ pub(super) async fn choose_snapshot_time(
     })
 }
 
+/// Seconds since the snapshot time `at` by this node's clock. `MongoDB` serves reads at `at` only
+/// for `minSnapshotHistoryWindowInSeconds`, so the copy must finish before the age reaches it.
+pub(super) fn age_secs(at: Timestamp) -> i64 {
+    (laminar_core::time::now_unix_millis() / 1_000 - i64::from(at.time)).max(0)
+}
+
 /// Wait until a checkpoint carrying the fresh snapshot cut is durable. Copying before that
 /// would let a crash restart a new cut over partially written targets. `Ok(false)` = shutdown.
 pub(super) async fn await_committed_cut(

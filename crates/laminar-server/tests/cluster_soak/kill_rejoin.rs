@@ -53,6 +53,55 @@ pub(super) fn record_consumers(nodes: &[Node], consumers: &mut BTreeSet<usize>) 
     );
 }
 
+/// When `node` last opened the placed source `name`: the fixed-width UTC timestamp its log line
+/// starts with.
+#[cfg(any(
+    feature = "mongodb-cdc",
+    all(feature = "postgres-cdc", feature = "postgres-sink")
+))]
+fn last_opened(node: &Node, name: &str) -> Option<String> {
+    let opened = format!("placed singleton source opened on this node source={name} ");
+    let log = node.log_since(0);
+    let line = log.lines().rfind(|line| line.contains(&opened))?;
+    line.split_whitespace().next().map(str::to_owned)
+}
+
+/// Every node whose log shows it opened the placed source `name`, which must be more than one.
+/// Logs are appended across restarts, and a survivor may hold the source only for the seconds
+/// before the dead owner rejoins, too briefly to count events on.
+#[cfg(any(
+    feature = "mongodb-cdc",
+    all(feature = "postgres-cdc", feature = "postgres-sink")
+))]
+pub(super) fn source_owners(nodes: &[Node], name: &str) -> BTreeSet<usize> {
+    let owners: BTreeSet<usize> = nodes
+        .iter()
+        .filter(|node| last_opened(node, name).is_some())
+        .map(|node| node.id)
+        .collect();
+    assert!(
+        owners.len() > 1,
+        "only node {owners:?} ever opened source {name}: it never moved"
+    );
+    owners
+}
+
+/// The node that opened the placed source `name` last.
+#[cfg(all(
+    feature = "mongodb-cdc",
+    feature = "delta-lake-s3",
+    feature = "postgres-cdc",
+    feature = "postgres-sink"
+))]
+pub(super) fn source_reader(nodes: &[Node], name: &str) -> usize {
+    nodes
+        .iter()
+        .filter_map(|node| Some((last_opened(node, name)?, node.id)))
+        .max()
+        .unwrap_or_else(|| panic!("no node ever opened source {name}"))
+        .1
+}
+
 /// Each node's `metric`, zero where a node does not report it.
 #[cfg(any(
     feature = "delta-lake-s3",
@@ -426,6 +475,36 @@ pub(super) fn paused_reader_round(
         &format!("one node to read {input}"),
     );
     let before = per_node(nodes, EVENTS_INGESTED);
+    pause_reader(
+        nodes,
+        live,
+        settings,
+        input,
+        reader,
+        |nodes| {
+            nodes.iter().any(|node| {
+                node.id != reader
+                    && node
+                        .metric(EVENTS_INGESTED)
+                        .is_some_and(|rows| rows > before[node.id])
+            })
+        },
+        latest,
+    )
+}
+
+/// [`paused_reader_round`] for the known `reader`, with `taken_over` telling from the nodes whether a
+/// survivor reads `input` instead.
+#[cfg(any(feature = "delta-lake-s3", feature = "mongodb-cdc"))]
+pub(super) fn pause_reader(
+    nodes: &mut [Node],
+    live: &mut dyn FnMut(),
+    settings: &SoakSettings,
+    input: &str,
+    reader: usize,
+    taken_over: impl Fn(&[Node]) -> bool,
+    latest: DurableCheckpointStatus,
+) -> DurableCheckpointStatus {
     let paused = nodes[reader].pause();
     eprintln!("soak: SIGSTOP delivered to node {reader}, which reads {input}");
     let survived = wait_for_converged_durable_checkpoint(
@@ -439,16 +518,43 @@ pub(super) fn paused_reader_round(
         settings.recovery_ceiling,
         || {
             live();
-            nodes.iter().any(|node| {
-                node.id != reader
-                    && node
-                        .metric(EVENTS_INGESTED)
-                        .is_some_and(|rows| rows > before[node.id])
-            })
+            taken_over(nodes)
         },
     );
     eprintln!("soak: a survivor reads {input} in place of node {reader}");
     paused.resume_until_fenced_exit(settings.recovery_ceiling);
+    rejoin(
+        nodes,
+        live,
+        reader,
+        settings,
+        CHECKPOINTS_COMPLETED,
+        survived,
+    )
+}
+
+/// Kill node `reader`, which reads `input`, and wait in `await_successor` for a survivor to read on
+/// in its place. Returns the checkpoint the cluster commits after the node rejoined.
+#[cfg(all(feature = "postgres-cdc", feature = "postgres-sink"))]
+pub(super) fn kill_reader(
+    nodes: &mut [Node],
+    live: &mut dyn FnMut(),
+    settings: &SoakSettings,
+    input: &str,
+    reader: usize,
+    await_successor: impl FnOnce(&mut [Node], &mut dyn FnMut()),
+    latest: DurableCheckpointStatus,
+) -> DurableCheckpointStatus {
+    let failover_deadline = Instant::now() + settings.recovery_ceiling;
+    nodes[reader].kill9();
+    eprintln!("soak: kill -9 delivered to node {reader}, which reads {input}");
+    let survived = wait_for_converged_durable_checkpoint(
+        nodes,
+        failover_deadline,
+        &format!("survivor progress after the reader of {input} was killed"),
+        Some(latest),
+    );
+    await_successor(nodes, live);
     rejoin(
         nodes,
         live,

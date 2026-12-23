@@ -27,7 +27,7 @@ pub(super) fn require(config: &MongoDbSourceConfig) -> Result<(), ConnectorError
         return Ok(());
     }
     Err(ConnectorError::ConfigurationError(
-        "a MongoDB CDC source starts sealed only with snapshot.mode=never".into(),
+        "a MongoDB CDC source added to a running cluster needs snapshot.mode=never; one that copies its collection has to be there when the cluster first starts".into(),
     ))
 }
 

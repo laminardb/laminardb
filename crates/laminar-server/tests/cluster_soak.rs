@@ -137,6 +137,16 @@ mod iceberg_source;
 ))]
 #[path = "cluster_soak/keyed_sinks.rs"]
 mod keyed_sinks;
+// Its two legs write to different outputs, so the module needs the features of both.
+#[cfg(all(
+    feature = "kafka",
+    feature = "mongodb-cdc",
+    feature = "delta-lake-s3",
+    feature = "postgres-cdc",
+    feature = "postgres-sink"
+))]
+#[path = "cluster_soak/mongodb_copy_source.rs"]
+mod mongodb_copy_source;
 #[cfg(all(feature = "kafka", feature = "mongodb-cdc"))]
 #[path = "cluster_soak/mongodb_document_source.rs"]
 mod mongodb_document_source;
@@ -2429,7 +2439,8 @@ impl Node {
             .arg(&self.config_path)
             .env(
                 "RUST_LOG",
-                "laminardb=info,laminar_server=info,laminar_db=info,laminar_core=info",
+                "laminardb=info,laminar_server=info,laminar_db=info,laminar_core=info,\
+                 laminar_connectors=info",
             )
             .env("NO_COLOR", "1")
             .env_remove(SOAK_LAMINARDB_EXE_ENV)
