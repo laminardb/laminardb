@@ -2404,6 +2404,17 @@ async fn checkpoint_drain_leaves_a_peer_backlog_queued_when_nothing_else_is_pend
 }
 
 #[cfg(feature = "cluster")]
+#[tokio::test]
+async fn event_time_without_rows_does_not_hold_a_cluster_checkpoint() {
+    let mut backlog = certified_peer_backlog(5).await;
+    let aggregate = backlog.graph.find_node("sum").unwrap();
+    drain_certified_output(&mut backlog, true).await;
+    backlog.graph.nodes[aggregate].frontier_pending = true;
+    assert!(backlog.graph.frontier_step_due(aggregate));
+    assert!(backlog.graph.checkpoint_is_quiescent());
+}
+
+#[cfg(feature = "cluster")]
 struct ThreeNodeAlignmentHarness {
     graph: OperatorGraph,
     local_receiver: Arc<laminar_core::shuffle::ShuffleReceiver>,
@@ -6314,6 +6325,149 @@ async fn checkpoint_drain_bypasses_query_budget_and_emits_each_row_once() {
         0,
         "a drained edge is not replayed"
     );
+}
+
+/// `trades` feeds `kept`, which feeds `window`, behind a root that uses up the 1 ns query budget.
+/// Also returns the frontiers `window` last ran with.
+fn over_budget_chain() -> (OperatorGraph, Arc<parking_lot::Mutex<Vec<InputFrontier>>>) {
+    let window_input = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mut graph = test_graph();
+    graph
+        .place_operator_node("delay", Box::new(DelayOperator), 1)
+        .unwrap();
+    let source = graph.ensure_source_node("trades");
+    let kept = graph
+        .place_operator_node("kept", Box::new(SourcePassthrough), 1)
+        .unwrap();
+    let window = graph
+        .place_operator_node(
+            "window",
+            Box::new(RichFrontierProbe(Arc::clone(&window_input))),
+            1,
+        )
+        .unwrap();
+    graph.add_edge(source, kept, 0);
+    graph.add_edge(kept, window, 0);
+    graph.topo_dirty = true;
+    graph.set_query_budget_ns(1);
+    (graph, window_input)
+}
+
+#[tokio::test]
+async fn event_time_without_rows_crosses_operators_deferred_over_budget() {
+    let (mut graph, window_input) = over_budget_chain();
+    let no_rows = FxHashMap::default();
+
+    graph.execute_cycle(&no_rows, 100, None).await.unwrap();
+    assert!(window_input.lock().is_empty());
+    assert!(graph.has_deferred_work());
+    assert!(graph.has_runnable_deferred_work());
+    assert_eq!(
+        graph.take_cycle_deferrals(),
+        (false, FxHashSet::default()),
+        "no row waits, so no source cursor is withheld"
+    );
+
+    graph.execute_cycle(&no_rows, 100, None).await.unwrap();
+    assert_eq!(*window_input.lock(), [InputFrontier::from_watermark(100)]);
+    assert!(!graph.has_deferred_work());
+}
+
+#[tokio::test]
+async fn checkpoint_drain_delivers_event_time_deferred_over_budget_once() {
+    let (mut graph, window_input) = over_budget_chain();
+    graph
+        .execute_cycle(&FxHashMap::default(), 100, None)
+        .await
+        .unwrap();
+    assert!(!graph.checkpoint_is_quiescent());
+
+    graph
+        .execute_checkpoint_pass(GraphExecutionMode::CheckpointDrain, 100, None)
+        .await
+        .unwrap();
+    assert_eq!(*window_input.lock(), [InputFrontier::from_watermark(100)]);
+    assert!(graph.checkpoint_is_quiescent());
+
+    window_input.lock().clear();
+    graph
+        .execute_checkpoint_pass(GraphExecutionMode::CheckpointDrain, 100, None)
+        .await
+        .unwrap();
+    assert!(
+        window_input.lock().is_empty(),
+        "event time that has not moved is not delivered again"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_input_is_delivered_after_its_last_buffered_rows_are_read() {
+    let window_input = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mut graph = test_graph();
+    let source = graph.ensure_source_node("trades");
+    let filter = graph
+        .place_operator_node("filter", Box::new(RichFrontierProbe(Arc::default())), 1)
+        .unwrap();
+    let window = graph
+        .place_operator_node(
+            "window",
+            Box::new(RichFrontierProbe(Arc::clone(&window_input))),
+            1,
+        )
+        .unwrap();
+    graph.add_edge(source, filter, 0);
+    graph.add_edge(filter, window, 0);
+    graph.topo_dirty = true;
+    let idle = InputFrontier {
+        watermark: Some(100),
+        idle: true,
+    };
+    graph
+        .execute_cycle(
+            &FxHashMap::default(),
+            100,
+            Some(&FxHashMap::from_iter([(Arc::from("trades"), idle)])),
+        )
+        .await
+        .unwrap();
+    assert!(!graph.has_deferred_work());
+
+    prefill_port(&mut graph, filter, 0, vec![test_batch()]);
+    let mut results = FxHashMap::default();
+    for node in [window, filter] {
+        graph
+            .execute_single_operator(node, 100, &mut results, GraphExecutionMode::Normal)
+            .await
+            .unwrap();
+    }
+    assert!(
+        !window_input.lock()[0].idle,
+        "the window ran while its input still had a row to read"
+    );
+    assert!(graph.has_deferred_work());
+}
+
+#[tokio::test]
+async fn a_failed_event_time_step_does_not_keep_the_graph_awake() {
+    let mut graph = test_graph();
+    let orders = graph.ensure_source_node("orders");
+    let failing = graph
+        .place_operator_node("failing", Box::new(AlwaysFailOperator), 1)
+        .unwrap();
+    graph.add_edge(orders, failing, 0);
+    let trades = graph.ensure_source_node("trades");
+    let healthy = graph
+        .place_operator_node("healthy", Box::new(SourcePassthrough), 1)
+        .unwrap();
+    graph.add_edge(trades, healthy, 0);
+    graph.topo_dirty = true;
+
+    graph
+        .execute_cycle(&FxHashMap::default(), 100, None)
+        .await
+        .unwrap();
+    assert!(graph.take_cycle_failures().0);
+    assert!(!graph.has_deferred_work());
 }
 
 #[tokio::test]

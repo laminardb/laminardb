@@ -13236,6 +13236,39 @@ async fn windowed_aggregate_over_a_cte_reads_rows_through_the_cte() {
     assert_eq!(n, 2);
 }
 
+/// A filtered row still moves event time on. With a budget that every cycle exceeds, the window
+/// behind the filter closes although no later row arrives.
+#[tokio::test]
+async fn a_window_closes_on_a_quiet_source_after_cycles_over_budget() {
+    let db = LaminarDB::open_with_config(LaminarConfig {
+        pipeline_query_budget_ns: Some(1),
+        ..LaminarConfig::default()
+    })
+    .unwrap();
+    for statement in [
+        "CREATE SOURCE events (id BIGINT, ts TIMESTAMP, \
+         WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
+        "CREATE MATERIALIZED VIEW later AS SELECT id, ts FROM events WHERE id > 1",
+        "CREATE MATERIALIZED VIEW counts AS \
+         SELECT TUMBLE(ts, INTERVAL '5' SECOND) AS bucket, COUNT(*) AS n FROM later \
+         GROUP BY TUMBLE(ts, INTERVAL '5' SECOND) EMIT ON WINDOW CLOSE",
+    ] {
+        db.execute(statement).await.unwrap();
+    }
+    db.start().await.unwrap();
+
+    let handle = db.source_untyped("events").unwrap();
+    let schema = handle.schema().clone();
+    handle
+        .push_arrow(make_ts_batch(&schema, &[1_000, 2_000]))
+        .unwrap();
+    assert_eq!(poll_mv(&db, "later", 1).await, 1);
+    // Id 1 again, so the filter drops it, at 6s, past the end of [0, 5s).
+    handle.push_arrow(make_ts_batch(&schema, &[6_000])).unwrap();
+
+    assert_eq!(poll_mv(&db, "counts", 1).await, 1);
+}
+
 #[tokio::test]
 async fn open_subscription_resolves_unknown_name_to_error() {
     let db = LaminarDB::open().unwrap();

@@ -64,3 +64,33 @@ fn directory_publication_accepts_a_competing_real_directory() {
     assert!(destination.is_dir());
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
 }
+
+#[cfg(windows)]
+#[test]
+fn replace_waits_for_a_reader_to_close_the_destination() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.tmp");
+    let destination = directory.path().join("final");
+    std::fs::write(&destination, b"old").unwrap();
+    std::fs::write(&source, b"new").unwrap();
+
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&destination)
+        .unwrap();
+    let error = durable_rename(&source, &destination, DurableRenameMode::Replace).unwrap_err();
+    assert!(is_held_open_elsewhere(&error), "{error}");
+    assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+
+    let closing = std::thread::spawn(move || {
+        std::thread::sleep(RENAME_RETRY_TIMEOUT / 10);
+        drop(reader);
+    });
+    durable_rename(&source, &destination, DurableRenameMode::Replace).unwrap();
+    closing.join().unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"new");
+}

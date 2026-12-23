@@ -358,7 +358,7 @@ impl OperatorGraph {
                 .unwrap_or_else(|| InputFrontier::from_watermark(current_watermark));
             self.source_input_frontiers[node] = frontier;
             if !self.node_has_buffered_input(node) {
-                self.propagate_operator_frontier(node, &[], current_watermark);
+                self.propagate_operator_frontier(node, &[], current_watermark, false);
             }
         }
         Ok(())

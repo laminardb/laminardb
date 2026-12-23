@@ -19,7 +19,8 @@ pub fn unique(name: &str) -> String {
         .unwrap()
         .as_nanos();
     format!(
-        "{name}_{:x}_{}",
+        "{name}_{:x}_{:x}_{}",
+        std::process::id(),
         nanos % 0xffff_ffff,
         NEXT.fetch_add(1, Ordering::Relaxed)
     )

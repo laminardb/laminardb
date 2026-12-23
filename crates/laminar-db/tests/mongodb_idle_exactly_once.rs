@@ -9,9 +9,9 @@
 //! the server gave for an empty read.
 //!
 //! One writer inserts the ids in order, so each window counts a run of consecutive ids. The first
-//! table must hold every id once. The second must hold every window once, and the runs must
-//! follow each other without a gap or an overlap from the first id the pipeline read to the last
-//! one written. This is process-kill evidence only; it does not model power loss.
+//! table must hold every id once. The second holds a row per window and id; in window order they
+//! must be every id from the first the pipeline read to the last one written, each counted once.
+//! This is process-kill evidence only; it does not model power loss.
 //!
 //! Needs `docker compose -f tests/docker/mongodb-cdc-compose.yml up -d --wait`. Tests skip when
 //! MongoDB is unreachable unless `LAMINAR_REQUIRE_MONGODB_CDC=1`.
@@ -93,8 +93,8 @@ impl EventTime {
             ),
             format!(
                 "CREATE STREAM per_second AS SELECT tumble({column}, INTERVAL '1' SECOND) \
-                 AS window_start, MIN(_id) AS first_id, MAX(_id) AS last_id, COUNT(*) AS n \
-                 FROM events GROUP BY tumble({column}, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
+                 AS window_start, _id, COUNT(*) AS n FROM events \
+                 GROUP BY tumble({column}, INTERVAL '1' SECOND), _id EMIT ON WINDOW CLOSE"
             ),
             "CREATE STREAM forwarded AS SELECT _id FROM events".to_string(),
             append_sink("ids", "forwarded", &ids_table(dir)),
@@ -201,55 +201,47 @@ async fn committed_ids(dir: &Path) -> Range<i64> {
     ids
 }
 
-/// One committed row of the second table: a closed window and the ids it counted.
+/// One committed row of the second table: how often a closed window counted an id.
 #[derive(Debug)]
-struct ClosedWindow {
+struct CountedId {
     /// In seconds; the window is one second long.
-    start: i64,
-    first_id: i64,
-    last_id: i64,
-    rows: i64,
+    window_start: i64,
+    id: i64,
+    count: i64,
 }
 
-/// The committed windows by start, then by first id.
-async fn closed_windows(dir: &Path) -> Vec<ClosedWindow> {
+/// The rows of the committed windows by window start, then by id.
+async fn closed_windows(dir: &Path) -> Vec<CountedId> {
     query_table(
         &windows_table(dir),
-        "SELECT to_unixtime(window_start), first_id, last_id, n FROM t ORDER BY 1, 2",
+        "SELECT to_unixtime(window_start), _id, n FROM t ORDER BY 1, 2",
     )
     .await
     .iter()
     .flat_map(|batch| {
         let column = |index| batch.column(index).as_primitive::<Int64Type>().values();
-        let (starts, first, last, rows) = (column(0), column(1), column(2), column(3));
-        (0..batch.num_rows()).map(|row| ClosedWindow {
-            start: starts[row],
-            first_id: first[row],
-            last_id: last[row],
-            rows: rows[row],
+        let [window_starts, ids, counts] = [0, 1, 2].map(column);
+        (0..batch.num_rows()).map(|row| CountedId {
+            window_start: window_starts[row],
+            id: ids[row],
+            count: counts[row],
         })
     })
     .collect()
 }
 
-/// The ids `windows` counted; each window must be there once, and count a full run of ids that
-/// starts where the previous window's ended.
-fn counted_ids(windows: &[ClosedWindow]) -> Range<i64> {
-    let first = windows.first().map_or(0, |window| window.first_id);
-    let mut counted = first..first;
-    let mut previous_start = i64::MIN;
-    for window in windows {
+/// The ids that `closed` windows counted; each must be there once and counted once, without a gap.
+fn counted_ids(closed: &[CountedId]) -> Range<i64> {
+    let first = closed.first().map_or(0, |counted| counted.id);
+    let mut ids = first..first;
+    for counted in closed {
         assert!(
-            window.start > previous_start
-                && window.first_id == counted.end
-                && window.rows == window.last_id + 1 - window.first_id,
-            "{window:?} does not follow the window at {previous_start}, which ended before id {}",
-            counted.end
+            counted.id == ids.end && counted.count == 1,
+            "{counted:?} follows the ids {ids:?}"
         );
-        previous_start = window.start;
-        counted.end = window.last_id + 1;
+        ids.end += 1;
     }
-    counted
+    ids
 }
 
 /// Wait until `committed` returns ids up to `end`, while `child` runs.
@@ -315,11 +307,11 @@ async fn process_kills_count_every_insert_once(event_time: EventTime) {
         let killed_at = cluster_second(&db).await;
         child = spawn();
         committed_up_to(&mut child, written, windows).await;
-        let last_window = closed_windows(dir.path()).await.pop().expect("a window");
+        let last = closed_windows(dir.path()).await.pop().expect("a window");
         // A window missing from the table may be closed in a checkpoint whose sink has yet to
         // publish it. The killed generation saw no floor above `killed_at`, though, and the
         // watermark trails the floor, so up to the window's end no checkpoint holds it closed.
-        if killed_at <= last_window.start + 1 {
+        if killed_at <= last.window_start + 1 {
             killed_with_an_open_window += 1;
         }
         child.kill();
