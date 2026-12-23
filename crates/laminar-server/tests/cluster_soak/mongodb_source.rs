@@ -241,11 +241,20 @@ async fn create_input(uri: &str, name: &str) {
 
 /// The input database, through a client owned by the calling runtime: the driver monitors the
 /// server from tasks on that runtime.
-pub(super) async fn connect_database(uri: &str) -> mongodb::Database {
+async fn connect_database(uri: &str) -> mongodb::Database {
     Client::with_uri_str(uri)
         .await
         .expect("connect to the MongoDB replica set")
         .database(SOURCE_DATABASE)
+}
+
+/// Create a collection with pre- and post-images before any node starts: a source binds its UUID.
+pub(super) async fn create_with_images(uri: &str, name: &str) {
+    connect_database(uri)
+        .await
+        .run_command(doc! {"create": name, "changeStreamPreAndPostImages": {"enabled": true}})
+        .await
+        .unwrap_or_else(|error| panic!("create collection {name}: {error}"));
 }
 
 /// The input collection, written with the majority's acknowledgement.

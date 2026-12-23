@@ -92,7 +92,7 @@ connector = "{connector}"
     #[cfg(feature = "delta-lake-s3")]
     pub fn assert_round(&self, round: u64, ids_bound: impl FnOnce() -> u64) {
         if let Self::Delta(table) = self {
-            let seen = table.assert_round_once(round, ids_bound);
+            let seen = table.assert_round_once(format_args!("round {round}"), ids_bound);
             eprintln!("soak round {round}: Delta holds {} ids once", seen.distinct);
         }
     }

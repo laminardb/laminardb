@@ -47,6 +47,7 @@ use deltalake::kernel::engine::arrow_conversion::TryIntoKernel as _;
 use deltalake::{DeltaTable, TableProperty};
 
 use super::bucket_view::{bucket_sql, converged_reads, runtime, view_sql, Buckets};
+use super::delta_output::{open_table, query_table};
 use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, paused_reader_round, record_consumers, steady_phase,
     SoakSettings, CHECKPOINTS_COMPLETED,
@@ -227,49 +228,9 @@ impl Table {
         .expect("rows match the table schema")
     }
 
-    async fn open(&self) -> Result<DeltaTable, String> {
-        let uri = deltalake::ensure_table_uri(&self.uri)
-            .map_err(|error| format!("invalid Delta table URI: {error}"))?;
-        deltalake::open_table_with_storage_options(uri, self.storage.options())
-            .await
-            .map_err(|error| format!("open {}: {error}", self.uri))
-    }
-
     /// BIGINT rows that `sql` returns over the table's current snapshot, registered as `t`.
     async fn query<const N: usize>(&self, sql: &str) -> Result<Vec<[i64; N]>, String> {
-        let table = self.open().await?;
-        let context = deltalake::datafusion::prelude::SessionContext::new();
-        table
-            .update_datafusion_session(&context.state())
-            .map_err(|error| format!("register the Delta object store: {error}"))?;
-        let provider = table
-            .table_provider()
-            .build()
-            .await
-            .map_err(|error| format!("Delta table provider: {error}"))?;
-        context
-            .register_table("t", Arc::new(provider))
-            .map_err(|error| format!("register {}: {error}", self.uri))?;
-        let batches = context
-            .sql(sql)
-            .await
-            .map_err(|error| format!("plan {sql}: {error}"))?
-            .collect()
-            .await
-            .map_err(|error| format!("scan {}: {error}", self.uri))?;
-        let mut rows = Vec::new();
-        for batch in &batches {
-            let columns = batch
-                .columns()
-                .iter()
-                .map(|column| column.as_any().downcast_ref::<Int64Array>())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| format!("{sql} returned a column that is not BIGINT"))?;
-            rows.extend(
-                (0..batch.num_rows()).map(|row| std::array::from_fn(|i| columns[i].value(row))),
-            );
-        }
-        Ok(rows)
+        query_table(&self.uri, self.storage.options(), sql).await
     }
 
     /// Create the change-feed table holding `rows` ids in one commit.
@@ -440,7 +401,7 @@ async fn commit(
 ) -> Result<DeltaTable, String> {
     let delta = match delta {
         Some(delta) => delta,
-        None => table.open().await?,
+        None => open_table(&table.uri, table.storage.options()).await?,
     };
     let recent = next_id - per_insert * RECENT_INSERTS;
     let shard = round / 3;

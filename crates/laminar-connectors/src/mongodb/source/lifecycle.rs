@@ -391,19 +391,20 @@ impl SourceConnector for MongoDbCdcSource {
         } else {
             contract
         };
-        Ok(match (parsed.output_mode, parsed.snapshot_mode) {
-            (SourceOutputMode::Insert, _) => contract.with_cluster_singleton_refusal(
-                "cluster MongoDB CDC sources do not support output.mode=insert; it runs only in embedded and single-node mode",
-            ),
-            // Any one node may follow the change stream: it resumes after the committed token,
-            // the whole cursor (projected updates carry their images), so a handoff cut is as
-            // exact as a restart's.
-            (_, SnapshotMode::Never) => contract
-                .with_cluster_singleton_placement()
-                .with_unhashed_cluster_exact_delivery_certification(),
-            (_, SnapshotMode::Initial) => contract.with_cluster_singleton_refusal(
-                "cluster MongoDB CDC sources require snapshot.mode=never; the initial copy runs only in embedded and single-node mode",
-            ),
-        })
+        let advances_in_cluster = (parsed.output_mode, parsed.snapshot_mode)
+            == (SourceOutputMode::Document, SnapshotMode::Never);
+        if parsed.event_time_idle.is_some()
+            || (parsed.change_time_idle_advance && !advances_in_cluster)
+        {
+            return Ok(contract.with_cluster_singleton_refusal(
+                "cluster MongoDB CDC sources support change.time.idle.advance only with output.mode=document and snapshot.mode=never, and event.time.idle.column not at all; elsewhere these options run only in embedded and single-node mode",
+            ));
+        }
+        // Any one node may read the source: a cut holds either the copy's time and last document or
+        // the stream's token, which is all the next owner needs to read on, so a handoff cut is as
+        // exact as a restart's.
+        Ok(contract
+            .with_cluster_singleton_placement()
+            .with_unhashed_cluster_exact_delivery_certification())
     }
 }

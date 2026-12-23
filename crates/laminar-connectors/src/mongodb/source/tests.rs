@@ -1100,7 +1100,7 @@ fn exactly_once_is_certified_in_every_output_mode() {
     };
     for (options, in_cluster) in [
         (&[][..], true),
-        (&[("snapshot.mode", "initial")], false),
+        (&[("snapshot.mode", "initial")], true),
         (
             &[
                 ("output.mode", "document"),
@@ -1114,7 +1114,7 @@ fn exactly_once_is_certified_in_every_output_mode() {
                 ("full.document.mode", "required"),
                 ("snapshot.mode", "initial"),
             ],
-            false,
+            true,
         ),
         (
             &[
@@ -1122,7 +1122,7 @@ fn exactly_once_is_certified_in_every_output_mode() {
                 ("full.document.mode", "required"),
                 ("snapshot.mode", "initial"),
             ],
-            false,
+            true,
         ),
         (
             &[
@@ -1141,10 +1141,10 @@ fn exactly_once_is_certified_in_every_output_mode() {
             ],
             false,
         ),
-        (&[("output.mode", "insert")], false),
+        (&[("output.mode", "insert")], true),
         (
             &[("output.mode", "insert"), ("snapshot.mode", "initial")],
-            false,
+            true,
         ),
     ] {
         let contract = source.contract(&configured(options)).unwrap();
@@ -1210,39 +1210,17 @@ fn exactly_once_refuses_a_sharded_cluster() {
 }
 
 #[tokio::test]
-async fn a_change_stream_without_a_copy_runs_in_a_cluster_or_starts_sealed() {
+async fn a_copy_cannot_start_sealed() {
     let mut source = MongoDbCdcSource::new(MongoDbSourceConfig::default(), None);
-    let history = valid_connector_config();
-    let mut document = valid_connector_config();
-    document.set("output.mode", "document");
-    document.set("full.document.mode", "required");
-    for config in [&history, &document] {
-        assert!(
-            source
-                .contract(config)
-                .unwrap()
-                .supports_cluster_singleton_placement(),
-            "any one node may follow the change stream"
-        );
-    }
     assert!(source.supports_initialized_start());
 
-    let mut copied = document.clone();
+    let mut copied = valid_connector_config();
     copied.set("snapshot.mode", "initial");
-    let contract = source.contract(&copied).unwrap();
-    assert!(!contract.supports_cluster_singleton_placement());
-    assert!(contract
-        .cluster_singleton_refusal()
-        .is_some_and(|refusal| refusal.contains("snapshot.mode=never")));
-    assert!(
-        serde_json::to_value(contract)
-            .unwrap()
-            .get("cluster_singleton_refusal")
-            .is_none(),
-        "topology digests hash the contract; the refusal wording must stay out of them"
-    );
     let error = source.resolve_initial_position(&copied).await.unwrap_err();
-    assert!(error.to_string().contains("starts sealed only"), "{error}");
+    assert!(
+        error.to_string().contains("needs snapshot.mode=never"),
+        "{error}"
+    );
     let sealed = recovery_checkpoint(
         &MongoDbSourceConfig::from_config(&copied).unwrap(),
         &[
@@ -1261,7 +1239,10 @@ async fn a_change_stream_without_a_copy_runs_in_a_cluster_or_starts_sealed() {
         )
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("starts sealed only"), "{error}");
+    assert!(
+        error.to_string().contains("needs snapshot.mode=never"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1529,7 +1510,6 @@ fn a_changelog_is_a_full_changelog_that_needs_its_copy_and_both_images() {
         contract.row_positions,
         crate::connector::SourceRowPositionCapability::OrderedDeterministic
     );
-    assert!(!contract.supports_cluster_singleton_placement());
 
     let mut delta = changelog.clone();
     delta.set("full.document.mode", "delta");
@@ -1619,7 +1599,7 @@ fn an_insert_copy_appends_each_copied_document() {
 }
 
 #[test]
-fn an_insert_stream_is_append_only_needs_no_images_and_stays_out_of_a_cluster() {
+fn an_insert_stream_is_append_only_and_needs_no_images() {
     let source = MongoDbCdcSource::new(MongoDbSourceConfig::default(), None);
     let mut insert = valid_connector_config();
     insert.set("output.mode", "insert");
@@ -1630,10 +1610,6 @@ fn an_insert_stream_is_append_only_needs_no_images_and_stays_out_of_a_cluster() 
         contract.row_positions,
         crate::connector::SourceRowPositionCapability::OrderedDeterministic
     );
-    assert!(!contract.supports_cluster_singleton_placement());
-    assert!(contract
-        .cluster_singleton_refusal()
-        .is_some_and(|refusal| refusal.contains("output.mode=insert")));
     assert_eq!(
         source
             .recovery_identity_options(&insert)
@@ -2273,18 +2249,22 @@ fn the_idle_switch_needs_the_change_time_column_and_follows_the_singleton_placem
     );
     let mut copying = advancing.clone();
     copying.set("snapshot.mode", "initial");
-    assert!(source
-        .contract(&copying)
-        .unwrap()
-        .cluster_singleton_refusal()
-        .is_some());
     let mut inserting = advancing;
     inserting.set("output.mode", "insert");
-    assert!(source
-        .contract(&inserting)
-        .unwrap()
-        .cluster_singleton_refusal()
-        .is_some_and(|refusal| refusal.contains("output.mode=insert")));
+    for config in [&copying, &inserting] {
+        let contract = source.contract(config).unwrap();
+        assert!(!contract.supports_cluster_singleton_placement());
+        assert!(contract
+            .cluster_singleton_refusal()
+            .is_some_and(|refusal| refusal.contains("change.time.idle.advance")));
+        assert!(
+            serde_json::to_value(contract)
+                .unwrap()
+                .get("cluster_singleton_refusal")
+                .is_none(),
+            "topology digests hash the contract; the refusal wording must stay out of them"
+        );
+    }
 }
 
 #[test]
@@ -2379,7 +2359,7 @@ fn a_document_time_needs_its_lag_and_a_new_insert_stream() {
         .contract(&declared)
         .unwrap()
         .cluster_singleton_refusal()
-        .is_some_and(|refusal| refusal.contains("output.mode=insert")));
+        .is_some_and(|refusal| refusal.contains("event.time.idle.column")));
 
     let mut copying = declared.clone();
     copying.set("snapshot.mode", "initial");
