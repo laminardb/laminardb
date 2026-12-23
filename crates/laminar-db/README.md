@@ -118,7 +118,9 @@ and an append-only connector source that can be replayed from a checkpoint, such
 `FILES`. A source that the application pushes rows into works only with `BestEffort`. After a crash
 the function's state and timers are restored and the input after the checkpoint is replayed, so an
 output row can be published again. A handler that reads a clock, a random number or an external
-service can publish a different row the second time. `ExactlyOnce` is refused, and so is every
+service can publish a different row the second time. The replay decides again which rows are late, so
+give the watermark a delay that covers the disorder between partitions or files. `ExactlyOnce` is
+refused, and so is every
 shipped source in a cluster. See the
 [Python worker package](../../python/laminardb_process/README.md) and the
 [account activity example](../../examples/process_account).
@@ -128,9 +130,8 @@ function takes no new input until the last step is done, and a checkpoint waits 
 output limits hold for one handler call, so size them for `max_batch_rows` activations. One row
 above `max_input_bytes`, or a call above an output limit, is an error.
 
-A row older than the function's watermark is dropped and counted in
-`process_late_rows_total{operator}`; the manifest field `late_event_policy` still reads `reject`.
-Timers fire in event-time order once the watermark reaches them. Those that are due fire before the
+A late row is dropped. Its source counts it in `events_dropped_total`, and a function that finds a
+row older than its own watermark counts it in `process_late_rows_total{operator}`. Timers fire in event-time order once the watermark reaches them. Those that are due fire before the
 next step takes rows and before a checkpoint is taken:
 
 - A row may set a timer at any time. A time behind the watermark becomes the watermark. The timer

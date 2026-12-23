@@ -445,6 +445,8 @@ async fn local_discovery_loop(
             }
         }
 
+        // A restart finds every unread file at once, and the map gives them in random order.
+        ready.sort_unstable();
         for path in ready {
             if let Some((size, _)) = pending.remove(&path) {
                 debug!("file discovery: file ready: {path} ({size} bytes)");
@@ -694,7 +696,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initial_scan_larger_than_event_channel_does_not_deadlock() {
+    async fn a_large_initial_scan_delivers_every_file_in_path_order() {
         const FILE_COUNT: usize = 600;
 
         let directory = tempfile::tempdir().unwrap();
@@ -713,10 +715,10 @@ mod tests {
         let mut engine = FileDiscoveryEngine::start(config, known, guard, owner.track().unwrap());
 
         let discovered = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut paths = std::collections::BTreeSet::new();
+            let mut paths = Vec::new();
             while paths.len() < FILE_COUNT {
                 for file in engine.drain(128).await.unwrap() {
-                    paths.insert(file.path);
+                    paths.push(file.path);
                 }
                 tokio::task::yield_now().await;
             }
@@ -725,6 +727,7 @@ mod tests {
         .await
         .expect("initial scan stalled above the former 512-entry channel bound");
         assert_eq!(discovered.len(), FILE_COUNT);
+        assert!(discovered.is_sorted_by(|left, right| left < right));
         engine
             .abort_and_join_until(tokio::time::Instant::now() + Duration::from_secs(1))
             .await
