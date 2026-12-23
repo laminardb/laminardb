@@ -429,7 +429,7 @@ Flags marked "yes" are in the default feature set.
 | `kafka-zstd` | | Zstandard compression in librdkafka (implies `kafka`) |
 | `postgres-cdc` | yes | PostgreSQL CDC source (every mode; in a cluster, both output modes, with or without the initial copy); also builds the `postgres` lookup and reference-table connector |
 | `postgres-sink` | yes | PostgreSQL sink |
-| `mongodb-cdc` | yes | MongoDB change-stream source (in a cluster only with `snapshot.mode = never`), sink, and `mongodb` on-demand lookup connector |
+| `mongodb-cdc` | yes | MongoDB change-stream source (in a cluster, on one node at a time), sink, and `mongodb` on-demand lookup connector |
 | `delta-lake` | through `delta-lake-all` | Delta Lake source, change-feed source, sink, and lookup connector |
 | `delta-lake-s3` / `delta-lake-azure` / `delta-lake-gcs` | through `delta-lake-all` | Cloud storage backends for Delta Lake (imply `delta-lake`) |
 | `delta-lake-unity` / `delta-lake-glue` | through `delta-lake-all` | Databricks Unity / AWS Glue catalogues for Delta Lake (imply `delta-lake`) |

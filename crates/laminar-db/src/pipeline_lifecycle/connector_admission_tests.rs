@@ -1130,7 +1130,10 @@ fn ibmmq_runs_in_cluster_on_one_node_at_least_once() {
 #[cfg(all(feature = "cluster", feature = "mongodb-cdc"))]
 #[test]
 fn a_mongodb_change_stream_runs_in_cluster_on_one_node_exactly_once() {
-    use super::{admit_source_recovery_contract, cluster_assignment_scoped};
+    use super::{
+        admit_source_recovery_contract, cluster_assignment_scoped, is_changelog_route_candidate,
+        runs_on_one_node,
+    };
 
     let registry = laminar_connectors::registry::ConnectorRegistry::new();
     laminar_connectors::mongodb::register_mongodb_cdc_source(&registry).unwrap();
@@ -1157,31 +1160,54 @@ fn a_mongodb_change_stream_runs_in_cluster_on_one_node_exactly_once() {
     let mut idle = document.clone();
     idle.set("change.time.column", "changed_at");
     idle.set("change.time.idle.advance", "true");
-    for config in [&config, &document, &idle] {
+    let mut changelog = document.clone();
+    changelog.set("output.mode", "changelog");
+    let mut insert = config.clone();
+    insert.set("output.mode", "insert");
+    let copied = [&config, &document, &changelog, &insert].map(|config| {
+        let mut copied = config.clone();
+        copied.set("snapshot.mode", "initial");
+        copied
+    });
+    for config in [&config, &document, &idle, &insert]
+        .into_iter()
+        .chain(&copied)
+    {
         assert!(cluster_assignment_scoped(source.contract(config).unwrap()));
         assert_eq!(admit(config, DeliveryGuarantee::AtLeastOnce), Ok(()));
         assert_eq!(admit(config, DeliveryGuarantee::ExactlyOnce), Ok(()));
     }
-    // Documents feed a temporal join as its right side.
-    assert_eq!(
-        admit_temporal_source_contract(
-            source.contract(&document).unwrap(),
-            TemporalSourceRole::Right,
-            true,
-            false,
-            DeliveryGuarantee::ExactlyOnce,
-            true,
-            RuntimeMode::Cluster,
-        ),
-        Ok(())
-    );
+    let [_, copied_document, copied_changelog, _] = &copied;
+    // Documents feed a temporal join as its right side, copied or not.
+    for document in [&document, copied_document] {
+        assert_eq!(
+            admit_temporal_source_contract(
+                source.contract(document).unwrap(),
+                TemporalSourceRole::Right,
+                true,
+                false,
+                DeliveryGuarantee::ExactlyOnce,
+                true,
+                RuntimeMode::Cluster,
+            ),
+            Ok(())
+        );
+    }
+    // A changelog reaches each group in log order, from the one node that reads it.
+    let changelog = source.contract(copied_changelog).unwrap();
+    assert!(is_changelog_route_candidate(
+        changelog,
+        RuntimeMode::Cluster
+    ));
+    assert!(runs_on_one_node(changelog));
 
-    // The initial copy stays rejected in cluster, in either output mode, naming the setting.
-    for base in [&config, &document] {
-        let mut copied = base.clone();
-        copied.set("snapshot.mode", "initial");
-        let error = admit(&copied, DeliveryGuarantee::AtLeastOnce).unwrap_err();
-        assert!(error.contains("snapshot.mode=never"), "{error}");
+    // Beside the copy or an insert stream, the idle options stay refused, naming the setting.
+    idle.set("snapshot.mode", "initial");
+    insert.set("change.time.column", "changed_at");
+    insert.set("change.time.idle.advance", "true");
+    for config in [&idle, &insert] {
+        let error = admit(config, DeliveryGuarantee::AtLeastOnce).unwrap_err();
+        assert!(error.contains("change.time.idle.advance"), "{error}");
     }
 }
 

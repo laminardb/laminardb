@@ -676,6 +676,17 @@ async fn bootstrap_snapshot(
             return Ok(None);
         }
     }
+    let log_progress = |progress: &str| {
+        tracing::info!(
+            database = %session.config.database,
+            collection = %session.config.collection,
+            output_mode = %session.config.output_mode,
+            resumed = cut.after_key.is_some(),
+            snapshot_age_secs = snapshot::age_secs(cut.at),
+            "MongoDB CDC initial copy {progress}"
+        );
+    };
+    log_progress("started");
     let output = session.output;
     if !snapshot::scan(
         session.db,
@@ -694,6 +705,7 @@ async fn bootstrap_snapshot(
     {
         return Ok(None);
     }
+    log_progress("finished");
     Ok(Some(MongoResumePosition::StartAt(cut.at)))
 }
 

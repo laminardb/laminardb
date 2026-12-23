@@ -34,11 +34,11 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::bucket_view::{bucket_sql, converged_reads, view_sql, Buckets};
 use super::kill_rejoin::{
-    boot, cluster_nodes, growing_node, kill_round, record_consumers, rejoin, steady_phase,
+    boot, cluster_nodes, growing_node, kill_reader, kill_round, record_consumers, steady_phase,
     SoakSettings, CHECKPOINTS_COMPLETED,
 };
 use super::multi_writer_sinks::block_on;
@@ -46,8 +46,8 @@ use super::multi_writer_sinks::postgres::Postgres;
 use super::postgres_source::{paused_owner_round, slots_under, Capture, CaptureCleanup};
 use super::temporal_pricing::Worker;
 use super::{
-    env_u64, scoped_soak_storage_url, soak_run_id, wait_for_converged_durable_checkpoint,
-    DurableCheckpointStatus, JoinDelivery, Node, ResolvedExecutable, NODES,
+    env_u64, scoped_soak_storage_url, soak_run_id, DurableCheckpointStatus, JoinDelivery, Node,
+    ResolvedExecutable, NODES,
 };
 
 /// Grows on a node while it copies the table.
@@ -238,24 +238,17 @@ pub(super) fn copier_kill_round(
     latest: DurableCheckpointStatus,
 ) -> DurableCheckpointStatus {
     let killed = copier(nodes, live, settings);
-    let failover_deadline = Instant::now() + settings.recovery_ceiling;
-    nodes[killed].kill9();
-    eprintln!("soak: kill -9 delivered to node {killed}, which copies the table");
-    let survived = wait_for_converged_durable_checkpoint(
-        nodes,
-        failover_deadline,
-        "survivor progress after the copier was killed",
-        Some(latest),
-    );
-    let successor = copier(nodes, live, settings);
-    eprintln!("soak: node {successor} continues the copy in place of node {killed}");
-    rejoin(
+    kill_reader(
         nodes,
         live,
-        killed,
         settings,
-        CHECKPOINTS_COMPLETED,
-        survived,
+        "the copied table",
+        killed,
+        |nodes, live| {
+            let successor = copier(nodes, live, settings);
+            eprintln!("soak: node {successor} continues the copy in place of node {killed}");
+        },
+        latest,
     )
 }
 

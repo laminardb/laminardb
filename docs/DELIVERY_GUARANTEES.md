@@ -183,7 +183,8 @@ evidence behind each admitted exactly-once composition and exactly what that evi
 | NATS JetStream (replay, splits) → Delta Lake append (S3/S3A) | Cluster | `nats_source::three_node_nats_split_source_delta_eo_kill9_soak`: the same rounds and oracle over a stream with 12 subject partitions, each channel read by the owner of its vnode, so several nodes read the stream at once. |
 | MongoDB change stream (`history`, `snapshot.mode=never`) → Delta Lake append (S3/S3A) | Cluster | `mongodb_source::three_node_mongodb_source_delta_eo_kill9_soak`: the at-least-once change-stream leg's rounds (`kill -9` of the leader and each follower inside a checkpoint, each restarted and rejoining, then the node following the stream frozen with `SIGSTOP` until a survivor reads it, resumed and fenced) with each insert's id forwarded through a stream to a Delta table on S3 instead of a MongoDB sink. One node at a time follows the stream of a one-member replica set. After every kill round the table may hold no id twice; at the end it must hold every acknowledged id once. Emulated S3 (SeaweedFS). |
 | MongoDB change stream (`document`, `snapshot.mode=never`, as a temporal join's right side) → Delta Lake append (S3/S3A) | Cluster | `mongodb_document_source::three_node_mongodb_document_idle_advance_delta_eo_kill9_soak`: the at-least-once document leg's rounds (`kill -9` of the leader and each follower inside a checkpoint, each restarted and rejoining) with `change.time.idle.advance` instead of a heartbeat, so no document changes after the rates and only the server's cluster time moves their event time. A temporal `LEFT JOIN` prices each Kafka trade, and the ids of the trades priced with their key's rate go to a Delta table on S3, which must end up holding every produced id once. Emulated S3 (SeaweedFS). |
-| MongoDB change stream (`history` or `document`, `snapshot.mode=never`) → Iceberg append (REST + S3), Kafka | Cluster | Admitted through the sinks' certification (the Kafka → Iceberg and Kafka → Kafka rows); no leg writes a MongoDB source to them. |
+| MongoDB change stream (`changelog`, `history` and `insert`, with the copy) → Delta Lake append (S3/S3A) | Cluster | `mongodb_copy_source::three_node_mongodb_copy_delta_eo_kill9_soak`: a `changelog` and a `history` source copy one collection of 300,000 documents and an `insert` source another, one node at a time each, then follow their change streams, each through a stream into its own Delta table on S3, while a writer inserts, `$inc`-updates and deletes documents (no updates for `insert`). The node copying the changelog is killed after a checkpoint inside its copy, and a survivor must continue that copy. Then come the change-stream leg's rounds: `kill -9` of the leader and each follower inside a checkpoint, each restarted and rejoining, and the changelog's reader frozen with `SIGSTOP` until a survivor reads it, resumed and fenced. After every kill, and again once the writer has stopped, no table may hold a document's version, its deletion or an inserted id twice. At the end the changelog's weights must net to the collection, the history must hold every version of every document without a gap, both must hold a row for every update and deletion MongoDB reported, the inserts must hold every id once, and every node's committed read of a view over the changelog must equal the same aggregate over the collection. The leg that copies with `document` is at-least-once ([below](#evidence-for-cluster-at-least-once-sources)). Emulated S3 (SeaweedFS). |
+| MongoDB change stream (`history`, `insert` or `document`, with or without the copy) → Iceberg append (REST + S3), Kafka | Cluster | Admitted through the sinks' certification (the Kafka → Iceberg and Kafka → Kafka rows); no leg writes a MongoDB source to them. `changelog` carries retractions, so it goes to a Kafka upsert topic and not to the Iceberg append sink. |
 | NATS JetStream (replay, with or without splits) → Iceberg append (REST + S3), Kafka | Cluster | Admitted through the sinks' certification (the Kafka → Iceberg and Kafka → Kafka rows); no leg writes a NATS source to them. |
 | Files (object store, splits) → Delta Lake append (S3/S3A) | Cluster | `files_source::three_node_files_source_delta_eo_kill9_soak`: the at-least-once files leg's rounds (`kill -9` of the leader and each follower inside a checkpoint, each restarted and rejoining) with objects of 2,500 ids, more than one poll takes, forwarded through a stream to a Delta table on S3 instead of a MongoDB sink. After every round the table may hold no written id twice; at the end it must hold every written id once. Emulated S3 (SeaweedFS). |
 | Files (object store, splits) → Iceberg append (REST + S3), Kafka | Cluster | Admitted through the sinks' certification (the Kafka → Iceberg and Kafka → Kafka rows); no leg writes a files source to them. |
@@ -269,14 +270,23 @@ round freezes the node following the stream until a survivor reads it, then resu
 frozen node must exit fenced. Every acknowledged id must reach the output collection, ids never
 written fail the run, duplicates are counted, and more than one node must have read the stream.
 
-A MongoDB document source (`output.mode=document`, `snapshot.mode=never`) runs the same way, as
-an upsert source: in a cluster it may be a temporal join's right side, with the watermark on its
-`change.time.column`, or an interval join's input when its key holds every join column and the
-watermarked event time (a `TIMESTAMP` `_id`).
-`mongodb_document_source::three_node_mongodb_document_temporal_kill9_soak` writes
-one rate per key, acknowledged by the majority, and a heartbeat document every 250 ms. It
-produces Kafka trades stamped with the wall time, prices each through a temporal `LEFT JOIN`,
-and keeps only the trades priced with their key's rate in a MongoDB sink, through the same kills.
+With `snapshot.mode=initial` the owner copies the collection before it follows the change stream,
+and the next owner continues a copy it takes over after the last checkpointed document, at the same
+snapshot time. `mongodb_copy_source::three_node_mongodb_changelog_copy_kill9_soak` copies 300,000
+documents through an `output.mode=changelog` source into a materialised view and a PostgreSQL table
+that applies the changes by key, while a writer inserts, updates and deletes documents. It kills the
+node copying the collection inside the copy, and a survivor must continue that copy; then it runs the
+same kills and the frozen-node round. At the end the table must equal the collection, and every node's
+committed read of the view must equal the same aggregate over the collection.
+
+A MongoDB document source (`output.mode=document`) runs the same way, as an upsert source: in a
+cluster it may be a temporal join's right side, with the watermark on its `change.time.column`, or
+an interval join's input when its key holds every join column and the watermarked event time (a
+`TIMESTAMP` `_id`). `mongodb_document_source::three_node_mongodb_document_temporal_kill9_soak`
+writes one rate per key, acknowledged by the majority, before the cluster starts, so the source
+copies the rates, and then a heartbeat document every 250 ms. It produces Kafka trades stamped with
+the wall time, prices each through a temporal `LEFT JOIN`, and keeps only the trades priced with
+their key's rate in a MongoDB sink, through the same kills.
 Every produced id must reach the output collection, so a trade joined to no rate or another one
 fails the run; ids never produced fail it, duplicates are counted, and more than one node must
 have opened the source.

@@ -5,8 +5,9 @@
 //! priced with their key's rate. The legs differ in what keeps the rates' change-time watermark
 //! passing the trades, and in where the ids of those trades go:
 //!
-//! - `three_node_mongodb_document_temporal_kill9_soak`: a heartbeat document changes every 250 ms;
-//!   at least once to a MongoDB sink that an independent oracle reads.
+//! - `three_node_mongodb_document_temporal_kill9_soak`: the source copies the rates, written before
+//!   any node starts, and a heartbeat document changes every 250 ms; at least once to a MongoDB
+//!   sink that an independent oracle reads.
 //! - `three_node_mongodb_document_idle_advance_kill9_soak`: no document changes after the rates, and
 //!   `change.time.idle.advance` follows the server's cluster time on whichever node follows the
 //!   change stream; the same sink.
@@ -51,16 +52,17 @@ use mongodb::Collection;
 
 use super::forwarded_output::ForwardedOutput;
 use super::kill_rejoin::{
-    boot, cluster_nodes, kill_round, steady_phase, SoakSettings, CHECKPOINTS_COMPLETED,
+    boot, cluster_nodes, kill_round, source_owners, steady_phase, SoakSettings,
+    CHECKPOINTS_COMPLETED,
 };
 use super::mongodb_source::{
-    connect, connect_database, SOURCE_DATABASE, SOURCE_URI, WRITE_ATTEMPTS, WRITE_TIMEOUT,
+    connect, create_with_images, SOURCE_DATABASE, SOURCE_URI, WRITE_ATTEMPTS, WRITE_TIMEOUT,
 };
 use super::multi_writer_sinks::block_on;
 use super::multi_writer_sinks::mongo::MongoDb;
 use super::temporal_pricing::{
-    rates_owners, spawn_trader, trades_and_pricing, warm_up, Worker, HEARTBEAT_EVERY,
-    HEARTBEAT_KEY, KEYS, RATES_SETTLE, RATE_BASE, TRADE_PARTITIONS,
+    spawn_trader, trades_and_pricing, warm_up, Worker, HEARTBEAT_EVERY, HEARTBEAT_KEY, KEYS,
+    RATES_SETTLE, RATE_BASE, TRADE_PARTITIONS,
 };
 use super::{
     kafka_create_topic, scoped_soak_storage_url, soak_run_id,
@@ -72,7 +74,7 @@ const BROKERS: &str = "LAMINAR_SOAK_KAFKA_SOURCE_BROKERS";
 /// What keeps the rates' watermark moving while no rate changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Freshness {
-    /// A heartbeat document changes every [`HEARTBEAT_EVERY`].
+    /// The source copies the rates, and a heartbeat document changes every [`HEARTBEAT_EVERY`].
     Heartbeat,
     /// No document changes after the rates: the source's event-time floor follows the server's
     /// cluster time.
@@ -116,7 +118,10 @@ fn soak(freshness: Freshness, delivery: JoinDelivery) {
         format!("rates_{}", run_id.replace('-', "_")),
         format!("soak-trades-{run_id}"),
     );
-    block_on(create_rates(&source_uri, &rates));
+    block_on(create_with_images(&source_uri, &rates));
+    if freshness == Freshness::Heartbeat {
+        block_on(write_rates(&source_uri, &rates));
+    }
     kafka_create_topic(&brokers, &trades, TRADE_PARTITIONS);
     let (mut output, sink) = ForwardedOutput::create(
         delivery,
@@ -153,7 +158,9 @@ fn soak(freshness: Freshness, delivery: JoinDelivery) {
     let mut heartbeat = (freshness == Freshness::Heartbeat)
         .then(|| spawn_heartbeat(source_uri.clone(), rates.clone()));
     latest = warm_up(&mut nodes, heartbeat.as_mut(), &settings, latest);
-    block_on(write_rates(&source_uri, &rates));
+    if freshness == Freshness::IdleAdvance {
+        block_on(write_rates(&source_uri, &rates));
+    }
     std::thread::sleep(RATES_SETTLE);
     let mut trader = spawn_trader(brokers.clone(), trades.clone(), settings.rps);
     let mut live = || {
@@ -187,7 +194,7 @@ fn soak(freshness: Freshness, delivery: JoinDelivery) {
         "steady durable progress",
         Some(latest),
     );
-    let owners = rates_owners(&nodes);
+    let owners = source_owners(&nodes, "rates");
     let produced = trader.stop();
     // The rates' watermark must keep moving until the last trades are priced.
     let duplicates = output.finish(produced, settings.recovery_ceiling);
@@ -211,9 +218,9 @@ fn soak(freshness: Freshness, delivery: JoinDelivery) {
 }
 
 fn workload(brokers: &str, trades: &str, rates: &str, sink: &str, freshness: Freshness) -> String {
-    let idle_advance = match freshness {
-        Freshness::Heartbeat => "",
-        Freshness::IdleAdvance => "\n\"change.time.idle.advance\" = \"true\"",
+    let rates_options = match freshness {
+        Freshness::Heartbeat => "\"snapshot.mode\" = \"initial\"",
+        Freshness::IdleAdvance => "\"change.time.idle.advance\" = \"true\"",
     };
     format!(
         r#"
@@ -227,7 +234,8 @@ database = "{SOURCE_DATABASE}"
 collection = "{rates}"
 "output.mode" = "document"
 "full.document.mode" = "required"
-"change.time.column" = "changed_at"{idle_advance}
+"change.time.column" = "changed_at"
+{rates_options}
 [[source.schema]]
 name = "_id"
 type = "BIGINT"
@@ -247,16 +255,6 @@ max_out_of_orderness = "1s"
 {pricing}{sink}"#,
         pricing = trades_and_pricing(brokers, trades, "_id"),
     )
-}
-
-/// Create the rates collection with post-images before any node starts: the source binds its
-/// UUID, and document mode needs every update's post-image.
-async fn create_rates(uri: &str, name: &str) {
-    connect_database(uri)
-        .await
-        .run_command(doc! {"create": name, "changeStreamPreAndPostImages": {"enabled": true}})
-        .await
-        .expect("create the rates collection");
 }
 
 /// Write every key's one rate. A retry rewrites the same document.

@@ -8,6 +8,16 @@
   and single-node server mode, and `change.time.idle.advance` with `output.mode=document` in a
   cluster too. An exactly-once pipeline with either option was refused with `LDB-5037`. A node of an
   earlier release still refuses it, so upgrade every node first.
+- MongoDB CDC: a cluster runs `snapshot.mode=initial` and the `changelog` and `insert` output modes,
+  at-least-once and exactly-once, on one node at a time. When the node copying a collection fails,
+  another continues after the last checkpointed document at the same snapshot time, so the copy and
+  its failovers must fit in the server's `minSnapshotHistoryWindowInSeconds`. A source with the copy
+  has to be there when the cluster first starts: adding one to a running cluster is refused. In a
+  cluster `change.time.idle.advance` still needs `output.mode=document` with `snapshot.mode=never`,
+  and `event.time.idle.column` is refused. A node of an earlier release refuses these sources, so
+  upgrade every node first.
+- MongoDB CDC: the source logs when its initial copy starts and finishes, with how old the snapshot
+  is.
 - Process functions: `process_late_rows_total` counts, per function, the rows dropped because they
   were older than its watermark.
 
