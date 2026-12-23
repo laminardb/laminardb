@@ -115,15 +115,9 @@ async fn incompatible_cluster_callback_frames_reject_before_state_installation()
             .all(|sequence| *sequence == 0));
     }
     for sequence in [None, Some(u64::MAX)] {
-        let frame = super::super::super::VnodeFrame {
-            codec: crate::process_function::STATE_CODEC_VERSION,
-            vnode: 0,
-            activation_sequence: sequence,
-            entries: Vec::new(),
-        };
-        assert!(operator
-            .restore_vnode(0, 4, &serde_json::to_vec(&frame).unwrap())
-            .is_err());
+        let frame = vnode_frame::encode(0, sequence, &rustc_hash::FxHashMap::default(), usize::MAX)
+            .unwrap();
+        assert!(operator.restore_vnode(0, 4, &frame).is_err());
         assert_eq!(state_image(&operator), before);
     }
     let mut local =

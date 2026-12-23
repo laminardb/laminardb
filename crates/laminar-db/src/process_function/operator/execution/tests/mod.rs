@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::operator_graph::{GraphOperator, InputFrontier, OperatorCheckpoint, OperatorGraph};
+use crate::process_function::operator::vnode_frame;
 use crate::process_function::tests::{
     activity_rows, descriptor, input_batch, materialize, totals, AccountActivity,
 };
@@ -217,14 +218,14 @@ fn frontier(watermark: i64) -> [InputFrontier; 1] {
     }]
 }
 
-fn state_image(operator: &ProcessFunctionOperator) -> serde_json::Value {
+fn state_image(operator: &ProcessFunctionOperator) -> String {
     let state = operator
         .state
         .iter()
         .flat_map(|slot| slot.iter())
         .collect::<BTreeMap<_, _>>();
-    serde_json::to_value((
-        state.into_iter().collect::<Vec<_>>(),
+    let image = (
+        state,
         operator
             .due
             .iter()
@@ -235,8 +236,8 @@ fn state_image(operator: &ProcessFunctionOperator) -> serde_json::Value {
         operator.timer_count,
         operator.next_timer_generation,
         operator.watermark_us,
-    ))
-    .unwrap()
+    );
+    format!("{image:?}")
 }
 
 #[tokio::test]
@@ -280,11 +281,8 @@ async fn graph_routes_single_owner_input_to_canonical_vnodes_and_preserves_key_o
             .iter()
             .find(|(name, slot, _)| name == "activity" && *slot == vnode)
             .unwrap();
-        let decoded: super::super::VnodeFrame = serde_json::from_slice(&frame.2).unwrap();
-        assert!(decoded
-            .entries
-            .iter()
-            .any(|(encoded, _)| encoded == key.data()));
+        let image = vnode_frame::decode(vnode, &codec, &frame.2, usize::MAX).unwrap();
+        assert!(image.keys.iter().any(|(encoded, _)| encoded == key.data()));
     }
     let (restored, count) = fixture
         .graph(

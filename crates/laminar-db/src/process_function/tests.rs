@@ -87,36 +87,70 @@ fn manifest_round_trips_supported_arrow_types_and_binds_semantics() {
     assert_eq!(restored.input_schema, descriptor.input_schema);
     assert_eq!(restored.output_schema, descriptor.output_schema);
     assert_eq!(restored.to_manifest_json().unwrap(), bytes);
+    descriptor.runtime = ProcessRuntime::RemoteRust;
+    let bytes = descriptor.to_manifest_json().unwrap();
     assert_eq!(
-        restored.binding_sha256().unwrap(),
-        descriptor.binding_sha256().unwrap()
-    );
-
-    let mut changed = restored.clone();
-    changed.timer_names.push("another_timer".into());
-    assert_ne!(
-        changed.binding_sha256().unwrap(),
-        descriptor.binding_sha256().unwrap()
-    );
-    changed = restored;
-    changed.limits.max_output_rows -= 1;
-    assert_ne!(
-        changed.binding_sha256().unwrap(),
-        descriptor.binding_sha256().unwrap()
-    );
-    let mut remote = descriptor.clone();
-    remote.runtime = ProcessRuntime::RemoteRust;
-    let remote_bytes = remote.to_manifest_json().unwrap();
-    assert_eq!(
-        ProcessFunctionDescriptor::from_manifest_json(&remote_bytes)
+        ProcessFunctionDescriptor::from_manifest_json(&bytes)
             .unwrap()
             .runtime,
         ProcessRuntime::RemoteRust
     );
-    assert_ne!(
-        remote.binding_sha256().unwrap(),
-        descriptor.binding_sha256().unwrap()
-    );
+}
+
+#[test]
+fn state_contract_covers_the_state_and_not_the_handler() {
+    let original = descriptor();
+    let contract = original.state_contract_sha256().unwrap();
+
+    let mut upgraded = original.clone();
+    upgraded.runtime = ProcessRuntime::RemotePython;
+    upgraded.implementation_digest = "b".repeat(64);
+    upgraded.timer_names.push("another_timer".into());
+    upgraded.limits.max_output_rows -= 1;
+    assert_eq!(upgraded.state_contract_sha256().unwrap(), contract);
+
+    let rename_amount = |schema: &SchemaRef| {
+        let mut fields = schema.fields().to_vec();
+        fields[1] = Arc::new(fields[1].as_ref().clone().with_name("renamed"));
+        Arc::new(Schema::new(fields))
+    };
+    let others = [
+        ProcessFunctionDescriptor {
+            function_id: "other".into(),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            pipeline_state_id: "other".into(),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            value_state_name: "other".into(),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            key_columns: vec!["other".into()],
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            event_time_column: "other".into(),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            input_schema: rename_amount(&original.input_schema),
+            ..original.clone()
+        },
+        ProcessFunctionDescriptor {
+            output_schema: rename_amount(&original.output_schema),
+            ..original
+        },
+    ];
+    for other in others {
+        assert_ne!(
+            other.state_contract_sha256().unwrap(),
+            contract,
+            "{other:?}"
+        );
+    }
 }
 
 #[test]
@@ -190,15 +224,44 @@ fn manifest_rejects_unknown_or_incompatible_contracts() {
 }
 
 #[test]
-fn checkpoint_rejects_changed_descriptor_contract() {
+fn checkpoint_rejects_a_changed_state_contract() {
     let mut first =
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     let checkpoint = first.checkpoint().unwrap().unwrap();
     let mut changed = descriptor();
-    changed.timer_names.push("second_timer".into());
+    changed.value_state_name.push('x');
     let mut replacement =
         ProcessFunctionOperator::new(changed, Arc::new(AccountActivity), 4).unwrap();
-    assert!(replacement.restore(checkpoint).is_err());
+    let error = replacement.restore(checkpoint).unwrap_err();
+    assert!(error.to_string().contains("state contract"), "{error}");
+}
+
+#[tokio::test]
+async fn a_stored_timer_that_the_handler_no_longer_declares_is_named() {
+    let mut original = build_graph(descriptor(), Arc::new(AccountActivity))
+        .initialize_managed_state()
+        .await
+        .unwrap();
+    original
+        .execute_cycle(&source(&[("a", 3, 100_000)]), 100, None)
+        .await
+        .unwrap();
+    let (whole, vnodes) = materialize(original.capture_state(u64::MAX).unwrap());
+    let mut binding = descriptor();
+    binding.timer_names = vec!["renamed".into()];
+    let error = build_graph(binding, Arc::new(AccountActivity))
+        .initialize_managed_state()
+        .await
+        .unwrap()
+        .restore_state_frames(&whole, &vnodes, 256)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("no longer declares timer 'inactive'"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -777,15 +840,15 @@ async fn vnode_restore_rejects_missing_descriptor_metadata() {
     let error = restored.err().unwrap();
     assert!(error.to_string().contains("validated metadata"), "{error}");
 
-    // State-only frames must not bypass an immutable implementation binding either.
-    binding.implementation_digest = "f".repeat(64);
+    // State-only frames must not bypass the state contract either.
+    binding.pipeline_state_id.push('x');
     let restored = build_graph(binding, Arc::new(StateEcho))
         .initialize_managed_state()
         .await
         .unwrap()
         .restore_state_frames(&whole, &vnodes, 256);
     let error = restored.err().unwrap();
-    assert!(error.to_string().contains("binding"), "{error}");
+    assert!(error.to_string().contains("state contract"), "{error}");
 }
 
 #[tokio::test]
@@ -796,7 +859,7 @@ async fn metadata_restore_is_single_use_and_rejects_live_state() {
     let mut restored =
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     let mut invalid: serde_json::Value = serde_json::from_slice(&whole).unwrap();
-    invalid["descriptor_sha256"] = serde_json::Value::String("f".repeat(64));
+    invalid["state_contract_sha256"] = serde_json::Value::String("f".repeat(64));
     assert!(restored
         .restore(crate::operator_graph::OperatorCheckpoint {
             data: serde_json::to_vec(&invalid).unwrap(),
@@ -979,27 +1042,6 @@ async fn native_state_and_timer_budget_resource_stress() {
 }
 
 #[tokio::test]
-async fn restore_rejects_changed_implementation_binding() {
-    let mut original = build_graph(descriptor(), Arc::new(AccountActivity))
-        .initialize_managed_state()
-        .await
-        .unwrap();
-    original
-        .execute_cycle(&source(&[("a", 1, 100_000)]), 100, None)
-        .await
-        .unwrap();
-    let (whole, vnodes) = materialize(original.capture_state(u64::MAX).unwrap());
-    let mut changed = descriptor();
-    changed.implementation_digest = "b".repeat(64);
-    let result = build_graph(changed, Arc::new(AccountActivity))
-        .initialize_managed_state()
-        .await
-        .unwrap()
-        .restore_state_frames(&whole, &vnodes, 256);
-    assert!(result.is_err());
-}
-
-#[tokio::test]
 async fn restore_rejects_state_over_declared_key_budget() {
     let mut original = build_graph(descriptor(), Arc::new(AccountActivity))
         .initialize_managed_state()
@@ -1017,7 +1059,8 @@ async fn restore_rejects_state_over_declared_key_budget() {
         .await
         .unwrap()
         .restore_state_frames(&whole, &vnodes, 256);
-    assert!(result.is_err());
+    let error = result.err().unwrap();
+    assert!(error.to_string().contains("budget exceeded"), "{error}");
 }
 
 #[tokio::test]
@@ -1120,7 +1163,7 @@ fn vnode_restore_rejects_oversized_frame_before_decoding() {
     let mut operator = ProcessFunctionOperator::new(binding, Arc::new(AccountActivity), 4).unwrap();
     let whole = operator.checkpoint().unwrap().unwrap();
     operator.restore(whole).unwrap();
-    let error = operator.restore_vnode(0, 4, &[b' '; 135]).unwrap_err();
+    let error = operator.restore_vnode(0, 4, &[0; 8 * 1024]).unwrap_err();
     assert!(error.to_string().contains("frame exceeds state budget"));
     assert_eq!(operator.managed_state_accounting().unwrap().live, 0);
 }
@@ -1912,7 +1955,7 @@ mod vnode_transition {
                 0 => {
                     let mut metadata: serde_json::Value =
                         serde_json::from_slice(&invalid.donor_metadata).unwrap();
-                    metadata["descriptor_sha256"] = serde_json::json!("f".repeat(64));
+                    metadata["state_contract_sha256"] = serde_json::json!("f".repeat(64));
                     invalid.donor_metadata = serde_json::to_vec(&metadata).unwrap();
                 }
                 1 => invalid.original.last_mut().unwrap().1 = b"{".to_vec(),
@@ -1965,14 +2008,10 @@ mod vnode_transition {
                     whole[1].1 = serde_json::to_vec(&metadata).unwrap();
                 }
                 4 => {
-                    let frame = frames
-                        .iter_mut()
-                        .find(|(slot, _)| *slot == vnode("c"))
-                        .unwrap();
-                    let mut state: serde_json::Value = serde_json::from_slice(&frame.1).unwrap();
-                    state["entries"][0][1]["timers"]["inactive"]["generation"] =
-                        serde_json::json!(2);
-                    frame.1 = serde_json::to_vec(&state).unwrap();
+                    let mut metadata: serde_json::Value =
+                        serde_json::from_slice(&whole[1].1).unwrap();
+                    metadata["next_timer_generation"] = serde_json::json!(0);
+                    whole[1].1 = serde_json::to_vec(&metadata).unwrap();
                 }
                 _ => unreachable!(),
             }
@@ -2387,7 +2426,7 @@ mod shared_checkpoint {
     }
 
     #[tokio::test]
-    async fn one_owner_checkpoint_rejects_changed_authority_roster_and_binding() {
+    async fn one_owner_checkpoint_rejects_changed_authority_roster_and_state_contract() {
         let mut original = build_graph(descriptor(), Arc::new(AccountActivity))
             .initialize_managed_state()
             .await
@@ -2423,13 +2462,13 @@ mod shared_checkpoint {
         assert!(matches!(error, DbError::ManagedStateBudgetExceeded { .. }));
 
         let mut changed = descriptor();
-        changed.implementation_digest = "f".repeat(64);
+        changed.pipeline_state_id.push('x');
         let fresh = build_graph(changed, Arc::new(AccountActivity))
             .initialize_managed_state()
             .await
             .unwrap();
         let error = fixture.restore_graph(fresh).await.err().unwrap();
-        assert!(error.to_string().contains("binding"), "{error}");
+        assert!(error.to_string().contains("state contract"), "{error}");
         assert!(fixture.recover(fixture.target()).await.is_ok());
     }
 }
@@ -3815,7 +3854,7 @@ def handle(activations):
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_worker_whose_startup_fails_or_is_cancelled_is_reaped() {
+    async fn a_worker_that_does_not_become_ready_is_reaped() {
         let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
             return;
         };
@@ -3827,17 +3866,24 @@ def handle(activations):
                 .unwrap()
                 .success()
         };
-        for (action, expected) in [
+        let patient = Duration::from_secs(15);
+        for (action, timeout, expected) in [
             (
                 "raise RuntimeError('startup')",
+                patient,
                 Some("closed before readiness"),
             ),
-            ("time.sleep(25)", None),
+            (
+                "time.sleep(25)",
+                Duration::from_secs(3),
+                Some("readiness timed out"),
+            ),
+            ("time.sleep(25)", patient, None),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let marker = directory.path().join("process-id");
             let marker_literal = serde_json::to_string(&marker.to_string_lossy()).unwrap();
-            let config = python_test_handler_config(
+            let mut config = python_test_handler_config(
                 &python,
                 directory.path(),
                 &format!(
@@ -3846,6 +3892,7 @@ def handle(activations):
                      def handle(_activations):\n    return ()\n"
                 ),
             );
+            config.timeout = timeout;
             let startup = tokio::spawn(LocalPythonWorker::start(config));
             let process_id = tokio::time::timeout(Duration::from_secs(15), async {
                 loop {

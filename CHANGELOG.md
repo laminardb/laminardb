@@ -10,15 +10,29 @@
   earlier release still refuses it, so upgrade every node first.
 - Process functions: at-least-once delivery in embedded and single-node server mode over any
   append-only connector source that can be replayed, such as Kafka or `FILES`. No shipped source
-  met the earlier requirement, a source with one channel and fixed replay batches.
+  met the earlier requirement, a source with one channel and fixed replay batches. Which rows are
+  late is decided again on a replay, so a row that was on time before a crash can be dropped as late
+  after it; give the watermark a delay that covers the disorder of the source.
 - Process functions: `process_late_rows_total` counts, per function, the rows dropped because they
-  were older than its watermark.
+  were older than its watermark. Rows that are late at their source are dropped before the function
+  and counted in `events_dropped_total`.
 
 ### Changed
 
+- Files source: files in a local directory that are ready at the same time are read in path order, as
+  objects in object storage already were. The order was random, so after a restart a newer file could
+  make the rows of an older one late.
 - Process functions: the manifest is now version 2, and a version 1 manifest is refused with a
   message that names both versions. To upgrade a manifest, set `version` to 2, remove `determinism`
-  and `python_environment`, and set `late_event_policy` to `drop`.
+  and `python_environment`, set `late_event_policy` to `drop`, and set `state_codec_version` to 3.
+- Process functions: a checkpoint no longer binds the handler. After a stop, a new handler version
+  continues the state of the previous one, with other limits or timer names if needed. The function
+  id, `pipeline_state_id`, schemas, key, event-time columns and state name must stay the same, and a
+  timer name can go only when no stored timer uses it.
+- Process functions: keyed state is checkpointed in a binary format, and the manifest's
+  `state_codec_version` is 3. This release refuses to start from a checkpoint that an earlier one
+  took of a pipeline with a process function, so start such a pipeline with a new checkpoint
+  location.
 - Process functions: a cluster refuses every shipped source by name, and `[[process_function]]` in
   cluster mode is a configuration error. Neither worked before: no shipped source met the source
   requirement.
@@ -33,7 +47,7 @@
   first. Outside a cluster, no checkpoint starts while timers are due, so a manual one can time out
   during a long catch-up.
 - Process functions: `RemoteInvocationScope` no longer has `input_watermark_us`, and the engine no
-  longer sends it to workers. Workers of 0.46 keep working.
+  longer sends it to workers.
 
 ### Removed
 

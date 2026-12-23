@@ -155,7 +155,10 @@ impl SourceConnector for ReplaySource {
     }
 }
 
-struct Sum(Arc<Probe>);
+struct Sum {
+    probe: Arc<Probe>,
+    factor: i64,
+}
 
 impl NativeProcessFunction for Sum {
     fn invoke(
@@ -168,7 +171,7 @@ impl NativeProcessFunction for Sum {
                 let ProcessCallback::Input(records) = &activation.callback else {
                     panic!("timer-free fixture received a timer callback");
                 };
-                let mut ids = self.0.activations.lock();
+                let mut ids = self.probe.activations.lock();
                 assert!(ids.len() < 8);
                 ids.push(activation.id);
                 drop(ids);
@@ -178,7 +181,7 @@ impl NativeProcessFunction for Sum {
                     .downcast_ref::<Int64Array>()
                     .unwrap()
                     .value(0);
-                if amount == 50 && self.0.fail_second.swap(false, Ordering::AcqRel) {
+                if amount == 50 && self.probe.fail_second.swap(false, Ordering::AcqRel) {
                     return Err(DbError::Pipeline("replay probe failure".into()));
                 }
                 let prior = match activation.state {
@@ -186,7 +189,7 @@ impl NativeProcessFunction for Sum {
                     ValueState::Value(value) => value,
                     ValueState::Null => panic!("replay probe stored null state"),
                 };
-                let total = prior + amount;
+                let total = prior + self.factor * amount;
                 Ok(ProcessActivationResult {
                     activation_id: activation.id,
                     value: ValueMutation::Set(total),
@@ -262,7 +265,10 @@ async fn register(db: &LaminarDB, probe: &Arc<Probe>) -> Result<(), DbError> {
         "activity",
         "events",
         binding(),
-        Arc::new(Sum(Arc::clone(probe))),
+        Arc::new(Sum {
+            probe: Arc::clone(probe),
+            factor: 1,
+        }),
     )
     .await
 }
@@ -416,6 +422,65 @@ async fn a_failed_activation_is_replayed_over_the_committed_state() {
     restored.shutdown().await.unwrap();
     assert_eq!(probe.starts.lock().as_slice(), &[0, 1]);
     assert_eq!(probe.activations.lock().as_slice(), &[0, 1, 1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_handler_continues_the_committed_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let probe = Probe::new(SourceConsistency::Replayable);
+    let first = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
+    register(&first, &probe).await.unwrap();
+    let mut portal = first
+        .open_subscription("activity", None, SubscribeStart::Tail)
+        .await
+        .unwrap();
+    first.start().await.unwrap();
+    probe.available.store(1, Ordering::Release);
+    assert_eq!(next_total(&mut portal).await, 60);
+    assert!(first.checkpoint().await.unwrap().success);
+    first.shutdown().await.unwrap();
+    drop(portal);
+    drop(first);
+
+    let mut upgraded = binding();
+    upgraded.implementation_digest = "b".repeat(64);
+    upgraded.timer_names.push("tick".into());
+    upgraded.limits.max_batch_rows /= 2;
+    let handler = Arc::new(Sum {
+        probe: Arc::clone(&probe),
+        factor: 2,
+    });
+
+    let refused = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
+    let mut other_state = upgraded.clone();
+    other_state.value_state_name.push('x');
+    refused
+        .register_native_process_function(
+            "activity",
+            "events",
+            other_state,
+            Arc::clone(&handler) as _,
+        )
+        .await
+        .unwrap();
+    let error = refused.start().await.unwrap_err();
+    assert!(error.to_string().contains("identity"), "{error}");
+    let _ = refused.shutdown().await;
+    drop(refused);
+
+    let second = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
+    second
+        .register_native_process_function("activity", "events", upgraded, handler)
+        .await
+        .unwrap();
+    let mut portal = second
+        .open_subscription("activity", None, SubscribeStart::Tail)
+        .await
+        .unwrap();
+    second.start().await.unwrap();
+    probe.available.store(2, Ordering::Release);
+    assert_eq!(next_total(&mut portal).await, 160);
+    second.shutdown().await.unwrap();
 }
 
 const TICK_US: i64 = 1_000;

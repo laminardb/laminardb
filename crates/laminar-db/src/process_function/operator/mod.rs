@@ -20,7 +20,7 @@ use crate::error::DbError;
 const KEY_CHARGE: usize = 96;
 const TIMER_CHARGE: usize = 96;
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct KeyState {
     key_text: String,
     value: ValueState,
@@ -41,7 +41,9 @@ impl KeyState {
 #[serde(deny_unknown_fields)]
 struct OperatorFrame {
     codec: u32,
-    descriptor_sha256: String,
+    state_contract_sha256: String,
+    /// The handler that wrote the state. Another one may continue it.
+    implementation_digest: String,
     partitioning_abi: u16,
     vnode_count: u32,
     next_activation_id: u64,
@@ -55,30 +57,10 @@ struct OperatorFrame {
     shuffle: Option<execution::shuffle::Checkpoint>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct VnodeFrame {
-    codec: u32,
-    vnode: u32,
-    #[cfg(feature = "cluster")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    activation_sequence: Option<u64>,
-    entries: Vec<(Vec<u8>, KeyState)>,
-}
-
-#[derive(Serialize)]
-struct VnodeCapture<'a> {
-    codec: u32,
-    vnode: u32,
-    #[cfg(feature = "cluster")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    activation_sequence: Option<u64>,
-    entries: Vec<(&'a Vec<u8>, &'a KeyState)>,
-}
-
 /// Vnode-partitioned authoritative state for one process function.
 pub(crate) struct ProcessFunctionOperator {
     descriptor: ProcessFunctionDescriptor,
-    descriptor_sha256: String,
+    state_contract_sha256: String,
     handler: ProcessHandler,
     #[cfg(feature = "process-remote")]
     remote: Option<remote::RemoteExecution>,
@@ -167,13 +149,13 @@ impl ProcessFunctionOperator {
             .ok_or_else(|| DbError::Config("process function requires nonzero vnodes".into()))?;
         let (key_codec, key_indices, time_index, output_time_index) =
             validate_descriptor(&descriptor)?;
-        let descriptor_sha256 = descriptor.binding_sha256()?;
+        let state_contract_sha256 = descriptor.state_contract_sha256()?;
         let count = usize::try_from(vnode_count.get()).map_err(|_| {
             DbError::Config("process function vnode count exceeds addressable memory".into())
         })?;
         Ok(Self {
             descriptor,
-            descriptor_sha256,
+            state_contract_sha256,
             handler,
             #[cfg(feature = "process-remote")]
             remote: None,
@@ -460,3 +442,4 @@ mod tests;
 mod timers;
 #[cfg(feature = "cluster")]
 mod transition;
+mod vnode_frame;

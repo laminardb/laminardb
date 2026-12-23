@@ -163,7 +163,8 @@ watermark, and the timer fires after the rows of the same engine step. A timer
 callback must set a later timer than its own `event_time_us`, otherwise the
 worker rejects the result. A periodic timer therefore fires once for every
 period that the watermark passes. Rows older than the watermark do not reach the
-handler; the engine counts them in `process_late_rows_total`.
+handler. The engine counts them in `events_dropped_total` when they are late at
+the source, and in `process_late_rows_total` when they are late at the function.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
@@ -173,16 +174,23 @@ of one handler call, so size them for `max_batch_rows` activations.
 
 | Mode | `best_effort` | `at_least_once` | `exactly_once` |
 |---|---|---|---|
-| Embedded, single-node server | Any append-only source | A replayable append-only connector source, checkpoints on durable storage and an at-least-once sink | Refused |
+| Embedded, single-node server | An append-only source | A replayable append-only connector source, checkpoints on durable storage and an at-least-once sink | Refused |
 | Cluster | Refused | Refused for now | Refused |
 
 After a failure, at-least-once restores state and timers from the last checkpoint and replays the
-input that followed it. Each input row changes the state once, but output rows can be published
-again. A handler whose results depend on more than the activation and its state, such as the clock,
+input that followed it. Each input row that is not late changes the state once, but output rows can
+be published again. A handler whose results depend on more than the activation and its state, such as the clock,
 a random number or an external service, can publish a different row the second time.
 
 A checkpoint is one consistent cut over the source positions, the state and the timers. It does not
-record the order in which rows of different keys, or of different source partitions, arrived.
+record the order in which rows of different keys, or of different source partitions, arrived. The
+replay can therefore see them in another order, and a row that was on time before the failure can be
+late after it. To keep such rows:
+
+- Give the source's `WATERMARK` a delay that covers the disorder between its partitions or files.
+- Name the files of a `FILES` source in event-time order. After a restart it reads the unread ones in
+  path order.
+- Keep `source_idle_timeout`, if it is set, longer than a partition needs to catch up.
 
 ## Changing a handler
 
@@ -192,6 +200,12 @@ the manifest, or the worker does not start:
 ```bash
 sha256sum handler.py
 ```
+
+Stop the pipeline, deploy the new files and start it again. The new version continues the state and
+the timers of the last checkpoint. It may also change `timer_names` and `limits`, as long as it
+declares every timer that is still stored. The function id, `pipeline_state_id`, schemas, key,
+event-time columns and state name must stay the same. To change one of them, start with a new
+checkpoint location.
 
 Imported modules and installed packages are not part of the digest. Pin them in the image or the
 virtual environment that the worker runs in.

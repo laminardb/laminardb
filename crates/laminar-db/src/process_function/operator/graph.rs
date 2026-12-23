@@ -1,5 +1,5 @@
 use super::restoration::MAX_OPERATOR_FRAME_BYTES;
-use super::{ProcessFunctionOperator, VnodeCapture};
+use super::{vnode_frame, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator::capability::{OperatorCapability, OperatorImplementation};
 use crate::operator_graph::{
@@ -8,10 +8,8 @@ use crate::operator_graph::{
 };
 #[cfg(feature = "process-remote")]
 use crate::process_function::ProcessHandler;
-use crate::process_function::STATE_CODEC_VERSION;
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
-use laminar_core::serialization::BoundedBytesWriter;
 
 #[async_trait]
 impl GraphOperator for ProcessFunctionOperator {
@@ -350,6 +348,12 @@ impl GraphOperator for ProcessFunctionOperator {
             ));
         }
         let frame = self.decode_metadata(&checkpoint.data)?;
+        if frame.implementation_digest != self.descriptor.implementation_digest {
+            tracing::info!(
+                function = %self.descriptor.function_id,
+                "process function continues the state of another handler version"
+            );
+        }
         #[cfg(feature = "cluster")]
         if frame.shuffle.is_some()
             && !matches!(
@@ -392,24 +396,16 @@ impl GraphOperator for ProcessFunctionOperator {
             let state = self.state.get(vnode as usize).ok_or_else(|| {
                 DbError::Checkpoint("process checkpoint requested invalid vnode".into())
             })?;
-            let mut entries = state.iter().collect::<Vec<_>>();
-            entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
-            let mut writer =
-                BoundedBytesWriter::new(usize::try_from(remaining).unwrap_or(usize::MAX));
-            serde_json::to_writer(
-                &mut writer,
-                &VnodeCapture {
-                    codec: STATE_CODEC_VERSION,
-                    vnode,
-                    #[cfg(feature = "cluster")]
-                    activation_sequence: self.activation_sequences.get(vnode as usize).copied(),
-                    entries,
-                },
-            )
-            .map_err(|error| {
-                DbError::Checkpoint(format!("process vnode capture budget exceeded: {error}"))
-            })?;
-            let bytes = writer.into_vec();
+            #[cfg(feature = "cluster")]
+            let activation_sequence = self.activation_sequences.get(vnode as usize).copied();
+            #[cfg(not(feature = "cluster"))]
+            let activation_sequence = None;
+            let bytes = vnode_frame::encode(
+                vnode,
+                activation_sequence,
+                state,
+                usize::try_from(remaining).unwrap_or(usize::MAX),
+            )?;
             remaining = remaining
                 .checked_sub(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX))
                 .ok_or_else(|| {
@@ -431,7 +427,7 @@ impl GraphOperator for ProcessFunctionOperator {
                     .into(),
             ));
         }
-        // RECOVERY: vnode bytes do not repeat the descriptor binding. Validate it in the whole
+        // RECOVERY: vnode bytes do not repeat the state contract. Validate it in the whole
         // frame before installing keyed data, and keep worker proposals outside this restore cut.
         if !self.metadata_restored || self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
@@ -623,15 +619,14 @@ impl ProcessFunctionOperator {
 
 #[cfg(test)]
 mod tests {
-    use super::VnodeCapture;
-    use crate::process_function::operator::{KeyState, OperatorFrame, VnodeFrame};
-    use crate::process_function::{ValueState, STATE_CODEC_VERSION};
+    use crate::process_function::operator::OperatorFrame;
 
     #[test]
     fn metadata_frame_bound_covers_maximum_field_widths() {
         let frame = OperatorFrame {
             codec: u32::MAX,
-            descriptor_sha256: "f".repeat(64),
+            state_contract_sha256: "f".repeat(64),
+            implementation_digest: "f".repeat(64),
             partitioning_abi: u16::MAX,
             vnode_count: u32::MAX,
             next_activation_id: u64::MAX,
@@ -645,39 +640,6 @@ mod tests {
         assert!(
             serde_json::to_vec(&frame).unwrap().len()
                 <= super::super::restoration::MAX_LOCAL_METADATA_FRAME_BYTES
-        );
-    }
-
-    #[test]
-    fn vnode_capture_preserves_frame_encoding() {
-        let entries = vec![(
-            vec![1, 2],
-            KeyState {
-                key_text: "a".into(),
-                value: ValueState::Value(7),
-                timers: Default::default(),
-            },
-        )];
-        let owned = serde_json::to_vec(&VnodeFrame {
-            codec: STATE_CODEC_VERSION,
-            vnode: 3,
-            #[cfg(feature = "cluster")]
-            activation_sequence: None,
-            entries: entries.clone(),
-        })
-        .unwrap();
-        let borrowed = serde_json::to_vec(&VnodeCapture {
-            codec: STATE_CODEC_VERSION,
-            vnode: 3,
-            #[cfg(feature = "cluster")]
-            activation_sequence: None,
-            entries: entries.iter().map(|(key, state)| (key, state)).collect(),
-        })
-        .unwrap();
-        assert_eq!(borrowed, owned);
-        assert_eq!(
-            borrowed,
-            br#"{"codec":2,"vnode":3,"entries":[[[1,2],{"key_text":"a","value":{"Value":7},"timers":{}}]]}"#
         );
     }
 }

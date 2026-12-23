@@ -3,13 +3,12 @@
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
-use serde::{Deserialize, Serialize};
 
 use super::{KeyState, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::process_function::{ProcessActivation, ProcessCallback, TimerOperation};
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct RegisteredTimer {
     pub(super) at_us: i64,
     pub(super) generation: u64,

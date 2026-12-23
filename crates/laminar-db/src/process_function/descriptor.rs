@@ -45,6 +45,22 @@ struct Manifest {
     limits: ProcessFunctionLimits,
 }
 
+/// What stored state depends on. A new version of a function that changes nothing here continues
+/// the state of the previous one.
+#[derive(Serialize)]
+struct StateContract<'a> {
+    function_id: &'a str,
+    pipeline_state_id: &'a str,
+    input_schema: Vec<CanonicalField>,
+    output_schema: Vec<CanonicalField>,
+    key_columns: &'a [String],
+    partitioning_abi: u16,
+    event_time_column: &'a str,
+    output_event_time_column: &'a str,
+    value_state_name: &'a str,
+    state_codec_version: u32,
+}
+
 impl Manifest {
     fn from_descriptor(descriptor: &ProcessFunctionDescriptor) -> Result<Self, DbError> {
         Ok(Self {
@@ -162,7 +178,22 @@ impl ProcessFunctionDescriptor {
             .into_descriptor()
     }
 
-    pub(crate) fn binding_sha256(&self) -> Result<String, DbError> {
-        Ok(format!("{:x}", Sha256::digest(self.to_manifest_json()?)))
+    pub(crate) fn state_contract_sha256(&self) -> Result<String, DbError> {
+        let contract = serde_json::to_vec(&StateContract {
+            function_id: &self.function_id,
+            pipeline_state_id: &self.pipeline_state_id,
+            input_schema: canonical_fields(&self.input_schema)?,
+            output_schema: canonical_fields(&self.output_schema)?,
+            key_columns: &self.key_columns,
+            partitioning_abi: PARTITIONING_ABI_VERSION,
+            event_time_column: &self.event_time_column,
+            output_event_time_column: &self.output_event_time_column,
+            value_state_name: &self.value_state_name,
+            state_codec_version: STATE_CODEC_VERSION,
+        })
+        .map_err(|error| {
+            DbError::InvalidOperation(format!("encode process state contract: {error}"))
+        })?;
+        Ok(format!("{:x}", Sha256::digest(contract)))
     }
 }

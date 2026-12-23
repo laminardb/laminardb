@@ -43,7 +43,7 @@ pub(crate) use operator::ProcessFunctionOperator;
 pub(crate) use schema::canonical_fields;
 
 // RECOVERY: v2 binds the complete descriptor; v1 carried only a schema digest.
-pub(crate) const STATE_CODEC_VERSION: u32 = 2;
+pub(crate) const STATE_CODEC_VERSION: u32 = 3;
 
 /// Execution boundary bound by the function manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

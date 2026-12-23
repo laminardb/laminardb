@@ -152,7 +152,7 @@ class Manifest:
                 or data["runtime"] != "remote_python"):
             raise ValueError("worker requires the remote_python protocol v1 manifest")
         if (type(data["partitioning_abi"]) is not int or data["partitioning_abi"] != 2
-                or type(data["state_codec_version"]) is not int or data["state_codec_version"] != 2
+                or type(data["state_codec_version"]) is not int or data["state_codec_version"] != 3
                 or data["late_event_policy"] != "drop"):
             raise ValueError("unsupported process state or late-event policy")
         if data["input_changelog"] != "append_only" or data["output_changelog"] != "append_only":
