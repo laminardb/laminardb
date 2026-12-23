@@ -12,6 +12,8 @@ use rdkafka::{
 /// Address of the Kafka broker started by `tests/docker/compose.yml`.
 pub const KAFKA_BROKERS: &str = "127.0.0.1:19092";
 
+const REQUIRE_REDPANDA_ENV: &str = "LAMINAR_REQUIRE_REDPANDA";
+
 /// Returns the broker address when it answers a Kafka metadata request.
 pub fn kafka_brokers() -> Option<&'static str> {
     let consumer: BaseConsumer = ClientConfig::new()
@@ -23,6 +25,28 @@ pub fn kafka_brokers() -> Option<&'static str> {
         .fetch_metadata(None, Duration::from_millis(500))
         .ok()?;
     (!metadata.brokers().is_empty()).then_some(KAFKA_BROKERS)
+}
+
+fn redpanda_required() -> bool {
+    std::env::var(REQUIRE_REDPANDA_ENV)
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// Returns the broker address, or `None` when the test may be skipped.
+///
+/// # Panics
+/// When the environment requires a broker and none answers.
+pub fn kafka_test_brokers() -> Option<&'static str> {
+    match kafka_brokers() {
+        Some(brokers) => Some(brokers),
+        None if redpanda_required() => {
+            panic!("Redpanda is required by {REQUIRE_REDPANDA_ENV} but is not reachable")
+        }
+        None => {
+            eprintln!("skipping: Redpanda not reachable");
+            None
+        }
+    }
 }
 
 pub async fn create_topic(brokers: &str, topic: &str, partitions: i32) {

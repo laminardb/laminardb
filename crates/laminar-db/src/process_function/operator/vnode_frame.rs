@@ -215,12 +215,15 @@ fn keys_from_batch(
     let timers = batch.column(3).as_list::<i32>();
     (0..batch.num_rows())
         .map(|row| {
-            let value = if !has_value.value(row) {
-                ValueState::Absent
-            } else if values.is_null(row) {
-                ValueState::Null
-            } else {
-                ValueState::Value(values.value(row))
+            let value = match (has_value.value(row), values.is_valid(row)) {
+                (false, false) => ValueState::Absent,
+                (true, false) => ValueState::Null,
+                (true, true) => ValueState::Value(values.value(row)),
+                (false, true) => {
+                    return Err(DbError::Checkpoint(
+                        "process vnode holds the value of an absent state".into(),
+                    ))
+                }
             };
             let state = KeyState {
                 key_text: key_texts.value(row).to_string(),
@@ -313,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_or_misplaced_frame_is_refused() {
+    fn a_truncated_frame_or_one_of_another_vnode_is_refused() {
         let state = state(&[("a", ValueState::Value(1), &[("tick", 5, 1)])]);
         let frame = encode(3, None, &state, usize::MAX).unwrap();
         assert!(decode(4, &key_codec(), &frame, usize::MAX).is_err());

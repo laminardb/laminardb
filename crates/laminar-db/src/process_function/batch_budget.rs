@@ -33,8 +33,17 @@ impl BatchBudget {
 
     /// Charge a whole batch, or charge nothing and return `false` when it does not fit.
     pub(super) fn try_charge(&mut self, batch: &RecordBatch) -> bool {
-        let rows = self.rows.saturating_add(batch.num_rows());
-        let bytes = self.bytes.saturating_add(self.charged_bytes(batch));
+        self.try_add(batch.num_rows(), self.charged_bytes(batch))
+    }
+
+    /// Take over everything that `other` was charged, or nothing when it does not fit.
+    pub(super) fn try_absorb(&mut self, other: &Self) -> bool {
+        self.try_add(other.rows, other.bytes)
+    }
+
+    fn try_add(&mut self, rows: usize, bytes: usize) -> bool {
+        let rows = self.rows.saturating_add(rows);
+        let bytes = self.bytes.saturating_add(bytes);
         if rows > self.max_rows || bytes > self.max_bytes {
             return false;
         }

@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
-
+use super::step_output::StepOutput;
 use super::{KeyState, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::process_function::{ProcessActivation, ProcessCallback, TimerOperation};
@@ -64,7 +63,7 @@ impl ProcessFunctionOperator {
         })
     }
 
-    pub(super) fn fire_due_timers(&mut self, output: &mut Vec<RecordBatch>) -> Result<(), DbError> {
+    pub(super) fn fire_due_timers(&mut self, output: &mut StepOutput) -> Result<(), DbError> {
         for _ in 0..self.descriptor.limits.max_timer_callbacks_per_step {
             let Some(timer) = self.next_due_timer().cloned() else {
                 break;

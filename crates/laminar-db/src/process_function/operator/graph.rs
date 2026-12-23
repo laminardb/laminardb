@@ -1,4 +1,6 @@
 use super::restoration::MAX_OPERATOR_FRAME_BYTES;
+use super::results::halt_unless_recoverable;
+use super::step_output::StepOutput;
 use super::{vnode_frame, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator::capability::{OperatorCapability, OperatorImplementation};
@@ -213,7 +215,7 @@ impl GraphOperator for ProcessFunctionOperator {
             ));
         }
         let input = inputs.first().map_or(&[][..], Vec::as_slice);
-        let output = if self.wants_input() {
+        if self.wants_input() {
             self.process_delivery(input, frontiers[0])
         } else if input.is_empty() {
             self.process_earlier_work()
@@ -221,8 +223,7 @@ impl GraphOperator for ProcessFunctionOperator {
             Err(DbError::StatefulOperatorPartialApply(
                 "process function received input while earlier work was pending".into(),
             ))
-        }?;
-        self.merge_output(output)
+        }
     }
 
     fn output_frontier(&self, input: InputFrontier) -> InputFrontier {
@@ -587,36 +588,18 @@ impl ProcessFunctionOperator {
         if matches!(&self.handler, ProcessHandler::Remote(_)) {
             return self.process_remote(input, frontier);
         }
-        let start_id = self.next_activation_id;
-        let old_watermark = self.watermark_us;
-        let mut output = Vec::new();
-        let outcome = (|| -> Result<(), DbError> {
-            self.process_rows(input, &mut output)?;
-            if let Some(watermark_ms) = frontier.watermark {
-                self.watermark_us = self.watermark_us.max(watermark_ms.saturating_mul(1_000));
-            }
-            self.fire_due_timers(&mut output)
-        })();
-        if let Err(error) = outcome {
-            let is_partly_applied = self.next_activation_id != start_id;
-            if !is_partly_applied {
-                self.watermark_us = old_watermark;
-            }
-            return Err(if error.requires_pipeline_halt() {
-                error
-            } else if is_partly_applied {
-                DbError::StatefulOperatorPartialApply(format!(
-                    "process function accepted earlier activations before failure; recover from the committed checkpoint: {error}"
-                ))
-            } else if error.requires_pipeline_recovery() {
-                error
-            } else {
-                DbError::PipelineTerminal(format!(
-                    "process function rejected an activation: {error}"
-                ))
-            });
-        }
-        Ok(output)
+        let mut output = StepOutput::new(&self.descriptor);
+        self.process_rows(input, &mut output)
+            .and_then(|()| {
+                if let Some(watermark_ms) = frontier.watermark {
+                    self.watermark_us = self.watermark_us.max(watermark_ms.saturating_mul(1_000));
+                }
+                self.fire_due_timers(&mut output)
+            })
+            .map_err(|error| {
+                halt_unless_recoverable(error, "process function rejected an activation")
+            })?;
+        output.into_batches()
     }
 }
 

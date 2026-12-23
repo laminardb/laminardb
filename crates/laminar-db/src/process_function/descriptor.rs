@@ -1,6 +1,6 @@
+use laminar_core::checkpoint::canonical_json_sha256;
 use laminar_core::state::PARTITIONING_ABI_VERSION;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::schema::{schema_from_canonical_fields, CanonicalField};
 use super::{
@@ -9,11 +9,10 @@ use super::{
 };
 use crate::error::DbError;
 
-/// The one admitted value of [`ProcessFunctionDescriptor::version`].
+/// Version of the canonical manifest that [`ProcessFunctionDescriptor::to_manifest_json`] writes.
 pub const MANIFEST_VERSION: u32 = 2;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const PROTOCOL_VERSION: u32 = 1;
-const LATE_EVENT_POLICY: &str = "drop";
 
 /// Read first, so a manifest of another version is refused for its version, not for its fields.
 #[derive(Deserialize)]
@@ -36,12 +35,8 @@ struct Manifest {
     partitioning_abi: u16,
     event_time_column: String,
     output_event_time_column: String,
-    late_event_policy: String,
     record_error_policy: RecordErrorPolicy,
-    input_changelog: String,
-    output_changelog: String,
     value_state_name: String,
-    state_codec_version: u32,
     timer_names: Vec<String>,
     limits: ProcessFunctionLimits,
 }
@@ -65,7 +60,7 @@ struct StateContract<'a> {
 impl Manifest {
     fn from_descriptor(descriptor: &ProcessFunctionDescriptor) -> Result<Self, DbError> {
         Ok(Self {
-            version: descriptor.version,
+            version: MANIFEST_VERSION,
             protocol_version: PROTOCOL_VERSION,
             runtime: match descriptor.runtime {
                 ProcessRuntime::NativeRust => "trusted_native_rust",
@@ -82,12 +77,8 @@ impl Manifest {
             partitioning_abi: PARTITIONING_ABI_VERSION,
             event_time_column: descriptor.event_time_column.clone(),
             output_event_time_column: descriptor.output_event_time_column.clone(),
-            late_event_policy: LATE_EVENT_POLICY.into(),
             record_error_policy: descriptor.record_error_policy,
-            input_changelog: "append_only".into(),
-            output_changelog: "append_only".into(),
             value_state_name: descriptor.value_state_name.clone(),
-            state_codec_version: STATE_CODEC_VERSION,
             timer_names: descriptor.timer_names.clone(),
             limits: descriptor.limits,
         })
@@ -96,10 +87,6 @@ impl Manifest {
     fn into_descriptor(self) -> Result<ProcessFunctionDescriptor, DbError> {
         if self.protocol_version != PROTOCOL_VERSION
             || self.partitioning_abi != PARTITIONING_ABI_VERSION
-            || self.late_event_policy != LATE_EVENT_POLICY
-            || self.input_changelog != "append_only"
-            || self.output_changelog != "append_only"
-            || self.state_codec_version != STATE_CODEC_VERSION
         {
             return Err(DbError::Unsupported(
                 "unsupported process function manifest contract".into(),
@@ -116,7 +103,6 @@ impl Manifest {
             }
         };
         let descriptor = ProcessFunctionDescriptor {
-            version: self.version,
             runtime,
             function_id: self.function_id,
             pipeline_state_id: self.pipeline_state_id,
@@ -182,7 +168,7 @@ impl ProcessFunctionDescriptor {
     }
 
     pub(crate) fn state_contract_sha256(&self) -> Result<String, DbError> {
-        let contract = serde_json::to_vec(&StateContract {
+        canonical_json_sha256(&StateContract {
             function_id: &self.function_id,
             pipeline_state_id: &self.pipeline_state_id,
             input_schema: canonical_fields(&self.input_schema)?,
@@ -196,7 +182,6 @@ impl ProcessFunctionDescriptor {
         })
         .map_err(|error| {
             DbError::InvalidOperation(format!("encode process state contract: {error}"))
-        })?;
-        Ok(format!("{:x}", Sha256::digest(contract)))
+        })
     }
 }

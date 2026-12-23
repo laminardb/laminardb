@@ -80,7 +80,7 @@ async fn isolated_catalog_resolves_installed_process_output_for_sink_admission()
 #[cfg(feature = "kafka")]
 #[tokio::test]
 async fn cluster_refuses_a_process_function_over_kafka_before_broker_io() {
-    use crate::process_function::tests::{descriptor, AccountActivity};
+    use crate::process_function::tests::{descriptor, AccountActivity, KAFKA_SOURCE};
 
     let base = LaminarDB::builder()
         .delivery_guarantee(laminar_connectors::connector::DeliveryGuarantee::AtLeastOnce)
@@ -99,10 +99,6 @@ async fn cluster_refuses_a_process_function_over_kafka_before_broker_io() {
         )
         .await
         .unwrap();
-    let source = "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
-         ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
-         FROM KAFKA ('bootstrap.servers' = '127.0.0.1:1', 'group.id' = 'process-admission', \
-         'topic' = 'events', 'startup.mode' = 'earliest') FORMAT JSON";
     let binding = candidate
         .process_function_bootstrap_sql("activity")
         .unwrap();
@@ -112,7 +108,7 @@ async fn cluster_refuses_a_process_function_over_kafka_before_broker_io() {
             .scope((), candidate.execute_parsed_single(sql, &statement))
             .await
     };
-    bootstrap(source).await.unwrap();
+    bootstrap(KAFKA_SOURCE).await.unwrap();
     let error = tokio::time::timeout(std::time::Duration::from_secs(1), bootstrap(&binding))
         .await
         .expect("the refusal must precede broker I/O")

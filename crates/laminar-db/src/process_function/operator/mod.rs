@@ -10,12 +10,15 @@ use serde::{Deserialize, Serialize};
 
 use self::input::InputBacklog;
 pub(crate) use self::record_errors::DroppedInputCounters;
+use self::record_errors::SKIP_WARNING_INTERVAL;
+use self::step_output::StepOutput;
 use self::timers::{DueTimer, RegisteredTimer};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessCallback, ProcessFunctionDescriptor,
-    ProcessHandler, ValueState, MANIFEST_VERSION,
+    ProcessHandler, ValueState,
 };
 use crate::error::DbError;
+use crate::log_throttle::LogThrottle;
 
 const KEY_CHARGE: usize = 96;
 const TIMER_CHARGE: usize = 96;
@@ -75,7 +78,7 @@ pub(crate) struct ProcessFunctionOperator {
     due: BTreeSet<DueTimer>,
     backlog: InputBacklog,
     dropped_input: Option<DroppedInputCounters>,
-    skipped_records: u64,
+    skip_warnings: LogThrottle,
     next_activation_id: u64,
     next_timer_generation: u64,
     watermark_us: i64,
@@ -171,7 +174,7 @@ impl ProcessFunctionOperator {
             due: BTreeSet::new(),
             backlog: InputBacklog::default(),
             dropped_input: None,
-            skipped_records: 0,
+            skip_warnings: LogThrottle::every(SKIP_WARNING_INTERVAL),
             next_activation_id: 0,
             next_timer_generation: 0,
             watermark_us: i64::MIN,
@@ -233,7 +236,7 @@ impl ProcessFunctionOperator {
     fn process_rows(
         &mut self,
         input: &[RecordBatch],
-        output: &mut Vec<RecordBatch>,
+        output: &mut StepOutput,
     ) -> Result<(), DbError> {
         for batch in input {
             let keyed = self.key_input(batch)?;
@@ -265,7 +268,7 @@ impl ProcessFunctionOperator {
     fn accept_call(
         &mut self,
         activations: &mut [ProcessActivation],
-        output: &mut Vec<RecordBatch>,
+        output: &mut StepOutput,
     ) -> Result<(), DbError> {
         #[cfg(feature = "cluster")]
         self.reserve_native_activation_ids(activations)?;
@@ -280,7 +283,7 @@ impl ProcessFunctionOperator {
     fn invoke_and_apply(
         &mut self,
         activations: &[ProcessActivation],
-        output: &mut Vec<RecordBatch>,
+        output: &mut StepOutput,
     ) -> Result<(), DbError> {
         #[cfg(feature = "cluster")]
         self.require_execution_current()?;
@@ -341,8 +344,7 @@ pub(super) fn validate_descriptor(
             "process functions require append-only input and output schemas".into(),
         ));
     }
-    if descriptor.version != MANIFEST_VERSION
-        || descriptor.function_id.is_empty()
+    if descriptor.function_id.is_empty()
         || descriptor.pipeline_state_id.is_empty()
         || descriptor.value_state_name.is_empty()
         || descriptor.implementation_digest.len() != 64
@@ -352,7 +354,7 @@ pub(super) fn validate_descriptor(
             .all(|b| b.is_ascii_hexdigit())
     {
         return Err(DbError::InvalidOperation(
-            "invalid process function version, identity, state name, or SHA-256 digest".into(),
+            "invalid process function identity, state name, or SHA-256 digest".into(),
         ));
     }
     let limits = descriptor.limits;
@@ -439,6 +441,7 @@ mod restoration;
 mod results;
 #[cfg(feature = "cluster")]
 mod sequencing;
+mod step_output;
 #[cfg(test)]
 mod tests;
 mod timers;

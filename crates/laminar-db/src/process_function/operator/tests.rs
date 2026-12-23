@@ -119,6 +119,10 @@ impl Subject {
         Self::each_with(binding, Arc::new(Ticking { period_us })).await
     }
 
+    #[cfg_attr(
+        not(feature = "process-remote"),
+        allow(clippy::unused_async, clippy::unused_async_trait_impl)
+    )]
     async fn each_with(
         binding: ProcessFunctionDescriptor,
         handler: Arc<dyn NativeProcessFunction>,
@@ -538,19 +542,25 @@ async fn a_record_error_stops_the_pipeline_unless_the_function_skips_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_record_error_that_also_changes_state_is_an_invalid_response() {
     let binding = fussy_descriptor(RecordErrorPolicy::Skip);
-    for mut subject in Subject::each_with(binding, Arc::new(Fussy)).await {
-        let error = subject
-            .deliver(vec![input_batch(&[("a", i64::MIN, 0)])], 0)
-            .await
-            .unwrap_err();
-        assert!(error.requires_pipeline_halt(), "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains("record error together with output, state or a timer"),
-            "{}: {error}",
-            subject.runtime
-        );
-        assert_eq!(subject.dropped.skipped_records.get(), 0);
+    // The two rows of one key take two calls, so the second one fails in a step that is half done.
+    for rows in [
+        [("a", i64::MIN, 0)].as_slice(),
+        &[("a", 5, 0), ("a", i64::MIN, 0)],
+    ] {
+        for mut subject in Subject::each_with(binding.clone(), Arc::new(Fussy)).await {
+            let error = subject
+                .deliver(vec![input_batch(rows)], 0)
+                .await
+                .unwrap_err();
+            assert!(error.requires_pipeline_halt(), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("record error together with output, state or a timer"),
+                "{}: {error}",
+                subject.runtime
+            );
+            assert_eq!(subject.dropped.skipped_records.get(), 0);
+        }
     }
 }

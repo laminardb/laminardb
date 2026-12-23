@@ -17,8 +17,7 @@ use crate::error::DbError;
 use crate::process_function::descriptor::MAX_MANIFEST_BYTES;
 use crate::process_function::{ProcessFunctionDescriptor, ProcessRuntime};
 
-const MAX_IMPORT_ROOTS: usize = 16;
-const MAX_HANDLER_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PYTHON_PATHS: usize = 15;
 
 /// Explicit local Python worker launch. The manifest's implementation digest covers the handler
 /// file; its dependencies are the deployment's to pin.
@@ -75,7 +74,7 @@ impl VerifiedLaunch {
             || config.timeout < Duration::from_millis(1)
             || config.timeout > Duration::from_secs(30)
             || !is_python_identifier(&config.function)
-            || config.python_paths.len() >= MAX_IMPORT_ROOTS
+            || config.python_paths.len() > MAX_PYTHON_PATHS
         {
             return Err(DbError::InvalidOperation(
                 "invalid local process worker limits, import roots or handler function".into(),
@@ -173,17 +172,9 @@ fn resolve(path: &Path, what: &str) -> Result<PathBuf, DbError> {
 }
 
 fn handler_sha256(path: &Path) -> Result<String, DbError> {
-    let read_error = |error| DbError::Config(format!("read Python handler: {error}"));
-    let file = File::open(path).map_err(read_error)?;
-    let metadata = file.metadata().map_err(read_error)?;
-    if !metadata.is_file() || metadata.len() > MAX_HANDLER_BYTES {
-        return Err(DbError::Config(
-            "Python handler must be a regular file of at most 512 MiB".into(),
-        ));
-    }
-    let mut digest = Sha256::new();
-    std::io::copy(&mut file.take(MAX_HANDLER_BYTES), &mut digest).map_err(read_error)?;
-    Ok(format!("{:x}", digest.finalize()))
+    let handler = std::fs::read(path)
+        .map_err(|error| DbError::Config(format!("read Python handler: {error}")))?;
+    Ok(format!("{:x}", Sha256::digest(handler)))
 }
 
 impl LocalPythonWorker {

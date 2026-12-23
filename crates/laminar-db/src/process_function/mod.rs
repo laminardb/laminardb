@@ -44,7 +44,6 @@ pub use descriptor::MANIFEST_VERSION;
 pub(crate) use operator::{DroppedInputCounters, ProcessFunctionOperator};
 pub(crate) use schema::canonical_fields;
 
-// RECOVERY: v2 binds the complete descriptor; v1 carried only a schema digest.
 pub(crate) const STATE_CODEC_VERSION: u32 = 3;
 
 /// Execution boundary bound by the function manifest.
@@ -60,11 +59,10 @@ pub enum ProcessRuntime {
 
 /// What a record error does. A handler reports one with [`ProcessActivationResult::failed`]; a
 /// failed call, a lost worker or an invalid response always stops the pipeline.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordErrorPolicy {
     /// Stop the pipeline. A restart meets the same record again.
-    #[default]
     Fail,
     /// Drop the row, or the timer that fired, and count it. State, timers and output stay as they
     /// were.
@@ -75,8 +73,6 @@ pub enum RecordErrorPolicy {
 /// optional signed 64-bit value; a present null is distinct from absent state.
 #[derive(Clone, Debug)]
 pub struct ProcessFunctionDescriptor {
-    /// Descriptor format version, [`MANIFEST_VERSION`].
-    pub version: u32,
     /// Runtime that executes the immutable implementation.
     pub runtime: ProcessRuntime,
     /// Stable function identity, independent of the output stream name.

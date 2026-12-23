@@ -1,5 +1,7 @@
 //! Records that the handler could not process.
 
+use std::time::Duration;
+
 use prometheus::IntCounter;
 
 use super::ProcessFunctionOperator;
@@ -10,6 +12,7 @@ use crate::process_function::{
 
 /// A handler may put a whole record into its message.
 const MAX_MESSAGE_BYTES: usize = 512;
+pub(super) const SKIP_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Input that one function dropped, by reason.
 #[derive(Clone)]
@@ -18,14 +21,21 @@ pub(crate) struct DroppedInputCounters {
     pub(crate) skipped_records: IntCounter,
 }
 
+/// Records of one call that the handler could not process and the function skips.
+#[derive(Default)]
+pub(super) struct SkippedRecords {
+    count: u64,
+    first_error: Option<String>,
+}
+
 impl ProcessFunctionOperator {
-    /// Decide by the function's policy what a record error does, and describe the skipped record.
-    pub(super) fn skip_record(
+    pub(super) fn apply_record_error_policy(
         &self,
         activation: &ProcessActivation,
         result: &ProcessActivationResult,
         message: &str,
-    ) -> Result<String, DbError> {
+        skipped: &mut SkippedRecords,
+    ) -> Result<(), DbError> {
         if result.value != ValueMutation::Unchanged
             || !result.timers.is_empty()
             || !result.output.is_empty()
@@ -35,35 +45,44 @@ impl ProcessFunctionOperator {
                     .into(),
             ));
         }
-        let record = match &activation.callback {
-            ProcessCallback::Input(_) => "a row".to_string(),
-            ProcessCallback::Timer { name } => format!("timer '{name}'"),
-        };
-        let message = &message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)];
-        let error = format!("{record} at {} us: {message}", activation.event_time_us);
         match self.descriptor.record_error_policy {
-            RecordErrorPolicy::Skip => Ok(error),
+            RecordErrorPolicy::Skip => {
+                skipped.count += 1;
+                skipped
+                    .first_error
+                    .get_or_insert_with(|| describe(activation, message));
+                Ok(())
+            }
             RecordErrorPolicy::Fail => Err(DbError::PipelineTerminal(format!(
-                "process function '{}' could not process {error}",
-                self.descriptor.function_id
+                "process function '{}' could not process {}",
+                self.descriptor.function_id,
+                describe(activation, message)
             ))),
         }
     }
 
-    pub(super) fn count_skipped_records(&mut self, records: u64, first_error: &str) {
+    pub(super) fn count_skipped_records(&self, skipped: &SkippedRecords) {
+        let Some(error) = &skipped.first_error else {
+            return;
+        };
         if let Some(dropped) = &self.dropped_input {
-            dropped.skipped_records.inc_by(records);
+            dropped.skipped_records.inc_by(skipped.count);
         }
-        let earlier = self.skipped_records;
-        self.skipped_records = earlier.saturating_add(records);
-        // A stream of bad records must not flood the log, so warn when their number has doubled.
-        if earlier.checked_ilog2() != self.skipped_records.checked_ilog2() {
+        if self.skip_warnings.allow() {
             tracing::warn!(
                 function = %self.descriptor.function_id,
-                skipped_records = self.skipped_records,
-                error = first_error,
+                error,
                 "process function skips records that its handler could not process"
             );
         }
     }
+}
+
+fn describe(activation: &ProcessActivation, message: &str) -> String {
+    let record = match &activation.callback {
+        ProcessCallback::Input(_) => "a row".to_string(),
+        ProcessCallback::Timer { name } => format!("timer '{name}'"),
+    };
+    let message = &message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)];
+    format!("{record} at {} us: {message}", activation.event_time_us)
 }

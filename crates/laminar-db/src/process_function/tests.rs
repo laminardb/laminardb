@@ -18,6 +18,14 @@ use crate::operator_graph::{GraphOperator, GraphStateCapture, InputFrontier, Ope
 use crate::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};
 use crate::LaminarDB;
 
+/// A source whose broker does not answer.
+#[cfg(feature = "kafka")]
+pub(crate) const KAFKA_SOURCE: &str =
+    "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+     ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
+     FROM KAFKA ('bootstrap.servers' = '127.0.0.1:1', 'group.id' = 'process-admission', \
+     'topic' = 'events', 'startup.mode' = 'earliest') FORMAT JSON";
+
 fn input_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("account", DataType::Utf8, false),
@@ -46,7 +54,6 @@ fn output_schema() -> SchemaRef {
 
 pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
     ProcessFunctionDescriptor {
-        version: super::MANIFEST_VERSION,
         runtime: ProcessRuntime::NativeRust,
         function_id: "account_activity".into(),
         pipeline_state_id: "test_pipeline_v1".into(),
@@ -164,8 +171,6 @@ fn manifest_rejects_unknown_or_incompatible_contracts() {
         ("protocol_version", serde_json::json!(2)),
         ("runtime", serde_json::json!("unsupported_runtime")),
         ("partitioning_abi", serde_json::json!(999)),
-        ("state_codec_version", serde_json::json!(999)),
-        ("late_event_policy", serde_json::json!("accept")),
         ("record_error_policy", serde_json::json!("ignore")),
     ] {
         let mut value = original.clone();
@@ -1293,7 +1298,23 @@ async fn native_function_emits_through_running_database() {
     db.shutdown().await.unwrap();
 }
 
-async fn received_rows(portal: &mut SubscriptionPortal, rows: usize) -> Vec<RecordBatch> {
+pub(super) async fn wait_for_fault(db: &LaminarDB) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(fault) = db.last_fault() {
+                return fault;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pipeline did not fault")
+}
+
+pub(super) async fn received_rows(
+    portal: &mut SubscriptionPortal,
+    rows: usize,
+) -> Vec<RecordBatch> {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let mut batches = Vec::new();
         while batches.iter().map(RecordBatch::num_rows).sum::<usize>() < rows {
@@ -4008,16 +4029,7 @@ def handle(activations):
             .expect("Python worker did not exit during the uncheckpointed invocation");
         assert!(!crash_marker.exists());
         assert!(worker.shutdown().await.is_err());
-        let fault = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(fault) = first.last_fault() {
-                    break fault;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("database did not observe the failed worker invocation");
+        let fault = super::wait_for_fault(&first).await;
         assert!(
             fault.contains("process worker invocation failed"),
             "{fault}"
@@ -4099,13 +4111,7 @@ def handle(activations):
             .expect("Python worker did not exit during the pending file input");
         assert!(!crash_marker.exists());
         assert!(worker.shutdown().await.is_err());
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while first.last_fault().is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("database did not observe the failed worker invocation");
+        super::wait_for_fault(&first).await;
         assert!(first.shutdown().await.is_err());
         drop(portal);
         drop(first);

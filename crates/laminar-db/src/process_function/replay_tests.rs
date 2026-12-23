@@ -16,12 +16,12 @@ use laminar_connectors::connector::{
 use laminar_connectors::error::ConnectorError;
 use laminar_connectors::registry::ConnectorRegistry;
 
-use super::tests::{descriptor, input_batch};
+use super::tests::{descriptor, input_batch, received_rows, wait_for_fault};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
     ProcessFunctionDescriptor, TimerOperation, ValueMutation, ValueState,
 };
-use crate::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};
+use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::{DbError, LaminarDB};
 
 const SOURCE: &str = "process-replay-probe";
@@ -251,21 +251,12 @@ async fn database(
 }
 
 async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(frame) = portal.next_frame().await {
-            if let PortalFrame::Batch { batch, .. } = frame {
-                return batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0);
-            }
-        }
-        panic!("replay probe subscription ended");
-    })
-    .await
-    .unwrap()
+    received_rows(portal, 1).await[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0)
 }
 
 async fn register(db: &LaminarDB, probe: &Arc<Probe>) -> Result<(), DbError> {
@@ -346,14 +337,7 @@ async fn a_kafka_source_is_admitted_before_its_broker_is_reached() {
         .build()
         .await
         .unwrap();
-    db.execute(
-        "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
-         ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
-         FROM KAFKA ('bootstrap.servers' = '127.0.0.1:1', 'group.id' = 'process-admission', \
-         'topic' = 'events', 'startup.mode' = 'earliest') FORMAT JSON",
-    )
-    .await
-    .unwrap();
+    db.execute(super::tests::KAFKA_SOURCE).await.unwrap();
     register(&db, &Probe::new(SourceConsistency::Replayable))
         .await
         .unwrap();
@@ -403,13 +387,7 @@ async fn a_failed_activation_is_replayed_over_the_committed_state() {
     assert!(first.checkpoint().await.unwrap().success);
     probe.fail_second.store(true, Ordering::Release);
     probe.available.store(2, Ordering::Release);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while first.last_fault().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_fault(&first).await;
     assert!(first
         .shutdown()
         .await

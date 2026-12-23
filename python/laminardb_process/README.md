@@ -175,7 +175,9 @@ handler cannot process. The manifest's `record_error_policy` decides what follow
   `process_skipped_records_total`. State, other timers and output stay as they were.
 
 An exception, a lost worker or an invalid response stops the pipeline under either
-policy, because the engine cannot tell which record caused it.
+policy, because the engine cannot tell which record caused it. A single-node server
+then restarts it from the last checkpoint, as often as its `[supervision]` section
+allows, so return `failed` for a record that no retry can process.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
@@ -213,10 +215,14 @@ sha256sum handler.py
 ```
 
 Stop the pipeline, deploy the new files and start it again. The new version continues the state and
-the timers of the last checkpoint. It may also change `timer_names`, `limits` and
-`record_error_policy`, as long as it declares every timer that is still stored. The function id, `pipeline_state_id`, schemas, key,
-event-time columns and state name must stay the same. To change one of them, start with a new
-checkpoint location.
+the timers of the last checkpoint. The function id, `pipeline_state_id`, schemas, key, event-time
+columns and state name must stay the same. To change one of them, start with a new checkpoint
+location.
+
+The new version may also change `record_error_policy`, `limits` and `timer_names`. The database
+refuses to start when the stored state is above the new limits, or when a stored timer has a name
+that `timer_names` no longer lists. To retire a periodic timer, first deploy a version that lists it
+but no longer sets it, and remove the name once the last one has fired.
 
 Imported modules and installed packages are not part of the digest. Pin them in the image or the
 virtual environment that the worker runs in.

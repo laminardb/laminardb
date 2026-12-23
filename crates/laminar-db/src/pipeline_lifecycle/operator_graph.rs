@@ -323,7 +323,6 @@ impl LaminarDB {
                     source.with_admitted_schema(entry.schema.clone(), entry.primary_key.clone())?;
             }
             let contract = source.contract();
-            self.admit_instantiated_process_source(name, contract)?;
             let has_primary_key = source_entry
                 .as_ref()
                 .is_some_and(|entry| !entry.primary_key.is_empty());

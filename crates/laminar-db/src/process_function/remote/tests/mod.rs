@@ -49,7 +49,6 @@ fn output_schema() -> SchemaRef {
 
 fn descriptor() -> ProcessFunctionDescriptor {
     ProcessFunctionDescriptor {
-        version: crate::process_function::MANIFEST_VERSION,
         runtime: ProcessRuntime::RemoteRust,
         function_id: "remote_reference".into(),
         pipeline_state_id: "remote_test_pipeline".into(),

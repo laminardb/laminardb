@@ -30,9 +30,9 @@ impl LaminarDB {
     }
 
     /// Register a trusted native keyed process function over one append-only source.
-    /// Registration is offline: call it after creating a local source and before `start()`. The
-    /// caller must register the same immutable implementation when constructing a replacement
-    /// database instance that restores an existing checkpoint.
+    /// Registration is offline: call it after creating a local source and before `start()`. A
+    /// database that restores a checkpoint may register a newer handler. The function id,
+    /// `pipeline_state_id`, schemas, key, event-time columns and state name must stay the same.
     ///
     /// At-least-once execution requires checkpointing and a replayable append-only connector
     /// source; both are verified before any connector starts. A source that the application pushes

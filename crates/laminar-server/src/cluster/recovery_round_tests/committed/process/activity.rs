@@ -15,7 +15,6 @@ pub(in super::super) struct Callback {
 pub(in super::super) fn descriptor() -> ProcessFunctionDescriptor {
     let timestamp = DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
     ProcessFunctionDescriptor {
-        version: laminar_db::process_function::MANIFEST_VERSION,
         runtime: ProcessRuntime::NativeRust,
         function_id: "cluster_activity_v1".into(),
         pipeline_state_id: "cluster_activity_state_v1".into(),

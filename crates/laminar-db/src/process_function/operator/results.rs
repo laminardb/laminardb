@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
-use arrow::compute::concat_batches;
 
+use super::record_errors::SkippedRecords;
+use super::step_output::StepOutput;
 use super::{charged_key, KeyState, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::process_function::batch_budget::BatchBudget;
@@ -22,12 +23,12 @@ struct StagedKey {
 struct StagedResults {
     keys: Vec<StagedKey>,
     output: Vec<RecordBatch>,
+    output_size: BatchBudget,
     live_bytes: usize,
     key_count: usize,
     timer_count: usize,
     next_timer_generation: u64,
-    skipped_records: u64,
-    first_record_error: Option<String>,
+    skipped: SkippedRecords,
 }
 
 impl ProcessFunctionOperator {
@@ -36,7 +37,7 @@ impl ProcessFunctionOperator {
         &mut self,
         activations: &[ProcessActivation],
         results: Vec<ProcessActivationResult>,
-        output: &mut Vec<RecordBatch>,
+        output: &mut StepOutput,
     ) -> Result<(), DbError> {
         if results.len() != activations.len() {
             return Err(DbError::InvalidOperation(
@@ -51,12 +52,10 @@ impl ProcessFunctionOperator {
                 ));
             }
         }
-        let mut staged = self.stage_results(activations, &mut by_id)?;
+        let staged = self.stage_results(activations, &mut by_id)?;
         #[cfg(feature = "cluster")]
         self.require_execution_current()?;
-        output.append(&mut staged.output);
-        self.commit_results(staged);
-        Ok(())
+        self.commit_results(staged, output)
     }
 
     fn stage_results(
@@ -66,21 +65,18 @@ impl ProcessFunctionOperator {
     ) -> Result<StagedResults, DbError> {
         let mut staged = Vec::with_capacity(activations.len());
         let mut output = Vec::new();
-        let mut output_budget = BatchBudget::call_output(&self.descriptor.limits);
+        let mut output_size = BatchBudget::call_output(&self.descriptor.limits);
         let mut live_bytes = self.live_bytes;
         let mut generation = self.next_timer_generation;
         let mut key_count = self.key_count;
         let mut timer_count = self.timer_count;
-        let mut skipped_records = 0;
-        let mut first_record_error = None;
+        let mut skipped = SkippedRecords::default();
         for activation in activations {
             let result = results.remove(&activation.id).ok_or_else(|| {
                 DbError::InvalidOperation("process function omitted an activation ID".into())
             })?;
             if let Some(message) = &result.error {
-                let error = self.skip_record(activation, &result, message)?;
-                skipped_records += 1;
-                first_record_error.get_or_insert(error);
+                self.apply_record_error_policy(activation, &result, message, &mut skipped)?;
             }
             let key = activation.key.to_vec();
             let before = self.state_for(&key).clone();
@@ -92,7 +88,7 @@ impl ProcessFunctionOperator {
             apply_value_mutation(&mut after, result.value);
             generation =
                 self.apply_timer_operations(activation, &mut after, result.timers, generation)?;
-            self.validate_output(activation, &result.output, &mut output_budget)?;
+            self.validate_output(activation, &result.output, &mut output_size)?;
             let old_charge = charged_key(&key, &before)?;
             let new_charge = charged_key(&key, &after)?;
             live_bytes = live_bytes
@@ -137,12 +133,12 @@ impl ProcessFunctionOperator {
         Ok(StagedResults {
             keys: staged,
             output,
+            output_size,
             live_bytes,
             key_count,
             timer_count,
             next_timer_generation: generation,
-            skipped_records,
-            first_record_error,
+            skipped,
         })
     }
 
@@ -179,46 +175,17 @@ impl ProcessFunctionOperator {
         Ok(())
     }
 
-    /// Merge a step's output into as few batches as the output limits of one call allow. Handlers
-    /// answer each activation with its own batch, and a sink can wait for its broker per batch.
-    pub(super) fn merge_output(
-        &self,
-        output: Vec<RecordBatch>,
-    ) -> Result<Vec<RecordBatch>, DbError> {
-        if output.len() < 2 {
-            return Ok(output);
-        }
-        let mut merged = Vec::new();
-        let mut start = 0;
-        let mut budget = BatchBudget::call_output(&self.descriptor.limits);
-        for (end, batch) in output.iter().enumerate() {
-            if !budget.try_charge(batch) {
-                merged.push(self.merge_batches(&output[start..end])?);
-                start = end;
-                budget = BatchBudget::call_output(&self.descriptor.limits);
-                budget.try_charge(batch);
-            }
-        }
-        merged.push(self.merge_batches(&output[start..])?);
-        Ok(merged)
-    }
-
-    fn merge_batches(&self, batches: &[RecordBatch]) -> Result<RecordBatch, DbError> {
-        concat_batches(&self.descriptor.output_schema, batches).map_err(|error| {
-            DbError::StatefulOperatorPartialApply(format!(
-                "process function output could not be merged: {error}"
-            ))
-        })
-    }
-
-    fn commit_results(&mut self, staged: StagedResults) {
+    fn commit_results(
+        &mut self,
+        staged: StagedResults,
+        output: &mut StepOutput,
+    ) -> Result<(), DbError> {
+        output.append_call(staged.output, staged.output_size)?;
         self.live_bytes = staged.live_bytes;
         self.key_count = staged.key_count;
         self.timer_count = staged.timer_count;
         self.next_timer_generation = staged.next_timer_generation;
-        if let Some(error) = &staged.first_record_error {
-            self.count_skipped_records(staged.skipped_records, error);
-        }
+        self.count_skipped_records(&staged.skipped);
         for item in staged.keys {
             for (name, timer) in item.before.timers {
                 self.due.remove(&timer.due(item.key.clone(), name));
@@ -232,6 +199,16 @@ impl ProcessFunctionOperator {
                 self.state[item.vnode].insert(item.key, item.after);
             }
         }
+        Ok(())
+    }
+}
+
+/// Stop the pipeline for an error that names no recovery of its own: a replay would meet it again.
+pub(super) fn halt_unless_recoverable(error: DbError, what: &str) -> DbError {
+    if error.requires_pipeline_halt() || error.requires_pipeline_recovery() {
+        error
+    } else {
+        DbError::PipelineTerminal(format!("{what}: {error}"))
     }
 }
 

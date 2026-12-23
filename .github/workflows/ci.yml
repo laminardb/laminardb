@@ -652,7 +652,7 @@ jobs:
       - name: Kill a process function between two topics
         run: cargo test -p laminar-db --no-default-features --features kafka --test process_function_kafka_kill -- --nocapture --test-threads=1
         env:
-          LAMINAR_REQUIRE_KAFKA: "1"
+          LAMINAR_REQUIRE_REDPANDA: "1"
       - name: Capture service logs after failure
         if: failure()
         continue-on-error: true

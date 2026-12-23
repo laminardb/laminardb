@@ -5,7 +5,7 @@
 //! times. A total counts its rows as well as their ids, and a timer publishes the last total of each
 //! account: it must hold every produced row once, although rows are replayed after a kill.
 //!
-//! It skips when no broker answers at `127.0.0.1:19092`, unless `LAMINAR_REQUIRE_KAFKA` is set.
+//! It skips when no broker answers at `127.0.0.1:19092`, unless `LAMINAR_REQUIRE_REDPANDA=1` is set.
 //! `tests/docker/compose.yml` provides one (start `redpanda` with its own `-p` project name).
 
 #![cfg(feature = "kafka")]
@@ -25,7 +25,7 @@ use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit};
 use laminar_db::process_function::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
     ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
-    TimerOperation, ValueMutation, ValueState, MANIFEST_VERSION,
+    TimerOperation, ValueMutation, ValueState,
 };
 use laminar_db::{DbError, DeliveryGuarantee};
 use rdkafka::config::ClientConfig;
@@ -41,7 +41,7 @@ mod kafka;
 #[path = "common/killed_pipeline.rs"]
 mod killed_pipeline;
 
-use kafka::{create_topic, delete_topic, kafka_brokers, KAFKA_BROKERS};
+use kafka::{create_topic, delete_topic, kafka_test_brokers, KAFKA_BROKERS};
 use killed_pipeline::{execute, kill_after_progress, open, start_until_killed, ChildPipeline};
 
 const CHILD_DIR: &str = "LAMINAR_PROCESS_KAFKA_DIR";
@@ -77,7 +77,6 @@ fn output_schema() -> SchemaRef {
 
 fn descriptor() -> ProcessFunctionDescriptor {
     ProcessFunctionDescriptor {
-        version: MANIFEST_VERSION,
         runtime: ProcessRuntime::NativeRust,
         function_id: "account_totals".into(),
         pipeline_state_id: "account_totals_v1".into(),
@@ -317,12 +316,7 @@ async fn process_kills_lose_no_row_and_add_none_twice() {
     if std::env::var_os(CHILD_DIR).is_some() {
         return;
     }
-    if kafka_brokers().is_none() {
-        assert!(
-            std::env::var_os("LAMINAR_REQUIRE_KAFKA").is_none(),
-            "no Kafka broker at {KAFKA_BROKERS}"
-        );
-        eprintln!("skipped: no Kafka broker at {KAFKA_BROKERS}");
+    if kafka_test_brokers().is_none() {
         return;
     }
     let dir = tempfile::tempdir().expect("dir");

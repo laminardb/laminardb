@@ -7,13 +7,20 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use laminar_db::process_function::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
     ProcessFunctionDescriptor, ProcessFunctionLimits, RecordErrorPolicy, ValueMutation, ValueState,
-    MANIFEST_VERSION,
 };
 use laminar_db::subscription::{PortalFrame, SubscribeStart};
 use laminar_db::{DbError, LaminarDB};
 
 struct RunningTotal {
     output_schema: Arc<Schema>,
+}
+
+impl RunningTotal {
+    fn new() -> Self {
+        Self {
+            output_schema: output_schema(),
+        }
+    }
 }
 
 impl NativeProcessFunction for RunningTotal {
@@ -89,6 +96,24 @@ fn input_schema() -> Arc<Schema> {
     ]))
 }
 
+fn running_total_descriptor(input_schema: Arc<Schema>) -> ProcessFunctionDescriptor {
+    ProcessFunctionDescriptor {
+        runtime: laminar_db::process_function::ProcessRuntime::NativeRust,
+        function_id: "running_total".into(),
+        pipeline_state_id: "native_latency_v1".into(),
+        implementation_digest: "a".repeat(64),
+        input_schema,
+        output_schema: output_schema(),
+        key_columns: vec!["account".into()],
+        event_time_column: "ts".into(),
+        output_event_time_column: "ts".into(),
+        value_state_name: "total".into(),
+        timer_names: Vec::new(),
+        limits: ProcessFunctionLimits::default(),
+        record_error_policy: RecordErrorPolicy::Fail,
+    }
+}
+
 /// Rows with `distinct_keys` keys, an amount of one and one event time.
 fn input_rows(schema: &Arc<Schema>, row_count: usize, distinct_keys: usize) -> RecordBatch {
     let keys = (0..row_count)
@@ -159,27 +184,11 @@ fn native_end_to_end(
         .await
         .unwrap();
         let source = db.source_untyped("events").unwrap();
-        let output_schema = output_schema();
         db.register_native_process_function(
             "activity",
             "events",
-            ProcessFunctionDescriptor {
-                runtime: laminar_db::process_function::ProcessRuntime::NativeRust,
-                version: MANIFEST_VERSION,
-                function_id: "running_total".into(),
-                pipeline_state_id: "native_latency_v1".into(),
-                implementation_digest: "a".repeat(64),
-                input_schema: source.schema().clone(),
-                output_schema: Arc::clone(&output_schema),
-                key_columns: vec!["account".into()],
-                event_time_column: "ts".into(),
-                output_event_time_column: "ts".into(),
-                value_state_name: "total".into(),
-                timer_names: Vec::new(),
-                limits: ProcessFunctionLimits::default(),
-                record_error_policy: RecordErrorPolicy::Fail,
-            },
-            Arc::new(RunningTotal { output_schema }),
+            running_total_descriptor(source.schema().clone()),
+            Arc::new(RunningTotal::new()),
         )
         .await
         .unwrap();
@@ -197,11 +206,6 @@ fn native_one_row_end_to_end(criterion: &mut Criterion) {
 fn native_batch_end_to_end(criterion: &mut Criterion) {
     native_end_to_end(criterion, "native_process_64_distinct_keys", 64, 64);
     native_end_to_end(criterion, "native_process_64_same_key", 64, 1);
-    #[cfg(feature = "benchmark-internals")]
-    {
-        native_operator_routing(criterion);
-        native_operator_checkpoint(criterion);
-    }
 }
 
 /// Runs only when `LAMINAR_PROCESS_PYTHON` names an interpreter that has the worker's dependencies.
@@ -262,26 +266,6 @@ fn python_end_to_end(criterion: &mut Criterion) {
     }
 }
 
-#[cfg(feature = "benchmark-internals")]
-fn operator_descriptor() -> ProcessFunctionDescriptor {
-    ProcessFunctionDescriptor {
-        runtime: laminar_db::process_function::ProcessRuntime::NativeRust,
-        version: MANIFEST_VERSION,
-        function_id: "running_total".into(),
-        pipeline_state_id: "operator_latency_v1".into(),
-        implementation_digest: "a".repeat(64),
-        input_schema: input_schema(),
-        output_schema: output_schema(),
-        key_columns: vec!["account".into()],
-        event_time_column: "ts".into(),
-        output_event_time_column: "ts".into(),
-        value_state_name: "total".into(),
-        timer_names: Vec::new(),
-        limits: ProcessFunctionLimits::default(),
-        record_error_policy: RecordErrorPolicy::Fail,
-    }
-}
-
 /// Capture and restore 100,000 keys, the default `max_keys`.
 #[cfg(feature = "benchmark-internals")]
 fn native_operator_checkpoint(criterion: &mut Criterion) {
@@ -291,14 +275,12 @@ fn native_operator_checkpoint(criterion: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let handler = Arc::new(RunningTotal {
-        output_schema: output_schema(),
-    });
+    let handler = Arc::new(RunningTotal::new());
     let keys = ProcessFunctionLimits::default().max_keys;
     let rows = input_rows(&input_schema(), keys, keys);
     let mut fixture = runtime.block_on(async {
         let mut fixture = NativeProcessBenchmark::new(
-            operator_descriptor(),
+            running_total_descriptor(input_schema()),
             handler.clone(),
             NativeProcessBenchmarkMode::Local,
         )
@@ -318,7 +300,7 @@ fn native_operator_checkpoint(criterion: &mut Criterion) {
         bench.iter(|| {
             black_box(
                 NativeProcessBenchmark::restore(
-                    operator_descriptor(),
+                    running_total_descriptor(input_schema()),
                     handler.clone(),
                     &checkpoint,
                 )
@@ -337,7 +319,6 @@ fn native_operator_routing(criterion: &mut Criterion) {
         .enable_all()
         .build()
         .unwrap();
-    let output_schema = output_schema();
     let input_schema = input_schema();
     for (path, mode) in [
         ("local", NativeProcessBenchmarkMode::Local),
@@ -351,10 +332,8 @@ fn native_operator_routing(criterion: &mut Criterion) {
         ] {
             let mut fixture = runtime
                 .block_on(NativeProcessBenchmark::new(
-                    operator_descriptor(),
-                    Arc::new(RunningTotal {
-                        output_schema: Arc::clone(&output_schema),
-                    }),
+                    running_total_descriptor(Arc::clone(&input_schema)),
+                    Arc::new(RunningTotal::new()),
                     mode,
                 ))
                 .unwrap();
@@ -368,33 +347,18 @@ fn native_operator_routing(criterion: &mut Criterion) {
 }
 
 fn native_handler_only(criterion: &mut Criterion) {
-    let schema = output_schema();
-    let handler = RunningTotal {
-        output_schema: Arc::clone(&schema),
-    };
+    let schema = input_schema();
+    let handler = RunningTotal::new();
     for (name, row_count) in [
         ("native_handler_one_row", 1),
         ("native_handler_64_rows", 64),
     ] {
-        let keys = (0..row_count)
-            .map(|row| format!("account-{row}"))
-            .collect::<Vec<_>>();
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(keys.clone())),
-                Arc::new(Int64Array::from(vec![1; row_count])),
-                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000; row_count])),
-            ],
-        )
-        .unwrap();
-        let activations = keys
-            .into_iter()
-            .enumerate()
-            .map(|(row, key_text)| ProcessActivation {
+        let batch = input_rows(&schema, row_count, row_count);
+        let activations = (0..row_count)
+            .map(|row| ProcessActivation {
                 id: row as u64,
                 key: Arc::from(vec![row as u8]),
-                key_text,
+                key_text: format!("account-{row}"),
                 event_time_us: 1_000_000,
                 callback: ProcessCallback::Input(batch.slice(row, 1)),
                 state: ValueState::Value(0),
@@ -409,11 +373,19 @@ fn native_handler_only(criterion: &mut Criterion) {
 #[cfg(not(feature = "process-remote"))]
 fn python_end_to_end(_: &mut Criterion) {}
 
+#[cfg(not(feature = "benchmark-internals"))]
+fn native_operator_routing(_: &mut Criterion) {}
+
+#[cfg(not(feature = "benchmark-internals"))]
+fn native_operator_checkpoint(_: &mut Criterion) {}
+
 criterion_group!(
     benches,
     native_one_row_end_to_end,
     native_batch_end_to_end,
     native_handler_only,
+    native_operator_routing,
+    native_operator_checkpoint,
     python_end_to_end
 );
 criterion_main!(benches);

@@ -17,7 +17,7 @@ use laminar_connectors::connector::{
 };
 use laminar_connectors::error::ConnectorError;
 
-use super::tests::{descriptor, input_batch};
+use super::tests::{descriptor, input_batch, wait_for_fault};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
     TimerOperation, ValueMutation, ValueState,
@@ -264,19 +264,6 @@ impl Pipeline {
         assert!(published.is_ok(), "never published {missing:?}");
     }
 
-    async fn wait_for_fault(&self) -> String {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(fault) = self.db.last_fault() {
-                    return fault;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap()
-    }
-
     /// Rows dropped as late at the source, and at the function.
     fn late_rows(&self) -> (u64, u64) {
         let at_function = &self.metrics.flow.process_late_rows_total;
@@ -323,7 +310,7 @@ async fn rows_out_of_order_within_the_delay_are_applied_once_after_a_failure() {
     // The rows after the checkpoint are applied and then lost with the pipeline.
     log.fails_last_row.store(true, Ordering::Release);
     log.produce_until(6, 4);
-    let fault = first.wait_for_fault().await;
+    let fault = wait_for_fault(&first.db).await;
     assert!(fault.contains("could not process a row"), "{fault}");
     let _ = first.db.shutdown().await;
     drop(first);

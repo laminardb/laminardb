@@ -62,32 +62,6 @@ impl LaminarDB {
         }
         Ok(())
     }
-
-    /// Check the contract of the connector instance that is about to start, which may differ from
-    /// the one resolved at registration.
-    pub(crate) fn admit_instantiated_process_source(
-        &self,
-        source_name: &str,
-        contract: SourceContract,
-    ) -> Result<(), DbError> {
-        if self.config.delivery_guarantee != DeliveryGuarantee::AtLeastOnce {
-            return Ok(());
-        }
-        let manager = self.connector_manager.lock();
-        let registration = manager
-            .process_functions()
-            .values()
-            .filter(|registration| registration.source_name == source_name)
-            .min_by_key(|registration| &registration.output_name);
-        registration.map_or(Ok(()), |registration| {
-            admit_process_source(
-                &registration.output_name,
-                source_name,
-                contract,
-                self.is_cluster_runtime(),
-            )
-        })
-    }
 }
 
 fn admit_process_source(
