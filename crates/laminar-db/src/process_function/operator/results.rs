@@ -1,202 +1,214 @@
-//! Validation and commit of the results one handler call returned.
+//! Validation and commit of the changes that one handler call proposed.
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
 
-use arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::array::{AsArray, RecordBatch};
+use arrow::datatypes::TimestampMicrosecondType;
+use arrow::row::Rows;
+use arrow_schema::Schema;
 
+use super::keyed_state::{charged_bytes, KeyState};
+use super::open_call::{OpenCall, OpenKey};
 use super::record_errors::SkippedRecords;
 use super::step_output::StepOutput;
-use super::{charged_key, KeyState, ProcessFunctionOperator};
+use super::timers::KeyTimers;
+use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::process_function::batch_budget::BatchBudget;
-use crate::process_function::{
-    ProcessActivation, ProcessActivationResult, ProcessCallback, ValueMutation, ValueState,
-};
+use crate::process_function::{ActivationRows, ProcessCall, ProcessChanges, TimerChange};
 
-struct StagedKey {
-    vnode: usize,
-    key: Vec<u8>,
-    before: KeyState,
-    after: KeyState,
+/// What a call changes for one of its keys.
+#[derive(Clone, Default)]
+struct KeyChange {
+    /// The row of `StagedChanges::state` that replaces the key's value.
+    state_row: Option<usize>,
+    timers: Option<KeyTimers>,
 }
 
-struct StagedResults {
-    keys: Vec<StagedKey>,
-    output: Vec<RecordBatch>,
+struct StagedChanges {
+    keys: Vec<KeyChange>,
+    state: Option<Rows>,
+    output: Option<RecordBatch>,
     output_size: BatchBudget,
     live_bytes: usize,
     key_count: usize,
     timer_count: usize,
-    next_timer_generation: u64,
-    skipped: SkippedRecords,
+    skipped: Option<SkippedRecords>,
 }
 
 impl ProcessFunctionOperator {
-    /// Validate every result of one handler call, then commit all of them or none.
-    pub(super) fn accept_results(
+    /// Validate everything that a call proposed, then commit all of it or nothing.
+    pub(super) fn accept_changes(
         &mut self,
-        activations: &[ProcessActivation],
-        results: Vec<ProcessActivationResult>,
+        open: OpenCall,
+        changes: ProcessChanges,
         output: &mut StepOutput,
     ) -> Result<(), DbError> {
-        if results.len() != activations.len() {
-            return Err(DbError::InvalidOperation(
-                "process function response count differs from activation count".into(),
-            ));
-        }
-        let mut by_id = BTreeMap::new();
-        for result in results {
-            if by_id.insert(result.activation_id, result).is_some() {
-                return Err(DbError::InvalidOperation(
-                    "process function response repeats an activation ID".into(),
-                ));
-            }
-        }
-        let staged = self.stage_results(activations, &mut by_id)?;
+        let staged = self.stage_changes(&open, changes)?;
         #[cfg(feature = "cluster")]
         self.require_execution_current()?;
-        self.commit_results(staged, output)
+        self.commit_changes(open.keys, staged, output)
     }
 
-    fn stage_results(
+    fn stage_changes(
         &self,
-        activations: &[ProcessActivation],
-        results: &mut BTreeMap<u64, ProcessActivationResult>,
-    ) -> Result<StagedResults, DbError> {
-        let mut staged = Vec::with_capacity(activations.len());
-        let mut output = Vec::new();
+        open: &OpenCall,
+        changes: ProcessChanges,
+    ) -> Result<StagedChanges, DbError> {
+        changes.check_activations(open.activation_count())?;
+        let skipped = self.apply_record_error_policy(open, &changes)?;
         let mut output_size = BatchBudget::call_output(&self.descriptor.limits);
-        let mut live_bytes = self.live_bytes;
-        let mut generation = self.next_timer_generation;
-        let mut key_count = self.key_count;
-        let mut timer_count = self.timer_count;
-        let mut skipped = SkippedRecords::default();
-        for activation in activations {
-            let result = results.remove(&activation.id).ok_or_else(|| {
-                DbError::InvalidOperation("process function omitted an activation ID".into())
-            })?;
-            if let Some(message) = &result.error {
-                self.apply_record_error_policy(activation, &result, message, &mut skipped)?;
-            }
-            let key = activation.key.to_vec();
-            let before = self.state_for(&key).clone();
-            let mut after = before.clone();
-            after.key_text.clone_from(&activation.key_text);
-            if let ProcessCallback::Timer { name } = &activation.callback {
-                after.timers.remove(name);
-            }
-            apply_value_mutation(&mut after, result.value);
-            generation =
-                self.apply_timer_operations(activation, &mut after, result.timers, generation)?;
-            self.validate_output(activation, &result.output, &mut output_size)?;
-            let old_charge = charged_key(&key, &before)?;
-            let new_charge = charged_key(&key, &after)?;
-            live_bytes = live_bytes
-                .checked_sub(old_charge)
-                .and_then(|n| n.checked_add(new_charge))
-                .ok_or_else(|| {
-                    DbError::BackpressureFail("process state byte accounting overflow".into())
-                })?;
-            key_count = key_count
-                .checked_sub(usize::from(!before.is_empty()))
-                .and_then(|count| count.checked_add(usize::from(!after.is_empty())))
-                .ok_or_else(|| {
-                    DbError::Pipeline("process key accounting invariant failed".into())
-                })?;
-            timer_count = timer_count
-                .checked_sub(before.timers.len())
-                .and_then(|count| count.checked_add(after.timers.len()))
-                .ok_or_else(|| {
-                    DbError::Pipeline("process timer accounting invariant failed".into())
-                })?;
-            output.extend(result.output);
-            staged.push(StagedKey {
-                vnode: self.vnode_for(&key),
-                key,
-                before,
-                after,
-            });
+        if let Some(output) = &changes.output {
+            self.validate_output(open, output, &mut output_size)?;
         }
-        let limit = self
-            .descriptor
-            .limits
-            .max_state_bytes
-            .min(self.graph_budget);
-        if live_bytes > limit
-            || key_count > self.descriptor.limits.max_keys
-            || timer_count > self.descriptor.limits.max_timers
+        let mut keys = vec![KeyChange::default(); open.keys.len()];
+        let state = changes
+            .state
+            .map(|state| self.stage_state(open, &state, &mut keys))
+            .transpose()?;
+        self.stage_timers(open, changes.timers, &mut keys)?;
+        let mut staged = StagedChanges {
+            keys,
+            state,
+            output: changes.output.map(|output| output.rows),
+            output_size,
+            live_bytes: self.live_bytes,
+            key_count: self.key_count,
+            timer_count: self.timer_count,
+            skipped,
+        };
+        self.charge_state(&open.keys, &mut staged)?;
+        Ok(staged)
+    }
+
+    fn validate_output(
+        &self,
+        open: &OpenCall,
+        output: &ActivationRows,
+        budget: &mut BatchBudget,
+    ) -> Result<(), DbError> {
+        check_schema("output", &output.rows, &self.descriptor.output_schema)?;
+        if !budget.try_charge(&output.rows) {
+            return Err(DbError::BackpressureFail(
+                "process function output budget exceeded".into(),
+            ));
+        }
+        let times = output
+            .rows
+            .column(self.output_time_index)
+            .as_primitive::<TimestampMicrosecondType>();
+        let is_early = times
+            .values()
+            .iter()
+            .enumerate()
+            .any(|(row, output_us)| *output_us < open.event_times[output.activation_of(row)]);
+        if is_early {
+            return Err(DbError::InvalidOperation(
+                "process function emitted a row before the time of its activation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn stage_state(
+        &self,
+        open: &OpenCall,
+        state: &ActivationRows,
+        keys: &mut [KeyChange],
+    ) -> Result<Rows, DbError> {
+        check_schema("state", &state.rows, &self.descriptor.state_schema)?;
+        for row in 0..state.rows.num_rows() {
+            keys[open.key_index(state.activation_of(row))].state_row = Some(row);
+        }
+        self.state_codec
+            .encode(&state.rows)
+            .map_err(|error| DbError::InvalidOperation(format!("process function state: {error}")))
+    }
+
+    fn stage_timers(
+        &self,
+        open: &OpenCall,
+        changes: Vec<TimerChange>,
+        keys: &mut [KeyChange],
+    ) -> Result<(), DbError> {
+        let timers_of = |index: usize| self.key_state(&open.keys[index]).timers.clone();
+        if let ProcessCall::Timers(fired) = &open.call {
+            for (index, key) in keys.iter_mut().enumerate() {
+                let mut timers = timers_of(index);
+                timers.remove(fired.names.value(index));
+                key.timers = Some(timers);
+            }
+        }
+        for change in changes {
+            let index = open.key_index(change.activation as usize);
+            let timers = keys[index].timers.get_or_insert_with(|| timers_of(index));
+            self.change_timer(open, change, timers)?;
+        }
+        Ok(())
+    }
+
+    fn charge_state(&self, open: &[OpenKey], staged: &mut StagedChanges) -> Result<(), DbError> {
+        for (open, change) in open.iter().zip(&staged.keys) {
+            let before = self.key_state(open);
+            let value = self.changed_value(change, staged.state.as_ref());
+            let value = value.unwrap_or(&before.value);
+            let timers = change.timers.as_ref().unwrap_or(&before.timers);
+            let is_kept = !value.is_empty() || !timers.is_empty();
+            staged.live_bytes = staged.live_bytes
+                - charged_bytes(&open.key, &before.value, &before.timers)
+                + charged_bytes(&open.key, value, timers);
+            staged.key_count =
+                staged.key_count - usize::from(!before.is_empty()) + usize::from(is_kept);
+            staged.timer_count = staged.timer_count - before.timers.len() + timers.len();
+        }
+        let limits = &self.descriptor.limits;
+        if staged.live_bytes > limits.max_state_bytes.min(self.graph_budget)
+            || staged.key_count > limits.max_keys
+            || staged.timer_count > limits.max_timers
         {
             return Err(DbError::BackpressureFail(
                 "process function managed state or timer budget exceeded".into(),
             ));
         }
-        Ok(StagedResults {
-            keys: staged,
-            output,
-            output_size,
-            live_bytes,
-            key_count,
-            timer_count,
-            next_timer_generation: generation,
-            skipped,
-        })
-    }
-
-    fn validate_output(
-        &self,
-        activation: &ProcessActivation,
-        batches: &[RecordBatch],
-        budget: &mut BatchBudget,
-    ) -> Result<(), DbError> {
-        for batch in batches {
-            if batch.schema().as_ref() != self.descriptor.output_schema.as_ref() {
-                return Err(DbError::InvalidOperation(
-                    "process function output schema mismatch".into(),
-                ));
-            }
-            if !budget.try_charge(batch) {
-                return Err(DbError::BackpressureFail(
-                    "process function output budget exceeded".into(),
-                ));
-            }
-            let time = batch
-                .column(self.output_time_index)
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .ok_or_else(|| DbError::InvalidOperation("invalid output time array".into()))?;
-            for row in 0..time.len() {
-                if time.is_null(row) || time.value(row) < activation.event_time_us {
-                    return Err(DbError::InvalidOperation(
-                        "process function emitted before its activation time".into(),
-                    ));
-                }
-            }
-        }
         Ok(())
     }
 
-    fn commit_results(
+    fn changed_value<'a>(&self, change: &KeyChange, state: Option<&'a Rows>) -> Option<&'a [u8]> {
+        let row = state?.row(change.state_row?);
+        Some(self.state_codec.value(row.data()))
+    }
+
+    fn commit_changes(
         &mut self,
-        staged: StagedResults,
+        keys: Vec<OpenKey>,
+        staged: StagedChanges,
         output: &mut StepOutput,
     ) -> Result<(), DbError> {
         output.append_call(staged.output, staged.output_size)?;
         self.live_bytes = staged.live_bytes;
         self.key_count = staged.key_count;
         self.timer_count = staged.timer_count;
-        self.next_timer_generation = staged.next_timer_generation;
-        self.count_skipped_records(&staged.skipped);
-        for item in staged.keys {
-            for (name, timer) in item.before.timers {
-                self.due.remove(&timer.due(item.key.clone(), name));
+        if let Some(skipped) = &staged.skipped {
+            self.count_skipped_records(skipped);
+        }
+        for (open, change) in keys.into_iter().zip(staged.keys) {
+            if let Some(timers) = &change.timers {
+                self.index_timers(&open, timers);
             }
-            for (name, timer) in &item.after.timers {
-                self.due.insert(timer.due(item.key.clone(), name.clone()));
+            let value = self.changed_value(&change, staged.state.as_ref());
+            let mut entry = match self.state[open.vnode].entry(open.key) {
+                Entry::Occupied(entry) => entry,
+                Entry::Vacant(entry) => entry.insert_entry(KeyState::default()),
+            };
+            let state = entry.get_mut();
+            if let Some(value) = value {
+                state.replace_value(value);
             }
-            if item.after.is_empty() {
-                self.state[item.vnode].remove(&item.key);
-            } else {
-                self.state[item.vnode].insert(item.key, item.after);
+            if let Some(timers) = change.timers {
+                state.timers = timers;
+            }
+            if state.is_empty() {
+                entry.remove();
             }
         }
         Ok(())
@@ -212,11 +224,21 @@ pub(super) fn halt_unless_recoverable(error: DbError, what: &str) -> DbError {
     }
 }
 
-fn apply_value_mutation(state: &mut KeyState, mutation: ValueMutation) {
-    match mutation {
-        ValueMutation::Unchanged => {}
-        ValueMutation::Set(value) => state.value = ValueState::Value(value),
-        ValueMutation::SetNull => state.value = ValueState::Null,
-        ValueMutation::Clear => state.value = ValueState::Absent,
+fn check_schema(what: &str, rows: &RecordBatch, expected: &Schema) -> Result<(), DbError> {
+    let returned = rows.schema_ref();
+    if returned.as_ref() == expected {
+        return Ok(());
     }
+    let mut columns = returned.fields().iter().zip(expected.fields());
+    let difference = match columns.find(|(returned, expected)| returned != expected) {
+        Some((returned, expected)) => format!("column {returned} instead of {expected}"),
+        None => format!(
+            "{} columns instead of {}, or schema metadata",
+            returned.fields().len(),
+            expected.fields().len()
+        ),
+    };
+    Err(DbError::InvalidOperation(format!(
+        "process function returned {what} with {difference}"
+    )))
 }

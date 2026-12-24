@@ -1,13 +1,14 @@
-use super::super::remote::{remote_operator, DelayedActivity, Worker};
+use super::super::remote::{remote_operator, Worker};
 use super::*;
+use crate::process_function::tests::remote_pipeline::DelayedActivity;
 use crate::process_function::ProcessRuntime;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shipped_rows_use_the_existing_remote_scheduler_and_fenced_timer_scope() {
+async fn shipped_rows_and_their_timers_run_on_the_worker_in_key_order() {
     let pair = Pair::new().await;
     let mut binding = descriptor();
     binding.runtime = ProcessRuntime::RemoteRust;
-    let mut worker = Worker::new(binding.clone(), Arc::new(AccountActivity)).await;
+    let worker = Worker::new(binding.clone(), Arc::new(AccountActivity)).await;
     let wake = Arc::new(tokio::sync::Notify::new());
     let mut operator = remote_operator(&pair.nodes[0], &worker, binding, &wake);
     operator
@@ -70,22 +71,6 @@ async fn shipped_rows_use_the_existing_remote_scheduler_and_fenced_timer_scope()
     assert!(timers.iter().any(|row| row.0 == first && row.2 == 8));
     assert!(timers.iter().any(|row| row.0 == second && row.2 == 1));
     assert_eq!(operator.output_frontier(frontier(120)[0]), frontier(120)[0]);
-    let mut scopes = Vec::new();
-    while let Ok(scope) = worker.scopes.try_recv() {
-        scopes.push(scope);
-    }
-    assert!(scopes.len() >= 4);
-    assert!(scopes
-        .iter()
-        .all(|scope| (scope.owner_generation, scope.recovery_generation) == (7, 3)));
-    assert!(scopes
-        .iter()
-        .all(|scope| scope.vnode == 0 || scope.vnode == 2));
-    let attempts = scopes
-        .iter()
-        .map(|scope| &scope.attempt_id)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(attempts.len(), scopes.len());
     worker.stop().await;
 }
 
@@ -94,12 +79,8 @@ async fn frontier_and_queued_data_cannot_overtake_a_delayed_stale_worker_reply()
     let pair = Pair::new().await;
     let mut binding = descriptor();
     binding.runtime = ProcessRuntime::RemoteRust;
-    let (release, receiver) = std::sync::mpsc::channel();
-    let handler = Arc::new(DelayedActivity {
-        entered: tokio::sync::Notify::new(),
-        release: std::sync::Mutex::new(receiver),
-    });
-    let mut worker = Worker::new(binding.clone(), handler.clone()).await;
+    let (handler, release) = DelayedActivity::new();
+    let worker = Worker::new(binding.clone(), handler.clone()).await;
     let wake = Arc::new(tokio::sync::Notify::new());
     let mut operator = remote_operator(&pair.nodes[0], &worker, binding, &wake);
     let key = key_for(0);
@@ -108,7 +89,11 @@ async fn frontier_and_queued_data_cannot_overtake_a_delayed_stale_worker_reply()
         &mut operator,
         pair.ship(
             0,
-            ShuffleMessage::checkpointed("activity".into(), 0, input_batch(&[(&key, 7, 100_000)])),
+            ShuffleMessage::checkpointed(
+                "activity".into(),
+                0,
+                input_batch(&[(&key, 999, 100_000)]),
+            ),
         )
         .await,
     );
@@ -123,15 +108,6 @@ async fn frontier_and_queued_data_cannot_overtake_a_delayed_stale_worker_reply()
     tokio::time::timeout(DEADLINE, handler.entered.notified())
         .await
         .unwrap();
-    let scope = worker.scopes.recv().await.unwrap();
-    assert_eq!(
-        (
-            scope.owner_generation,
-            scope.recovery_generation,
-            scope.vnode
-        ),
-        (7, 3, 0)
-    );
     assert!(operator.checkpoint().is_err());
     assert_eq!(operator.watermark_us, i64::MIN);
     assert_eq!(operator.output_frontier(frontier(120)[0]).watermark, None);
@@ -150,6 +126,107 @@ async fn frontier_and_queued_data_cannot_overtake_a_delayed_stale_worker_reply()
         .unwrap_err()
         .requires_pipeline_recovery());
     assert_eq!(state_image(&operator), before);
+    drop(operator);
+    worker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_ends_its_idleness_during_a_call_starts_at_the_watermark_of_the_step() {
+    let pair = Pair::new().await;
+    let mut binding = descriptor();
+    binding.runtime = ProcessRuntime::RemoteRust;
+    let (handler, release) = DelayedActivity::new();
+    let worker = Worker::new(binding.clone(), handler.clone()).await;
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let mut operator = remote_operator(&pair.nodes[0], &worker, binding, &wake);
+    stage(
+        &mut operator,
+        pair.ship(0, peer_frontier(Some(100), true)).await,
+    );
+    drain_local(&mut operator, 100).await;
+
+    let key = key_for(0);
+    let input = vec![input_batch(&[(&key, 999, 110_000)])];
+    operator
+        .process_with_frontiers(&[input], &frontier(115))
+        .await
+        .unwrap();
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            operator
+                .process_with_frontiers(&[], &frontier(115))
+                .await
+                .unwrap();
+            let entered = handler.entered.notified();
+            if tokio::time::timeout(Duration::from_millis(1), entered)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    stage(
+        &mut operator,
+        pair.ship(0, peer_frontier(Some(100), false)).await,
+    );
+    release.send(()).unwrap();
+    drain_local(&mut operator, 115).await;
+
+    let checkpoint = operator.checkpoint().unwrap().unwrap();
+    let restored = operator.decode_metadata(&checkpoint.data).unwrap();
+    assert_eq!(restored.watermark_us, 115_000);
+    assert_eq!(operator.output_frontier(frontier(115)[0]), frontier(115)[0]);
+    drop(operator);
+    worker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_progresses_while_a_worker_catches_up_with_timers() {
+    let pair = Pair::new().await;
+    let mut binding = descriptor();
+    binding.runtime = ProcessRuntime::RemoteRust;
+    binding.limits.max_batch_rows = 1;
+    let worker = Worker::new(binding.clone(), Arc::new(AccountActivity)).await;
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let mut operator = remote_operator(&pair.nodes[0], &worker, binding, &wake);
+    stage(
+        &mut operator,
+        pair.ship(0, peer_frontier(Some(90), true)).await,
+    );
+    drain_local(&mut operator, 90).await;
+    let first = key_for(0);
+    let second = key_for(2);
+    operator
+        .process_with_frontiers(
+            &[vec![input_batch(&[
+                (&first, 1, 100_000),
+                (&second, 1, 150_000),
+            ])]],
+            &frontier(200),
+        )
+        .await
+        .unwrap();
+    let mut watermarks = std::collections::BTreeSet::new();
+    tokio::time::timeout(DEADLINE, async {
+        while !operator.wants_input() {
+            operator
+                .process_with_frontiers(&[], &frontier(200))
+                .await
+                .unwrap();
+            watermarks.extend(operator.output_frontier(frontier(200)[0]).watermark);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Just before the timer of each key, at 110 and 160, and then the input's own.
+    assert!(
+        watermarks.is_superset(&[109, 159, 200].into()),
+        "{watermarks:?}"
+    );
     drop(operator);
     worker.stop().await;
 }

@@ -1,4 +1,4 @@
-//! The output of one step, merged so that a sink that waits for its broker per batch waits once.
+//! The output of finished calls, merged so that a sink that waits for its broker per batch waits once.
 
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
@@ -8,7 +8,8 @@ use crate::error::DbError;
 use crate::process_function::batch_budget::BatchBudget;
 use crate::process_function::ProcessFunctionDescriptor;
 
-/// Collects the output of a step's calls. A merged batch stays within the limits of one call.
+/// Collects the output of the calls that finish in one pass over the operator. A merged batch stays
+/// within the limits of one call.
 pub(super) struct StepOutput {
     schema: SchemaRef,
     merged: Vec<RecordBatch>,
@@ -29,20 +30,18 @@ impl StepOutput {
     /// Append the output of one call, which `size` was charged for.
     pub(super) fn append_call(
         &mut self,
-        mut batches: Vec<RecordBatch>,
+        output: Option<RecordBatch>,
         size: BatchBudget,
     ) -> Result<(), DbError> {
+        let Some(output) = output.filter(|output| output.num_rows() != 0) else {
+            return Ok(());
+        };
         if !self.group_size.try_absorb(&size) {
             self.merge_group()?;
             self.group_size = size;
         }
-        self.group.append(&mut batches);
+        self.group.push(output);
         Ok(())
-    }
-
-    #[cfg(feature = "process-remote")]
-    pub(super) fn fills_batch(&self, rows: usize) -> bool {
-        !self.merged.is_empty() || self.group_size.rows() >= rows
     }
 
     pub(super) fn into_batches(mut self) -> Result<Vec<RecordBatch>, DbError> {

@@ -1,14 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use laminar_core::checkpoint::{CheckpointAssignmentFence, CheckpointParticipant};
 use laminar_core::state::PartitionKeyCodecV1;
 use rustc_hash::FxHashMap;
 
 use super::execution::{shuffle::ShuffleState, ProcessExecution};
+use super::keyed_state::{charged_bytes, KeyState, TIMER_CHARGE};
 use super::restoration::MAX_LOCAL_METADATA_FRAME_BYTES;
-use super::{
-    charged_key, DueTimer, KeyState, OperatorFrame, ProcessFunctionOperator, TIMER_CHARGE,
-};
+use super::{DueTimer, OperatorFrame, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator_graph::{InputFrontier, ManagedVnodeTransition, ManagedVnodeTransitionMode};
 
@@ -22,7 +21,7 @@ pub(super) enum ProcessVnodeTransition {
 pub(super) struct PreparedProcessTransition {
     slots: Vec<VnodeSlot>,
     due: BTreeSet<DueTimer>,
-    metadata: OperatorFrame,
+    watermark_us: i64,
     execution: Option<ProcessExecution>,
     shuffle: ShuffleState,
     assignment_fence: Option<CheckpointAssignmentFence>,
@@ -36,7 +35,6 @@ pub(super) struct PreparedProcessTransition {
 struct VnodeSlot {
     vnode: usize,
     state: FxHashMap<Vec<u8>, KeyState>,
-    activation_sequence: Option<u64>,
 }
 
 impl ProcessVnodeTransition {
@@ -115,11 +113,7 @@ impl ProcessFunctionOperator {
                     || !transition.revoked.is_empty()
                     || transition.restores.is_empty()
                     || self.assignment_fence.is_some()
-                    || self.metadata_restored
-                    || self.next_activation_id != 0
-                    || self.next_timer_generation != 0
-                    || self.watermark_us != i64::MIN
-                    || self.state.iter().any(|state| !state.is_empty())
+                    || !self.is_fresh()
                 {
                     return Err(DbError::Checkpoint(
                         "process checkpoint bootstrap requires a fresh operator and exact predecessor"
@@ -164,23 +158,22 @@ impl ProcessFunctionOperator {
         Ok(())
     }
 
-    fn transition_metadata(
+    /// The frontier to continue from: the lowest of this node, when it already runs, and the donors.
+    fn donor_frontier(
         &self,
         transition: &ManagedVnodeTransition<'_>,
-    ) -> Result<(OperatorFrame, BTreeMap<u64, OperatorFrame>, InputFrontier), DbError> {
-        let expected = transition
+    ) -> Result<InputFrontier, DbError> {
+        let mut missing = transition
             .restores
             .iter()
             .map(|restore| restore.participant_id)
             .collect::<BTreeSet<_>>();
-        let mut donors = BTreeMap::new();
-        let mut metadata = self.checkpoint_frame();
         let mut frontier = match transition.mode {
             ManagedVnodeTransitionMode::Live
                 if !self.execution.joins_after(transition.predecessor) =>
             {
                 Some(self.transition_frontier(
-                    &metadata,
+                    &self.checkpoint_frame(),
                     transition.predecessor,
                     self.execution.local_id().map(|node| node.0),
                 )?)
@@ -189,9 +182,7 @@ impl ProcessFunctionOperator {
             | ManagedVnodeTransitionMode::CheckpointBootstrap { .. } => None,
         };
         for restore in transition.whole_restores {
-            if !expected.contains(&restore.participant_id)
-                || donors.contains_key(&restore.participant_id)
-            {
+            if !missing.remove(&restore.participant_id) {
                 return Err(DbError::Checkpoint(
                     "invalid process donor metadata roster".into(),
                 ));
@@ -208,24 +199,14 @@ impl ProcessFunctionOperator {
                 watermark: lowest.watermark.min(donor_frontier.watermark),
                 idle: false,
             }));
-            metadata.next_activation_id = metadata.next_activation_id.max(frame.next_activation_id);
-            metadata.next_timer_generation = metadata
-                .next_timer_generation
-                .max(frame.next_timer_generation);
-            donors.insert(restore.participant_id, frame);
         }
-        if donors.len() != expected.len() {
+        if !missing.is_empty() {
             return Err(DbError::Checkpoint(
                 "process vnode transition requires every donor's bound metadata".into(),
             ));
         }
         // A node that waits for vnodes also follows assignments that give it none.
-        let frontier = frontier.unwrap_or_default();
-        metadata.watermark_us = frontier
-            .watermark
-            .map_or(i64::MIN, |ms| ms.saturating_mul(1_000));
-        metadata.shuffle = None;
-        Ok((metadata, donors, frontier))
+        Ok(frontier.unwrap_or_default())
     }
 
     fn transition_frontier(
@@ -300,7 +281,7 @@ impl ProcessFunctionOperator {
     ) -> Result<PreparedProcessTransition, DbError> {
         self.validate_transition(transition)?;
         let retained_live_bytes = self.transition_preflight_bytes(transition)?;
-        let (metadata, donors, frontier) = self.transition_metadata(transition)?;
+        let frontier = self.donor_frontier(transition)?;
         let (execution, shuffle) = self.prepare_transition_execution(transition, frontier)?;
         let slot_count = transition.revoked.len() + transition.restores.len();
         let scaffold_bytes = std::mem::size_of::<PreparedProcessTransition>()
@@ -333,7 +314,9 @@ impl ProcessFunctionOperator {
         let mut prepared = PreparedProcessTransition {
             slots: Vec::with_capacity(slot_count),
             due: BTreeSet::new(),
-            metadata,
+            watermark_us: frontier
+                .watermark
+                .map_or(i64::MIN, |ms| ms.saturating_mul(1_000)),
             execution,
             shuffle,
             assignment_fence: Some(transition.target.clone()),
@@ -351,25 +334,15 @@ impl ProcessFunctionOperator {
                     .saturating_mul(std::mem::size_of::<(Vec<u8>, KeyState)>()),
             );
             for (key, state) in state {
-                let bytes = charged_key(key, state)?;
-                prepared.live_bytes = prepared
-                    .live_bytes
-                    .checked_sub(bytes)
-                    .ok_or_else(accounting_error)?;
-                prepared.timer_count = prepared
-                    .timer_count
-                    .checked_sub(state.timers.len())
-                    .ok_or_else(accounting_error)?;
+                let bytes = charged_bytes(key, &state.value, &state.timers);
+                prepared.live_bytes -= bytes;
+                prepared.timer_count -= state.timers.len();
                 prepared.retired_bytes = prepared.retired_bytes.saturating_add(bytes);
             }
-            prepared.key_count = prepared
-                .key_count
-                .checked_sub(state.len())
-                .ok_or_else(accounting_error)?;
+            prepared.key_count -= state.len();
             prepared.slots.push(VnodeSlot {
                 vnode: vnode as usize,
                 state: FxHashMap::default(),
-                activation_sequence: self.activation_sequences.get(vnode as usize).map(|_| 0),
             });
         }
         let retained = || {
@@ -383,7 +356,7 @@ impl ProcessFunctionOperator {
             .saturating_add(due_charge(retained()));
         self.check_transition_budget(retained_live_bytes.saturating_add(prepared.prepared_bytes))?;
         prepared.due.extend(retained().cloned());
-        self.stage_acquired_vnodes(transition, &donors, retained_live_bytes, &mut prepared)?;
+        self.stage_acquired_vnodes(transition, retained_live_bytes, &mut prepared)?;
         self.check_transition_budget(prepared.live_bytes.saturating_add(prepared.retired_bytes))?;
         Ok(prepared)
     }
@@ -391,7 +364,6 @@ impl ProcessFunctionOperator {
     fn stage_acquired_vnodes(
         &self,
         transition: &ManagedVnodeTransition<'_>,
-        donors: &BTreeMap<u64, OperatorFrame>,
         retained_live_bytes: usize,
         prepared: &mut PreparedProcessTransition,
     ) -> Result<(), DbError> {
@@ -403,25 +375,13 @@ impl ProcessFunctionOperator {
                 .min(self.graph_budget);
             let available = state_limit
                 .checked_sub(prepared.live_bytes)
-                .ok_or_else(accounting_error)?;
-            let donor = donors
-                .get(&restore.participant_id)
-                .expect("validated process donor metadata roster");
-            let mut restored = self.decode_vnode(
-                restore.vnode,
-                restore.state,
-                donor.next_timer_generation,
-                available,
-            )?;
+                .ok_or_else(|| {
+                    DbError::Checkpoint("process transition exceeds its state budget".into())
+                })?;
+            let restored = self.decode_vnode(restore.vnode, restore.state, available)?;
             prepared.live_bytes += restored.live_bytes;
-            prepared.key_count = prepared
-                .key_count
-                .checked_add(restored.state.len())
-                .ok_or_else(accounting_error)?;
-            prepared.timer_count = prepared
-                .timer_count
-                .checked_add(restored.due.len())
-                .ok_or_else(accounting_error)?;
+            prepared.key_count += restored.state.len();
+            prepared.timer_count += restored.due.len();
             if prepared.key_count > self.descriptor.limits.max_keys
                 || prepared.timer_count > self.descriptor.limits.max_timers
             {
@@ -442,11 +402,10 @@ impl ProcessFunctionOperator {
             self.check_transition_budget(
                 retained_live_bytes.saturating_add(prepared.prepared_bytes),
             )?;
-            prepared.due.append(&mut restored.due);
+            prepared.due.extend(restored.due);
             prepared.slots.push(VnodeSlot {
                 vnode: restore.vnode as usize,
                 state: restored.state,
-                activation_sequence: restored.activation_sequence,
             });
         }
         Ok(())
@@ -473,9 +432,6 @@ impl ProcessFunctionOperator {
         // allocated; displaced allocations stay owned until finish runs outside authority locks.
         for slot in &mut prepared.slots {
             std::mem::swap(&mut self.state[slot.vnode], &mut slot.state);
-            if let Some(sequence) = &mut slot.activation_sequence {
-                std::mem::swap(&mut self.activation_sequences[slot.vnode], sequence);
-            }
         }
         std::mem::swap(&mut self.due, &mut prepared.due);
         std::mem::swap(&mut self.assignment_fence, &mut prepared.assignment_fence);
@@ -483,15 +439,7 @@ impl ProcessFunctionOperator {
         if let Some(execution) = &mut prepared.execution {
             std::mem::swap(&mut self.execution, execution);
         }
-        std::mem::swap(
-            &mut self.next_activation_id,
-            &mut prepared.metadata.next_activation_id,
-        );
-        std::mem::swap(
-            &mut self.next_timer_generation,
-            &mut prepared.metadata.next_timer_generation,
-        );
-        std::mem::swap(&mut self.watermark_us, &mut prepared.metadata.watermark_us);
+        std::mem::swap(&mut self.watermark_us, &mut prepared.watermark_us);
         std::mem::swap(&mut self.live_bytes, &mut prepared.live_bytes);
         std::mem::swap(&mut self.key_count, &mut prepared.key_count);
         std::mem::swap(&mut self.timer_count, &mut prepared.timer_count);
@@ -507,8 +455,4 @@ fn due_charge<'a>(timers: impl Iterator<Item = &'a DueTimer>) -> usize {
             .saturating_add(timer.key.len())
             .saturating_add(timer.name.len())
     })
-}
-
-fn accounting_error() -> DbError {
-    DbError::Checkpoint("process vnode transition state accounting invariant failed".into())
 }

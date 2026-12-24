@@ -1,9 +1,8 @@
-"""Vectorized account monitor; all authoritative state and timers stay in LaminarDB."""
+"""Account monitor; all authoritative state and timers stay in LaminarDB."""
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
-from laminardb_process import Activation, ActivationResult, Mutation, TimerSet
+from laminardb_process import ActivationRows, Changes, DueTimers, KeyedRows, TimerChange
 
 
 THRESHOLD = 100
@@ -16,48 +15,33 @@ OUTPUT_SCHEMA = pa.schema([
 ])
 
 
-def handle(activations: tuple[Activation, ...]) -> tuple[ActivationResult, ...]:
-    inputs = []
-    results = []
-    for activation in activations:
-        if activation.state.present and activation.state.value is None:
-            raise ValueError("account total is null")
-        if activation.timer_name is None:
-            if activation.input is None or activation.input.num_rows != 1:
-                raise ValueError("invalid amount row")
-            inputs.append(activation)
-            continue
-        if activation.timer_name != "inactive":
-            raise ValueError("unknown account timer")
-        output = pa.record_batch([
-            pa.array([activation.key_text], type=pa.utf8()),
-            pa.array(["inactive"], type=pa.utf8()),
-            pa.array([activation.state.value or 0], type=pa.int64()),
-            pa.array([activation.event_time_us], type=pa.timestamp("us")),
-        ], schema=OUTPUT_SCHEMA)
-        results.append(ActivationResult(activation.id, output=(output,)))
-    if not inputs:
-        return tuple(results)
+def handle(call: KeyedRows | DueTimers) -> Changes:
+    if isinstance(call, DueTimers):
+        return report_inactive(call)
 
-    prior = pa.array([item.state.value or 0 for item in inputs], type=pa.int64())
-    amounts = pa.concat_arrays([item.input.column("amount") for item in inputs])
-    if amounts.type != pa.int64() or amounts.null_count:
-        raise ValueError("invalid amount row")
-    totals = pc.add_checked(prior, amounts)
-    times = pa.array([item.event_time_us for item in inputs], type=pa.int64())
-    deadlines = pc.add_checked(times, INACTIVITY_US)
-    crossed = pc.and_(pc.less(prior, THRESHOLD), pc.greater_equal(totals, THRESHOLD))
-    output = pa.record_batch([
-        pa.array([item.key_text for item in inputs], type=pa.utf8()),
-        pc.if_else(crossed, "threshold", "running"),
-        totals,
-        times.cast(pa.timestamp("us")),
-    ], schema=OUTPUT_SCHEMA)
-    for row, activation in enumerate(inputs):
-        results.append(ActivationResult(
-            activation.id,
-            output=(output.slice(row, 1),),
-            mutation=Mutation.set(totals[row].as_py()),
-            timers=(TimerSet("inactive", deadlines[row].as_py()),),
-        ))
-    return tuple(results)
+    totals_by_account = [total or 0 for total in call.state.column("total").to_pylist()]
+    kinds = []
+    totals = []
+    for account, amount in zip(call.key_indices.to_pylist(), call.rows.column("amount").to_pylist()):
+        before = totals_by_account[account]
+        total = before + amount
+        totals_by_account[account] = total
+        kinds.append("threshold" if before < THRESHOLD <= total else "running")
+        totals.append(total)
+
+    totals = pa.array(totals, pa.int64())
+    times = call.rows.column("ts")
+    output = pa.record_batch([call.rows.column("account"), pa.array(kinds), totals, times], schema=OUTPUT_SCHEMA)
+    return Changes(
+        output=ActivationRows(output),
+        state=ActivationRows(pa.record_batch([totals], schema=call.state.schema)),
+        timers=[TimerChange(row, "inactive", time + INACTIVITY_US)
+                for row, time in enumerate(times.cast(pa.int64()).to_pylist())],
+    )
+
+
+def report_inactive(call: DueTimers) -> Changes:
+    kinds = pa.array(["inactive"] * len(call.keys))
+    totals = call.state.column("total").fill_null(0)
+    output = pa.record_batch([call.keys, kinds, totals, call.times], schema=OUTPUT_SCHEMA)
+    return Changes(output=ActivationRows(output))

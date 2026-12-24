@@ -121,7 +121,7 @@ impl ProcessFunctionOperator {
                 "process shuffle data has an idle channel or invalid route set".into(),
             ));
         }
-        let input = self.key_input(batch.batch())?;
+        let row_vnodes = self.row_vnodes(batch.batch())?;
         let ProcessExecution::Distributed(authority) = &self.execution else {
             unreachable!("peer validation requires distributed authority");
         };
@@ -134,7 +134,7 @@ impl ProcessFunctionOperator {
             ));
         }
         let mut seen = vec![false; batch.routed_vnodes().len()];
-        for vnode in input.vnodes(self.vnode_count) {
+        for vnode in row_vnodes {
             let slot = batch.routed_vnodes().binary_search(&vnode).map_err(|_| {
                 DbError::ShuffleTerminal(
                     "process shuffle route set omits a row's canonical vnode".into(),

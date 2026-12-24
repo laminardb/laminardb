@@ -1,21 +1,21 @@
 """PyArrow handler contract for the LaminarDB process worker."""
 
 from .contract import (
-    Activation,
-    ActivationResult,
+    ActivationRows,
+    Changes,
+    DueTimers,
+    KeyedRows,
     Manifest,
-    Mutation,
-    TimerCancel,
-    TimerSet,
-    ValueState,
+    RecordError,
+    TimerChange,
 )
 
 __all__ = [
-    "Activation",
-    "ActivationResult",
+    "ActivationRows",
+    "Changes",
+    "DueTimers",
+    "KeyedRows",
     "Manifest",
-    "Mutation",
-    "TimerCancel",
-    "TimerSet",
-    "ValueState",
+    "RecordError",
+    "TimerChange",
 ]

@@ -16,11 +16,11 @@ use laminar_connectors::connector::{
 use laminar_connectors::error::ConnectorError;
 use laminar_connectors::registry::ConnectorRegistry;
 
-use super::tests::{descriptor, input_batch, received_rows, wait_for_fault, SlowTicks, TICK_US};
-use super::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, ValueMutation, ValueState,
+use super::each_activation::{Activation, EachActivation, Proposal};
+use super::tests::{
+    descriptor, input_batch, received_rows, rename_state, wait_for_fault, SlowTicks, TICK_US,
 };
+use super::ProcessFunctionDescriptor;
 use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::{DbError, LaminarDB};
 
@@ -38,7 +38,7 @@ struct Probe {
     contract: parking_lot::Mutex<SourceContract>,
     available: AtomicU64,
     starts: parking_lot::Mutex<Vec<u64>>,
-    activations: parking_lot::Mutex<Vec<u64>>,
+    amounts: parking_lot::Mutex<Vec<i64>>,
     fail_second: AtomicBool,
     /// The poll for the last batch waits here twice: to say that it is open, and to go on.
     last_poll: Option<tokio::sync::Barrier>,
@@ -51,7 +51,7 @@ impl Probe {
             contract: parking_lot::Mutex::new(contract(consistency)),
             available: AtomicU64::new(0),
             starts: parking_lot::Mutex::new(Vec::new()),
-            activations: parking_lot::Mutex::new(Vec::new()),
+            amounts: parking_lot::Mutex::new(Vec::new()),
             fail_second: AtomicBool::new(false),
             last_poll: None,
             batches: vec![
@@ -169,49 +169,23 @@ struct Sum {
     factor: i64,
 }
 
-impl NativeProcessFunction for Sum {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        activations
-            .iter()
-            .map(|activation| {
-                let ProcessCallback::Input(records) = &activation.callback else {
-                    panic!("timer-free fixture received a timer callback");
-                };
-                let mut ids = self.probe.activations.lock();
-                assert!(ids.len() < 8);
-                ids.push(activation.id);
-                drop(ids);
-                let amount = records
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0);
-                if amount == 50 && self.probe.fail_second.swap(false, Ordering::AcqRel) {
-                    return Err(DbError::Pipeline("replay probe failure".into()));
-                }
-                let prior = match activation.state {
-                    ValueState::Absent => 0,
-                    ValueState::Value(value) => value,
-                    ValueState::Null => panic!("replay probe stored null state"),
-                };
-                let total = prior + self.factor * amount;
-                Ok(ProcessActivationResult {
-                    activation_id: activation.id,
-                    value: ValueMutation::Set(total),
-                    timers: Vec::new(),
-                    output: vec![input_batch(&[(
-                        &activation.key_text,
-                        total,
-                        activation.event_time_us,
-                    )])],
-                    error: None,
-                })
-            })
-            .collect()
+impl EachActivation for Sum {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let amount = activation.amount.expect("the function sets no timer");
+        let mut amounts = self.probe.amounts.lock();
+        assert!(amounts.len() < 8);
+        amounts.push(amount);
+        drop(amounts);
+        if amount == 50 && self.probe.fail_second.swap(false, Ordering::AcqRel) {
+            return Err(DbError::Pipeline("replay probe failure".into()));
+        }
+        let total = activation.state.unwrap_or(0) + self.factor * amount;
+        let output = input_batch(&[(&activation.key, total, activation.event_time_us)]);
+        Ok(Proposal {
+            output: vec![output],
+            state: Some(Some(total)),
+            ..Proposal::default()
+        })
     }
 }
 
@@ -409,7 +383,7 @@ async fn a_failed_activation_is_replayed_over_the_committed_state() {
     assert_eq!(next_total(&mut portal).await, 110);
     restored.shutdown().await.unwrap();
     assert_eq!(probe.starts.lock().as_slice(), &[0, 1]);
-    assert_eq!(probe.activations.lock().as_slice(), &[0, 1, 1]);
+    assert_eq!(probe.amounts.lock().as_slice(), &[60, 50, 50]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -441,7 +415,7 @@ async fn a_changed_handler_continues_the_committed_state() {
 
     let refused = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
     let mut other_state = upgraded.clone();
-    other_state.value_state_name.push('x');
+    other_state.state_schema = rename_state(&other_state.state_schema);
     refused
         .register_native_process_function(
             "activity",

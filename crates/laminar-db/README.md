@@ -113,6 +113,13 @@ Embedded databases can register a trusted native Rust handler or a connected loo
 Python worker before `start()`. Each function consumes one append-only event-time source and
 uses engine-owned keyed state and timers.
 
+A `NativeProcessFunction` gets a `ProcessCall`: up to `max_batch_rows` rows of any number of keys, or
+the timers that fired. Each call holds Arrow columns and the state of its keys, one row for each key
+with the columns of the descriptor's `state_schema`. It returns `ProcessChanges`: the output, new
+state and timers of the rows, which it names by their position in the call. The rows of a key are in
+arrival order, and a handler that gets several of them carries the key's state from one to the next.
+The [account activity example](examples/process_account.rs) shows a complete handler.
+
 `AtLeastOnce` delivery needs checkpoints on durable storage, a durable sink if one is configured,
 and an append-only connector source that can be replayed from a checkpoint, such as Kafka or
 `FILES`. A source that the application pushes rows into works only with `BestEffort`. In a cluster
@@ -130,18 +137,19 @@ are late, so give the watermark a delay that covers the disorder between partiti
 
 A delivery larger than `max_input_rows` or `max_input_bytes` is applied in several steps. The
 function takes no new input until the last step is done, and a checkpoint waits for it. The
-output limits hold for one handler call, so size them for `max_batch_rows` activations. One row
+output limits hold for one handler call, so size them for the output of `max_batch_rows` rows. One row
 above `max_input_bytes`, or a call above an output limit, is an error.
 
-A handler returns `ProcessActivationResult::failed` for a record that it cannot process. By default
-the pipeline stops and names the record. With `RecordErrorPolicy::Skip` the function drops the row,
-or the timer that fired, counts it in `process_skipped_records_total{operator}` and goes on. An
-`Err` from the handler, a lost worker or an invalid response stops the pipeline under either policy.
+A handler returns a `RecordError` for a record that it cannot process. By default
+the pipeline stops, and the error holds the reason and the event time of the record. With
+`RecordErrorPolicy::Skip` the function drops the row, or the timer that fired, counts it in
+`process_skipped_records_total{operator}` and goes on. An `Err` from the handler, a lost worker or an
+invalid response stops the pipeline under either policy.
 
 A late row is dropped. Its source counts it in `events_dropped_total`, and a function that finds a
 row older than its own watermark counts it in `process_late_rows_total{operator}`.
 
-Timers fire in event-time order once the watermark reaches them. Those that are due fire before the
+The timers of a key fire in event-time order once the watermark reaches them. Those that are due fire before the
 next step takes rows. A checkpoint does not wait for them: it keeps them in the state, and they fire
 after it or after a restart from it. Rows that the function had already taken are applied before the
 checkpoint, each one after the due timers of its own key.

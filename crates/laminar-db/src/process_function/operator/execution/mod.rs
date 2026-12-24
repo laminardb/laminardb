@@ -2,14 +2,10 @@
 
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
 use laminar_core::checkpoint::CheckpointAssignmentFence;
 use laminar_core::cluster::control::LeaseDeadline;
-use laminar_core::shuffle::route_checkpointed_batch;
 use laminar_core::state::{NodeId, VnodeAssignmentSnapshot};
 
-#[cfg(feature = "process-remote")]
-use super::remote::CallGenerations;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator::sql_query::ClusterShuffleConfig;
@@ -130,10 +126,7 @@ impl ProcessFunctionOperator {
         config: &ClusterShuffleConfig,
     ) -> Result<(), DbError> {
         if !matches!(self.execution, ProcessExecution::Local)
-            || self.next_activation_id != 0
-            || self.metadata_restored
-            || self.watermark_us != i64::MIN
-            || self.key_count != 0
+            || !self.is_fresh()
             || self.assignment_fence.is_some()
         {
             return Err(DbError::Checkpoint(
@@ -141,24 +134,19 @@ impl ProcessFunctionOperator {
                     .into(),
             ));
         }
-        let count = self.state.len();
-        if count.saturating_mul(std::mem::size_of::<u64>()) > self.graph_budget {
-            return Err(DbError::BackpressureFail(
-                "process vnode sequencing exceeds its retained-state budget".into(),
-            ));
-        }
-        self.activation_sequences
-            .try_reserve_exact(count)
-            .map_err(|_| {
-                DbError::BackpressureFail("process vnode sequencing allocation failed".into())
-            })?;
-        self.activation_sequences.resize(count, 0);
         self.execution = ProcessExecution::AwaitingAssignment(ClusterStage {
             config: config.clone(),
             name: stage.to_owned(),
             runtime,
         });
         Ok(())
+    }
+
+    /// What the shuffle and the execution binding hold besides keyed state.
+    pub(super) fn cluster_retained_bytes(&self) -> usize {
+        self.shuffle
+            .retained_bytes()
+            .saturating_add(self.execution.retained_bytes())
     }
 
     pub(super) fn require_execution_current(&self) -> Result<(), DbError> {
@@ -181,95 +169,6 @@ impl ProcessFunctionOperator {
                 authority.require_current()
             }
         }
-    }
-
-    #[cfg(feature = "process-remote")]
-    pub(super) fn execution_generations(&self) -> Result<CallGenerations, DbError> {
-        self.require_execution_current()?;
-        match &self.execution {
-            ProcessExecution::SingleOwner(authority) | ProcessExecution::Distributed(authority) => {
-                Ok(CallGenerations {
-                    owner: authority.assignment.version(),
-                    recovery: authority.recovery_generation,
-                })
-            }
-            ProcessExecution::Local => Ok(CallGenerations::LOCAL),
-            ProcessExecution::AwaitingAssignment(_) => {
-                unreachable!("unbound execution was rejected")
-            }
-        }
-    }
-
-    pub(super) fn route_owned_input(
-        &self,
-        input: &[RecordBatch],
-    ) -> Result<Option<Vec<RecordBatch>>, DbError> {
-        self.require_execution_current()?;
-        let ProcessExecution::SingleOwner(authority) = &self.execution else {
-            return Ok(None);
-        };
-        let input_bytes = self.step_bytes(input);
-        let mut routed = Vec::new();
-        let mut routed_bytes = 0usize;
-        for batch in input {
-            let keyed = self.key_input(batch)?;
-            let vnodes = keyed.vnodes(self.vnode_count).collect::<Vec<_>>();
-            let routing_scratch = keyed
-                .keys
-                .size()
-                .checked_add(
-                    vnodes
-                        .capacity()
-                        .checked_mul(std::mem::size_of::<u32>())
-                        .ok_or_else(|| {
-                            DbError::BackpressureFail(
-                                "process routing scratch accounting overflow".into(),
-                            )
-                        })?,
-                )
-                .ok_or_else(|| {
-                    DbError::BackpressureFail("process routing scratch accounting overflow".into())
-                })?;
-            let temporary_limit = self
-                .graph_budget
-                .checked_sub(self.live_bytes)
-                .and_then(|bytes| bytes.checked_sub(input_bytes))
-                .and_then(|bytes| bytes.checked_sub(routing_scratch))
-                .ok_or_else(|| {
-                    DbError::BackpressureFail(
-                        "process routing scratch exceeds its temporary state budget".into(),
-                    )
-                })?;
-            let plan = route_checkpointed_batch(
-                batch,
-                &vnodes,
-                &authority.assignment,
-                authority.stage.config.self_id,
-            )
-            .map_err(|error| {
-                crate::operator::shuffle_routing_error("process input routing", &error)
-            })?;
-            if !plan.remote.is_empty() {
-                return Err(DbError::ShuffleTerminal(
-                    "single-owner process input routed outside local ownership".into(),
-                ));
-            }
-            for route in plan.local {
-                routed_bytes = routed_bytes
-                    .checked_add(route.batch.get_array_memory_size())
-                    .ok_or_else(|| {
-                        DbError::BackpressureFail("process routed input byte count overflow".into())
-                    })?;
-                if routed_bytes > temporary_limit {
-                    return Err(DbError::BackpressureFail(
-                        "process input routing exceeds its temporary state budget".into(),
-                    ));
-                }
-                routed.push(route.batch);
-            }
-        }
-        self.require_execution_current()?;
-        Ok(Some(routed))
     }
 }
 

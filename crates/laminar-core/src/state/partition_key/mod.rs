@@ -173,6 +173,19 @@ impl PartitionKeyCodecV1 {
         self.converter.convert_columns(columns)
     }
 
+    /// The key columns of keys that this codec encoded.
+    ///
+    /// # Errors
+    /// Returns an Arrow error when a key does not decode into the key columns.
+    pub fn decode_columns<'a>(
+        &self,
+        encoded: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Vec<ArrayRef>, arrow_schema::ArrowError> {
+        let parser = self.converter.parser();
+        self.converter
+            .convert_rows(encoded.into_iter().map(|key| parser.parse(key)))
+    }
+
     /// Full ABI-v1 hash of one encoded key.
     #[must_use]
     pub fn hash_encoded(encoded: &[u8]) -> u64 {

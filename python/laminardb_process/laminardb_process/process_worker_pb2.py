@@ -24,37 +24,29 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x14process_worker.proto\x12\x12laminar.process.v1\"\x9b\x01\n\tHostFrame\x12(\n\x04open\x18\x01 \x01(\x0b\x32\x18.laminar.process.v1.OpenH\x00\x12\x34\n\nactivation\x18\x02 \x01(\x0b\x32\x1e.laminar.process.v1.ActivationH\x00\x12&\n\x03\x65nd\x18\x03 \x01(\x0b\x32\x17.laminar.process.v1.EndH\x00\x42\x06\n\x04kind\"\x85\x02\n\x04Open\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\x12\x19\n\x11\x64\x65scriptor_sha256\x18\x02 \x01(\x0c\x12\x13\n\x0boperator_id\x18\x03 \x01(\t\x12\r\n\x05vnode\x18\x04 \x01(\r\x12\x18\n\x10owner_generation\x18\x05 \x01(\x04\x12\x1b\n\x13recovery_generation\x18\x06 \x01(\x04\x12\x10\n\x08\x62\x61tch_id\x18\x07 \x01(\x0c\x12\x12\n\nattempt_id\x18\x08 \x01(\x0c\x12\x18\n\x10\x64\x65\x61\x64line_unix_ms\x18\n \x01(\x04\x12\x13\n\x0bvnode_count\x18\x0b \x01(\rJ\x04\x08\t\x10\nR\x12input_watermark_us\"\xd1\x01\n\nActivation\x12\n\n\x02id\x18\x01 \x01(\x04\x12\x15\n\rcanonical_key\x18\x02 \x01(\x0c\x12\x10\n\x08key_text\x18\x03 \x01(\t\x12\x15\n\revent_time_us\x18\x04 \x01(\x03\x12\x13\n\tinput_ipc\x18\x05 \x01(\x0cH\x00\x12\x14\n\ntimer_name\x18\x06 \x01(\tH\x00\x12\x10\n\x06\x61\x62sent\x18\x07 \x01(\x08H\x01\x12\x14\n\nnull_value\x18\x08 \x01(\x08H\x01\x12\x0f\n\x05value\x18\t \x01(\x03H\x01\x42\n\n\x08\x63\x61llbackB\x07\n\x05state\"\x14\n\x03\x45nd\x12\r\n\x05\x63ount\x18\x01 \x01(\r\"\xff\x01\n\x0bWorkerFrame\x12*\n\x03\x61\x63k\x18\x01 \x01(\x0b\x32\x1b.laminar.process.v1.OpenAckH\x00\x12,\n\x06result\x18\x02 \x01(\x0b\x32\x1a.laminar.process.v1.ResultH\x00\x12,\n\x06output\x18\x03 \x01(\x0b\x32\x1a.laminar.process.v1.OutputH\x00\x12\x30\n\x08\x63omplete\x18\x04 \x01(\x0b\x32\x1c.laminar.process.v1.CompleteH\x00\x12.\n\x07\x66\x61ilure\x18\x05 \x01(\x0b\x32\x1b.laminar.process.v1.FailureH\x00\x42\x06\n\x04kind\"R\n\x07OpenAck\x12\x18\n\x10protocol_version\x18\x01 \x01(\r\x12\x19\n\x11\x64\x65scriptor_sha256\x18\x02 \x01(\x0c\x12\x12\n\nattempt_id\x18\x03 \x01(\x0c\"\xe2\x01\n\x06Result\x12\x15\n\ractivation_id\x18\x01 \x01(\x04\x12\x14\n\x0coutput_count\x18\x02 \x01(\r\x12\x13\n\tunchanged\x18\x03 \x01(\x08H\x00\x12\x0f\n\x05\x63lear\x18\x04 \x01(\x08H\x00\x12\x12\n\x08set_null\x18\x05 \x01(\x08H\x00\x12\x13\n\tset_value\x18\x06 \x01(\x03H\x00\x12\x32\n\x06timers\x18\x07 \x03(\x0b\x32\".laminar.process.v1.TimerOperation\x12\x12\n\x05\x65rror\x18\x08 \x01(\tH\x01\x88\x01\x01\x42\n\n\x08mutationB\x08\n\x06_error\"W\n\x0eTimerOperation\x12+\n\x03set\x18\x01 \x01(\x0b\x32\x1c.laminar.process.v1.TimerSetH\x00\x12\x10\n\x06\x63\x61ncel\x18\x02 \x01(\tH\x00\x42\x06\n\x04kind\"\'\n\x08TimerSet\x12\x0c\n\x04name\x18\x01 \x01(\t\x12\r\n\x05\x61t_us\x18\x02 \x01(\x03\"2\n\x06Output\x12\x15\n\ractivation_id\x18\x01 \x01(\x04\x12\x11\n\tarrow_ipc\x18\x02 \x01(\x0c\"6\n\x08\x43omplete\x12\x14\n\x0cresult_count\x18\x01 \x01(\r\x12\x14\n\x0coutput_count\x18\x02 \x01(\r\"\x1a\n\x07\x46\x61ilure\x12\x0f\n\x07message\x18\x01 \x01(\t2_\n\rProcessWorker\x12N\n\x08\x45xchange\x12\x1d.laminar.process.v1.HostFrame\x1a\x1f.laminar.process.v1.WorkerFrame(\x01\x30\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x14process_worker.proto\x12\x12laminar.process.v2\"\x86\x01\n\x04\x43\x61ll\x12\x17\n\x0fmanifest_sha256\x18\x01 \x01(\x0c\x12-\n\x04rows\x18\x02 \x01(\x0b\x32\x1d.laminar.process.v2.KeyedRowsH\x00\x12\x14\n\ntimers_ipc\x18\x03 \x01(\x0cH\x00\x12\x11\n\tstate_ipc\x18\x04 \x01(\x0c\x42\r\n\x0b\x61\x63tivations\"3\n\tKeyedRows\x12\x11\n\tinput_ipc\x18\x01 \x01(\x0c\x12\x13\n\x0bkey_indices\x18\x02 \x03(\r\"U\n\x05Reply\x12.\n\x07\x63hanges\x18\x01 \x01(\x0b\x32\x1b.laminar.process.v2.ChangesH\x00\x12\x11\n\x07\x66\x61ilure\x18\x02 \x01(\tH\x00\x42\t\n\x07outcome\"\xd2\x01\n\x07\x43hanges\x12\x32\n\x06output\x18\x01 \x01(\x0b\x32\".laminar.process.v2.ActivationRows\x12\x31\n\x05state\x18\x02 \x01(\x0b\x32\".laminar.process.v2.ActivationRows\x12/\n\x06timers\x18\x03 \x03(\x0b\x32\x1f.laminar.process.v2.TimerChange\x12/\n\x06\x65rrors\x18\x04 \x03(\x0b\x32\x1f.laminar.process.v2.RecordError\"Y\n\x0e\x41\x63tivationRows\x12\x11\n\tarrow_ipc\x18\x01 \x01(\x0c\x12\x34\n\x0b\x61\x63tivations\x18\x02 \x01(\x0b\x32\x1f.laminar.process.v2.Activations\" \n\x0b\x41\x63tivations\x12\x11\n\tpositions\x18\x01 \x03(\r\"M\n\x0bTimerChange\x12\x12\n\nactivation\x18\x01 \x01(\r\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x12\n\x05\x61t_us\x18\x03 \x01(\x03H\x00\x88\x01\x01\x42\x08\n\x06_at_us\"2\n\x0bRecordError\x12\x12\n\nactivation\x18\x01 \x01(\r\x12\x0f\n\x07message\x18\x02 \x01(\t2N\n\rProcessWorker\x12=\n\x06Invoke\x12\x18.laminar.process.v2.Call\x1a\x19.laminar.process.v2.Replyb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'process_worker_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_HOSTFRAME']._serialized_start=45
-  _globals['_HOSTFRAME']._serialized_end=200
-  _globals['_OPEN']._serialized_start=203
-  _globals['_OPEN']._serialized_end=464
-  _globals['_ACTIVATION']._serialized_start=467
-  _globals['_ACTIVATION']._serialized_end=676
-  _globals['_END']._serialized_start=678
-  _globals['_END']._serialized_end=698
-  _globals['_WORKERFRAME']._serialized_start=701
-  _globals['_WORKERFRAME']._serialized_end=956
-  _globals['_OPENACK']._serialized_start=958
-  _globals['_OPENACK']._serialized_end=1040
-  _globals['_RESULT']._serialized_start=1043
-  _globals['_RESULT']._serialized_end=1269
-  _globals['_TIMEROPERATION']._serialized_start=1271
-  _globals['_TIMEROPERATION']._serialized_end=1358
-  _globals['_TIMERSET']._serialized_start=1360
-  _globals['_TIMERSET']._serialized_end=1399
-  _globals['_OUTPUT']._serialized_start=1401
-  _globals['_OUTPUT']._serialized_end=1451
-  _globals['_COMPLETE']._serialized_start=1453
-  _globals['_COMPLETE']._serialized_end=1507
-  _globals['_FAILURE']._serialized_start=1509
-  _globals['_FAILURE']._serialized_end=1535
-  _globals['_PROCESSWORKER']._serialized_start=1537
-  _globals['_PROCESSWORKER']._serialized_end=1632
+  _globals['_CALL']._serialized_start=45
+  _globals['_CALL']._serialized_end=179
+  _globals['_KEYEDROWS']._serialized_start=181
+  _globals['_KEYEDROWS']._serialized_end=232
+  _globals['_REPLY']._serialized_start=234
+  _globals['_REPLY']._serialized_end=319
+  _globals['_CHANGES']._serialized_start=322
+  _globals['_CHANGES']._serialized_end=532
+  _globals['_ACTIVATIONROWS']._serialized_start=534
+  _globals['_ACTIVATIONROWS']._serialized_end=623
+  _globals['_ACTIVATIONS']._serialized_start=625
+  _globals['_ACTIVATIONS']._serialized_end=657
+  _globals['_TIMERCHANGE']._serialized_start=659
+  _globals['_TIMERCHANGE']._serialized_end=736
+  _globals['_RECORDERROR']._serialized_start=738
+  _globals['_RECORDERROR']._serialized_end=788
+  _globals['_PROCESSWORKER']._serialized_start=790
+  _globals['_PROCESSWORKER']._serialized_end=868
 # @@protoc_insertion_point(module_scope)

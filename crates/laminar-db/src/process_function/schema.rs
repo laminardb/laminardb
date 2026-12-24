@@ -62,6 +62,16 @@ pub(crate) fn schema_from_canonical_fields(
     Ok(schema)
 }
 
+/// The most that one null of each column takes in an Arrow batch: its value or text offset, and its
+/// validity.
+pub(crate) fn null_row_bytes(schema: &Schema) -> usize {
+    let null_bytes = |field: &Arc<Field>| {
+        let value = field.data_type().primitive_width();
+        value.unwrap_or(std::mem::size_of::<i32>()) + 1
+    };
+    schema.fields().iter().map(null_bytes).sum()
+}
+
 /// Canonical schema fields for the initial process protocol. Field order, names, nullability,
 /// decimal parameters and timestamp precision are binding; arbitrary Arrow metadata is rejected.
 pub(crate) fn canonical_fields(schema: &Schema) -> Result<Vec<CanonicalField>, DbError> {

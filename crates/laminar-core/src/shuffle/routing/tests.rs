@@ -101,6 +101,32 @@ fn route_plan_uses_pinned_assignment_and_conserves_rows() {
 }
 
 #[test]
+fn an_owner_route_keeps_local_rows_together_and_ships_as_the_checkpointed_route_does() {
+    let batch = values(&[10, 20, 30, 40, 50, 60]);
+    let row_vnodes = [2, 1, 0, 3, 2, 0];
+    let registry = VnodeRegistry::single_owner(4, NodeId(1));
+    registry.set_assignment(Arc::from([NodeId(1), NodeId(9), NodeId(1), NodeId(4)]));
+    let assignment = registry.versioned_snapshot();
+
+    let plan = route_by_owner(&batch, &row_vnodes, &assignment, NodeId(1)).unwrap();
+    assert_eq!(plan.local, Some(values(&[10, 30, 50, 60])));
+    let by_vnode = route_checkpointed_batch(&batch, &row_vnodes, &assignment, NodeId(1)).unwrap();
+    let shipped = |routes: Vec<RemoteRoute>| {
+        let routes = routes.into_iter();
+        routes
+            .map(|route| (route.owner, route.routed_vnodes, route.batch))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shipped(plan.remote), shipped(by_vnode.remote));
+
+    let plan = route_by_owner(&batch, &row_vnodes, &assignment, NodeId(7)).unwrap();
+    assert!(plan.local.is_none());
+    assert_eq!(plan.remote.len(), 3);
+    assert!(route_by_owner(&batch, &row_vnodes[1..], &assignment, NodeId(1)).is_err());
+    assert!(route_by_owner(&batch, &[4; 6], &assignment, NodeId(1)).is_err());
+}
+
+#[test]
 fn unassigned_vnode_fails_before_any_plan_is_returned() {
     let registry = VnodeRegistry::single_owner(2, NodeId(1));
     registry.set_assignment(Arc::from([NodeId(1), NodeId::UNASSIGNED]));

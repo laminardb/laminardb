@@ -1,44 +1,23 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use arrow::array::{RecordBatch, StringArray};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, SchemaRef};
 use laminar_core::state::PartitionKeyCodecV1;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use self::input::InputBacklog;
+use self::keyed_state::{KeyState, StateCodec};
+use self::open_call::{OpenCall, OpenKey, StepRows};
 pub(crate) use self::record_errors::DroppedInputCounters;
 use self::record_errors::SKIP_WARNING_INTERVAL;
 use self::step_output::StepOutput;
-use self::timers::{DueTimer, RegisteredTimer, RowsBehindTimers};
-use super::{
-    NativeProcessFunction, ProcessActivation, ProcessCallback, ProcessFunctionDescriptor,
-    ProcessHandler, ProcessRuntime, ValueState,
-};
+use self::timers::{DueTimer, KeyTimers, RowsBehindTimers};
+use self::vnode_frame::VnodeFrameCodec;
+use super::{NativeProcessFunction, ProcessFunctionDescriptor, ProcessHandler, ProcessRuntime};
 use crate::error::DbError;
 use crate::log_throttle::LogThrottle;
-
-const KEY_CHARGE: usize = 96;
-const TIMER_CHARGE: usize = 96;
-
-#[derive(Clone, Debug, Default, PartialEq)]
-struct KeyState {
-    key_text: String,
-    value: ValueState,
-    timers: BTreeMap<String, RegisteredTimer>,
-}
-
-impl KeyState {
-    fn is_empty(&self) -> bool {
-        self.value == ValueState::Absent && self.timers.is_empty()
-    }
-
-    fn view(&self) -> ValueState {
-        self.value
-    }
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -49,12 +28,7 @@ struct OperatorFrame {
     implementation_digest: String,
     partitioning_abi: u16,
     vnode_count: u32,
-    next_activation_id: u64,
-    next_timer_generation: u64,
     watermark_us: i64,
-    #[cfg(feature = "cluster")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    activation_id_abi: Option<u16>,
     #[cfg(feature = "cluster")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shuffle: Option<execution::shuffle::Checkpoint>,
@@ -68,22 +42,22 @@ pub(crate) struct ProcessFunctionOperator {
     #[cfg(feature = "process-remote")]
     remote: Option<remote::RemoteExecution>,
     key_codec: PartitionKeyCodecV1,
+    state_codec: StateCodec,
+    frame_schema: SchemaRef,
     key_indices: Vec<usize>,
     time_index: usize,
     output_time_index: usize,
     vnode_count: NonZeroU32,
     state: Vec<FxHashMap<Vec<u8>, KeyState>>,
-    #[cfg(feature = "cluster")]
-    activation_sequences: Vec<u64>,
     due: BTreeSet<DueTimer>,
     backlog: InputBacklog,
     rows_behind_timers: Option<RowsBehindTimers>,
     /// A checkpoint is draining this operator.
     draining: bool,
+    /// Set for good by the first on-time row.
+    has_applied_rows: bool,
     dropped_input: Option<DroppedInputCounters>,
     skip_warnings: LogThrottle,
-    next_activation_id: u64,
-    next_timer_generation: u64,
     watermark_us: i64,
     live_bytes: usize,
     key_count: usize,
@@ -101,11 +75,6 @@ pub(crate) struct ProcessFunctionOperator {
 }
 
 impl ProcessFunctionOperator {
-    #[cfg(feature = "benchmark-internals")]
-    pub(crate) fn accepted_activations(&self) -> u64 {
-        self.next_activation_id
-    }
-
     pub(crate) fn new(
         descriptor: ProcessFunctionDescriptor,
         handler: Arc<dyn NativeProcessFunction>,
@@ -125,7 +94,6 @@ impl ProcessFunctionOperator {
         client: &Arc<crate::process_function::remote::RemoteProcessClient>,
         runtime: tokio::runtime::Handle,
         wake: Arc<tokio::sync::Notify>,
-        operator_id: String,
         vnode_count: u32,
     ) -> Result<Self, DbError> {
         if descriptor.runtime == super::ProcessRuntime::NativeRust {
@@ -141,7 +109,6 @@ impl ProcessFunctionOperator {
         operator.remote = Some(remote::RemoteExecution::new(
             runtime,
             wake,
-            operator_id,
             client.max_in_flight(),
         ));
         Ok(operator)
@@ -157,6 +124,7 @@ impl ProcessFunctionOperator {
         let (key_codec, key_indices, time_index, output_time_index) =
             validate_descriptor(&descriptor)?;
         let state_contract_sha256 = descriptor.state_contract_sha256()?;
+        let state_codec = StateCodec::new(Arc::clone(&descriptor.state_schema))?;
         let count = usize::try_from(vnode_count.get()).map_err(|_| {
             DbError::Config("process function vnode count exceeds addressable memory".into())
         })?;
@@ -167,21 +135,20 @@ impl ProcessFunctionOperator {
             #[cfg(feature = "process-remote")]
             remote: None,
             key_codec,
+            frame_schema: vnode_frame::frame_schema(state_codec.schema()),
+            state_codec,
             key_indices,
             time_index,
             output_time_index,
             vnode_count,
             state: (0..count).map(|_| FxHashMap::default()).collect(),
-            #[cfg(feature = "cluster")]
-            activation_sequences: Vec::new(),
             due: BTreeSet::new(),
             backlog: InputBacklog::default(),
             rows_behind_timers: None,
             draining: false,
+            has_applied_rows: false,
             dropped_input: None,
             skip_warnings: LogThrottle::every(SKIP_WARNING_INTERVAL),
-            next_activation_id: 0,
-            next_timer_generation: 0,
             watermark_us: i64::MIN,
             live_bytes: 0,
             key_count: 0,
@@ -203,97 +170,48 @@ impl ProcessFunctionOperator {
         self.dropped_input = Some(counters);
     }
 
+    /// Whether nothing was applied or restored yet, so that keyed state is empty too.
+    fn is_fresh(&self) -> bool {
+        !self.has_applied_rows && !self.metadata_restored && self.watermark_us == i64::MIN
+    }
+
     fn state_for(&self, key: &[u8]) -> &KeyState {
-        let vnode = self.vnode_for(key);
-        self.state[vnode].get(key).unwrap_or(&EMPTY_KEY_STATE)
+        let state = &self.state[self.vnode_for(key)];
+        state.get(key).unwrap_or(&NO_STATE)
+    }
+
+    fn key_state(&self, open: &OpenKey) -> &KeyState {
+        self.state[open.vnode].get(&open.key).unwrap_or(&NO_STATE)
     }
 
     fn vnode_for(&self, key: &[u8]) -> usize {
         PartitionKeyCodecV1::vnode_for_encoded(key, self.vnode_count) as usize
     }
 
-    fn activation_for_row(
-        &self,
-        batch: &RecordBatch,
-        row: usize,
-        key: Vec<u8>,
-        event_time_us: i64,
-        id: u64,
-    ) -> ProcessActivation {
-        let state = self.state_for(&key).view();
-        let key_text = batch
-            .column(self.key_indices[0])
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("validated UTF-8 process key")
-            .value(row)
-            .to_string();
-        ProcessActivation {
-            id,
-            key: Arc::from(key),
-            key_text,
-            event_time_us,
-            callback: ProcessCallback::Input(batch.slice(row, 1)),
-            state,
+    fn frame_codec(&self) -> VnodeFrameCodec<'_> {
+        VnodeFrameCodec {
+            keys: &self.key_codec,
+            state: &self.state_codec,
+            schema: &self.frame_schema,
         }
     }
 
-    fn process_rows(
-        &mut self,
-        input: &[RecordBatch],
-        output: &mut StepOutput,
-    ) -> Result<(), DbError> {
-        for batch in input {
-            let keyed = self.key_input(batch)?;
-            self.count_late_rows(&keyed);
-            let mut group = Vec::new();
-            let mut group_keys = BTreeSet::new();
-            for row in keyed.on_time_rows(self.watermark_us) {
-                let key = row.key.data().to_vec();
-                if group_keys.contains(&key) || group.len() == self.descriptor.limits.max_batch_rows
-                {
-                    self.accept_call(&mut group, output)?;
-                    group.clear();
-                    group_keys.clear();
-                }
-                let id = self
-                    .next_activation_id
-                    .checked_add(u64::try_from(group.len()).unwrap_or(u64::MAX))
-                    .ok_or_else(|| DbError::Pipeline("process activation ID exhausted".into()))?;
-                group_keys.insert(key.clone());
-                group.push(self.activation_for_row(batch, row.index, key, row.event_time_us, id));
-            }
-            if !group.is_empty() {
-                self.accept_call(&mut group, output)?;
-            }
+    fn process_rows(&mut self, step: &StepRows, output: &mut StepOutput) -> Result<(), DbError> {
+        let row_count = step.rows.num_rows();
+        let max_rows = self.descriptor.limits.max_batch_rows;
+        for start in (0..row_count).step_by(max_rows) {
+            let open =
+                self.open_rows(step, start..row_count.min(start.saturating_add(max_rows)))?;
+            self.run_native(open, output)?;
         }
         Ok(())
     }
 
-    fn accept_call(
-        &mut self,
-        activations: &mut [ProcessActivation],
-        output: &mut StepOutput,
-    ) -> Result<(), DbError> {
-        #[cfg(feature = "cluster")]
-        self.reserve_native_activation_ids(activations)?;
-        let outcome = self.invoke_and_apply(activations, output);
-        #[cfg(feature = "cluster")]
-        if outcome.is_err() {
-            self.reclaim_activation_ids(activations);
-        }
-        outcome
-    }
-
-    fn invoke_and_apply(
-        &mut self,
-        activations: &[ProcessActivation],
-        output: &mut StepOutput,
-    ) -> Result<(), DbError> {
+    fn run_native(&mut self, open: OpenCall, output: &mut StepOutput) -> Result<(), DbError> {
         #[cfg(feature = "cluster")]
         self.require_execution_current()?;
-        let results = match &self.handler {
-            ProcessHandler::Native(handler) => handler.invoke(activations)?,
+        let changes = match &self.handler {
+            ProcessHandler::Native(handler) => handler.invoke(&open.call)?,
             #[cfg(feature = "process-remote")]
             ProcessHandler::Remote(_) => {
                 return Err(DbError::Pipeline(
@@ -301,41 +219,14 @@ impl ProcessFunctionOperator {
                 ));
             }
         };
-        #[cfg(feature = "cluster")]
-        self.require_execution_current()?;
-        let next_id = self
-            .next_activation_id
-            .checked_add(u64::try_from(activations.len()).unwrap_or(u64::MAX))
-            .ok_or_else(|| DbError::Pipeline("process activation ID exhausted".into()))?;
-        self.accept_results(activations, results, output)?;
-        self.next_activation_id = next_id;
-        Ok(())
+        self.accept_changes(open, changes, output)
     }
 }
 
-static EMPTY_KEY_STATE: KeyState = KeyState {
-    key_text: String::new(),
-    value: ValueState::Absent,
-    timers: BTreeMap::new(),
+static NO_STATE: KeyState = KeyState {
+    value: Vec::new(),
+    timers: KeyTimers::new(),
 };
-
-fn charged_key(key: &[u8], state: &KeyState) -> Result<usize, DbError> {
-    if state.is_empty() {
-        return Ok(0);
-    }
-    let timer_names = state.timers.keys().try_fold(0usize, |sum, name| {
-        sum.checked_add(name.len()).ok_or_else(|| {
-            DbError::BackpressureFail("process timer name accounting overflow".into())
-        })
-    })?;
-    KEY_CHARGE
-        .checked_add(key.len())
-        .and_then(|n| n.checked_add(state.key_text.len()))
-        .and_then(|n| n.checked_add(usize::from(state.value != ValueState::Absent) * 8))
-        .and_then(|n| n.checked_add(state.timers.len().checked_mul(TIMER_CHARGE)?))
-        .and_then(|n| n.checked_add(timer_names))
-        .ok_or_else(|| DbError::BackpressureFail("process state byte accounting overflow".into()))
-}
 
 fn is_python_identifier(value: &str) -> bool {
     let mut bytes = value.bytes();
@@ -355,9 +246,15 @@ pub(super) fn validate_descriptor(
             "process functions require append-only input and output schemas".into(),
         ));
     }
+    super::canonical_fields(&descriptor.state_schema)?;
+    let state_fields = descriptor.state_schema.fields();
+    if state_fields.is_empty() || state_fields.iter().any(|field| !field.is_nullable()) {
+        return Err(DbError::InvalidOperation(
+            "a process function needs at least one state column, and all of them nullable".into(),
+        ));
+    }
     if descriptor.function_id.is_empty()
         || descriptor.pipeline_state_id.is_empty()
-        || descriptor.value_state_name.is_empty()
         || descriptor.implementation_digest.len() != 64
         || !descriptor
             .implementation_digest
@@ -365,7 +262,7 @@ pub(super) fn validate_descriptor(
             .all(|b| b.is_ascii_hexdigit())
     {
         return Err(DbError::InvalidOperation(
-            "invalid process function identity, state name, or SHA-256 digest".into(),
+            "invalid process function identity or SHA-256 digest".into(),
         ));
     }
     if matches!(&descriptor.runtime, ProcessRuntime::RemotePython { handler_function }
@@ -376,6 +273,11 @@ pub(super) fn validate_descriptor(
         ));
     }
     let limits = descriptor.limits;
+    if u32::try_from(limits.max_batch_rows).is_err() {
+        return Err(DbError::InvalidOperation(
+            "process function max_batch_rows exceeds 32 bits".into(),
+        ));
+    }
     if limits.max_batch_rows == 0
         || limits.max_input_rows == 0
         || limits.max_input_bytes == 0
@@ -452,13 +354,13 @@ fn validate_time_column(schema: &arrow_schema::Schema, name: &str) -> Result<usi
 mod execution;
 mod graph;
 mod input;
+mod keyed_state;
+mod open_call;
 mod record_errors;
 #[cfg(feature = "process-remote")]
 mod remote;
 mod restoration;
 mod results;
-#[cfg(feature = "cluster")]
-mod sequencing;
 mod step_output;
 #[cfg(test)]
 mod tests;
