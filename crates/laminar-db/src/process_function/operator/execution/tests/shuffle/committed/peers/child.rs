@@ -15,8 +15,7 @@ struct Owner {
 impl Owner {
     async fn tick(&mut self) {
         let Some(graph) = &mut self.graph else { return };
-        let output = graph
-            .execute_cycle(&rustc_hash::FxHashMap::default(), self.watermark, None)
+        let output = run_cycle(graph, &rustc_hash::FxHashMap::default(), self.watermark)
             .await
             .unwrap();
         self.retain(output);
@@ -79,7 +78,7 @@ impl Owner {
         self.fixture.scope.receiver.set_recovery_gen(recovery);
         if let Some(mut old) = previous {
             assert!(
-                old.execute_cycle(&source_batch(&[(&key_for(0), 999, 130_000)]), 130, None)
+                run_cycle(&mut old, &source_batch(&[(&key_for(0), 999, 130_000)]), 130)
                     .await
                     .is_err(),
                 "the old graph must reject changed execution authority"
@@ -121,11 +120,8 @@ impl Owner {
                     .iter()
                     .map(|(key, amount, time)| (key.as_str(), *amount, *time))
                     .collect::<Vec<_>>();
-                let output = self
-                    .graph
-                    .as_mut()
-                    .unwrap()
-                    .execute_cycle(&source_batch(&rows), self.watermark, None)
+                let graph = self.graph.as_mut().unwrap();
+                let output = run_cycle(graph, &source_batch(&rows), self.watermark)
                     .await
                     .unwrap();
                 self.retain(output);

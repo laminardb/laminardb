@@ -24,8 +24,7 @@ async fn progress(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<Vec<Recor
         // effective output cut as well as drained work before capturing any participant.
         loop {
             for (index, graph) in graphs.iter_mut().enumerate() {
-                let emitted = graph
-                    .execute_cycle(&rustc_hash::FxHashMap::default(), watermark, None)
+                let emitted = run_cycle(graph, &rustc_hash::FxHashMap::default(), watermark)
                     .await
                     .unwrap();
                 if let Some(batches) = emitted.get("activity") {
@@ -65,22 +64,20 @@ async fn populated(
         })
         .collect::<Vec<_>>();
     let keys = [key_for(0), key_for(1), key_for(2), key_for(3)];
-    graphs[0]
-        .execute_cycle(
-            &source_batch(&[(&keys[0], 7, 100_000), (&keys[1], 11, 101_000)]),
-            105,
-            None,
-        )
-        .await
-        .unwrap();
-    graphs[1]
-        .execute_cycle(
-            &source_batch(&[(&keys[2], 13, 102_000), (&keys[3], 17, 103_000)]),
-            105,
-            None,
-        )
-        .await
-        .unwrap();
+    run_cycle(
+        &mut graphs[0],
+        &source_batch(&[(&keys[0], 7, 100_000), (&keys[1], 11, 101_000)]),
+        105,
+    )
+    .await
+    .unwrap();
+    run_cycle(
+        &mut graphs[1],
+        &source_batch(&[(&keys[2], 13, 102_000), (&keys[3], 17, 103_000)]),
+        105,
+    )
+    .await
+    .unwrap();
     let emitted = progress(&mut graphs, 105).await;
     assert_eq!(
         emitted

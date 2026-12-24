@@ -2014,7 +2014,7 @@ mod vnode_transition {
             ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 256).unwrap();
         let before = image(&mut operator);
         let target = fence(7, &vec![NodeId(7); 256]);
-        for change in 0..5 {
+        for change in 0..4 {
             let mut frames = fixture.original.clone();
             frames.push((vnode("c"), fixture.acquired.clone()));
             frames.sort_unstable_by_key(|(vnode, _)| *vnode);
@@ -2029,12 +2029,6 @@ mod vnode_transition {
                 1 => whole.push(whole[0].clone()),
                 2 => whole[1].0 = 9,
                 3 => {
-                    let mut metadata: serde_json::Value =
-                        serde_json::from_slice(&whole[1].1).unwrap();
-                    metadata["watermark_us"] = serde_json::json!(104_000);
-                    whole[1].1 = serde_json::to_vec(&metadata).unwrap();
-                }
-                4 => {
                     let mut metadata: serde_json::Value =
                         serde_json::from_slice(&whole[1].1).unwrap();
                     metadata["next_timer_generation"] = serde_json::json!(0);
@@ -2128,22 +2122,19 @@ mod vnode_transition {
     }
 
     #[tokio::test]
-    async fn transfer_rejects_donor_cut_mismatch_without_revoking_live_state() {
-        let fixture = Fixture::new(descriptor()).await;
+    async fn transfer_continues_from_the_lowest_donor_watermark() {
+        let mut fixture = Fixture::new(descriptor()).await;
         let mut operator = fixture.installed_operator(descriptor());
-        let before = image(&mut operator);
-        let mut invalid = fixture.clone();
         let mut metadata: serde_json::Value =
-            serde_json::from_slice(&invalid.acquired_metadata).unwrap();
-        metadata["watermark_us"] = serde_json::json!(104_000);
-        invalid.acquired_metadata = serde_json::to_vec(&metadata).unwrap();
-        assert!(invalid
-            .transfer(&mut operator)
-            .unwrap_err()
-            .to_string()
-            .contains("watermarks"));
-        assert_eq!(image(&mut operator), before);
-        assert_eq!(operator.managed_state_accounting().unwrap().prepared, 0);
+            serde_json::from_slice(&fixture.acquired_metadata).unwrap();
+        let trailing_us = metadata["watermark_us"].as_i64().unwrap() - 1_000;
+        metadata["watermark_us"] = serde_json::json!(trailing_us);
+        fixture.acquired_metadata = serde_json::to_vec(&metadata).unwrap();
+        fixture.transfer(&mut operator).unwrap();
+        operator.publish_vnode_transition();
+        let continued = operator.checkpoint().unwrap().unwrap().data;
+        let continued: serde_json::Value = serde_json::from_slice(&continued).unwrap();
+        assert_eq!(continued["watermark_us"], trailing_us);
     }
 
     #[tokio::test]

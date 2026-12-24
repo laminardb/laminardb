@@ -218,6 +218,28 @@ fn frontier(watermark: i64) -> [InputFrontier; 1] {
     }]
 }
 
+/// One cycle as the coordinator runs it on a node whose own source reports `source`.
+async fn run_cycle_from(
+    graph: &mut OperatorGraph,
+    input: &rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>>,
+    source: InputFrontier,
+    committed_watermark: i64,
+) -> Result<rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>>, DbError> {
+    let frontiers = rustc_hash::FxHashMap::from_iter([(Arc::from("events"), source)]);
+    graph.set_local_source_frontiers(&frontiers);
+    graph.cap_join_source_frontiers(|_| Some(committed_watermark));
+    graph.execute_cycle(input, committed_watermark, None).await
+}
+
+/// One cycle on a node whose own source reached the committed watermark.
+async fn run_cycle(
+    graph: &mut OperatorGraph,
+    input: &rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>>,
+    watermark: i64,
+) -> Result<rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>>, DbError> {
+    run_cycle_from(graph, input, frontier(watermark)[0], watermark).await
+}
+
 fn state_image(operator: &ProcessFunctionOperator) -> String {
     let state = operator
         .state
@@ -261,14 +283,13 @@ async fn graph_routes_single_owner_input_to_canonical_vnodes_and_preserves_key_o
         ("c", 1, 102_000),
     ]);
     let expected = laminar_core::shuffle::row_vnodes(&input, &[0], 4).unwrap();
-    let output = graph
-        .execute_cycle(
-            &rustc_hash::FxHashMap::from_iter([(Arc::from("events"), vec![input.clone()])]),
-            102,
-            None,
-        )
-        .await
-        .unwrap();
+    let output = run_cycle(
+        &mut graph,
+        &rustc_hash::FxHashMap::from_iter([(Arc::from("events"), vec![input.clone()])]),
+        102,
+    )
+    .await
+    .unwrap();
     let rows = activity_rows(&output["activity"]);
     assert!(rows.iter().any(|row| row.0 == "b" && row.2 == 8));
     let (whole, vnodes) = materialize(graph.capture_state(u64::MAX).unwrap());
@@ -295,8 +316,7 @@ async fn graph_routes_single_owner_input_to_canonical_vnodes_and_preserves_key_o
     let mut restored = restored
         .bind_startup_assignment(&fixture.binding, &fixture.controller)
         .unwrap();
-    let output = restored
-        .execute_cycle(&rustc_hash::FxHashMap::default(), 113, None)
+    let output = run_cycle(&mut restored, &rustc_hash::FxHashMap::default(), 113)
         .await
         .unwrap();
     let mut totals = activity_rows(&output["activity"])
@@ -552,8 +572,7 @@ async fn admitted_multi_owner_graph_still_requires_startup_authority() {
         Arc::from("events"),
         vec![input_batch(&[("a", 1, 100_000)])],
     )]);
-    assert!(unbound
-        .execute_cycle(&input, 100, None)
+    assert!(run_cycle(&mut unbound, &input, 100)
         .await
         .unwrap()
         .is_empty());

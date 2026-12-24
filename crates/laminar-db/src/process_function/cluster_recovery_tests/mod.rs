@@ -233,12 +233,20 @@ impl runtime::Rig {
     }
 
     async fn finish_suffix(&mut self) {
-        self.available(7);
-        // Timers remain capped by the committed prefix until this source decision is durable.
-        wait_until(|| self.output_ready(5)).await;
-        let (_, index) = self.commit_source_cut("7", 164).await;
+        self.available(5);
+        wait_until(|| self.output_ready(5) || self.output.len() >= 3).await;
+        // A recovered node that owns no source channel holds timers back until a checkpoint's
+        // barrier reports its empty inventory.
+        let (_, index) = self.commit_source_cut("5", 124).await;
         assert_eq!(index.checkpoint_id, 2);
-        wait_until(|| self.output_ready(9)).await;
+        wait_until(|| self.output_ready(5)).await;
+        for (prefix, outputs) in [(6, 7), (7, 9)] {
+            self.available(prefix);
+            wait_until(|| self.output_ready(outputs)).await;
+        }
+        let (_, index) = self.commit_source_cut("7", 164).await;
+        assert_eq!(index.checkpoint_id, 3);
+        assert!(self.output_ready(9));
     }
 
     async fn replay_after_fault(
@@ -259,7 +267,7 @@ impl runtime::Rig {
             peer.probe.hold.store(true, Ordering::Release);
         }
         self.fail.store(true, Ordering::Release);
-        self.available(7);
+        self.available(5);
         wait_until(|| {
             self.peers
                 .iter()

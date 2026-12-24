@@ -104,7 +104,7 @@ async fn a_worker_result_rings_the_wake_that_shuffle_arrivals_ring() {
     ));
     let input =
         std::iter::once((Arc::from("events"), vec![input_batch(&[("a", 7, 100_000)])])).collect();
-    graph.execute_cycle(&input, 100, None).await.unwrap();
+    run_cycle(&mut graph, &input, 100).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !graph.has_runnable_deferred_work() {
             wake.notified().await;

@@ -192,12 +192,11 @@ impl ProcessFunctionOperator {
                 transition.predecessor,
                 Some(restore.participant_id),
             )?;
-            if frontier.is_some_and(|frontier| frontier != donor_frontier) {
-                return Err(DbError::Checkpoint(
-                    "process donor watermarks/frontiers do not describe one drained cut".into(),
-                ));
-            }
-            frontier = Some(donor_frontier);
+            // Donors can differ after an idle channel: each one raises it to its own progress.
+            frontier = Some(frontier.map_or(donor_frontier, |lowest| InputFrontier {
+                watermark: lowest.watermark.min(donor_frontier.watermark),
+                idle: false,
+            }));
             metadata.next_activation_id = metadata.next_activation_id.max(frame.next_activation_id);
             metadata.next_timer_generation = metadata
                 .next_timer_generation

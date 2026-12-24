@@ -115,6 +115,8 @@ pub(in super::super::super) struct ProcessShuffle {
     local: InputFrontier,
     last_broadcast: InputFrontier,
     effective: InputFrontier,
+    /// This node's idle graph input, the committed cut, which an all-idle merge must not pass.
+    idle_close_ceiling: Option<i64>,
 }
 
 impl ProcessShuffle {
@@ -152,6 +154,7 @@ impl ProcessShuffle {
             local: InputFrontier::default(),
             last_broadcast: InputFrontier::default(),
             effective: InputFrontier::default(),
+            idle_close_ceiling: Some(i64::MIN),
         };
         if let ShuffleState::Restored(checkpoint) = restored {
             shuffle.restore_frontiers(checkpoint)?;
@@ -222,11 +225,10 @@ impl ProcessShuffle {
                 )
             }
         });
-        // Process input is not capped at the committed cut, so an idle local input is the ceiling.
         let merged = crate::operator::frontier::hold_all_idle_merge(
             merge_input_frontier_iter(std::iter::once(local).chain(remote), i64::MIN),
             self.effective.watermark,
-            crate::operator::frontier::idle_close_ceiling(local),
+            self.idle_close_ceiling,
         );
         input::validate_frontier(self.effective, merged)?;
         Ok(merged)

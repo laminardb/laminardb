@@ -5,6 +5,7 @@ use laminar_core::shuffle::{ReceivedShuffle, ShuffleMessage};
 const DEADLINE: Duration = Duration::from_secs(5);
 
 mod committed;
+mod idle_sources;
 
 struct Pair {
     nodes: [Fixture; 2],
@@ -186,17 +187,13 @@ async fn graph_ships_canonical_rows_and_preserves_source_channel_key_order() {
     ];
     let mut all_output = [Vec::new(), Vec::new()];
     for node in 0..2 {
-        let output = graphs[node]
-            .execute_cycle(
-                &rustc_hash::FxHashMap::from_iter([(
-                    Arc::from("events"),
-                    vec![batches[node].clone()],
-                )]),
-                102,
-                None,
-            )
-            .await
-            .unwrap();
+        let output = run_cycle(
+            &mut graphs[node],
+            &rustc_hash::FxHashMap::from_iter([(Arc::from("events"), vec![batches[node].clone()])]),
+            102,
+        )
+        .await
+        .unwrap();
         assert!(output.get("activity").is_none_or(Vec::is_empty));
         assert!(!graphs[node].checkpoint_is_quiescent());
         assert!(graphs[node].capture_state(u64::MAX).is_err());
@@ -204,8 +201,7 @@ async fn graph_ships_canonical_rows_and_preserves_source_channel_key_order() {
     tokio::time::timeout(DEADLINE, async {
         loop {
             for node in 0..2 {
-                let output = graphs[node]
-                    .execute_cycle(&rustc_hash::FxHashMap::default(), 102, None)
+                let output = run_cycle(&mut graphs[node], &rustc_hash::FxHashMap::default(), 102)
                     .await
                     .unwrap();
                 if let Some(batches) = output.get("activity") {

@@ -1702,9 +1702,10 @@ impl OperatorGraph {
     /// uninitialized frontier for a source with no committed decision is deliberate: before the
     /// first durable cut, a speculative local frontier must not close temporal history.
     ///
-    /// Windows, aggregates, and bounded interval joins keep active local progress, but an idle
-    /// local shard closes only to the committed cut. An idle source revives at that cut (rows below it fail source
-    /// admission), so closing on a higher speculative idle frontier would reject its on-time rows.
+    /// Windows, aggregates, bounded interval joins and process functions keep active local
+    /// progress, but an idle local shard closes only to the committed cut. An idle source revives
+    /// at that cut (rows below it fail source admission), so closing on a higher speculative idle
+    /// frontier would reject its on-time rows.
     #[cfg(feature = "cluster")]
     pub(crate) fn cap_join_source_frontiers(
         &mut self,

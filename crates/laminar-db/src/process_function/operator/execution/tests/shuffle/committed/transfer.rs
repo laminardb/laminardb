@@ -169,19 +169,18 @@ async fn live_graph_transfer_publishes_committed_donor_state_and_replaces_execut
     totals.sort_unstable();
     assert_eq!(totals, [7, 11, 13, 17]);
     let keys = [key_for(0), key_for(1), key_for(2), key_for(3)];
-    graphs[0]
-        .execute_cycle(
-            &source_batch(
-                &keys
-                    .iter()
-                    .map(|key| (key.as_str(), 1, 120_000))
-                    .collect::<Vec<_>>(),
-            ),
-            120,
-            None,
-        )
-        .await
-        .unwrap();
+    run_cycle(
+        &mut graphs[0],
+        &source_batch(
+            &keys
+                .iter()
+                .map(|key| (key.as_str(), 1, 120_000))
+                .collect::<Vec<_>>(),
+        ),
+        120,
+    )
+    .await
+    .unwrap();
     let output = progress(&mut graphs, 120).await;
     let mut totals = output
         .iter()
@@ -209,7 +208,7 @@ async fn committed_restore_rejects_missing_wrong_and_inconsistent_donor_metadata
     let target = target_fence(8, owners);
     let nodes = target_nodes(&pair, &target, owners).await;
     cut.publish_target([7, 8, 7, 8], &target, owners).await;
-    for case in 0..6 {
+    for case in 0..5 {
         let mut recovered = cut.recover(&nodes[0]).await.unwrap();
         let position = recovered
             .state_frames
@@ -228,12 +227,7 @@ async fn committed_restore_rejects_missing_wrong_and_inconsistent_donor_metadata
                 1 => metadata["shuffle"]["assignment_version"] = serde_json::json!(8),
                 2 => metadata["shuffle"]["self_id"] = serde_json::json!(7),
                 3 => metadata["shuffle"]["peers"][0][0] = serde_json::json!(9),
-                4 => {
-                    metadata["shuffle"]["local"]["idle"] = serde_json::json!(true);
-                    metadata["shuffle"]["peers"][0][1]["idle"] = serde_json::json!(true);
-                    metadata["shuffle"]["effective"]["idle"] = serde_json::json!(true);
-                }
-                5 => metadata["shuffle"] = serde_json::Value::Null,
+                4 => metadata["shuffle"] = serde_json::Value::Null,
                 _ => unreachable!(),
             }
             frame.payload = bytes::Bytes::from(serde_json::to_vec(&metadata).unwrap());
@@ -257,8 +251,7 @@ async fn committed_restore_rejects_missing_wrong_and_inconsistent_donor_metadata
         ProcessHandler::Native(Arc::new(AccountActivity)),
     )
     .unwrap();
-    let output = graph
-        .execute_cycle(&rustc_hash::FxHashMap::default(), 115, None)
+    let output = run_cycle(&mut graph, &rustc_hash::FxHashMap::default(), 115)
         .await
         .unwrap();
     let mut totals = activity_rows(&output["activity"])
@@ -267,4 +260,52 @@ async fn committed_restore_rejects_missing_wrong_and_inconsistent_donor_metadata
         .collect::<Vec<_>>();
     totals.sort_unstable();
     assert_eq!(totals, [7, 11, 13, 17]);
+}
+
+#[tokio::test]
+async fn a_rescale_continues_from_the_lowest_donor_frontier() {
+    let pair = Pair::new().await;
+    let mut original = populated(
+        &pair,
+        descriptor(),
+        ProcessHandler::Native(Arc::new(AccountActivity)),
+    )
+    .await;
+    let cut = SharedCut::persist(&pair, &mut original).await;
+    for node in &pair.nodes {
+        node.controller.fence_process_lease();
+    }
+    let owners = [9; 4];
+    let target = target_fence(8, owners);
+    let nodes = target_nodes(&pair, &target, owners).await;
+    cut.publish_target([7, 8, 7, 8], &target, owners).await;
+    let mut recovered = cut.recover(&nodes[0]).await.unwrap();
+    let trailing_donor = recovered
+        .state_frames
+        .iter_mut()
+        .find(|frame| {
+            frame.participant_id == 8 && matches!(frame.key, StateFrameKey::OperatorWhole { .. })
+        })
+        .unwrap();
+    let mut metadata: serde_json::Value = serde_json::from_slice(&trailing_donor.payload).unwrap();
+    metadata["watermark_us"] = serde_json::json!(103_000);
+    metadata["shuffle"]["local"]["watermark"] = serde_json::json!(103);
+    metadata["shuffle"]["effective"]["watermark"] = serde_json::json!(103);
+    trailing_donor.payload = bytes::Bytes::from(serde_json::to_vec(&metadata).unwrap());
+
+    let mut graph = restore_graph(
+        &nodes[0],
+        &recovered,
+        descriptor(),
+        ProcessHandler::Native(Arc::new(AccountActivity)),
+    )
+    .unwrap();
+    let output = run_cycle(&mut graph, &source_batch(&[(&key_for(0), 1, 103_500)]), 104)
+        .await
+        .unwrap();
+    assert_eq!(
+        activity_rows(&output["activity"])[0].2,
+        8,
+        "a row that the trailing donor would still take is on time"
+    );
 }
