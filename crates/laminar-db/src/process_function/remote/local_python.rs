@@ -156,9 +156,11 @@ impl VerifiedLaunch {
             .arg(&self.handler_file)
             .args(["--bind", "127.0.0.1:0", "--max-in-flight"])
             .arg(config.max_in_flight.to_string())
+            .arg("--exit-on-stdin-close")
             .env_remove("PYTHONHOME")
             .env("OMP_NUM_THREADS", "1")
             .env("OPENBLAS_NUM_THREADS", "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
@@ -366,6 +368,9 @@ async fn supervise(
     exited: CancellationToken,
     alive: Arc<AtomicBool>,
 ) -> Result<(), DbError> {
+    // The worker exits when this closes, so not even a killed host leaves one behind. Taken here
+    // because `Child::wait` would close it.
+    let _lifeline = child.stdin.take();
     let startup = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(DbError::Pipeline("Python worker startup cancelled".into())),

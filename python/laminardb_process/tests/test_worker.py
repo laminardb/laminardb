@@ -123,6 +123,27 @@ class WorkerBoundaryTests(unittest.TestCase):
                 process.stdin.close()
                 process.stdout.close()
 
+    def test_worker_exits_when_its_host_closes_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            handler = Path(directory) / "handler.py"
+            handler.write_text("def handle(_):\n    return ()\n", encoding="utf-8")
+            data = json.loads(manifest_bytes())
+            data["implementation_digest"] = sha256(handler.read_bytes()).hexdigest()
+            manifest = Path(directory) / "manifest.json"
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+            with subprocess.Popen(
+                [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
+                 "--handler", "handler:handle", "--handler-file", str(handler), "--exit-on-stdin-close"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ) as process:
+                try:
+                    self.assertTrue(process.stdout.readline().startswith(b"READY "))
+                    self.assertIsNone(process.poll())
+                    process.stdin.close()
+                    self.assertEqual(process.wait(timeout=5), 0)
+                finally:
+                    process.kill()
+
     def test_worker_rejects_handler_from_another_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "manifest.json"

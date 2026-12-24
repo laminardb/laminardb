@@ -26,50 +26,38 @@ fn quoted(value: &str) -> String {
 
 fn write_handler(root: &Path, repository: &Path) -> Result<(PathBuf, PathBuf)> {
     let base = std::fs::read_to_string(repository.join("examples/process_python/handler.py"))?;
-    let exit = quoted(&path_string(&root.join("exit-worker")));
-    let ack = quoted(&path_string(&root.join("worker-exiting")));
     let entered = quoted(&path_string(&root.join("second-entered")));
     let hold = quoted(&path_string(&root.join("hold-second")));
-    let release = quoted(&path_string(&root.join("release-second")));
     let pid = quoted(&path_string(&root.join("worker-pid")));
+    let alive = quoted(&path_string(&root.join("worker-alive-port")));
     let delay = quoted(&path_string(&root.join("invocation-delay")));
     let memory = quoted(&path_string(&root.join("worker-arrow-samples.csv")));
     let probe = quoted(&path_string(&root.join("sample-worker-memory")));
     let handler = format!(
         r#"{base}
 import os as _os
+import socket as _socket
 import threading as _threading
 import time as _time
 from pathlib import Path as _Path
-_exit = _Path({exit})
-_ack = _Path({ack})
 _entered = _Path({entered})
 _hold = _Path({hold})
-_release = _Path({release})
 _Path({pid}).write_text(str(_os.getpid()))
+_alive = _socket.create_server(('127.0.0.1', 0))
+_Path({alive}).write_text(str(_alive.getsockname()[1]))
 _delay = _Path({delay})
-def _exit_now():
-    _ack.write_text(str(_os.getpid()))
-    _os._exit(47)
-def _watch_exit():
-    samples = None
-    if _Path({probe}).exists():
-        samples = _Path({memory}).open('w')
-        samples.write('elapsed_seconds,backend,allocated_bytes,peak_allocated_bytes\n')
+def _sample_memory():
+    samples = _Path({memory}).open('w')
+    samples.write('elapsed_seconds,backend,allocated_bytes,peak_allocated_bytes\n')
     started = _time.monotonic()
-    next_sample = started
-    while not _exit.exists():
-        now = _time.monotonic()
-        if samples is not None and now >= next_sample:
-            pool = pa.default_memory_pool()
-            samples.write(f"{{now - started:.3f}},{{pool.backend_name}},{{pool.bytes_allocated()}},{{pool.max_memory()}}\n")
-            samples.flush()
-            next_sample = now + 1
-        _time.sleep(0.01)
-    if samples is not None:
-        samples.close()
-    _exit_now()
-_threading.Thread(target=_watch_exit, daemon=True).start()
+    while True:
+        pool = pa.default_memory_pool()
+        elapsed = _time.monotonic() - started
+        samples.write(f"{{elapsed:.3f}},{{pool.backend_name}},{{pool.bytes_allocated()}},{{pool.max_memory()}}\n")
+        samples.flush()
+        _time.sleep(1)
+if _Path({probe}).exists():
+    _threading.Thread(target=_sample_memory, daemon=True).start()
 _original_handle = handle
 def handle(activations):
     if _delay.exists():
@@ -77,11 +65,8 @@ def handle(activations):
     if any(a.input is not None and a.input.column(1)[0].as_py() == 50 for a in activations):
         with _entered.open('a') as marker:
             marker.write(f"{{activations[0].id}}\n")
-        if _hold.exists():
-            while not _release.exists():
-                _time.sleep(0.01)
-            if _exit.exists():
-                _exit_now()
+        while _hold.exists():
+            _time.sleep(0.01)
     return _original_handle(activations)
 "#
     );
@@ -259,24 +244,19 @@ fn sink_totals(directory: &Path) -> Result<Vec<i64>> {
     Ok(totals)
 }
 
-fn stop_host_and_worker(host: &mut Child, root: &Path) -> Result<()> {
-    let kill = host.kill();
-    // SIGKILL/TerminateProcess bypasses the server's worker supervisor.
-    let signal = std::fs::write(root.join("exit-worker"), []);
-    let release = std::fs::write(root.join("release-second"), []);
-    let status = host.wait();
+/// Kill the server, which bypasses its worker supervisor, and require the worker to exit too.
+fn kill_host(host: &mut Child, root: &Path) -> Result<()> {
+    host.kill()?;
+    anyhow::ensure!(!host.wait()?.success(), "server host was not terminated");
+    let worker: u16 = std::fs::read_to_string(root.join("worker-alive-port"))?.parse()?;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !root.join("worker-exiting").exists() && Instant::now() < deadline {
+    while TcpStream::connect(("127.0.0.1", worker)).is_ok() {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the Python worker outlived its server"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
-    kill?;
-    signal?;
-    release?;
-    anyhow::ensure!(!status?.success(), "server host was not terminated");
-    anyhow::ensure!(
-        root.join("worker-exiting").exists(),
-        "Python worker did not acknowledge exit after host loss"
-    );
     Ok(())
 }
 
@@ -314,7 +294,7 @@ fn run_host_loss_cut(cut: HostLossCut) -> Result<()> {
             }),
         }
     })();
-    let first_stop = stop_host_and_worker(&mut first, root);
+    let first_stop = kill_host(&mut first, root);
     initial?;
     first_stop?;
     let before_replay = match cut {
@@ -328,9 +308,6 @@ fn run_host_loss_cut(cut: HostLossCut) -> Result<()> {
             .collect::<Vec<_>>()
             == ["1"]
     );
-    for marker in ["exit-worker", "release-second", "worker-exiting"] {
-        std::fs::remove_file(root.join(marker))?;
-    }
     if matches!(cut, HostLossCut::PendingInvocation) {
         std::fs::remove_file(root.join("hold-second"))?;
     }
@@ -349,7 +326,7 @@ fn run_host_loss_cut(cut: HostLossCut) -> Result<()> {
         })?;
         checkpoint(port)
     })();
-    let replacement_stop = stop_host_and_worker(&mut replacement, root);
+    let replacement_stop = kill_host(&mut replacement, root);
     recovered?;
     replacement_stop?;
     anyhow::ensure!(sink_totals(&output)? == after_replay);
@@ -579,7 +556,7 @@ fn run_saturation(records: usize, idle_for: Duration) -> Result<()> {
     let mut host = spawn_server(&config)?;
     let result = sample_saturation(&mut host, root, port, records)
         .and_then(|()| sample_drained_server(&mut host, root, port, records, idle_for));
-    let stopped = stop_host_and_worker(&mut host, root);
+    let stopped = kill_host(&mut host, root);
     match (result, stopped) {
         (Err(primary), Err(cleanup)) => {
             Err(primary.context(format!("saturation cleanup: {cleanup:#}")))

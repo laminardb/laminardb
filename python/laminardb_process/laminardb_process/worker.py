@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 from hashlib import sha256
 import ipaddress
+import os
 from pathlib import Path
 import signal
 import sys
@@ -334,6 +335,14 @@ def _load_bound_module(module_name: str, handler_file: Path, digest: bytes) -> M
     return module
 
 
+def _exit_on_stdin_close() -> None:
+    # Read the descriptor itself: a thread that waits in sys.stdin would break a normal exit.
+    while os.read(sys.stdin.fileno(), 4096):
+        pass
+    # The host is gone, so no call has a reader. A blocked handler must not hold up the exit.
+    os._exit(0)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="LaminarDB loopback Python process worker")
     parser.add_argument("--manifest", required=True, type=Path)
@@ -341,6 +350,8 @@ def main() -> None:
     parser.add_argument("--handler-file", type=Path, help="verified local handler module file")
     parser.add_argument("--bind", default="127.0.0.1:0")
     parser.add_argument("--max-in-flight", type=int, default=2)
+    parser.add_argument("--exit-on-stdin-close", action="store_true",
+                        help="stop when the host's end of stdin closes, as when the host dies")
     args = parser.parse_args()
     module_name, separator, name = args.handler.partition(":")
     if not separator or not module_name or not name:
@@ -356,6 +367,8 @@ def main() -> None:
     handler = getattr(module, name)
     if not callable(handler):
         parser.error("handler is not callable")
+    if args.exit_on_stdin_close:
+        threading.Thread(target=_exit_on_stdin_close, daemon=True).start()
     serve(manifest, handler, args.bind, args.max_in_flight)
 
 
