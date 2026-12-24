@@ -6,7 +6,7 @@ use crate::connector::DeliveryGuarantee;
 
 use super::super::config::SnapshotMode;
 use super::super::schema_metadata;
-use super::admission::source_database;
+use super::admission::{admit_deployment_for_delivery, source_database, stream_servers};
 use super::checkpoint::encode_checkpoint;
 use super::lifecycle::restored_start;
 use super::reader::{fresh_stream_anchor, open_bootstrap_cursor, verify_mongodb_admission};
@@ -69,7 +69,7 @@ async fn probe(
         None => schema_metadata::client(&config.connection_uri)
             .await?
             .database(&config.database),
-        Some(_) => source_database(&config.connection_uri, &config.database).await?,
+        Some(_) => source_database(config, delivery).await?,
     };
     let observation = observe_mongodb_admission(&db, &config.database, &config.collection).await?;
     let (collection_uuid, deployment) = match &sealed {
@@ -79,9 +79,11 @@ async fn probe(
             observation.deployment.identity.clone(),
         ),
     };
-    verify_mongodb_admission(config, &deployment, collection_uuid, delivery, &observation)?;
+    verify_mongodb_admission(config, &deployment, collection_uuid, &observation)?;
+    admit_deployment_for_delivery(delivery, &observation.deployment)?;
+    let servers = stream_servers(delivery, &deployment);
     let Some(sealed) = sealed else {
-        let cursor = open_bootstrap_cursor(&db, config, None).await?;
+        let cursor = open_bootstrap_cursor(&db, config, None, servers).await?;
         let (_, token) = fresh_stream_anchor(&cursor)?;
         let emitted = EmittedPosition {
             position: MongoCheckpointPosition::Stream(StreamPosition::ResumeAfter(token)),
@@ -99,7 +101,7 @@ async fn probe(
             "a sealed MongoDB CDC start holds snapshot progress".into(),
         ));
     };
-    open_bootstrap_cursor(&db, config, Some(&position)).await?;
+    open_bootstrap_cursor(&db, config, Some(&position), servers).await?;
     Ok(encode_checkpoint(
         config,
         collection_uuid,

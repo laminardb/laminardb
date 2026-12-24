@@ -451,16 +451,15 @@ before any connector I/O, and never downgrades it silently.
 | At-least-once | The server default. State and source positions are restored from the last checkpoint and later input is replayed, so output can repeat. |
 | Exactly-once | Committed output appears once. It needs a source certified for exact replay and a sink that commits with each checkpoint. |
 
-Exactly-once is admitted when the source is Kafka, NATS JetStream in replay mode, MongoDB (on a
-sharded cluster from version 8.0), a Delta Lake change feed, an Iceberg append read, files or the
-generator, and the sink is Kafka, Delta Lake in append mode or Iceberg. The changes of a MongoDB
-`changelog` or a Delta Lake change feed carry retractions, so an exactly-once pipeline writes them
-only to Delta Lake or a Kafka upsert topic. In a cluster, a files source, an Iceberg append read or
-the generator need `splits` (or `read.splits`), Delta Lake writes to S3 or S3A, Iceberg uses a REST
-catalogue on S3, and a Kafka sink needs `partition.count`. The FIX source is exactly-once on one
-node.
-[Delivery guarantees](docs/DELIVERY_GUARANTEES.md) has the full matrix, generated from the
-admission code, and the test evidence behind each exactly-once composition.
+Exactly-once is admitted when the source is Kafka, NATS JetStream in replay mode, MongoDB (a replica
+set, or a sharded cluster from version 8.0), a Delta Lake change feed, an Iceberg append read, files
+or the generator, and the sink is Kafka, Delta Lake in append mode or Iceberg. The changes of a
+MongoDB `changelog` or a Delta Lake change feed carry retractions, so an exactly-once pipeline
+writes them only to Delta Lake or a Kafka upsert topic. In a cluster, a files source, an Iceberg
+append read or the generator need `splits` (or `read.splits`), Delta Lake writes to S3 or S3A,
+Iceberg uses a REST catalogue on S3, and a Kafka sink needs `partition.count`. The FIX source is
+exactly-once on one node. [Delivery guarantees](docs/DELIVERY_GUARANTEES.md) has the full matrix,
+generated from the admission code, and the test evidence behind each exactly-once composition.
 
 ## Deployment modes
 

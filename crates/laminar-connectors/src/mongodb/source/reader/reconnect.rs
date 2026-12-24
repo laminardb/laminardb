@@ -1,13 +1,17 @@
 //! Bounded identity verification, cursor opening, and reconnect admission.
 
-use super::super::admission::{may_skip_removed_shard, AdmissionRequirements};
+use mongodb::options::SelectionCriteria;
+
+use super::super::admission::{
+    admit_deployment_for_delivery, may_skip_removed_shard, stream_servers, AdmissionRequirements,
+};
 use super::failure::{classify_stream_error, ReadFailure};
 use super::{
     bootstrap_change_stream_options, change_stream_options, namespace, observe_mongodb_admission,
     parse_change_stream_pipeline, report_mongo_reader_admission_error, retry_interrupted,
-    verify_mongodb_admission, ConnectorError, DeliveryGuarantee, MongoAdmissionObservation,
-    MongoChangeStream, MongoDbCdcMetrics, MongoDbSourceConfig, MongoDeploymentIdentity,
-    MongoResumePosition, ReadyTx, Uuid, MAX_FAILURES,
+    verify_mongodb_admission, ConnectorError, MongoAdmissionObservation, MongoChangeStream,
+    MongoDbCdcMetrics, MongoDbSourceConfig, MongoDeploymentIdentity, MongoResumePosition, ReadyTx,
+    Uuid, MAX_FAILURES,
 };
 
 enum AdmissionPhase {
@@ -32,7 +36,7 @@ pub(super) struct ReaderAdmission {
     pub(super) pipeline: Vec<mongodb::bson::Document>,
     pub(super) collection_uuid: Uuid,
     pub(super) deployment_identity: MongoDeploymentIdentity,
-    delivery: DeliveryGuarantee,
+    stream_servers: Option<SelectionCriteria>,
 }
 
 /// Count one transient failure and back off. `Ok(false)` means shutdown interrupted the wait.
@@ -114,13 +118,10 @@ pub(super) async fn prepare_reader_admission(
         .deployment_identity
         .unwrap_or_else(|| observation.deployment.identity.clone());
     let delivery = requirements.delivery;
-    if let Err(error) = verify_mongodb_admission(
-        config,
-        &deployment_identity,
-        collection_uuid,
-        delivery,
-        &observation,
-    ) {
+    if let Err(error) =
+        verify_mongodb_admission(config, &deployment_identity, collection_uuid, &observation)
+            .and_then(|()| admit_deployment_for_delivery(delivery, &observation.deployment))
+    {
         report_mongo_reader_admission_error(ready_tx, &error);
         return Err(error);
     }
@@ -130,14 +131,15 @@ pub(super) async fn prepare_reader_admission(
             collection = %config.collection,
             "this sharded MongoDB cluster runs a version before 8.0: if a shard is removed, a \
              restart from an older checkpoint skips that shard's unread changes without an error. \
-             Let the source read and checkpoint every change before removing a shard"
+             After a removal, write to the collection and stop the source only once it has \
+             committed that change"
         );
     }
     Ok(Some(ReaderAdmission {
         pipeline,
         collection_uuid,
+        stream_servers: stream_servers(delivery, &deployment_identity),
         deployment_identity,
-        delivery,
     }))
 }
 
@@ -157,7 +159,6 @@ async fn verify_reconnect_admission(
                 config,
                 &admission.deployment_identity,
                 admission.collection_uuid,
-                admission.delivery,
                 &observation,
             ) {
                 report_mongo_reader_admission_error(ready_tx, &error);
@@ -271,11 +272,14 @@ pub(super) async fn open_verified_cursor(
         }
     }
 
-    let options = if empty_first_batch {
+    let mut options = if empty_first_batch {
         bootstrap_change_stream_options(config, resume_position)
     } else {
         change_stream_options(config, resume_position)
     };
+    options
+        .selection_criteria
+        .clone_from(&admission.stream_servers);
     let cursor = match open_change_stream_cursor(
         db,
         config,

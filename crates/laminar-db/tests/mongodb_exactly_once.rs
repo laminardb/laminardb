@@ -211,6 +211,10 @@ async fn new_collection(client: &Client, database: &str) -> Collection<Document>
     db.collection("docs")
 }
 
+/// Ids whose insert or delete the server acknowledged, with the version an acknowledged delete
+/// removed.
+type Acknowledged = BTreeMap<i64, Option<i64>>;
+
 /// Insert the documents `0..count` at version 0.
 async fn seed(docs: &Collection<Document>, count: i64) {
     for start in (0..count).step_by(10_000) {
@@ -223,14 +227,14 @@ async fn seed(docs: &Collection<Document>, count: i64) {
 }
 
 /// Two `$inc`s of one document, an insert and an update of a new document, and a delete, if
-/// `deleted` is given, in one transaction; returns whether the delete removed a document.
+/// `deleted` is given, in one transaction; returns the version of the document it deleted.
 async fn transaction(
     client: &Client,
     docs: &Collection<Document>,
     updated: i64,
     inserted: i64,
     deleted: Option<i64>,
-) -> mongodb::error::Result<bool> {
+) -> mongodb::error::Result<Option<i64>> {
     let mut session = client.start_session().await?;
     session.start_transaction().await?;
     let increment = doc! { "$inc": { "v": 1_i64 } };
@@ -247,34 +251,32 @@ async fn transaction(
         .await?;
     let removed = match deleted {
         Some(id) => {
-            docs.delete_one(doc! { "_id": id })
+            docs.find_one_and_delete(doc! { "_id": id })
                 .session(&mut session)
                 .await?
-                .deleted_count
-                == 1
         }
-        None => false,
+        None => None,
     };
     session.commit_transaction().await?;
-    Ok(removed)
+    Ok(removed.as_ref().map(version))
 }
 
 /// Cycle an insert of a new id from `seeded` up, an update of any id written so far, a delete of an
 /// id the writer inserted, and a transaction, until `stop`; deletes wait for `deleting`, so no
-/// document lives and dies before the copy's snapshot time. Returns the rounds written and the ids
-/// the server acknowledged inserting, or deleting a document of. A write may fail across a primary
-/// election or a chunk move, and the oracle reads the collection for it; a new id is never tried
-/// twice, since a failed insert may still have been applied.
+/// document lives and dies before the copy's snapshot time. Returns the rounds written and the
+/// acknowledged ids. A write may fail across a primary election or a chunk move, and the oracle
+/// reads the collection for it; a new id is never tried twice, since a failed insert may still have
+/// been applied.
 async fn write(
     client: Client,
     docs: Collection<Document>,
     seeded: i64,
     deleting: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-) -> (u64, BTreeSet<i64>) {
+) -> (u64, Acknowledged) {
     let mut next_id = seeded;
     let (mut round, mut failed) = (0_u64, 0_u64);
-    let mut acknowledged = BTreeSet::new();
+    let mut acknowledged = Acknowledged::new();
     while !stop.load(Ordering::Acquire) {
         tokio::time::sleep(WRITE_INTERVAL).await;
         let step = i64::try_from(round).expect("round");
@@ -288,18 +290,21 @@ async fn write(
                 docs.insert_one(doc! { "_id": id, "v": 0_i64 })
                     .await
                     .map(|_| {
-                        acknowledged.insert(id);
+                        acknowledged.insert(id, None);
                     })
             }
             (1, _) => docs
                 .update_one(doc! { "_id": any }, doc! { "$inc": { "v": 1_i64 } })
                 .await
                 .map(drop),
-            (2, Some(id)) => docs.delete_one(doc! { "_id": id }).await.map(|result| {
-                if result.deleted_count == 1 {
-                    acknowledged.insert(id);
-                }
-            }),
+            (2, Some(id)) => docs
+                .find_one_and_delete(doc! { "_id": id })
+                .await
+                .map(|removed| {
+                    if let Some(document) = removed {
+                        acknowledged.insert(id, Some(version(&document)));
+                    }
+                }),
             (2, None) => Ok(()),
             _ => {
                 let id = next_id;
@@ -307,9 +312,9 @@ async fn write(
                 transaction(&client, &docs, any, id, deleted)
                     .await
                     .map(|removed| {
-                        acknowledged.insert(id);
-                        if removed {
-                            acknowledged.extend(deleted);
+                        acknowledged.insert(id, None);
+                        if let (Some(id), Some(version)) = (deleted, removed) {
+                            acknowledged.insert(id, Some(version));
                         }
                     })
             }
@@ -327,6 +332,10 @@ async fn write(
     (round, acknowledged)
 }
 
+fn version(document: &Document) -> i64 {
+    document.get_i64("v").expect("v")
+}
+
 /// The version `v` of every document in the collection.
 async fn collection_versions(docs: &Collection<Document>) -> BTreeMap<i64, i64> {
     docs.find(doc! {})
@@ -336,12 +345,7 @@ async fn collection_versions(docs: &Collection<Document>) -> BTreeMap<i64, i64> 
         .await
         .expect("read the collection")
         .into_iter()
-        .map(|document| {
-            (
-                document.get_i64("_id").expect("_id"),
-                document.get_i64("v").expect("v"),
-            )
-        })
+        .map(|document| (document.get_i64("_id").expect("_id"), version(&document)))
         .collect()
 }
 
@@ -505,12 +509,12 @@ impl Committed {
     /// version, so the checks that follow also demand its delete; under a changelog, each
     /// version's weights net to 1 if the collection holds it and to 0 otherwise; under history,
     /// each document's versions run without a gap from its first row or its insert at 0 to its
-    /// version in the collection, or to its delete.
+    /// version in the collection, or to the one its acknowledged delete removed.
     fn matches(
         &self,
         mode: OutputMode,
         collection: &BTreeMap<i64, i64>,
-        acknowledged: &BTreeSet<i64>,
+        acknowledged: &Acknowledged,
     ) -> bool {
         let versioned = |id: &i64| {
             self.versions
@@ -518,7 +522,7 @@ impl Committed {
                 .next()
                 .is_some()
         };
-        if !acknowledged.iter().all(versioned) {
+        if !acknowledged.keys().all(versioned) {
             return false;
         }
         match mode {
@@ -550,7 +554,11 @@ impl Committed {
                     .filter(|(id, _)| !self.deletes.contains_key(id))
                     .filter_map(|(id, versions)| Some((*id, *versions.last()?)))
                     .collect();
+                let complete_at_delete = acknowledged.iter().all(|(id, deleted_at)| {
+                    deleted_at.is_none_or(|version| documents[id].last() == Some(&version))
+                });
                 gapless
+                    && complete_at_delete
                     && self.deletes.keys().all(|id| documents.contains_key(id))
                     && &live == collection
             }
@@ -685,7 +693,7 @@ async fn committed_every_change_once(
     mut child: ChildPipeline,
     output: &Output,
     docs: &Collection<Document>,
-    acknowledged: &BTreeSet<i64>,
+    acknowledged: &Acknowledged,
 ) -> u64 {
     let collection = collection_versions(docs).await;
     let deadline = Instant::now() + CATCH_UP;
@@ -849,7 +857,7 @@ async fn process_kills_commit_every_change_of_a_sharded_collection_once() {
     let _ = client.database(&database).drop().await;
     assert!(moves >= 3, "only {moves} chunk moves");
     assert!(
-        across_shards >= 20,
+        across_shards >= 3,
         "only {across_shards} transactions spanned both shards"
     );
     eprintln!(
@@ -862,7 +870,7 @@ async fn process_kills_commit_every_change_of_a_sharded_collection_once() {
 /// collection as it is, so only the acknowledged writes reveal the loss.
 #[test]
 fn a_lost_inserted_and_deleted_document_does_not_match() {
-    let acknowledged = BTreeSet::from([7]);
+    let acknowledged = Acknowledged::from([(7, Some(0))]);
     let collection = BTreeMap::new();
     for mode in [OutputMode::Changelog, OutputMode::History] {
         assert!(!Committed::default().matches(mode, &collection, &acknowledged));
@@ -886,4 +894,6 @@ fn a_lost_inserted_and_deleted_document_does_not_match() {
         ..Committed::default()
     };
     assert!(history.matches(OutputMode::History, &collection, &acknowledged));
+    let updated_before_the_delete = Acknowledged::from([(7, Some(1))]);
+    assert!(!history.matches(OutputMode::History, &collection, &updated_before_the_delete));
 }

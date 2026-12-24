@@ -464,11 +464,13 @@ The source reads a sharded cluster through its mongos, with `snapshot.mode=never
 `history`, `insert` and `document` output modes, in every delivery guarantee and in a LaminarDB
 cluster too. List several mongos in `connection.uri`, so that the source goes on when one is down.
 
-- **Exactly-once needs MongoDB 8.0.** The source checks the version of the mongos it connects to
-  and refuses to start below 8.0. Upgrade every mongos before you ask for exactly-once.
+- **Exactly-once needs MongoDB 8.0.** The source starts, and opens its change stream, only on a
+  mongos of 8.0 or later, so upgrade every mongos first. An exactly-once stream reads the primaries
+  of the shards, whatever `readPreference` the URI sets, and `loadBalanced=true` is refused.
 - **Let every source checkpoint past a shard removal.** The unread changes of a removed shard go
-  with it. Keep the pipeline running while you remove a shard, and do not stop it before it has
-  committed a checkpoint afterwards.
+  with it. Keep the pipeline running while you remove a shard. When `removeShard` reports
+  `completed`, write to the collection, and stop the pipeline only after a checkpoint has committed
+  that change.
   - On MongoDB 8.0 a restart from a checkpoint older than the removal stops the source with an
     error, whether or not it missed a change. Rebuild the targets with fresh pipeline state.
   - On 6.0 and 7.0 such a restart can skip that shard's unread changes **without an error**, so

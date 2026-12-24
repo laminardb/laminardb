@@ -856,7 +856,13 @@ async fn start_exact_history(
     database: &str,
     position: SourcePosition,
 ) -> Result<MongoDbCdcSource, ConnectorError> {
-    let config = MongoDbSourceConfig::new(uri, database, "docs");
+    start_exact(MongoDbSourceConfig::new(uri, database, "docs"), position).await
+}
+
+async fn start_exact(
+    config: MongoDbSourceConfig,
+    position: SourcePosition,
+) -> Result<MongoDbCdcSource, ConnectorError> {
     let mut source = MongoDbCdcSource::new(config, None);
     let start = SourceStart::new(
         ConnectorConfig::new("mongodb-cdc"),
@@ -1253,7 +1259,7 @@ async fn exactly_once_is_refused_on_a_sharded_cluster_before_mongodb_8() {
 }
 
 /// Resharding gives the collection a new UUID, so the source stops at that event, not at a later
-/// restart.
+/// restart, even if its own filter does not name the event.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts a sharded cluster of eight processes"]
 async fn a_reshard_stops_the_source() {
@@ -1261,11 +1267,15 @@ async fn a_reshard_stops_the_source() {
     let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
     let database = "test_reshard";
     let coll = sharded_docs(&client, database).await;
-    let mut source = start_exact_history(&uri, database, SourcePosition::Initial)
+    let mut config = MongoDbSourceConfig::new(&uri, database, "docs");
+    config.pipeline = vec![serde_json::json!({ "$match": { "operationType": "insert" } })];
+    let mut source = start_exact(config.clone(), SourcePosition::Initial)
         .await
         .unwrap();
     coll.insert_one(doc! { "_id": "a", "v": 0 }).await.unwrap();
-    let emitted = emit_one_by_one(&mut source, 1).await;
+    coll.delete_one(doc! { "_id": "a" }).await.unwrap();
+    let emitted = emit_through_insert(&mut source, &coll, "b").await;
+    assert_eq!(emitted.len(), 2, "the filter hides the delete");
 
     admin_command(
         &client,
@@ -1278,7 +1288,7 @@ async fn a_reshard_stops_the_source() {
     source.close().await.unwrap();
 
     let position = resume_from(emitted[0].checkpoint.clone());
-    let resumed = start_exact_history(&uri, database, position).await;
+    let resumed = start_exact(config, position).await;
     let error = resumed.err().expect("a resharded collection");
     assert!(
         error.to_string().contains("collection identity changed"),

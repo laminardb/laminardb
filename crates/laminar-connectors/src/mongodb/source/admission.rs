@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
+use mongodb::options::SelectionCriteria;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -41,10 +42,7 @@ pub(super) struct AdmissionRequirements {
 /// checkpoint. The mongos decides, whatever version the shards run, and `MongoDB` 8.0 is the first
 /// whose mongos refuses such a resume.
 pub(super) fn may_skip_removed_shard(deployment: &MongoDeploymentObservation) -> bool {
-    matches!(
-        deployment.identity,
-        MongoDeploymentIdentity::ShardedCluster(_)
-    ) && deployment.max_wire_version < MONGODB_8_WIRE_VERSION
+    deployment.identity.is_sharded() && deployment.max_wire_version < MONGODB_8_WIRE_VERSION
 }
 
 /// Exactly-once needs every resume to read all later changes or fail.
@@ -61,6 +59,20 @@ pub(super) fn admit_deployment_for_delivery(
         ));
     }
     Ok(())
+}
+
+/// The mongos an exactly-once stream from a sharded cluster may open on; `None` leaves the choice
+/// to the URI. The driver picks one for every open, so the one that answered `hello` does not vouch
+/// for it while the cluster is being upgraded.
+pub(super) fn stream_servers(
+    delivery: DeliveryGuarantee,
+    deployment: &MongoDeploymentIdentity,
+) -> Option<SelectionCriteria> {
+    (delivery == DeliveryGuarantee::ExactlyOnce && deployment.is_sharded()).then(|| {
+        SelectionCriteria::Predicate(Arc::new(|mongos| {
+            mongos.max_wire_version() >= Some(MONGODB_8_WIRE_VERSION)
+        }))
+    })
 }
 
 // ── Feature-gated I/O (real MongoDB driver) ──
@@ -99,13 +111,20 @@ pub(super) async fn source_client_options(
 }
 
 pub(super) async fn source_database(
-    connection_uri: &str,
-    database: &str,
+    config: &MongoDbSourceConfig,
+    delivery: DeliveryGuarantee,
 ) -> Result<mongodb::Database, ConnectorError> {
-    let options = source_client_options(connection_uri).await?;
+    let options = source_client_options(&config.connection_uri).await?;
+    if options.load_balanced == Some(true) && delivery == DeliveryGuarantee::ExactlyOnce {
+        return Err(ConnectorError::ConfigurationError(
+            "MongoDB CDC exactly-once delivery cannot use loadBalanced=true, which hides the \
+             version of the mongos behind the load balancer. List the mongos in connection.uri"
+                .into(),
+        ));
+    }
     let client = mongodb::Client::with_options(options)
         .map_err(|error| ConnectorError::ConfigurationError(format!("create client: {error}")))?;
-    Ok(client.database(database))
+    Ok(client.database(&config.database))
 }
 
 pub(super) async fn await_mongo_reader_ready(
@@ -200,17 +219,14 @@ impl MongoDbCdcSource {
         let mut handle = tokio::spawn(async move {
             let _reader_guard = reader_guard;
             let result = async {
-                let db =
-                    match source_database(&reader_config.connection_uri, &reader_config.database)
-                        .await
-                    {
-                        Ok(database) => database,
-                        Err(error) => {
-                            let admission_error = MongoReaderFailure::from_connector(&error);
-                            let _ = ready_tx.send(Err(admission_error));
-                            return Err(error);
-                        }
-                    };
+                let db = match source_database(&reader_config, requirements.delivery).await {
+                    Ok(database) => database,
+                    Err(error) => {
+                        let admission_error = MongoReaderFailure::from_connector(&error);
+                        let _ = ready_tx.send(Err(admission_error));
+                        return Err(error);
+                    }
+                };
                 run_change_stream_reader(
                     db,
                     reader_config,

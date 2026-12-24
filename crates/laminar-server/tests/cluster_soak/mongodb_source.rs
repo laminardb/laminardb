@@ -283,6 +283,8 @@ async fn create_input(uri: &str, name: &str, deployment: Deployment) {
             .run_command(sharded)
             .await
             .expect("shard the input collection");
+        // The first round moves this range to the other shard.
+        move_chunk(uri, name, "sh2").await;
     }
     connect(uri, name)
         .await

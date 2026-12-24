@@ -20,10 +20,10 @@
   is.
 - MongoDB CDC: `output.mode=history`, `insert` and `document` with `snapshot.mode=never` run
   exactly-once on a sharded cluster whose mongos run MongoDB 8.0 or later: embedded, single-node and
-  in a cluster. On 6.0 and 7.0 exactly-once is still refused, and an at-least-once source logs that
-  a resume can skip the unread changes of a removed shard. The initial copy still needs a replica
-  set. A node of an earlier release refuses exactly-once from a sharded cluster, so upgrade every
-  node first.
+  in a cluster. The stream opens only on such a mongos, and `loadBalanced=true` is refused. On 6.0
+  and 7.0 exactly-once is still refused, and an at-least-once source logs that a resume can skip the
+  unread changes of a removed shard. The initial copy still needs a replica set. A node of an
+  earlier release refuses exactly-once from a sharded cluster, so upgrade every node first.
 - Process functions: at-least-once delivery in embedded and single-node server mode over any
   append-only connector source that can be replayed, such as Kafka or `FILES`. No shipped source
   met the earlier requirement, a source with one channel and fixed replay batches. Which rows are
@@ -86,8 +86,8 @@
   longer sends it to workers.
 
 - MongoDB CDC: `reshardCollection`, `unshardCollection` and `moveCollection` stop the source, in
-  every output mode. They give the collection a new UUID, which the source noticed only when it next
-  opened the stream, and then it could not start again.
+  every output mode and whatever `pipeline` filters. They give the collection a new UUID, which the
+  source noticed only when it next opened the stream, and then it could not start again.
 - Connectors: `SourceConnector::resolve_initial_position` and `validate_initial_position` take the
   `DeliveryGuarantee`, so a cluster refuses an added source that cannot keep it before the topology
   change commits.

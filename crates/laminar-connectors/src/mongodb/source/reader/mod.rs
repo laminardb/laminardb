@@ -2,16 +2,15 @@
 
 use std::sync::Arc;
 
-use mongodb::bson::{RawDocumentBuf, Timestamp};
+use mongodb::bson::{doc, RawDocumentBuf, Timestamp};
 use mongodb::change_stream::event::ResumeToken;
+use mongodb::options::SelectionCriteria;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
-use crate::connector::DeliveryGuarantee;
-
 use super::super::change_event::ChangeOperation;
 use super::super::config::SourceOutputMode;
-use super::admission::{admit_deployment_for_delivery, AdmissionRequirements};
+use super::admission::AdmissionRequirements;
 use super::buffering::{buffered_retained_bytes, BufferedMongoPayload, ChangeRecord};
 use super::checkpoint::{
     canonical_resume_token, decode_resume_token, encode_resume_token, MongoCheckpointPosition,
@@ -400,6 +399,8 @@ pub(super) async fn retry_interrupted(
     }
 }
 
+/// The `$match` stages to open the stream with. Each also lets a reshard through, so that a filter
+/// does not hide it from the source, which has to stop there.
 pub(super) fn parse_change_stream_pipeline(
     pipeline: &[serde_json::Value],
 ) -> Result<Vec<mongodb::bson::Document>, ConnectorError> {
@@ -407,11 +408,13 @@ pub(super) fn parse_change_stream_pipeline(
         .iter()
         .enumerate()
         .map(|(index, value)| {
-            mongodb::bson::to_document(value).map_err(|error| {
+            let filter = mongodb::bson::to_document(&value["$match"]).map_err(|error| {
                 ConnectorError::ConfigurationError(format!(
                     "pipeline stage {index} cannot be represented as BSON: {error}"
                 ))
-            })
+            })?;
+            let reshard = doc! { "operationType": "reshardCollection" };
+            Ok(doc! { "$match": { "$or": [reshard, filter] } })
         })
         .collect()
 }
@@ -473,12 +476,10 @@ pub(super) fn verify_mongodb_admission(
     config: &MongoDbSourceConfig,
     expected_deployment: &MongoDeploymentIdentity,
     expected_uuid: Uuid,
-    delivery: DeliveryGuarantee,
     observation: &MongoAdmissionObservation,
 ) -> Result<(), ConnectorError> {
     verify_mongodb_deployment_identity(expected_deployment, &observation.deployment.identity)?;
-    verify_mongodb_collection(config, expected_uuid, &observation.collection)?;
-    admit_deployment_for_delivery(delivery, &observation.deployment)
+    verify_mongodb_collection(config, expected_uuid, &observation.collection)
 }
 
 pub(super) fn fresh_stream_anchor(
@@ -496,16 +497,20 @@ pub(super) fn fresh_stream_anchor(
     Ok((token, encoded))
 }
 
-/// Open an empty change stream once, at `position` or at the current end of the stream.
+/// Open an empty change stream once on one of `servers`, at `position` or at the current end of the
+/// stream.
 pub(super) async fn open_bootstrap_cursor(
     db: &mongodb::Database,
     config: &MongoDbSourceConfig,
     position: Option<&MongoResumePosition>,
+    servers: Option<SelectionCriteria>,
 ) -> Result<MongoChangeStream, ConnectorError> {
+    let mut options = bootstrap_change_stream_options(config, position);
+    options.selection_criteria = servers;
     db.collection::<mongodb::bson::Document>(&config.collection)
         .watch()
         .pipeline(parse_change_stream_pipeline(&config.pipeline)?)
-        .with_options(bootstrap_change_stream_options(config, position))
+        .with_options(options)
         .await
         .map(mongodb::change_stream::ChangeStream::with_type::<RawDocumentBuf>)
         .map_err(
@@ -670,10 +675,7 @@ async fn bootstrap_snapshot(
     cut: SnapshotCut,
     committed: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Option<MongoResumePosition>, ConnectorError> {
-    if matches!(
-        session.admission.deployment_identity,
-        MongoDeploymentIdentity::ShardedCluster(_)
-    ) {
+    if session.admission.deployment_identity.is_sharded() {
         return Err(
             control.fail_admission(ConnectorError::ConfigurationError(format!(
                 "MongoDB CDC snapshot.mode=initial supports replica sets only; {} is on a sharded \

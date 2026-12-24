@@ -1345,6 +1345,32 @@ fn recovery_identity_ignores_endpoint_and_memory_but_fences_shape() {
     }
 }
 
+/// On a replica set the choice would replace the read preference and admit a secondary.
+#[test]
+fn only_an_exactly_once_stream_from_a_sharded_cluster_chooses_its_servers() {
+    use super::admission::stream_servers;
+    use crate::connector::DeliveryGuarantee::{AtLeastOnce, ExactlyOnce};
+
+    let sharded = MongoDeploymentIdentity::ShardedCluster("cluster".into());
+    let replica_set = MongoDeploymentIdentity::ReplicaSet("rs0".into());
+    assert!(stream_servers(ExactlyOnce, &sharded).is_some());
+    assert!(stream_servers(AtLeastOnce, &sharded).is_none());
+    assert!(stream_servers(ExactlyOnce, &replica_set).is_none());
+}
+
+#[tokio::test]
+async fn exactly_once_refuses_a_load_balancer() {
+    use super::admission::source_database;
+    use crate::connector::DeliveryGuarantee::{AtLeastOnce, ExactlyOnce};
+
+    let uri = "mongodb://localhost:27017/?loadBalanced=true&tls=false";
+    let config = MongoDbSourceConfig::new(uri, "app", "docs");
+    let error = source_database(&config, ExactlyOnce).await.unwrap_err();
+    assert!(error.to_string().contains("loadBalanced=true"), "{error}");
+    assert!(!error.is_transient());
+    assert!(source_database(&config, AtLeastOnce).await.is_ok());
+}
+
 #[tokio::test]
 async fn every_source_client_creation_uses_the_verified_tls_policy() {
     use mongodb::options::Tls;
