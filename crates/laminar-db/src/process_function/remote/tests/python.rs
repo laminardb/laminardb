@@ -547,7 +547,7 @@ async fn python_worker_rejects_manifest_mismatch_and_truncated_ipc() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn python_cancelled_call_keeps_worker_credit_until_handler_finishes() {
+async fn python_calls_wait_for_the_handler_of_a_cancelled_call() {
     let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
         return;
     };

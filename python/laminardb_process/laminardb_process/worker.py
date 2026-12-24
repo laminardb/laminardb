@@ -239,18 +239,15 @@ def _encode_results(open_frame: wire.Open, activations: tuple[Activation, ...],
 
 
 class ProcessWorker:
-    def __init__(self, manifest: Manifest, handler: Handler, max_in_flight: int):
+    def __init__(self, manifest: Manifest, handler: Handler):
         self.manifest = manifest
         self.handler = handler
-        self.credits = threading.BoundedSemaphore(max_in_flight)
 
     def exchange(self, requests: Iterator[wire.HostFrame], context: grpc.ServicerContext) -> Iterator[wire.WorkerFrame]:
         remaining = context.time_remaining()
         if remaining is None or not 0 < remaining <= 30:
             context.abort(grpc.StatusCode.DEADLINE_EXCEEDED,
                           "process invocation requires a deadline of at most 30 seconds")
-        if not self.credits.acquire(blocking=False):
-            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "process worker invocation slots full")
         try:
             open_frame, activations = _read_request(requests, self.manifest)
             results = self.handler(activations)
@@ -262,8 +259,6 @@ class ProcessWorker:
             yield wire.WorkerFrame(failure=wire.Failure(message=message))
         else:
             yield from frames
-        finally:
-            self.credits.release()
 
 
 def serve(manifest: Manifest, handler: Handler, bind: str, max_in_flight: int = 2) -> None:
@@ -279,14 +274,15 @@ def serve(manifest: Manifest, handler: Handler, bind: str, max_in_flight: int = 
         raise ValueError("invalid worker port or concurrency")
     pa.set_cpu_count(max_in_flight)
     pa.set_io_thread_count(max_in_flight)
-    worker = ProcessWorker(manifest, handler, max_in_flight)
+    worker = ProcessWorker(manifest, handler)
+    # No maximum_concurrent_rpcs, which refuses calls: the host can send one before the thread of its
+    # last one is free, and a call that it gave up keeps its thread until the handler returns.
     with ThreadPoolExecutor(max_workers=max_in_flight) as pool:
         server = grpc.server(
             pool,
             options=(("grpc.max_receive_message_length", GRPC_MESSAGE_BYTES),
                      ("grpc.max_send_message_length", GRPC_MESSAGE_BYTES),
                      ("grpc.so_reuseport", 0)),
-            maximum_concurrent_rpcs=max_in_flight,
         )
         service = wire.DESCRIPTOR.services_by_name["ProcessWorker"].full_name
         method = grpc.stream_stream_rpc_method_handler(

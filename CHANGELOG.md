@@ -88,6 +88,10 @@
 - Process functions: the output rows of one engine step are published together. Each input row's
   output was a batch of its own, and a Kafka sink waits for its broker once per batch, so it wrote
   about 150 rows per second.
+- Process functions: a worker no longer refuses the server's next call because the last one has not
+  quite ended, or because it still runs a call from before a recovery. The refusal
+  (`Concurrent RPC limit exceeded!`) stopped the pipeline for another recovery, mostly on a busy
+  machine. The call now waits, within its timeout.
 - Process functions: a row older than the watermark is dropped and counted instead of stopping the
   pipeline.
 - Process functions: a worker no longer refuses a call within `max_input_bytes` or `max_output_bytes`

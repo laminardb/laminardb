@@ -311,12 +311,12 @@ impl wire::process_worker_server::ProcessWorker for RustReferenceWorker {
         &self,
         request: Request<tonic::Streaming<wire::HostFrame>>,
     ) -> Result<Response<Self::ExchangeStream>, Status> {
+        // A call waits, because the host can send it before the stream of its last one is dropped.
         // INVARIANT: the permit remains with the response stream until it is sent or cancelled.
-        let permit = self
-            .credits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("process worker invocation slots full"))?;
+        let permit = Arc::clone(&self.credits)
+            .acquire_owned()
+            .await
+            .map_err(|_| Status::unavailable("process worker is closed"))?;
         let inbound = request.into_inner();
         let (attempt_id, activations) = self.read_request(inbound).await?;
         let handler = Arc::clone(&self.handler);

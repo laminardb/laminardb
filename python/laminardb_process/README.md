@@ -43,7 +43,8 @@ Python executable is not named `python`. The worker accepts only an explicit
 loopback IP because plaintext nonlocal transport is not admitted. Each client
 RPC must carry a deadline of at most
 30 seconds so an incomplete request cannot occupy a worker slot indefinitely.
-Local worker concurrency is capped at 32 calls per process.
+Local worker concurrency is capped at 32 calls per process. A call above the
+worker's limit waits for a free slot, and the wait counts towards its deadline.
 The supervised local launcher and container set `OMP_NUM_THREADS=1` and
 `OPENBLAS_NUM_THREADS=1` before Python imports native libraries. Arrow's CPU and
 I/O pools use the configured call limit. These settings limit nested native
