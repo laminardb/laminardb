@@ -1,51 +1,43 @@
-use std::ffi::OsString;
+use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::python_environment::{self, FileGuards, VerifiedEnvironment};
 use super::{RemoteProcessClient, MAX_IN_FLIGHT};
 use crate::error::DbError;
-use crate::process_function::descriptor::{valid_python_identifier, MAX_MANIFEST_BYTES};
-use crate::process_function::{ProcessDeterminism, ProcessFunctionDescriptor, ProcessRuntime};
+use crate::process_function::descriptor::MAX_MANIFEST_BYTES;
+use crate::process_function::{ProcessFunctionDescriptor, ProcessRuntime};
 
-/// Explicit local Python worker launch. The handler file is the direct digest-bound artifact;
-/// an optional environment binding checks deployment drift. A replay-safe descriptor additionally
-/// requires Linux, an unprivileged child, and a package on the read-only root filesystem.
-/// Bound paths reject links in their ancestry before canonicalization. On Windows, bound launches
-/// also retain read-share handles to inventoried files and configured path ancestors.
-/// Bound launches compile filesystem source modules without reading their bytecode caches.
+const MAX_PYTHON_PATHS: usize = 15;
+
+/// Explicit local Python worker launch. The manifest's implementation digest covers the handler
+/// file; its dependencies are the deployment's to pin.
 #[derive(Clone)]
 pub struct LocalPythonWorkerConfig {
     /// Python executable or a trusted executable name resolved by the host environment.
-    /// Environment-bound launches require a file path inside `runtime_root`.
     pub python: PathBuf,
-    /// Complete interpreter installation to check against the descriptor's environment binding.
-    /// Supply this together with `python_environment`; exclude the function manifest from it.
-    /// On Windows, existing files and configured path ancestors remain guarded during supervision.
-    pub runtime_root: Option<PathBuf>,
     /// Canonical descriptor manifest consumed by the worker.
     pub manifest: PathBuf,
     /// Top-level Python module file containing the handler function.
     pub handler_file: PathBuf,
     /// Function name exported by `handler_file`.
     pub function: String,
-    /// Explicit import roots for the SDK and handler dependencies. The child does not inherit
-    /// the host's `PYTHONPATH` or Python user site.
+    /// Explicit import roots for the SDK and handler dependencies, at most 15. The child does not
+    /// inherit the host's `PYTHONPATH` or Python user site.
     pub python_paths: Vec<PathBuf>,
     /// Maximum simultaneous worker calls. The process and client use the same limit.
     /// The launcher sets `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1` before imports.
     pub max_in_flight: usize,
     /// Worker readiness and per-call deadline, between 1 millisecond and 30 seconds.
-    /// Filesystem binding verification precedes the readiness deadline.
     pub timeout: Duration,
 }
 
@@ -64,48 +56,36 @@ pub struct LocalPythonWorker {
     endpoint: String,
 }
 
-struct VerifiedBinding {
+struct VerifiedLaunch {
     manifest: PathBuf,
     handler_file: PathBuf,
     module: String,
     descriptor: ProcessFunctionDescriptor,
-    environment: VerifiedEnvironment,
+    /// The handler's directory, then the configured roots.
+    import_roots: Vec<PathBuf>,
 }
 
 type StartupResult = Result<(Arc<RemoteProcessClient>, u16), DbError>;
 
-impl VerifiedBinding {
+impl VerifiedLaunch {
     fn verify(config: &LocalPythonWorkerConfig) -> Result<Self, DbError> {
         if config.max_in_flight == 0
             || config.max_in_flight > MAX_IN_FLIGHT
             || config.timeout < Duration::from_millis(1)
             || config.timeout > Duration::from_secs(30)
-            || !valid_python_identifier(&config.function)
+            || !is_python_identifier(&config.function)
+            || config.python_paths.len() > MAX_PYTHON_PATHS
         {
             return Err(DbError::InvalidOperation(
-                "invalid local process worker limits or handler function".into(),
+                "invalid local process worker limits, import roots or handler function".into(),
             ));
         }
-        let mut guards = FileGuards::default();
-        let (manifest, handler_file) =
-            if config.runtime_root.is_some() {
-                (
-                    guards.canonical_file(&config.manifest)?,
-                    guards.canonical_file(&config.handler_file)?,
-                )
-            } else {
-                let manifest = config.manifest.canonicalize().map_err(|error| {
-                    DbError::Config(format!("resolve process manifest: {error}"))
-                })?;
-                let handler_file = config.handler_file.canonicalize().map_err(|error| {
-                    DbError::Config(format!("resolve process handler: {error}"))
-                })?;
-                (manifest, handler_file)
-            };
+        let manifest = resolve(&config.manifest, "process manifest")?;
+        let handler_file = resolve(&config.handler_file, "process handler")?;
         let module = handler_file
             .file_stem()
             .and_then(|name| name.to_str())
-            .filter(|name| valid_python_identifier(name))
+            .filter(|name| is_python_identifier(name))
             .ok_or_else(|| DbError::InvalidOperation("invalid Python handler filename".into()))?;
         if handler_file.extension().and_then(|ext| ext.to_str()) != Some("py") {
             return Err(DbError::InvalidOperation(
@@ -115,10 +95,11 @@ impl VerifiedBinding {
         let mut manifest_bytes = Vec::new();
         let manifest_limit = u64::try_from(MAX_MANIFEST_BYTES)
             .map_err(|error| DbError::Config(format!("process manifest size limit: {error}")))?;
-        let mut manifest_file = FileGuards::open_file(&manifest)?;
-        (&mut manifest_file)
-            .take(manifest_limit + 3)
-            .read_to_end(&mut manifest_bytes)
+        File::open(&manifest)
+            .and_then(|file| {
+                file.take(manifest_limit + 3)
+                    .read_to_end(&mut manifest_bytes)
+            })
             .map_err(|error| DbError::Config(format!("read process manifest: {error}")))?;
         let canonical = manifest_bytes
             .strip_suffix(b"\r\n")
@@ -135,13 +116,7 @@ impl VerifiedBinding {
                 "local Python worker requires a Python process descriptor".into(),
             ));
         }
-        if descriptor.determinism == ProcessDeterminism::ReplaySafe {
-            guards = FileGuards::for_replay()?;
-            // Reopen under the stronger filesystem contract before using the binding.
-            guards.canonical_file(&manifest)?;
-            guards.canonical_file(&handler_file)?;
-        }
-        if python_environment::file_sha256(&handler_file)? != descriptor.implementation_digest {
+        if handler_sha256(&handler_file)? != descriptor.implementation_digest {
             return Err(DbError::InvalidOperation(
                 "Python handler file digest differs from its manifest".into(),
             ));
@@ -150,62 +125,27 @@ impl VerifiedBinding {
         let handler_directory = handler_file
             .parent()
             .ok_or_else(|| DbError::InvalidOperation("Python handler has no parent".into()))?;
-        let environment = python_environment::verify(
-            config,
-            &descriptor,
-            handler_directory,
-            &manifest,
-            &module,
-            guards,
-        )?;
+        let mut import_roots = vec![handler_directory.to_path_buf()];
+        for root in &config.python_paths {
+            import_roots.push(resolve(root, "Python import root")?);
+        }
         Ok(Self {
             manifest,
             handler_file,
             module,
             descriptor,
-            environment,
+            import_roots,
         })
     }
 
     fn command(&self, config: &LocalPythonWorkerConfig) -> Result<Command, DbError> {
-        let mut command = Command::new(&self.environment.python);
-        if let Some(root) = &self.environment.runtime_root {
-            let paths = serde_json::to_string(&self.environment.import_roots).map_err(|error| {
-                DbError::Config(format!("encode bound Python import paths: {error}"))
-            })?;
-            // A regular-file prefix makes source cache paths unresolvable, including imports
-            // before bootstrap. The inventoried executable is already guarded on Windows.
-            let mut cache_prefix = OsString::from("pycache_prefix=");
-            cache_prefix.push(&self.environment.python);
-            command.args(
-                if self.descriptor.determinism == ProcessDeterminism::ReplaySafe {
-                    ["-s", "-P", "-S", "-B"]
-                } else {
-                    ["-I", "-S", "-B", "-X"]
-                },
-            );
-            if self.descriptor.determinism == ProcessDeterminism::ReplaySafe {
-                command.env_clear().env("PYTHONHASHSEED", "0").arg("-X");
-                #[cfg(target_os = "linux")]
-                command.env("LD_LIBRARY_PATH", root.join("lib"));
-            }
-            command
-                .arg(cache_prefix)
-                .arg("-c")
-                .arg(include_str!("python_environment/bootstrap.py"))
-                .arg(root)
-                .arg(paths)
-                .arg("laminardb_process.worker")
-                .env_remove("PYTHONPATH");
-        } else {
-            let paths = std::env::join_paths(&self.environment.import_roots)
-                .map_err(|error| DbError::Config(format!("Python import path: {error}")))?;
-            command
-                .args(["-s", "-P", "-m", "laminardb_process.worker"])
-                .env("PYTHONPATH", paths);
-        }
+        let mut command = Command::new(&config.python);
+        let paths = std::env::join_paths(&self.import_roots)
+            .map_err(|error| DbError::Config(format!("Python import path: {error}")))?;
         command
-            .current_dir(&self.environment.import_roots[0])
+            .args(["-s", "-P", "-m", "laminardb_process.worker"])
+            .env("PYTHONPATH", paths)
+            .current_dir(&self.import_roots[0])
             .arg("--manifest")
             .arg(&self.manifest)
             .args([
@@ -222,44 +162,34 @@ impl VerifiedBinding {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        #[cfg(target_os = "linux")]
-        if self.descriptor.determinism == ProcessDeterminism::ReplaySafe {
-            // SAFETY: the child hook performs only the async-signal-safe prctl syscall. All
-            // other replay checks run before spawn or in the initialized Python bootstrap.
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::prctl(
-                        libc::PR_SET_NO_NEW_PRIVS,
-                        1 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                    ) == 0
-                    {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::last_os_error())
-                    }
-                });
-            }
-        }
         Ok(command)
     }
 }
 
+fn resolve(path: &Path, what: &str) -> Result<PathBuf, DbError> {
+    path.canonicalize()
+        .map_err(|error| DbError::Config(format!("resolve {what} '{}': {error}", path.display())))
+}
+
+fn handler_sha256(path: &Path) -> Result<String, DbError> {
+    let handler = std::fs::read(path)
+        .map_err(|error| DbError::Config(format!("read Python handler: {error}")))?;
+    Ok(format!("{:x}", Sha256::digest(handler)))
+}
+
 impl LocalPythonWorker {
-    /// Verify the local binding, start Python without a shell, and connect over loopback.
+    /// Verify the handler and manifest, start Python without a shell, and connect over loopback.
     ///
     /// # Errors
     /// Rejects invalid paths, mismatched artifacts, malformed readiness, or startup failure.
     pub async fn start(config: LocalPythonWorkerConfig) -> Result<Self, DbError> {
-        let (config, binding) = tokio::task::spawn_blocking(move || {
-            let binding = VerifiedBinding::verify(&config)?;
-            Ok::<_, DbError>((config, binding))
+        let (config, launch) = tokio::task::spawn_blocking(move || {
+            let launch = VerifiedLaunch::verify(&config)?;
+            Ok::<_, DbError>((config, launch))
         })
         .await
-        .map_err(|error| DbError::Pipeline(format!("verify Python process binding: {error}")))??;
-        let child = binding
+        .map_err(|error| DbError::Pipeline(format!("verify Python process launch: {error}")))??;
+        let child = launch
             .command(&config)?
             .spawn()
             .map_err(|error| DbError::Pipeline(format!("start Python process worker: {error}")))?;
@@ -270,11 +200,11 @@ impl LocalPythonWorker {
         #[cfg(test)]
         let process_id = child.id().unwrap_or(0);
         let (ready_tx, ready_rx) = oneshot::channel();
-        // Transfer the child and file handles before the first await after spawn. Cancelling
-        // startup signals this same cleanup owner, which retains handles while reaping.
+        // Transfer the child before the first await after spawn: cancelling startup signals this
+        // same cleanup owner.
         let supervisor = tokio::spawn(supervise(
             child,
-            binding,
+            launch.descriptor,
             config,
             ready_tx,
             cancel.clone(),
@@ -413,28 +343,23 @@ async fn connect_child(
     child: &mut Child,
     descriptor: ProcessFunctionDescriptor,
     config: &LocalPythonWorkerConfig,
-    exited: CancellationToken,
 ) -> StartupResult {
     let port = tokio::time::timeout(config.timeout, read_ready(child))
         .await
         .map_err(|_| DbError::Pipeline("Python process worker readiness timed out".into()))??;
-    let replay_safe = descriptor.determinism == ProcessDeterminism::ReplaySafe;
-    let mut client = RemoteProcessClient::connect_loopback(
+    let client = RemoteProcessClient::connect_loopback(
         &format!("http://127.0.0.1:{port}"),
         descriptor,
         config.max_in_flight,
         config.timeout,
     )
     .await?;
-    if replay_safe {
-        client.bind_python_replay_lifetime(exited);
-    }
     Ok((Arc::new(client), port))
 }
 
 async fn supervise(
     mut child: Child,
-    binding: VerifiedBinding,
+    descriptor: ProcessFunctionDescriptor,
     config: LocalPythonWorkerConfig,
     ready: oneshot::Sender<StartupResult>,
     cancel: CancellationToken,
@@ -444,7 +369,7 @@ async fn supervise(
     let startup = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(DbError::Pipeline("Python worker startup cancelled".into())),
-        result = connect_child(&mut child, binding.descriptor, &config, exited.clone()) => result,
+        result = connect_child(&mut child, descriptor, &config) => result,
     };
     let outcome = match startup {
         Ok(client) => {
@@ -459,7 +384,6 @@ async fn supervise(
             Ok(())
         }
     };
-    drop(binding.environment);
     alive.store(false, Ordering::Release);
     exited.cancel();
     outcome
@@ -482,4 +406,10 @@ async fn observe_child(child: &mut Child, cancel: &CancellationToken) -> Result<
             stop_child(child).await
         }
     }
+}
+
+fn is_python_identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }

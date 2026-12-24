@@ -1,11 +1,10 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
-use arrow::array::StringArray;
 use laminar_core::state::PARTITIONING_ABI_VERSION;
 use rustc_hash::FxHashMap;
 
-use super::{charged_key, DueTimer, KeyState, OperatorFrame, ProcessFunctionOperator, VnodeFrame};
+use super::vnode_frame::{self, VnodeImage};
+use super::{charged_key, DueTimer, KeyState, OperatorFrame, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::process_function::STATE_CODEC_VERSION;
 
@@ -28,7 +27,8 @@ impl ProcessFunctionOperator {
     pub(super) fn checkpoint_frame(&self) -> OperatorFrame {
         OperatorFrame {
             codec: STATE_CODEC_VERSION,
-            descriptor_sha256: self.descriptor_sha256.clone(),
+            state_contract_sha256: self.state_contract_sha256.clone(),
+            implementation_digest: self.descriptor.implementation_digest.clone(),
             partitioning_abi: PARTITIONING_ABI_VERSION,
             vnode_count: self.vnode_count.get(),
             next_activation_id: self.next_activation_id,
@@ -59,12 +59,13 @@ impl ProcessFunctionOperator {
             ));
         }
         if frame.codec != STATE_CODEC_VERSION
-            || frame.descriptor_sha256 != self.descriptor_sha256
+            || frame.state_contract_sha256 != self.state_contract_sha256
             || frame.partitioning_abi != PARTITIONING_ABI_VERSION
             || frame.vnode_count != self.vnode_count.get()
         {
             return Err(DbError::Checkpoint(
-                "process function checkpoint binding or state codec mismatch".into(),
+                "process function checkpoint has another state contract, codec or vnode count"
+                    .into(),
             ));
         }
         #[cfg(feature = "cluster")]
@@ -107,66 +108,40 @@ impl ProcessFunctionOperator {
         timer_generation: u64,
         available_bytes: usize,
     ) -> Result<RestoredVnode, DbError> {
-        // Escaped JSON bytes expand by at most six; fixed charges cover entry framing.
-        if bytes.len() > available_bytes.saturating_mul(6).saturating_add(128) {
+        let VnodeImage {
+            activation_sequence,
+            keys,
+        } = vnode_frame::decode(vnode, &self.key_codec, bytes, available_bytes)?;
+        self.check_activation_sequence(vnode, activation_sequence)?;
+        if !keys.is_sorted_by(|left, right| left.0 < right.0) {
             return Err(DbError::Checkpoint(
-                "process vnode frame exceeds state budget".into(),
+                "process vnode keys are repeated or out of order".into(),
             ));
         }
-        let frame: VnodeFrame = serde_json::from_slice(bytes)
-            .map_err(|error| DbError::Checkpoint(format!("decode process vnode: {error}")))?;
-        if frame.codec != STATE_CODEC_VERSION || frame.vnode != vnode {
-            return Err(DbError::Checkpoint(
-                "process vnode codec or identity mismatch".into(),
-            ));
-        }
-        #[cfg(feature = "cluster")]
-        if frame.activation_sequence.is_some() != self.execution.local_id().is_some()
-            || frame.activation_sequence.is_some_and(|sequence| {
-                sequence != 0
-                    && (sequence - 1)
-                        .checked_mul(u64::from(self.vnode_count.get()))
-                        .and_then(|base| base.checked_add(u64::from(vnode)))
-                        .is_none()
-            })
-        {
-            return Err(DbError::Checkpoint(
-                "process vnode activation sequence is missing, incompatible, or exhausted".into(),
-            ));
-        }
-        let mut previous: Option<Vec<u8>> = None;
         let mut restored = RestoredVnode {
-            state: FxHashMap::default(),
+            state: FxHashMap::with_capacity_and_hasher(keys.len(), rustc_hash::FxBuildHasher),
             #[cfg(feature = "cluster")]
-            activation_sequence: frame.activation_sequence,
+            activation_sequence,
             due: BTreeSet::new(),
             live_bytes: 0,
         };
-        for (key, state) in frame.entries {
-            let encoded_key = self
-                .key_codec
-                .encode_columns(&[Arc::new(StringArray::from(vec![state.key_text.as_str()]))])
-                .map_err(|error| {
-                    DbError::Checkpoint(format!("encode restored process key: {error}"))
-                })?;
-            if previous
-                .as_deref()
-                .is_some_and(|before| before >= key.as_slice())
-                || self.vnode_for(&key) != vnode as usize
-                || state.is_empty()
-                || encoded_key.row(0).data() != key.as_slice()
-            {
+        for (key, state) in keys {
+            if self.vnode_for(&key) != vnode as usize || state.is_empty() {
                 return Err(DbError::Checkpoint(
-                    "invalid process vnode key roster".into(),
+                    "process vnode holds an empty key or a key of another vnode".into(),
                 ));
             }
-            previous = Some(key.clone());
             for (name, timer) in &state.timers {
-                if !self.descriptor.timer_names.contains(name)
-                    || timer.generation > timer_generation
-                {
+                if !self.descriptor.timer_names.contains(name) {
+                    return Err(DbError::Checkpoint(format!(
+                        "process function '{}' no longer declares timer '{name}', which the \
+                         checkpoint still holds; declare it until it has fired",
+                        self.descriptor.function_id
+                    )));
+                }
+                if timer.generation > timer_generation {
                     return Err(DbError::Checkpoint(
-                        "invalid process timer in checkpoint".into(),
+                        "process timer is newer than its checkpoint".into(),
                     ));
                 }
             }
@@ -191,5 +166,25 @@ impl ProcessFunctionOperator {
             restored.state.insert(key, state);
         }
         Ok(restored)
+    }
+
+    fn check_activation_sequence(&self, vnode: u32, sequence: Option<u64>) -> Result<(), DbError> {
+        #[cfg(feature = "cluster")]
+        let is_clustered = self.execution.local_id().is_some();
+        #[cfg(not(feature = "cluster"))]
+        let is_clustered = false;
+        let is_exhausted = sequence.is_some_and(|sequence| {
+            sequence != 0
+                && (sequence - 1)
+                    .checked_mul(u64::from(self.vnode_count.get()))
+                    .and_then(|base| base.checked_add(u64::from(vnode)))
+                    .is_none()
+        });
+        if sequence.is_some() != is_clustered || is_exhausted {
+            return Err(DbError::Checkpoint(
+                "process vnode activation sequence is missing, incompatible, or exhausted".into(),
+            ));
+        }
+        Ok(())
     }
 }

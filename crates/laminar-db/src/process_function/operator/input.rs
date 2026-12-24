@@ -141,8 +141,8 @@ impl ProcessFunctionOperator {
     pub(super) fn count_late_rows(&self, input: &KeyedInput<'_>) {
         let late = input.late_rows(self.watermark_us);
         if late > 0 {
-            if let Some(counter) = &self.late_rows {
-                counter.inc_by(late as u64);
+            if let Some(dropped) = &self.dropped_input {
+                dropped.late_rows.inc_by(late as u64);
             }
         }
     }

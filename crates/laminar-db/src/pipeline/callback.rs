@@ -301,6 +301,8 @@ mod source_barrier_tests {
 pub enum SkipReason {
     /// A sink write timed out; skip to keep the replay window intact.
     PreservingReplayWindowAfterSinkTimeout,
+    /// Due timers outlasted the drain; the pipeline goes on and a later attempt takes the cut.
+    TimerCatchUp,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -309,8 +311,22 @@ impl std::fmt::Display for SkipReason {
             SkipReason::PreservingReplayWindowAfterSinkTimeout => {
                 "preserving_replay_window_after_sink_timeout"
             }
+            SkipReason::TimerCatchUp => "timer_catch_up",
         })
     }
+}
+
+/// How a checkpoint drain that met no error ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointDrain {
+    /// Every input that belongs to the cut is applied.
+    Complete {
+        /// Whether the drain had anything to do.
+        made_progress: bool,
+    },
+    /// Work is left behind, so no cut may be taken. Neither a cluster nor an exactly-once pipeline
+    /// gives way: abandoning the attempt would roll back the sinks of the latter.
+    GaveWay(SkipReason),
 }
 
 /// Outcome of a barrier-aligned checkpoint attempt.
@@ -597,7 +613,7 @@ pub trait PipelineCallback: Send + 'static {
     async fn drain_checkpoint_edges_until(
         &mut self,
         deadline: tokio::time::Instant,
-    ) -> Result<(), CycleError>;
+    ) -> Result<CheckpointDrain, CycleError>;
 
     /// Push cycle results to stream subscriptions.
     ///

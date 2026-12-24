@@ -111,42 +111,32 @@ own admitted paths. Feature flags and checkpoints alone do not give exactly-once
 
 Embedded databases can register a trusted native Rust handler or a connected loopback Rust or
 Python worker before `start()`. Each function consumes one append-only event-time source and
-uses engine-owned keyed state and timers. Local `AtLeastOnce` delivery admits native and remote
-Rust handlers with checkpointing and one append-only connector source declaring
-`SourceReplayOrder::SingleChannelFixedBatches` and deterministic row positions. Singleton and
-splittable placement are admitted locally, with one global physical input channel. Each fixed
-replay batch executes as one input/watermark cut, using its event timestamps and the declared
-out-of-orderness. Poll limits cannot change batch membership. The profile disables coalescing,
-wall-clock idleness, the wall-clock future-skew guard and external watermark advancement;
-inactivity timers therefore need subsequent source input to advance event time.
-Per-partition row positions or raw `SingleChannel` order alone do not qualify; built-in
-connectors leave replay order unspecified. Kafka preserves native partition order;
-FILES discovery order is not retained. Neither qualifies for guaranteed process
-replay. Independent-channel merging belongs to the engine and is not supported. Startup checks
-require durable checkpoint storage and a durable sink when a sink is configured. Replaying input
-after a crash may publish an output again. Supervised Python also admits `AtLeastOnce` in the
-Rust library when reviewed code declares `replay_safe` and its complete package belongs to an
-unprivileged Linux deployment's read-only root image. A separately connected matching client
-does not establish the required lifetime binding. See the
-[Python replay profile](../../python/laminardb_process/README.md#replay-safe-linux-deployment).
-Undeclared Python remains `BestEffort`. Multiple logical sources remain unsupported.
-Single-owner and multi-owner clusters admit native and loopback remote Rust at-least-once with
-splittable placement and the same fixed-batch source profile. Register the deployment binding
-on every owner, then include `process_function_bootstrap_sql()` after source DDL and before
-consumers in the sealed startup catalogue. Qualified supervised Python uses the same state and
-ownership lifecycle. The server installs this binding from `[[process_function]]` and fences
-serving and intake on worker exit. Cluster timers follow committed watermark cuts; checkpoint
-frequency bounds their latency. Package drift, live catalogue changes,
-exactly-once process delivery and distributed subscriptions over process output are rejected.
-See the [account activity example](../../examples/process_account).
+uses engine-owned keyed state and timers.
+
+`AtLeastOnce` delivery needs checkpoints on durable storage, a durable sink if one is configured,
+and an append-only connector source that can be replayed from a checkpoint, such as Kafka or
+`FILES`. A source that the application pushes rows into works only with `BestEffort`. After a crash
+the function's state and timers are restored and the input after the checkpoint is replayed, so an
+output row can be published again. A handler that reads a clock, a random number or an external
+service can publish a different row the second time. The replay decides again which rows are late, so
+give the watermark a delay that covers the disorder between partitions or files. `ExactlyOnce` is
+refused, and so is every shipped source in a cluster. See the
+[Python worker package](../../python/laminardb_process/README.md) and the
+[account activity example](../../examples/process_account).
 
 A delivery larger than `max_input_rows` or `max_input_bytes` is applied in several steps. The
 function takes no new input until the last step is done, and a checkpoint waits for it. The
 output limits hold for one handler call, so size them for `max_batch_rows` activations. One row
 above `max_input_bytes`, or a call above an output limit, is an error.
 
-A row older than the function's watermark is dropped and counted in
-`process_late_rows_total{operator}`; the manifest field `late_event_policy` still reads `reject`.
+A handler returns `ProcessActivationResult::failed` for a record that it cannot process. By default
+the pipeline stops and names the record. With `RecordErrorPolicy::Skip` the function drops the row,
+or the timer that fired, counts it in `process_skipped_records_total{operator}` and goes on. An
+`Err` from the handler, a lost worker or an invalid response stops the pipeline under either policy.
+
+A late row is dropped. Its source counts it in `events_dropped_total`, and a function that finds a
+row older than its own watermark counts it in `process_late_rows_total{operator}`.
+
 Timers fire in event-time order once the watermark reaches them. Those that are due fire before the
 next step takes rows and before a checkpoint is taken:
 
@@ -154,10 +144,12 @@ next step takes rows and before a checkpoint is taken:
   fires after the rows of the same step, so a later one of them can still replace or cancel it.
 - A timer callback may set a timer only later than its own time. A periodic timer therefore fires
   once for every period that the watermark passes. After a long gap in event time, sources pause
-  until those callbacks have run. Outside a cluster, no checkpoint starts before then. In a
-  cluster, or when the checkpoint had already started, it fails if they outlast its timeout. That is
-  a pipeline fault, and a supervised pipeline restarts from the checkpoint before it. In a cluster
-  the restart can meet the same gap again, so set a checkpoint timeout longer than the catch-up.
+  until those callbacks have run. Outside a cluster, no checkpoint starts before then, and one that
+  had already started is skipped when they take more than half of its remaining time. It counts in
+  `checkpoints_failed_total` and stays due. In a cluster the checkpoint fails if they outlast its
+  timeout, and the restart can meet the same gap again, so set a checkpoint timeout longer than the
+  catch-up. Keep `event_time_max_future_skew` above zero: zero lets a single row with a wrong,
+  far-future time start a catch-up that hardly ends.
 
 Local subscriptions use in-memory replay history. Cluster subscriptions expose committed output
 for materialised views and, partition-ordered, for certified non-windowed keyed aggregates.

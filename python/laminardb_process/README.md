@@ -81,17 +81,12 @@ cargo test -p laminar-db --no-default-features --features process-remote,files -
 ```
 
 The local Rust API can register a connected loopback Rust or Python worker into
-an embedded best-effort pipeline. The example uses the Python supervisor and a
-running database. Embedded registration also accepts an append-only connector
-source. When that connector can resume from a committed cursor, a fresh database
-and worker can replay input that was pending at worker exit. The focused
-`replayable_source_replays_pending_input_after_python_worker_exit` test exercises
-this with a deterministic local connector. A separate test uses the production
-`FILES` source and durable file sink, exits a real Python worker during a
-pending call, and verifies replay and both published outputs. A Rust reference
-worker test terminates the whole host process during a pending file input and
-checks fresh-host recovery. These paths remain admitted as `best_effort`;
-stronger delivery requires its own admission and recovery qualification.
+an embedded pipeline. The example uses the Python supervisor and a running
+database. Embedded registration also accepts an append-only connector source.
+When that connector can resume from a committed cursor, a fresh database and
+worker replay the input that was pending when the worker or the host process
+exited; the tests above cover both with the `FILES` source and a file sink. See
+[Delivery guarantees](#delivery-guarantees).
 
 ## Single-node server
 
@@ -139,24 +134,23 @@ Use a dedicated local `[checkpoint].url` for a restartable deployment. On
 restart, the same config and immutable artefacts must be present so the
 checkpoint binding can be verified. A committed state/timer checkpoint can be
 restored by a new server and worker; the direct source cannot replay input
-that was not committed. This route admits only single-node `best_effort`
-execution. Worker loss during a call faults the pipeline; an idle worker loss
+that was not committed. Worker loss during a call faults the pipeline; an idle worker loss
 is observed by the server even without another call. The server revokes serving,
 stops the database and exits with an error after either loss. A process manager
 can restart the entire server with the same checkpoint and artefacts. There is
 no in-place worker replacement, and uncommitted direct-source input is lost.
-For replayable server input, use the [replay-safe Linux deployment](#replay-safe-linux-deployment)
-profile below. The HTTP control API uses the
+For replayable server input, set `server.delivery = "at_least_once"` and create a
+replayable connector source in `source_sql`; see [Delivery guarantees](#delivery-guarantees).
+The HTTP control API uses the
 existing console bearer token policy; configure `server.console_token` before
 binding it beyond loopback.
 
-The v1 manifest fixes schema, key, timer names, resource limits, runtime and an
+The manifest fixes schema, key, timer names, resource limits, runtime and an
 implementation digest. The worker checks the canonical manifest digest on every
 invocation; one final file newline is ignored. `LocalPythonWorker` verifies the
 direct handler file before launch. The child checks the same digest and executes
 the verified source bytes, including when a stale Python bytecode cache exists.
-Imported modules and data still need an immutable package binding before replay
-claims. The supervised child uses the handler directory and configured
+The supervised child uses the handler directory and configured
 `python_paths`; it ignores the host's `PYTHONPATH`, Python user site, implicit
 current-directory imports, and `PYTHONHOME`. Install dependencies into the
 selected virtual environment or provide explicit import roots. One invocation
@@ -169,164 +163,69 @@ watermark, and the timer fires after the rows of the same engine step. A timer
 callback must set a later timer than its own `event_time_us`, otherwise the
 worker rejects the result. A periodic timer therefore fires once for every
 period that the watermark passes. Rows older than the watermark do not reach the
-handler; the engine counts them in `process_late_rows_total`. The manifest field
-`late_event_policy` still reads `reject`.
+handler. The engine counts them in `events_dropped_total` when they are late at
+the source, and in `process_late_rows_total` when they are late at the function.
+
+Return `ActivationResult.failed(activation.id, "reason")` for a record that the
+handler cannot process. The manifest's `record_error_policy` decides what follows:
+
+- `fail` stops the pipeline and names the record. A restart meets the same record
+  again, so fix the handler first.
+- `skip` drops the row, or the timer that fired, and counts it in
+  `process_skipped_records_total`. State, other timers and output stay as they were.
+
+An exception, a lost worker or an invalid response stops the pipeline under either
+policy, because the engine cannot tell which record caused it. A single-node server
+then restarts it from the last checkpoint, as often as its `[supervision]` section
+allows, so return `failed` for a record that no retry can process.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
 of one handler call, so size them for `max_batch_rows` activations.
 
-## Environment binding
+## Delivery guarantees
 
-An optional `python_environment` in the function manifest binds the selected
-interpreter, `module:function` entry point, complete runtime tree and ordered
-import trees. `LocalPythonWorkerConfig.runtime_root` and the server's
-`[[process_function]].runtime_root` enable verification before spawning the worker.
-The handler directory is the first import tree; `python_paths` supplies the rest
-in order. A changed, added or missing file changes the binding. Checkpoints and
-pipeline identity include it, so rebuilding dependencies requires a new binding
-and cannot restore state from the previous package.
+| Mode | `best_effort` | `at_least_once` | `exactly_once` |
+|---|---|---|---|
+| Embedded, single-node server | An append-only source | A replayable append-only connector source, checkpoints on durable storage and an at-least-once sink | Refused |
+| Cluster | Refused | Refused for now | Refused |
 
-Use a self-contained CPython 3.13 installation. Bound startup uses `-I -S -B`,
-checks that the interpreter's standard-library paths remain inside `runtime_root`,
-then adds only the declared import roots. Virtual environments whose standard
-library lives outside that root are rejected. Site initialisation and bytecode
-writes are disabled. `-X pycache_prefix` points to the interpreter file, so paths
-beneath it cannot contain source caches. This applies before bootstrap, including
-the initial `encodings` import. Filesystem source modules compile from source;
-neither timestamp nor hash caches in `__pycache__` can override it. The launcher
-uses the already inventoried executable, adding no file handles. Frozen modules,
-sourceless `.pyc` modules and ZIP imports keep their interpreter behaviour and
-their containing files remain in the bound inventory. See
-[CPython's cache-prefix behaviour](https://docs.python.org/3.13/library/sys.html#sys.pycache_prefix) and the
-[Python 3.13 command-line controls](https://docs.python.org/3.13/using/cmdline.html).
+After a failure, at-least-once restores state and timers from the last checkpoint and replays the
+input that followed it. Each input row that is not late changes the state once, but output rows can
+be published again. A handler whose results depend on more than the activation and its state, such as
+the clock, a random number or an external service, can publish a different row the second time.
 
-The packaging command writes a new canonical manifest from an existing function
-contract. Keep the output outside every hashed tree to avoid a self-reference.
-For example, on PowerShell with Python installed at `C:/Python313`:
+A checkpoint is one consistent cut over the source positions, the state and the timers. It does not
+record the order in which rows of different keys, or of different source partitions, arrived. The
+replay can therefore see them in another order, and a row that was on time before the failure can be
+late after it. To keep such rows:
 
-```powershell
-$runtimeRoot = 'C:/Python313'
-$python = Join-Path $runtimeRoot 'python.exe'
-$package = Join-Path (Resolve-Path target).Path 'process-package'
-$handlers = Join-Path $package 'handlers'
-$dependencies = Join-Path $package 'deps'
-New-Item -ItemType Directory -Path $handlers | Out-Null
-Copy-Item examples/process_python/handler.py $handlers
-& $python -m pip install --target $dependencies -r python/laminardb_process/requirements.lock
-& $python -m pip install --target $dependencies --no-deps ./python/laminardb_process
-cargo run -p laminar-db --no-default-features --features process-remote --example package_process_python -- `
-  examples/process_python/manifest.json (Join-Path $package 'manifest.json') `
-  $runtimeRoot $python (Join-Path $handlers 'handler.py') handle $dependencies
+- Give the source's `WATERMARK` a delay that covers the disorder between its partitions or files.
+- Name the files of a `FILES` source in event-time order. After a restart it reads the unread ones in
+  path order.
+- Keep `source_idle_timeout`, if it is set, longer than a partition needs to catch up.
+
+## Changing a handler
+
+`implementation_digest` is the SHA-256 of the handler file. After an edit, write the new digest to
+the manifest, or the worker does not start:
+
+```bash
+sha256sum handler.py
 ```
 
-For embedded use, pass the generated manifest, handler file, interpreter,
-`runtime_root`, and dependency directory to `LocalPythonWorker::start`. For a
-server config saved in the package directory, set these fields in its existing
-`[[process_function]]` entry:
+Stop the pipeline, deploy the new files and start it again. The new version continues the state and
+the timers of the last checkpoint. The function id, `pipeline_state_id`, schemas, key, event-time
+columns and state name must stay the same. To change one of them, start with a new checkpoint
+location.
 
-```toml
-manifest = "manifest.json"
-handler_file = "handlers/handler.py"
-function = "handle"
-python = "C:/Python313/python.exe"
-runtime_root = "C:/Python313"
-python_paths = ["deps"]
-```
+The new version may also change `record_error_policy`, `limits` and `timer_names`. The database
+refuses to start when the stored state is above the new limits, or when a stored timer has a name
+that `timer_names` no longer lists. To retire a periodic timer, first deploy a version that lists it
+but no longer sets it, and remove the name once the last one has fired.
 
-The inventory accepts at most 16 import roots, 32,768 total file/directory entries,
-4 GiB total file bytes and 512 MiB per file; overlapping trees consume the budget
-again. Paths must be UTF-8 and at most 1,024 bytes relative to their root. Links,
-Windows reparse points (including configured path ancestors) and special files
-are rejected. Configured paths allow at most 128 ancestors. All files, data and
-empty directories are included. Hashing runs on a blocking startup task, with no new
-per-record work. Identical trees may move while retaining their identity.
-
-On Windows, bound supervision opens inventoried files with read sharing only,
-hashes those handles, and retains them during startup and execution. It also
-retains the manifest, inventoried directories and configured path ancestors.
-Ancestors are opened from the filesystem root downward before canonicalisation
-can erase a link. Read access to those directories is required. Existing writers
-reject startup; later edits, deletion and replacement of held entries fail with a
-sharing violation. Read access remains available for imports and native loaders.
-Normal shutdown, failed readiness and cancelled startup reap the child before
-releasing the handles. Packaging releases its temporary handles when capture
-returns. See [Windows file sharing](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew).
-
-The tree and path-depth limits bound this retention to fewer than 38,000 handles;
-process, socket and unrelated engine handles are additional. Other operating
-systems validate ancestors and retain startup drift checking without enforced
-sharing.
-
-The deployment must still be quiescent and trusted. Directory additions and
-metadata are not sealed. Mutable filesystem timestamps no longer select source
-bytecode caches under the standard filesystem importer.
-Abrupt host termination releases the guards.
-Handler changes to import controls, external data and libraries loaded
-from outside the declared trees are not protected. This does not establish the
-complete immutable dependency closure. This environment binding alone supports
-`BestEffort` delivery in embedded and single-node modes.
-
-### Replay-safe Linux deployment
-
-The Rust library and server admit supervised Python with `AtLeastOnce` delivery in
-embedded, single-node and cluster mode when the manifest declares `"determinism":"replay_safe"`.
-This is a reviewed trusted-code contract: results must depend only on activations
-and managed state. The handler must not read external data, use wall-clock time
-or randomness, perform external writes, or keep business state in worker globals.
-It is not a sandbox or an attestation of handler behaviour.
-
-Package the complete interpreter, dependencies and handler with the existing
-`package_process_python` command, placing `--replay-safe` before its paths. Deploy
-the manifest and all bound trees inside the same Linux root image. Start the
-engine with a read-only root filesystem, a non-root user, no effective Linux
-capabilities and `no-new-privileges`. Read-only bind mounts from other filesystems
-are rejected because another mount may permit changes to their contents. Writable
-temporary and checkpoint mounts must remain outside the bound package.
-
-The supervisor verifies every inventoried path, clears inherited environment
-variables and fixes `PYTHONHASHSEED=0`. It supplies a private lifetime binding to
-the connected client and revokes it when the child exits. Connecting separately
-to a matching worker does not establish this binding. Host administrators and
-the deployment image remain trusted. Retain the same resolved image digest on
-every owner and across recovery; the package hash does not attest system libraries.
-The code review must include native extension dependencies and lazy imports.
-
-The source must reproduce one physical channel in fixed replay batches with
-deterministic row positions and watermark cuts. Built-in sources currently lack
-that replay contract, so they are rejected for at-least-once process execution
-in every mode. Kafka's native partition offsets do not establish a global replay
-order or fixed watermark cuts. The engine's independent-channel merge remains
-unsupported. Best-effort process execution is available in embedded and
-single-node mode.
-
-Cluster startup registers the
-same package on every owner before sealing its invocation DDL; source ownership
-must follow the certified assignment. Replay tests cover matching callback IDs,
-managed state and timers after worker restart and committed vnode rescale.
-For server deployments, set `server.delivery = "at_least_once"` and configure the
-same `[[process_function]]` package on every owner. Its `source_sql` supplies the
-replayable source; a configured sink must support durable at-least-once delivery.
-Cluster mode uses a shared checkpoint URL. The server binds workers before sealing
-the startup catalogue and fences intake and serving if a worker exits, including
-while idle. A process manager can restart with the same package and committed
-checkpoints. Cluster timers advance from committed watermark cuts, so checkpoint
-frequency also bounds timer latency. Uncommitted output may be replayed.
-Exactly-once process delivery remains rejected.
-Windows and macOS retain the best-effort profile.
-
-To run the environment-bound Rust regressions, set `LAMINAR_PROCESS_PYTHON` to
-an explicit interpreter file and `LAMINAR_PROCESS_PYTHON_RUNTIME_ROOT` to its
-installation root. Set `LAMINAR_PROCESS_PYTHON_DEPS` to the explicit dependency
-directory when packages are not installed in the SDK import root. Bound workers
-do not use global site packages. The database test verifies matching-package
-recovery, rejection of dependency drift, and checkpoint rejection after a
-dependency rebuild; the configured server test exercises SQL input and recovery.
-Windows regressions also verify denied edits, successful lazy imports, and child
-cleanup with guard release after shutdown, startup cancellation, readiness
-timeout and handler initialisation failure. A configured path beneath a junction
-ancestor is rejected, and deployment-directory renaming remains blocked through
-worker execution and succeeds after cleanup.
+Imported modules and installed packages are not part of the digest. Pin them in the image or the
+virtual environment that the worker runs in.
 
 ## Container checkpoint quickstart
 
@@ -382,7 +281,7 @@ After the worker restart, a new engine container restores state and prints
 volume. This demonstrates embedded `BestEffort` recovery from a completed cut;
 the direct source does not replay uncommitted input. The descriptor binds the
 handler and protocol; the saved deployment configuration pins the complete
-images. This does not certify Python replay equivalence or enable cluster mode.
+images.
 
 The worker verifies `handler.py` before loading it. Both images run as UID/GID
 10001. The [Compose configuration](../../examples/process_python/compose.yaml)

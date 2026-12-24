@@ -238,11 +238,9 @@ async fn graph_barrier_alignment_retains_pre_cut_input_until_the_existing_drain_
     assert_eq!(activity_rows(&output)[0].2, 7);
     let (_, vnodes) = materialize(graph.capture_state(u64::MAX).unwrap());
     let bytes = &vnodes.iter().find(|(_, vnode, _)| *vnode == 0).unwrap().2;
-    let vnode: crate::process_function::operator::VnodeFrame =
-        serde_json::from_slice(bytes).unwrap();
-    assert_eq!(
-        vnode.entries[0].1.value,
-        crate::process_function::ValueState::Value(7)
-    );
-    assert_eq!(vnode.entries[0].1.timers.len(), 1);
+    let codec = PartitionKeyCodecV1::try_new([arrow_schema::DataType::Utf8]).unwrap();
+    let image = vnode_frame::decode(0, &codec, bytes, usize::MAX).unwrap();
+    let (_, state) = &image.keys[0];
+    assert_eq!(state.value, crate::process_function::ValueState::Value(7));
+    assert_eq!(state.timers.len(), 1);
 }

@@ -29,6 +29,9 @@ pub(crate) struct FlowMetrics {
     /// Rows a process function dropped because they were older than its watermark. Label:
     /// `operator`.
     pub(crate) process_late_rows_total: IntCounterVec,
+    /// Rows and timers a process function skipped because its handler reported an error. Label:
+    /// `operator`.
+    pub(crate) process_skipped_records_total: IntCounterVec,
     /// Rows of an aggregate's input owned by another node (`input`) and the rows it put on the
     /// wire for them (`sent`). Labels: `operator`, `form`.
     #[cfg(feature = "cluster")]
@@ -166,6 +169,17 @@ impl FlowMetrics {
                 )
                 .unwrap(),
             ),
+            process_skipped_records_total: register(
+                registry,
+                IntCounterVec::new(
+                    Opts::new(
+                        "process_skipped_records_total",
+                        "Rows and timers a process function skipped because its handler reported an error",
+                    ),
+                    &["operator"],
+                )
+                .unwrap(),
+            ),
             #[cfg(feature = "cluster")]
             aggregate_shuffle_rows_total: register(
                 registry,
@@ -229,9 +243,12 @@ mod tests {
         ] {
             gauge.with_label_values(&["agg"]).set(0);
         }
-        flow.process_late_rows_total
-            .with_label_values(&["process"])
-            .inc();
+        for counter in [
+            &flow.process_late_rows_total,
+            &flow.process_skipped_records_total,
+        ] {
+            counter.with_label_values(&["process"]).inc();
+        }
         #[cfg(feature = "cluster")]
         flow.aggregate_shuffle_rows_total
             .with_label_values(&["agg", "input"])
@@ -251,6 +268,7 @@ mod tests {
             "memory_budget_bytes",
             "subscription_log_bytes",
             "process_late_rows_total",
+            "process_skipped_records_total",
             #[cfg(feature = "cluster")]
             "aggregate_shuffle_rows_total",
             "vnode_state_bytes_max",

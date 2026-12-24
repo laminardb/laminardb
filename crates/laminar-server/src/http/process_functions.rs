@@ -6,6 +6,8 @@ use axum::extract::State;
 use axum::Json;
 use serde::Serialize;
 
+use laminar_db::process_function::MANIFEST_VERSION;
+
 use super::state::AppState;
 
 #[derive(Serialize)]
@@ -31,7 +33,7 @@ pub(super) async fn list_process_functions(
             source: binding.source_name,
             function_id: binding.descriptor.function_id,
             pipeline_state_id: binding.descriptor.pipeline_state_id,
-            descriptor_version: binding.descriptor.version,
+            descriptor_version: MANIFEST_VERSION,
             implementation_digest: binding.descriptor.implementation_digest,
             runtime: match binding.descriptor.runtime {
                 laminar_db::process_function::ProcessRuntime::NativeRust => "native_rust",

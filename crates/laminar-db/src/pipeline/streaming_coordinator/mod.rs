@@ -40,8 +40,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::callback::{
     BarrierOutcome, CheckpointAssignmentAdmission, CheckpointCompletion, CheckpointControlOutcome,
-    CheckpointControlWake, CycleError, CycleOutcome, PipelineCallback, PortHeadroom,
-    SourceBarrierControl, SourceBarrierSignal, SourceRegistration,
+    CheckpointControlWake, CheckpointDrain, CycleError, CycleOutcome, PipelineCallback,
+    PortHeadroom, SkipReason, SourceBarrierControl, SourceBarrierSignal, SourceRegistration,
 };
 #[cfg(test)]
 use super::config::CheckpointSchedule;

@@ -3,13 +3,14 @@
 //! The engine owns every value and timer. A handler receives immutable activation snapshots and
 //! returns proposed changes; its private memory is never authoritative. Native handlers execute
 //! on the compute thread and must be trusted, bounded, and nonblocking. The optional remote
-//! transport is restricted to loopback workers on each database host. At-least-once delivery admits
-//! trusted native Rust and remote Rust with one replayable source that reproduces one physical
-//! channel in fixed batches. Each batch defines a reproducible event-time cut; independent-channel
-//! merging remains unadmitted. Cluster execution additionally requires splittable placement and
-//! the same immutable binding in every owner's sealed startup catalog. Supervised replay-safe
-//! Python also requires an unprivileged Linux worker in a read-only root image. Exactly-once
-//! process delivery is unsupported.
+//! transport is restricted to loopback workers on each database host.
+//!
+//! At-least-once delivery takes any replayable, append-only connector source on an embedded or
+//! single-node database with durable checkpoints. A checkpoint holds state, timers, watermarks and
+//! source cursors of one consistent cut, and a restart replays the input after it. The replay may
+//! interleave independent channels differently, so a restart may publish rows again and, with a
+//! handler that is not deterministic, publish different ones. Clusters and exactly-once delivery
+//! are refused.
 
 use std::sync::Arc;
 
@@ -26,19 +27,24 @@ mod registration;
 #[cfg(feature = "process-remote")]
 pub mod remote;
 mod schema;
-mod source_order;
+mod source_admission;
 
 #[cfg(all(test, feature = "cluster"))]
 pub(crate) mod cluster_recovery_tests;
 
+#[cfg(test)]
+mod channel_replay_tests;
+#[cfg(test)]
+mod replay_tests;
+
 #[cfg(feature = "benchmark-internals")]
 pub mod benchmark;
 
-pub(crate) use operator::ProcessFunctionOperator;
+pub use descriptor::MANIFEST_VERSION;
+pub(crate) use operator::{DroppedInputCounters, ProcessFunctionOperator};
 pub(crate) use schema::canonical_fields;
 
-// RECOVERY: v2 binds the complete descriptor; v1 carried only a schema digest.
-pub(crate) const STATE_CODEC_VERSION: u32 = 2;
+pub(crate) const STATE_CODEC_VERSION: u32 = 3;
 
 /// Execution boundary bound by the function manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,25 +57,22 @@ pub enum ProcessRuntime {
     RemotePython,
 }
 
-/// Reviewed handler contract, independent of the pipeline's delivery guarantee.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+/// What a record error does. A handler reports one with [`ProcessActivationResult::failed`]; a
+/// failed call, a lost worker or an invalid response always stops the pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProcessDeterminism {
-    /// No replay equivalence declaration. Existing native and Rust worker profiles are unchanged.
-    #[default]
-    Undeclared,
-    /// Trusted code derives results only from activations and their managed state. External
-    /// reads/writes, wall clock, randomness and worker-local business state are prohibited.
-    /// This is a reviewed code contract, not a sandbox or code-attestation claim.
-    ReplaySafe,
+pub enum RecordErrorPolicy {
+    /// Stop the pipeline. A restart meets the same record again.
+    Fail,
+    /// Drop the row, or the timer that fired, and count it. State, timers and output stay as they
+    /// were.
+    Skip,
 }
 
 /// Immutable, versioned binding for one process function. The initial state codec is an
 /// optional signed 64-bit value; a present null is distinct from absent state.
 #[derive(Clone, Debug)]
 pub struct ProcessFunctionDescriptor {
-    /// Descriptor format version. Currently only 1 is admitted.
-    pub version: u32,
     /// Runtime that executes the immutable implementation.
     pub runtime: ProcessRuntime,
     /// Stable function identity, independent of the output stream name.
@@ -78,14 +81,8 @@ pub struct ProcessFunctionDescriptor {
     pub pipeline_state_id: String,
     /// Hex SHA-256 of the trusted native build or other immutable implementation identity.
     pub implementation_digest: String,
-    /// Effects contract bound into the canonical manifest and checkpoint identity.
-    pub determinism: ProcessDeterminism,
-    /// Optional Python runtime and import-tree identity checked by the local supervisor.
-    /// File hashes detect deployment drift; they do not enforce lifetime immutability.
-    pub python_environment: Option<PythonEnvironmentBinding>,
-    /// Exact input schema admitted from one direct source. V1 retains accepted per-key arrival
-    /// order; timestamps do not sort input. Replayable source positions alone do not define the
-    /// merge order of independent input partitions.
+    /// Exact input schema admitted from one direct source. Rows of one key keep their arrival
+    /// order; timestamps do not sort input.
     pub input_schema: SchemaRef,
     /// Exact append-only output schema.
     pub output_schema: SchemaRef,
@@ -101,23 +98,8 @@ pub struct ProcessFunctionDescriptor {
     pub timer_names: Vec<String>,
     /// Hard execution and retained-state limits.
     pub limits: ProcessFunctionLimits,
-}
-
-/// Versioned file-tree binding for a supervised Python deployment. Absolute installation
-/// paths are excluded so an identical package can move without changing checkpoint identity.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PythonEnvironmentBinding {
-    /// Tree fingerprint format. Currently only 1 is admitted.
-    pub version: u32,
-    /// Selected interpreter's UTF-8 path relative to the runtime root, using `/` separators.
-    pub executable: String,
-    /// Exact top-level handler module and callable, written as `module:function`.
-    pub handler: String,
-    /// Lowercase hex SHA-256 of the complete runtime tree, including bytecode and native files.
-    pub runtime_sha256: String,
-    /// Ordered tree digests: handler directory first, then the configured import roots.
-    pub import_roots_sha256: Vec<String>,
+    /// What a record error does.
+    pub record_error_policy: RecordErrorPolicy,
 }
 
 /// Per-function bounds, enforced before accepting a handler response.
@@ -200,15 +182,13 @@ pub enum ProcessCallback {
     },
 }
 
-/// One engine-assigned activation. Local `id` values follow the checkpointed operator sequence.
-/// Private cluster execution encodes a checkpointed vnode sequence and its fixed vnode index;
-/// replay identity requires the same callback order within that vnode. The key is the canonical
-/// partition ABI encoding and must never be rehashed by the handler.
-/// Preserving these IDs also requires the same watermark cuts relative to input and timer
-/// callbacks. V1 does not certify deterministic replay of an independent-channel merge.
+/// One engine-assigned activation. Local `id` values follow the checkpointed operator sequence;
+/// private cluster execution encodes a checkpointed vnode sequence and its fixed vnode index.
+/// The key is the canonical partition ABI encoding and must never be rehashed by the handler.
 #[derive(Clone, Debug)]
 pub struct ProcessActivation {
-    /// Logical callback identity within the pipeline and operator, subject to its replay order.
+    /// Callback identity within the pipeline and operator. A replay that interleaves channels
+    /// differently may give the same row another id.
     pub id: u64,
     /// Host-assigned canonical key bytes.
     pub key: Arc<[u8]>,
@@ -252,6 +232,22 @@ pub struct ProcessActivationResult {
     pub value: ValueMutation,
     /// Ordered timer operations for this key.
     pub timers: Vec<TimerOperation>,
+    /// Why the handler could not process this record. The other fields must then propose nothing.
+    pub error: Option<String>,
+}
+
+impl ProcessActivationResult {
+    /// Report a record error, which the function's [`RecordErrorPolicy`] decides on.
+    #[must_use]
+    pub fn failed(activation_id: u64, error: impl Into<String>) -> Self {
+        Self {
+            activation_id,
+            output: Vec::new(),
+            value: ValueMutation::Unchanged,
+            timers: Vec::new(),
+            error: Some(error.into()),
+        }
+    }
 }
 
 /// Trusted, synchronous native handler. A call contains at most one activation for each key.
@@ -262,8 +258,8 @@ pub trait NativeProcessFunction: Send + Sync + 'static {
     /// Compute proposed outputs and mutations without external side effects.
     ///
     /// # Errors
-    /// Return an error for an invalid input or a failed computation. The engine keeps the
-    /// invocation unaccepted and replays from its last committed checkpoint when necessary.
+    /// An error discards the whole call and stops the pipeline. Report a record that cannot be
+    /// processed with [`ProcessActivationResult::failed`] instead.
     fn invoke(
         &self,
         activations: &[ProcessActivation],
@@ -283,24 +279,6 @@ pub(crate) enum ProcessHandler {
     Native(Arc<dyn NativeProcessFunction>),
     #[cfg(feature = "process-remote")]
     Remote(Arc<remote::RemoteProcessClient>),
-}
-
-impl ProcessHandler {
-    pub(crate) fn supports_replay(&self, descriptor: &ProcessFunctionDescriptor) -> bool {
-        if descriptor.runtime != ProcessRuntime::RemotePython {
-            return true;
-        }
-        if descriptor.determinism != ProcessDeterminism::ReplaySafe
-            || descriptor.python_environment.is_none()
-        {
-            return false;
-        }
-        match self {
-            #[cfg(feature = "process-remote")]
-            Self::Remote(client) => client.has_python_replay_binding(),
-            Self::Native(_) => false,
-        }
-    }
 }
 
 /// Registered function and its input/output stream binding.

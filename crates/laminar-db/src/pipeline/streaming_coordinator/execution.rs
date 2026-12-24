@@ -1,10 +1,10 @@
 //! Mechanically extracted coordinator responsibility.
 
 use super::{
-    wait_coordinator_delay, CheckpointCompletion, CheckpointControlWake, CoordinatorRunState,
-    CoordinatorWait, CoordinatorWaitAction, CoordinatorWake, CycleError, ExitReason,
-    ForceCheckpointRequest, Instant, PipelineCallback, SourceHandle, StreamingCoordinator,
-    IDLE_TIMEOUT,
+    wait_coordinator_delay, CheckpointCompletion, CheckpointControlWake, CheckpointDrain,
+    CoordinatorRunState, CoordinatorWait, CoordinatorWaitAction, CoordinatorWake, CycleError,
+    ExitReason, ForceCheckpointRequest, Instant, PipelineCallback, SourceHandle,
+    StreamingCoordinator, IDLE_TIMEOUT,
 };
 
 impl StreamingCoordinator {
@@ -167,50 +167,70 @@ impl StreamingCoordinator {
         })
     }
 
+    /// Finish input that an earlier cycle deferred, so that a pending barrier behind it can align.
+    /// Returns `false` when the pipeline must stop.
+    pub(super) async fn drain_replay_before_barrier<C: PipelineCallback>(
+        &mut self,
+        callback: &mut C,
+        state: &mut CoordinatorRunState,
+    ) -> bool {
+        if !self.replay_pending || !self.pending_barrier.active {
+            return true;
+        }
+        let deadline = self
+            .pending_barrier
+            .attempt_deadline(self.config.checkpoint_timeout);
+        let drain = callback.drain_checkpoint_edges_until(deadline).await;
+        if let Err(error) = drain {
+            let reason = error.to_string();
+            let terminal = matches!(&error, CycleError::Halt(_));
+            if terminal {
+                state.halt(reason.clone());
+            }
+            tracing::error!(%error, "checkpoint replay drain failed");
+            if let Err(cleanup) = self
+                .cancel_pending_barrier_for_stop(callback, &reason, true)
+                .await
+            {
+                if terminal {
+                    tracing::warn!(
+                        %cleanup,
+                        "checkpoint cleanup also failed after a permanent replay-drain halt"
+                    );
+                } else {
+                    state.fault = Some(format!(
+                        "{reason}; checkpoint cleanup failed after replay drain: {cleanup}"
+                    ));
+                }
+                return false;
+            }
+            match error {
+                CycleError::Halt(_) => {}
+                CycleError::Fatal(_) | CycleError::Recovery(_) => state.fault = Some(reason),
+            }
+            return false;
+        }
+        if let Ok(CheckpointDrain::GaveWay(reason)) = drain {
+            // The input is still not applied, so its offsets stay pending for later cycles.
+            state.fault = self.skip_pending_barrier(callback, reason).await.err();
+            return state.fault.is_none();
+        }
+        if let Err(error) = self.commit_pending_offsets() {
+            state.fault = Some(error.to_string());
+            return false;
+        }
+        self.replay_pending = false;
+        true
+    }
+
     pub(super) async fn service_background_work<C: PipelineCallback>(
         &mut self,
         callback: &mut C,
         state: &mut CoordinatorRunState,
         checkpoint_control_due: bool,
     ) -> bool {
-        if self.replay_pending && self.pending_barrier.active {
-            let deadline = self
-                .pending_barrier
-                .attempt_deadline(self.config.checkpoint_timeout);
-            if let Err(error) = callback.drain_checkpoint_edges_until(deadline).await {
-                let reason = error.to_string();
-                let terminal = matches!(&error, CycleError::Halt(_));
-                if terminal {
-                    state.halt(reason.clone());
-                }
-                tracing::error!(%error, "checkpoint replay drain failed");
-                if let Err(cleanup) = self
-                    .cancel_pending_barrier_for_stop(callback, &reason, true)
-                    .await
-                {
-                    if terminal {
-                        tracing::warn!(
-                            %cleanup,
-                            "checkpoint cleanup also failed after a permanent replay-drain halt"
-                        );
-                    } else {
-                        state.fault = Some(format!(
-                            "{reason}; checkpoint cleanup failed after replay drain: {cleanup}"
-                        ));
-                    }
-                    return false;
-                }
-                match error {
-                    CycleError::Halt(_) => {}
-                    CycleError::Fatal(_) | CycleError::Recovery(_) => state.fault = Some(reason),
-                }
-                return false;
-            }
-            if let Err(error) = self.commit_pending_offsets() {
-                state.fault = Some(error.to_string());
-                return false;
-            }
-            self.replay_pending = false;
+        if !self.drain_replay_before_barrier(callback, state).await {
+            return false;
         }
 
         for (source_idx, barrier, checkpoint) in &state.barriers {

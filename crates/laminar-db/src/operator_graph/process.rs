@@ -34,11 +34,17 @@ impl OperatorGraph {
             }
         };
         if let Some(prom) = &self.prom {
-            operator.set_late_row_counter(
-                prom.flow
+            let function = [registration.output_name.as_str()];
+            operator.set_dropped_input_counters(crate::process_function::DroppedInputCounters {
+                late_rows: prom
+                    .flow
                     .process_late_rows_total
-                    .with_label_values(&[&registration.output_name]),
-            );
+                    .with_label_values(&function),
+                skipped_records: prom
+                    .flow
+                    .process_skipped_records_total
+                    .with_label_values(&function),
+            });
         }
         #[cfg(feature = "cluster")]
         if let Some(scope) = &self.cluster_shuffle {
