@@ -211,8 +211,8 @@ impl NativeProcessBenchmark {
                     .saturating_add(peer.operator.accepted_activations())
                     .saturating_sub(before);
                 if processed == batch.num_rows() as u64
-                    && !self.operator.checkpoint_drain_pending()
-                    && !peer.operator.checkpoint_drain_pending()
+                    && self.operator.wants_input()
+                    && peer.operator.wants_input()
                 {
                     break Ok(output);
                 }
@@ -256,11 +256,14 @@ async fn cluster_operator(
         .map_err(|error| DbError::Config(error.to_string()))?;
     sender.set_recovery_gen(3);
     receiver.set_recovery_gen(3);
-    operator.require_cluster_execution(
-        "activity",
-        tokio::runtime::Handle::current(),
-        NodeId(node),
-    )?;
+    let scope = ClusterShuffleConfig {
+        registry,
+        sender,
+        receiver,
+        self_id: NodeId(node),
+        topology: None,
+    };
+    operator.require_cluster_execution("activity", tokio::runtime::Handle::current(), &scope)?;
     operator.bind_startup_assignment(
         assignment,
         &owners
@@ -272,13 +275,6 @@ async fn cluster_operator(
             })
             .collect::<Vec<_>>(),
     )?;
-    let scope = ClusterShuffleConfig {
-        registry,
-        sender,
-        receiver,
-        self_id: NodeId(node),
-        topology: None,
-    };
     operator.bind_process_execution_authority(&scope, deadline)?;
     Ok((operator, scope))
 }

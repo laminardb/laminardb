@@ -148,7 +148,7 @@ impl Fixture {
                 .require_cluster_execution(
                     "activity",
                     tokio::runtime::Handle::current(),
-                    self.scope.self_id,
+                    &self.scope,
                 )
                 .unwrap();
         }
@@ -336,7 +336,11 @@ async fn cluster_process_cannot_execute_before_authority_binding_or_transport_ac
     let mut operator =
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     operator
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
         .unwrap();
     let before = state_image(&operator);
     assert!(operator
@@ -411,6 +415,47 @@ async fn transfer_rejects_saturated_single_owner_frontier_without_changing_state
     assert!(error.to_string().contains("exact frontier"), "{error}");
     assert_eq!(state_image(&operator), before);
     assert!(operator.vnode_transition.is_idle());
+}
+
+#[tokio::test]
+async fn a_waiting_node_follows_assignments_that_give_it_no_vnodes() {
+    let fixture = Fixture::new(Uuid::from_u128(7), 7, 3, TTL).await;
+    let mut operator =
+        ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
+    operator
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
+        .unwrap();
+    let before = state_image(&operator);
+    let owned_by_another_node = |version| {
+        let owner = CheckpointParticipant {
+            node_id: 8,
+            boot_incarnation: Uuid::from_u128(8),
+        };
+        CheckpointAssignmentFence::from_owner_map(version, &[8; 4], vec![owner]).unwrap()
+    };
+    for version in [7, 8] {
+        operator
+            .prepare_vnode_transition(crate::operator_graph::ManagedVnodeTransition {
+                predecessor: &owned_by_another_node(version),
+                target: &owned_by_another_node(version + 1),
+                revoked: &rustc_hash::FxHashSet::default(),
+                restores: &[],
+                whole_restores: &[],
+                mode: crate::operator_graph::ManagedVnodeTransitionMode::Live,
+            })
+            .unwrap();
+        operator.publish_vnode_transition();
+        operator.finish_vnode_transition();
+    }
+    assert_eq!(state_image(&operator), before);
+    assert!(matches!(
+        operator.execution,
+        ProcessExecution::AwaitingAssignment { .. }
+    ));
 }
 
 #[tokio::test]

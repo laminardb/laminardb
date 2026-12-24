@@ -79,7 +79,7 @@ async fn isolated_catalog_resolves_installed_process_output_for_sink_admission()
 
 #[cfg(feature = "kafka")]
 #[tokio::test]
-async fn cluster_refuses_a_process_function_over_kafka_before_broker_io() {
+async fn cluster_admits_a_process_function_over_kafka_before_broker_io() {
     use crate::process_function::tests::{descriptor, AccountActivity, KAFKA_SOURCE};
 
     let base = LaminarDB::builder()
@@ -109,16 +109,10 @@ async fn cluster_refuses_a_process_function_over_kafka_before_broker_io() {
             .await
     };
     bootstrap(KAFKA_SOURCE).await.unwrap();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(1), bootstrap(&binding))
+    tokio::time::timeout(std::time::Duration::from_secs(1), bootstrap(&binding))
         .await
-        .expect("the refusal must precede broker I/O")
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("process function in a cluster yet"),
-        "{error}"
-    );
+        .expect("admission must precede broker I/O")
+        .unwrap();
     candidate.shutdown().await.unwrap();
     base.shutdown().await.unwrap();
 }

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{
     Array, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
@@ -508,6 +509,73 @@ fn source(rows: &[(&str, i64, i64)]) -> FxHashMap<Arc<str>, Vec<RecordBatch>> {
     source
 }
 
+pub(crate) const TICK_US: i64 = 1_000;
+
+/// One slow timer callback per key for every period the watermark passes, with its key and time.
+#[derive(Default)]
+pub(crate) struct SlowTicks(parking_lot::Mutex<Vec<(String, i64)>>);
+
+impl SlowTicks {
+    pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
+        let mut binding = descriptor();
+        binding.timer_names = vec!["tick".into()];
+        binding.limits.max_timer_callbacks_per_step = 16;
+        binding
+    }
+
+    pub(crate) fn fired(&self) -> usize {
+        self.0.lock().len()
+    }
+
+    pub(crate) fn times_of(&self, key: &str) -> Vec<i64> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|(fired, _)| fired == key)
+            .map(|(_, at_us)| *at_us)
+            .collect()
+    }
+
+    pub(crate) async fn begin(&self) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.fired() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+impl NativeProcessFunction for SlowTicks {
+    fn invoke(
+        &self,
+        activations: &[ProcessActivation],
+    ) -> Result<Vec<ProcessActivationResult>, DbError> {
+        Ok(activations
+            .iter()
+            .map(|activation| {
+                if matches!(activation.callback, ProcessCallback::Timer { .. }) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    self.0
+                        .lock()
+                        .push((activation.key_text.clone(), activation.event_time_us));
+                }
+                ProcessActivationResult {
+                    activation_id: activation.id,
+                    value: ValueMutation::Set(0),
+                    timers: vec![TimerOperation::Set {
+                        name: "tick".into(),
+                        at_us: activation.event_time_us + TICK_US,
+                    }],
+                    output: Vec::new(),
+                    error: None,
+                }
+            })
+            .collect())
+    }
+}
+
 pub(crate) fn materialize(
     capture: GraphStateCapture,
 ) -> (
@@ -945,6 +1013,39 @@ async fn due_timers_remain_scheduled_after_callback_limit() {
     assert!(!graph.has_deferred_work());
 }
 
+#[tokio::test]
+async fn a_watermark_that_arrives_during_a_timer_catch_up_is_applied_after_it() {
+    let mut binding = descriptor();
+    binding.limits.max_timer_callbacks_per_step = 1;
+    let mut graph = build_graph(binding, Arc::new(AccountActivity))
+        .initialize_managed_state()
+        .await
+        .unwrap();
+    let rows = source(&[("a", 1, 100_000), ("b", 2, 101_000), ("c", 3, 108_000)]);
+    graph.execute_cycle(&rows, 105, None).await.unwrap();
+
+    let mut fired = Vec::new();
+    for watermark in [112, 120] {
+        let output = graph
+            .execute_cycle(&FxHashMap::default(), watermark, None)
+            .await
+            .unwrap();
+        fired.extend(totals(&output["activity"]));
+    }
+    assert_eq!(
+        fired,
+        [1, 2],
+        "the second step continues the first catch-up"
+    );
+    assert!(graph.has_runnable_deferred_work(), "120 still waits");
+    let output = graph
+        .execute_cycle(&FxHashMap::default(), 120, None)
+        .await
+        .unwrap();
+    assert_eq!(totals(&output["activity"]), [3]);
+    assert!(!graph.has_deferred_work());
+}
+
 async fn assert_native_state_and_timer_budget_across_churn() {
     let mut binding = descriptor();
     binding.limits.max_keys = 64;
@@ -1263,7 +1364,7 @@ async fn native_function_emits_through_running_database() {
         .unwrap()
         .push_arrow(input_batch(&[("a", 60, 100_000), ("b", 5, 101_000)]))
         .unwrap();
-    let rows = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let rows = tokio::time::timeout(Duration::from_secs(3), async {
         let mut values = Vec::new();
         while values.len() < 2 {
             match portal.next_frame().await {
@@ -1277,7 +1378,7 @@ async fn native_function_emits_through_running_database() {
     .await
     .unwrap();
     assert_eq!(rows, vec![60, 5]);
-    let forwarded = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let forwarded = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match downstream.next_frame().await {
                 Some(PortalFrame::Batch { batch, .. }) => break batch,
@@ -1299,12 +1400,12 @@ async fn native_function_emits_through_running_database() {
 }
 
 pub(super) async fn wait_for_fault(db: &LaminarDB) -> String {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(fault) = db.last_fault() {
                 return fault;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -1315,7 +1416,7 @@ pub(super) async fn received_rows(
     portal: &mut SubscriptionPortal,
     rows: usize,
 ) -> Vec<RecordBatch> {
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         let mut batches = Vec::new();
         while batches.iter().map(RecordBatch::num_rows).sum::<usize>() < rows {
             match portal.next_frame().await {
@@ -1410,7 +1511,7 @@ async fn native_function_restores_from_database_checkpoint() {
         .unwrap()
         .push_arrow(input_batch(&[("a", 60, 100_000)]))
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match first_portal.next_frame().await {
                 Some(PortalFrame::Batch { .. }) => break,
@@ -1436,7 +1537,7 @@ async fn native_function_restores_from_database_checkpoint() {
         .unwrap()
         .push_arrow(input_batch(&[("a", 50, 102_000)]))
         .unwrap();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match portal.next_frame().await {
                 Some(PortalFrame::Batch { batch, .. }) => break batch,
@@ -1454,7 +1555,7 @@ async fn native_function_restores_from_database_checkpoint() {
         .push_arrow(input_batch(&[("b", 1, 115_000)]))
         .unwrap();
     let mut seen = Vec::new();
-    let timer = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let timer = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match portal.next_frame().await {
                 Some(PortalFrame::Batch { batch, .. }) => {
@@ -2494,7 +2595,6 @@ mod shared_checkpoint {
 #[cfg(feature = "process-remote")]
 pub(crate) mod remote_pipeline {
     use std::path::Path;
-    use std::time::Duration;
 
     use async_trait::async_trait;
     use laminar_connectors::checkpoint::SourceCheckpoint;

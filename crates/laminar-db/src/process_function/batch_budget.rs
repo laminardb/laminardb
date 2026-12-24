@@ -31,6 +31,11 @@ impl BatchBudget {
         }
     }
 
+    #[cfg(feature = "process-remote")]
+    pub(super) fn rows(&self) -> usize {
+        self.rows
+    }
+
     /// Charge a whole batch, or charge nothing and return `false` when it does not fit.
     pub(super) fn try_charge(&mut self, batch: &RecordBatch) -> bool {
         self.try_add(batch.num_rows(), self.charged_bytes(batch))
@@ -82,7 +87,7 @@ impl BatchBudget {
 
 /// Bytes of the batch's own rows. Arrow reports the whole buffer for a slice, and for every
 /// column that was decoded from one shared buffer.
-pub(super) fn batch_bytes(batch: &RecordBatch) -> usize {
+fn batch_bytes(batch: &RecordBatch) -> usize {
     let retained = batch.get_array_memory_size();
     logical_batch_bytes(batch).map_or(retained, |bytes| bytes.min(retained))
 }

@@ -1,16 +1,15 @@
 //! Prepare replacement execution before the graph publishes a vnode transition.
 
 use super::shuffle::{Checkpoint, ProcessShuffle, ShuffleState};
-use super::{ProcessExecution, ProcessExecutionAuthority, ProcessFunctionOperator};
+use super::{Arc, ProcessExecution, ProcessExecutionAuthority, ProcessFunctionOperator};
 use crate::error::DbError;
-use crate::operator_graph::InputFrontier;
-use laminar_core::checkpoint::CheckpointAssignmentFence;
+use crate::operator_graph::{InputFrontier, ManagedVnodeTransition, ManagedVnodeTransitionMode};
 
 impl ProcessExecution {
     pub(in super::super) fn local_id(&self) -> Option<super::NodeId> {
         match self {
             Self::Local => None,
-            Self::AwaitingAssignment { self_id, .. } => Some(*self_id),
+            Self::AwaitingAssignment { config, .. } => Some(config.self_id),
             Self::SingleOwner(authority) | Self::Distributed(authority) => {
                 Some(authority.config.self_id)
             }
@@ -31,38 +30,55 @@ impl ProcessExecution {
 impl ProcessFunctionOperator {
     pub(in super::super) fn prepare_transition_execution(
         &self,
-        target: &CheckpointAssignmentFence,
+        transition: &ManagedVnodeTransition<'_>,
         cut: InputFrontier,
     ) -> Result<(Option<ProcessExecution>, ShuffleState), DbError> {
-        let authority = match &self.execution {
+        let target = transition.target;
+        let (config, deadline, stage, runtime) = match &self.execution {
             ProcessExecution::Local => return Ok((None, ShuffleState::Unbound)),
-            ProcessExecution::AwaitingAssignment { self_id, .. } => {
-                if !target.contains(self_id.0) {
-                    return Err(DbError::Checkpoint(
-                        "process bootstrap has no target ownership".into(),
-                    ));
+            ProcessExecution::AwaitingAssignment {
+                config,
+                stage,
+                runtime,
+            } => {
+                if !matches!(transition.mode, ManagedVnodeTransitionMode::Live) {
+                    if !target.contains(config.self_id.0) {
+                        return Err(DbError::Checkpoint(
+                            "process bootstrap has no target ownership".into(),
+                        ));
+                    }
+                    // Startup binds the authority once the whole graph is restored.
+                    let shuffle = Checkpoint::reassigned(target, config.self_id.0, cut)
+                        .map_or(ShuffleState::Unbound, |checkpoint| {
+                            ShuffleState::Restored(Box::new(checkpoint))
+                        });
+                    return Ok((None, shuffle));
                 }
-                let shuffle = Checkpoint::reassigned(target, self_id.0, cut)
-                    .map_or(ShuffleState::Unbound, |checkpoint| {
-                        ShuffleState::Restored(Box::new(checkpoint))
-                    });
-                return Ok((None, shuffle));
+                let deadline = config.sender.process_lease_deadline().ok_or_else(|| {
+                    DbError::Checkpoint("process execution has no shared lease deadline".into())
+                })?;
+                (config, deadline, stage, runtime)
             }
             ProcessExecution::SingleOwner(authority) | ProcessExecution::Distributed(authority) => {
-                authority
+                (
+                    &authority.config,
+                    Arc::clone(&authority.deadline),
+                    &authority.stage,
+                    &authority.runtime,
+                )
             }
         };
-        if !target.contains(authority.config.self_id.0) {
+        if !target.contains(config.self_id.0) {
             // Keep the retired authority fenced by the new state assignment. No intake can
             // resume after final-owner exit, even if the operator is called outside the graph.
             return Ok((None, ShuffleState::Unbound));
         }
         let replacement = ProcessExecutionAuthority::bind(
-            &authority.config,
+            config,
             target,
-            std::sync::Arc::clone(&authority.deadline),
-            authority.stage.clone(),
-            authority.runtime.clone(),
+            deadline,
+            stage.clone(),
+            runtime.clone(),
         )?;
         replacement.require_current()?;
         if !replacement.is_distributed() {
@@ -71,8 +87,8 @@ impl ProcessFunctionOperator {
                 ShuffleState::Unbound,
             ));
         }
-        let checkpoint = Checkpoint::reassigned(target, authority.config.self_id.0, cut)
-            .ok_or_else(|| {
+        let checkpoint =
+            Checkpoint::reassigned(target, config.self_id.0, cut).ok_or_else(|| {
                 DbError::Checkpoint("process transition has no target peer roster".into())
             })?;
         let restored = ShuffleState::Restored(Box::new(checkpoint));

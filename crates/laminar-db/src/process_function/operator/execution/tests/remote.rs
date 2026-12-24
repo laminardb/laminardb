@@ -291,7 +291,11 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
     )
     .unwrap();
     operator
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
         .unwrap();
     operator
         .restore(OperatorCheckpoint {
@@ -343,7 +347,11 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
     )
     .unwrap();
     restored
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
         .unwrap();
     restored
         .restore(OperatorCheckpoint {
@@ -372,7 +380,11 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
     )
     .unwrap();
     restored
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
         .unwrap();
     restored
         .restore(OperatorCheckpoint { data: metadata })

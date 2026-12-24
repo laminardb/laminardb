@@ -1,6 +1,7 @@
 use super::*;
 use crate::recovery_manager::{ClusterRecoveryTarget, RecoveredState};
 
+mod flow;
 mod node_loss;
 mod ordering;
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,17 +33,44 @@ async fn progress(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<Vec<Recor
                 }
             }
             if graphs.iter_mut().all(|graph| {
-                if !graph.checkpoint_is_quiescent() {
-                    return false;
-                }
-                let (whole, _) = materialize(graph.capture_state(u64::MAX).unwrap());
-                let metadata: serde_json::Value = serde_json::from_slice(&whole[0].1).unwrap();
-                metadata["watermark_us"] == watermark.saturating_mul(1_000)
+                graph.checkpoint_is_quiescent()
+                    && !graph.has_deferred_work()
+                    && captured_watermark_us(graph) == watermark.saturating_mul(1_000)
             }) {
                 return output;
             }
             tokio::task::yield_now().await;
         }
+    })
+    .await
+    .unwrap()
+}
+
+fn captured_watermark_us(graph: &mut OperatorGraph) -> i64 {
+    let (whole, _) = materialize(graph.capture_state(u64::MAX).unwrap());
+    let metadata: serde_json::Value = serde_json::from_slice(&whole[0].1).unwrap();
+    metadata["watermark_us"].as_i64().unwrap()
+}
+
+/// Run each node only until it has taken the watermark, so timers that it made due may be left.
+async fn reach(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<RecordBatch> {
+    tokio::time::timeout(DEADLINE, async {
+        let mut output = Vec::new();
+        let mut behind = graphs.iter_mut().collect::<Vec<_>>();
+        while !behind.is_empty() {
+            for graph in &mut behind {
+                let mut emitted = run_cycle(graph, &rustc_hash::FxHashMap::default(), watermark)
+                    .await
+                    .unwrap();
+                output.extend(emitted.remove("activity").unwrap_or_default());
+            }
+            behind.retain_mut(|graph| {
+                !graph.checkpoint_is_quiescent()
+                    || captured_watermark_us(graph) != watermark.saturating_mul(1_000)
+            });
+            tokio::task::yield_now().await;
+        }
+        output
     })
     .await
     .unwrap()

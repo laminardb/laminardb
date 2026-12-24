@@ -1,6 +1,6 @@
 //! Process bindings are sealed as typed stream DDL; code is supplied by the deployment.
 
-use super::ProcessFunctionRegistration;
+use super::{ProcessFunctionDescriptor, ProcessFunctionRegistration};
 use crate::db::DbState;
 use crate::{DbError, DdlInfo, ExecuteResult, LaminarDB};
 
@@ -15,6 +15,13 @@ impl ProcessFunctionRegistration {
             manifest.replace('\'', "''"),
         ))
     }
+}
+
+fn descriptor_in_ddl(sql: &str) -> Option<ProcessFunctionDescriptor> {
+    let manifest = sql
+        .get(sql.find('{')?..=sql.rfind('}')?)?
+        .replace("''", "'");
+    ProcessFunctionDescriptor::from_manifest_json(manifest.as_bytes()).ok()
 }
 
 impl LaminarDB {
@@ -57,9 +64,15 @@ impl LaminarDB {
         if crate::pipeline_identity::canonical_sql(sql)
             != crate::pipeline_identity::canonical_sql(&registration.catalog_ddl()?)
         {
-            return Err(DbError::Unsupported(
-                "process stream DDL differs from its immutable deployment binding".into(),
-            ));
+            let registered = &registration.descriptor.implementation_digest;
+            let message = match descriptor_in_ddl(sql).map(|sealed| sealed.implementation_digest) {
+                Some(sealed) if sealed != *registered => format!(
+                    "process function '{output_name}' has the handler {registered} on this node, \
+                     but the cluster runs {sealed}; every node needs the same handler"
+                ),
+                _ => "process stream DDL differs from its immutable deployment binding".into(),
+            };
+            return Err(DbError::Unsupported(message));
         }
         self.install_process_function(&registration)?;
         Ok(Some(ExecuteResult::Ddl(DdlInfo {
@@ -150,6 +163,15 @@ mod tests {
                 .contains("immutable deployment binding"));
             assert!(db.catalog.get_stream_entry("activity").is_none());
         }
+        let [registered, sealed] = ["a", "b"].map(|digit| digit.repeat(64));
+        let error = db
+            .create_bound_process_stream(&ddl.replace(&registered, &sealed), "activity")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&registered) && error.contains(&sealed),
+            "{error}"
+        );
         assert!(db
             .register_native_process_function(
                 "activity",

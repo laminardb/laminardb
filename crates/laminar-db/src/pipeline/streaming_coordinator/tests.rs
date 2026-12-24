@@ -1061,7 +1061,7 @@ enum MockLateFilter {
 #[allow(clippy::struct_excessive_bools)]
 struct MockCallback {
     periodic_checkpoints_held: bool,
-    operators_hold_checkpoints: bool,
+    drain_gives_way: bool,
     cycle_count: u32,
     attempt_to_reserve: CheckpointAttempt,
     reserve_error: Option<String>,
@@ -1201,7 +1201,7 @@ impl MockCallback {
                 assignment_ready: true,
             },
             periodic_checkpoints_held: false,
-            operators_hold_checkpoints: false,
+            drain_gives_way: false,
             assignment_fault: None,
             assignment_fence: None,
             assignment_flags: laminar_core::checkpoint::flags::NONE,
@@ -1415,7 +1415,7 @@ impl PipelineCallback for MockCallback {
         if let Some(error) = self.checkpoint_drain_error.take() {
             return Err(error);
         }
-        Ok(if self.operators_hold_checkpoints {
+        Ok(if self.drain_gives_way {
             CheckpointDrain::GaveWay(SkipReason::TimerCatchUp)
         } else {
             CheckpointDrain::Complete {
@@ -1472,10 +1472,6 @@ impl PipelineCallback for MockCallback {
 
     fn periodic_checkpoints_held(&self) -> bool {
         self.periodic_checkpoints_held
-    }
-
-    fn operators_hold_checkpoint_admission(&self) -> bool {
-        self.operators_hold_checkpoints
     }
 
     async fn checkpoint_assignment_for_admission(
@@ -1998,7 +1994,7 @@ async fn runnable_deferred_replay_does_not_wait_for_notify() {
 
 #[tokio::test]
 async fn a_replay_drain_that_gives_way_to_timers_cancels_the_barrier_and_keeps_the_replay() {
-    for holds_checkpoints in [true, false] {
+    for drain_gives_way in [true, false] {
         let (_source_tx, rx) = test_source_channel(1);
         let (_control_tx, control_rx) = mpsc::bounded_async::<crate::pipeline::ControlMsg>(1);
         let mut coordinator = test_coordinator(
@@ -2013,7 +2009,7 @@ async fn a_replay_drain_that_gives_way_to_timers_cancels_the_barrier_and_keeps_t
             .pending_barrier
             .reset(CheckpointAttempt::new(7, 7), 1);
         let mut callback = MockCallback::new();
-        callback.operators_hold_checkpoints = holds_checkpoints;
+        callback.drain_gives_way = drain_gives_way;
         let mut state = idle_run_state();
 
         assert!(
@@ -2022,11 +2018,11 @@ async fn a_replay_drain_that_gives_way_to_timers_cancels_the_barrier_and_keeps_t
                 .await
         );
         assert_eq!(state.fault, None);
-        assert_eq!(coordinator.replay_pending, holds_checkpoints);
-        assert_eq!(coordinator.pending_barrier.active, !holds_checkpoints);
+        assert_eq!(coordinator.replay_pending, drain_gives_way);
+        assert_eq!(coordinator.pending_barrier.active, !drain_gives_way);
         assert_eq!(
             callback.abandoned_attempts.lock().len(),
-            usize::from(holds_checkpoints)
+            usize::from(drain_gives_way)
         );
         assert!(callback.checkpoint_failures.is_empty());
     }
@@ -2048,7 +2044,7 @@ async fn an_aligned_drain_that_gives_way_to_timers_skips_the_attempt_and_leaves_
     let attempt = CheckpointAttempt::new(7, 7);
     coordinator.pending_barrier.reset(attempt, 1);
     let mut callback = MockCallback::new();
-    callback.operators_hold_checkpoints = true;
+    callback.drain_gives_way = true;
 
     let barrier = CheckpointBarrier::new(attempt.checkpoint_id, attempt.epoch);
     coordinator
@@ -2078,7 +2074,7 @@ async fn a_source_less_drain_that_gives_way_to_timers_skips_the_attempt_and_leav
         deadline: tokio::time::Instant::now() + Duration::from_secs(60),
     };
     let mut callback = MockCallback::new();
-    callback.operators_hold_checkpoints = true;
+    callback.drain_gives_way = true;
 
     coordinator
         .admit_source_less_checkpoint(&mut callback, &mut admission)
@@ -3885,33 +3881,6 @@ async fn intake_reopen_restarts_periodic_cadence_without_delaying_manual_handoff
         .expect("manual HANDOFF must remain immediately eligible after intake reopens");
     assert!(handoff.manual);
     assert_ne!(handoff.flags & laminar_core::checkpoint::flags::HANDOFF, 0);
-}
-
-#[tokio::test]
-async fn operator_work_defers_periodic_and_manual_admission() {
-    let interval = Duration::from_millis(250);
-    let mut periodic = admission_coordinator(Vec::new());
-    periodic.config.checkpoint_schedule = CheckpointSchedule::Periodic(interval);
-    periodic.last_checkpoint = Instant::now() - interval;
-    let mut manual = admission_coordinator(Vec::new());
-    let (reply_tx, _reply_rx) = crossfire::oneshot::oneshot();
-    let (request, _reservation_wait) = unreserved_manual_request(reply_tx);
-    manual.manual_waiting.push(request);
-    let mut callback = MockCallback::new();
-
-    for coordinator in [&mut periodic, &mut manual] {
-        callback.operators_hold_checkpoints = true;
-        assert!(coordinator
-            .checkpoint_admission(&mut callback)
-            .await
-            .is_none());
-
-        callback.operators_hold_checkpoints = false;
-        assert!(coordinator
-            .checkpoint_admission(&mut callback)
-            .await
-            .is_some());
-    }
 }
 
 #[tokio::test]

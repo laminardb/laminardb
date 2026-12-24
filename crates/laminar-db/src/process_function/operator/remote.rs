@@ -80,6 +80,14 @@ impl Drop for CompletionGuard {
     }
 }
 
+/// The output of a step's finished calls. A call covers the keys of one vnode, so its output alone
+/// is too small for a sink that waits for its broker per batch.
+struct HeldOutput {
+    output: StepOutput,
+    /// No later than any row held here, so the published watermark must stay below it.
+    earliest_us: i64,
+}
+
 /// One bounded graph-step roster. Only the compute thread mutates authoritative state; tasks
 /// carry immutable snapshots and return proposals through a bounded channel.
 pub(super) struct RemoteExecution {
@@ -97,6 +105,7 @@ pub(super) struct RemoteExecution {
     input_pending: bool,
     target_watermark_us: i64,
     timer_callbacks: usize,
+    held: Option<HeldOutput>,
 }
 
 impl RemoteExecution {
@@ -122,7 +131,20 @@ impl RemoteExecution {
             input_pending: false,
             target_watermark_us: i64::MIN,
             timer_callbacks: 0,
+            held: None,
         }
+    }
+
+    pub(super) fn held_output_from_us(&self) -> Option<i64> {
+        self.held.as_ref().map(|held| held.earliest_us)
+    }
+
+    /// The held output, once the step ends or it fills a batch of `rows`.
+    fn release_output(&mut self, rows: usize) -> Result<Vec<RecordBatch>, DbError> {
+        let step_ended = !self.is_pending();
+        self.held
+            .take_if(|held| step_ended || held.output.fills_batch(rows))
+            .map_or_else(|| Ok(Vec::new()), |held| held.output.into_batches())
     }
 
     pub(super) fn is_pending(&self) -> bool {
@@ -240,13 +262,7 @@ impl RemoteExecution {
         while self.running < self.max_in_flight
             && self.timer_callbacks < operator.descriptor.limits.max_timer_callbacks_per_step
         {
-            let Some(timer) = operator
-                .due
-                .iter()
-                .take_while(|timer| timer.at_us <= operator.watermark_us)
-                .find(|timer| !self.busy_keys.contains(&timer.key))
-                .cloned()
-            else {
+            let Some(timer) = operator.next_timer(|key| self.busy_keys.contains(key)) else {
                 break;
             };
             let key = timer.key.clone();
@@ -316,11 +332,7 @@ impl RemoteExecution {
         Ok(())
     }
 
-    fn drain_completed(
-        &mut self,
-        operator: &mut ProcessFunctionOperator,
-        output: &mut StepOutput,
-    ) -> Result<(), DbError> {
+    fn drain_completed(&mut self, operator: &mut ProcessFunctionOperator) -> Result<(), DbError> {
         if self.send_failed.load(Ordering::Acquire) {
             return Err(DbError::StatefulOperatorPartialApply(
                 "process worker completion channel lost a result".into(),
@@ -343,12 +355,17 @@ impl RemoteExecution {
                     "process worker invocation failed; recover the current graph: {error}"
                 ))
             })?;
+            let held = self.held.get_or_insert_with(|| HeldOutput {
+                output: StepOutput::new(&operator.descriptor),
+                earliest_us: i64::MAX,
+            });
             operator
-                .accept_results(&completed.activations, response, output)
+                .accept_results(&completed.activations, response, &mut held.output)
                 .map_err(|error| {
                     halt_unless_recoverable(error, "process worker returned an invalid result")
                 })?;
             for activation in completed.activations {
+                held.earliest_us = held.earliest_us.min(activation.event_time_us);
                 self.busy_keys.remove(activation.key.as_ref());
             }
         }
@@ -401,19 +418,23 @@ impl ProcessFunctionOperator {
                 "process worker scheduler is missing".into(),
             ));
         };
-        let mut output = StepOutput::new(&self.descriptor);
         let result = (|| {
-            if !remote.is_pending() {
+            if !remote.is_pending() && self.rows_behind_timers.is_none() {
                 remote.begin_input(self, input, frontier)?;
             }
-            remote.drain_completed(self, &mut output)?;
+            remote.drain_completed(self)?;
+            if remote.running == 0 {
+                if let Some(released) = self.release_rows_behind_timers() {
+                    remote.begin_input(self, &released.rows, released.frontier)?;
+                }
+            }
             remote.dispatch_input(self, &client)?;
             remote.finish_input(self);
             if !remote.input_pending {
                 remote.dispatch_timers(self, &client)?;
             }
             remote.finish_step_if_idle();
-            output.into_batches()
+            remote.release_output(self.descriptor.limits.max_batch_rows)
         })();
         self.remote = Some(remote);
         result

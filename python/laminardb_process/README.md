@@ -139,6 +139,9 @@ is observed by the server even without another call. The server revokes serving,
 stops the database and exits with an error after either loss. A process manager
 can restart the entire server with the same checkpoint and artefacts. There is
 no in-place worker replacement, and uncommitted direct-source input is lost.
+The worker exits when its server does, also after `kill -9`. Install the worker
+package of the server's own release: an earlier one does not know the option
+that the server starts it with for this.
 For replayable server input, set `server.delivery = "at_least_once"` and create a
 replayable connector source in `source_sql`; see [Delivery guarantees](#delivery-guarantees).
 The HTTP control API uses the
@@ -181,14 +184,16 @@ allows, so return `failed` for a record that no retry can process.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
-of one handler call, so size them for `max_batch_rows` activations.
+of one handler call, so size them for `max_batch_rows` activations. The output of a
+step leaves the function when the step ends, or earlier once it holds
+`max_batch_rows` rows.
 
 ## Delivery guarantees
 
 | Mode | `best_effort` | `at_least_once` | `exactly_once` |
 |---|---|---|---|
 | Embedded, single-node server | An append-only source | A replayable append-only connector source, checkpoints on durable storage and an at-least-once sink | Refused |
-| Cluster | Refused | Refused for now | Refused |
+| Cluster | Refused | The same, with a source that a cluster can place and the same handler on every node | Refused |
 
 After a failure, at-least-once restores state and timers from the last checkpoint and replays the
 input that followed it. Each input row that is not late changes the state once, but output rows can
@@ -223,6 +228,10 @@ The new version may also change `record_error_policy`, `limits` and `timer_names
 refuses to start when the stored state is above the new limits, or when a stored timer has a name
 that `timer_names` no longer lists. To retire a periodic timer, first deploy a version that lists it
 but no longer sets it, and remove the name once the last one has fired.
+
+A cluster cannot change its handler yet. It records the first version's digest, and a node with
+another one does not start, also after every node has stopped. Start the new version with a new
+checkpoint location.
 
 Imported modules and installed packages are not part of the digest. Pin them in the image or the
 virtual environment that the worker runs in.

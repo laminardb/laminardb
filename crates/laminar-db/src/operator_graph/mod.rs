@@ -473,8 +473,8 @@ pub(crate) trait GraphOperator: Send {
         false
     }
 
-    /// Whether work that can outlast a checkpoint's deadline must finish before one starts.
-    fn holds_checkpoint_admission(&self) -> bool {
+    /// Whether a checkpoint's drain waits for timers, which can outlast its deadline.
+    fn drain_waits_for_timers(&self) -> bool {
         false
     }
 
@@ -519,7 +519,6 @@ pub(crate) trait GraphOperator: Send {
 
     /// The kind of pass the graph runs next. The graph calls this whenever the kind changes, so an
     /// aborted drain cannot leave an operator in drain behaviour.
-    #[cfg(feature = "cluster")]
     fn set_execution_mode(&mut self, _mode: GraphExecutionMode) {}
 
     /// Whether the operator owes a deferred snapshot that a settle pass must emit before the cut.
@@ -711,7 +710,7 @@ impl GraphExecutionMode {
         }
     }
 
-    const fn is_checkpoint_pass(self) -> bool {
+    pub(crate) const fn is_checkpoint_pass(self) -> bool {
         matches!(self, Self::CheckpointDrain | Self::CheckpointSettle)
     }
 }
@@ -1187,7 +1186,6 @@ pub(crate) struct OperatorGraph {
     cluster_shuffle: Option<crate::operator::sql_query::ClusterShuffleConfig>,
     #[cfg(feature = "cluster")]
     last_execution_assignment_version: Option<u64>,
-    #[cfg(feature = "cluster")]
     last_execution_mode: GraphExecutionMode,
     #[cfg(feature = "cluster")]
     snapshot_output_held: bool,
@@ -1269,7 +1267,6 @@ impl OperatorGraph {
             cluster_shuffle: None,
             #[cfg(feature = "cluster")]
             last_execution_assignment_version: None,
-            #[cfg(feature = "cluster")]
             last_execution_mode: GraphExecutionMode::Normal,
             #[cfg(feature = "cluster")]
             snapshot_output_held: false,
@@ -2548,13 +2545,10 @@ impl OperatorGraph {
     fn place_prepared_operator_node(
         &mut self,
         name: &str,
-        #[cfg_attr(not(feature = "cluster"), allow(unused_mut))] mut operator: Box<
-            dyn GraphOperator,
-        >,
+        mut operator: Box<dyn GraphOperator>,
         input_port_count: usize,
     ) -> usize {
         // Modes reach operators only when they change, so a live install joins the current one.
-        #[cfg(feature = "cluster")]
         operator.set_execution_mode(self.last_execution_mode);
         if let Some(&id) = self.source_map.get(name) {
             self.nodes[id].replace_operator(operator);
@@ -3207,7 +3201,7 @@ impl OperatorGraph {
             || self.nodes[node_id]
                 .operator
                 .advances_frontier_without_input();
-        if passes_frontier {
+        if accept {
             // Cleared even if the step fails, so an operator that always fails is not run again
             // before its input changes.
             self.nodes[node_id].frontier_pending = false;
@@ -3503,7 +3497,6 @@ impl OperatorGraph {
         .await
     }
 
-    #[cfg(feature = "cluster")]
     fn set_execution_mode(&mut self, mode: GraphExecutionMode) {
         if self.last_execution_mode != mode {
             self.last_execution_mode = mode;
@@ -3542,8 +3535,8 @@ impl OperatorGraph {
         #[cfg(feature = "cluster")]
         {
             self.execution_started = true;
-            self.set_execution_mode(mode);
         }
+        self.set_execution_mode(mode);
         let mut attempt = GraphExecutionAttemptGuard::new(self);
         let result = self
             .execute_cycle_attempt(source_batches, current_watermark, source_frontiers, mode)

@@ -71,6 +71,23 @@ impl ProcessVnodeTransition {
 }
 
 impl ProcessFunctionOperator {
+    /// Whether this node owned nothing at the predecessor's cut, so it hands over no state or
+    /// frontier of its own.
+    fn joins_after(&self, predecessor: &CheckpointAssignmentFence) -> bool {
+        self.execution
+            .local_id()
+            .is_some_and(|node| !predecessor.contains(node.0))
+    }
+
+    /// A node that waits for vnodes also follows assignments that give it none.
+    fn owns_nothing_across(&self, transition: &ManagedVnodeTransition<'_>) -> bool {
+        self.joins_after(transition.predecessor)
+            && self
+                .execution
+                .local_id()
+                .is_some_and(|node| !transition.target.contains(node.0))
+    }
+
     fn validate_transition(&self, transition: &ManagedVnodeTransition<'_>) -> Result<(), DbError> {
         if !self.vnode_transition.is_idle() || self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
@@ -90,7 +107,12 @@ impl ProcessFunctionOperator {
             ManagedVnodeTransitionMode::Live => {
                 // The graph validates exact owner rosters and donor provenance. This participant
                 // binds preparation to the installed cut before publication under graph authority.
-                if self.assignment_fence.as_ref() != Some(transition.predecessor)
+                let is_bound = if self.joins_after(transition.predecessor) {
+                    self.key_count == 0 && transition.revoked.is_empty()
+                } else {
+                    self.assignment_fence.as_ref() == Some(transition.predecessor)
+                };
+                if !is_bound
                     || transition.predecessor.assignment_version.checked_add(1)
                         != Some(transition.target.assignment_version)
                 {
@@ -171,12 +193,15 @@ impl ProcessFunctionOperator {
         let mut donors = BTreeMap::new();
         let mut metadata = self.checkpoint_frame();
         let mut frontier = match transition.mode {
-            ManagedVnodeTransitionMode::Live => Some(self.transition_frontier(
-                &metadata,
-                transition.predecessor,
-                self.execution.local_id().map(|node| node.0),
-            )?),
-            ManagedVnodeTransitionMode::CheckpointBootstrap { .. } => None,
+            ManagedVnodeTransitionMode::Live if !self.joins_after(transition.predecessor) => {
+                Some(self.transition_frontier(
+                    &metadata,
+                    transition.predecessor,
+                    self.execution.local_id().map(|node| node.0),
+                )?)
+            }
+            ManagedVnodeTransitionMode::Live
+            | ManagedVnodeTransitionMode::CheckpointBootstrap { .. } => None,
         };
         for restore in transition.whole_restores {
             if !expected.contains(&restore.participant_id)
@@ -208,9 +233,15 @@ impl ProcessFunctionOperator {
                 "process vnode transition requires every donor's bound metadata".into(),
             ));
         }
-        let frontier = frontier.ok_or_else(|| {
-            DbError::Checkpoint("process transition has no drained frontier cut".into())
-        })?;
+        let frontier = match frontier {
+            Some(frontier) => frontier,
+            None if self.owns_nothing_across(transition) => InputFrontier::default(),
+            None => {
+                return Err(DbError::Checkpoint(
+                    "process transition has no drained frontier cut".into(),
+                ));
+            }
+        };
         metadata.watermark_us = frontier
             .watermark
             .map_or(i64::MIN, |ms| ms.saturating_mul(1_000));
@@ -291,8 +322,7 @@ impl ProcessFunctionOperator {
         self.validate_transition(transition)?;
         let retained_live_bytes = self.transition_preflight_bytes(transition)?;
         let (metadata, donors, frontier) = self.transition_metadata(transition)?;
-        let (execution, shuffle) =
-            self.prepare_transition_execution(transition.target, frontier)?;
+        let (execution, shuffle) = self.prepare_transition_execution(transition, frontier)?;
         let slot_count = transition.revoked.len() + transition.restores.len();
         let scaffold_bytes = std::mem::size_of::<PreparedProcessTransition>()
             .saturating_add(slot_count.saturating_mul(std::mem::size_of::<VnodeSlot>()))

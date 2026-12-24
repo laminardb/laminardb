@@ -149,9 +149,6 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
                 .to_string(),
         );
     }
-    if config.server.mode == ServerMode::Cluster {
-        errors.push("process functions are not supported in cluster mode yet".to_string());
-    }
     if config.server.delivery == DeliveryGuarantee::ExactlyOnce {
         errors.push("process functions do not support exactly_once delivery".to_string());
     }

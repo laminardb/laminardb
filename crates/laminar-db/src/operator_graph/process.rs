@@ -51,11 +51,7 @@ impl OperatorGraph {
             let runtime = self.main_runtime_handle.clone().ok_or_else(|| {
                 DbError::Config("process shuffle requires a main runtime handle".into())
             })?;
-            operator.require_cluster_execution(
-                &registration.output_name,
-                runtime,
-                scope.self_id,
-            )?;
+            operator.require_cluster_execution(&registration.output_name, runtime, scope)?;
         }
         let source = self.ensure_source_node(&registration.source_name);
         let node =
@@ -71,10 +67,10 @@ impl OperatorGraph {
         Ok(())
     }
 
-    pub(crate) fn holds_checkpoint_admission(&self) -> bool {
+    pub(crate) fn drain_waits_for_timers(&self) -> bool {
         self.nodes
             .iter()
-            .any(|node| !node.removed && node.operator.holds_checkpoint_admission())
+            .any(|node| !node.removed && node.operator.drain_waits_for_timers())
     }
 
     /// The one wake for work that arrives between cycles: shuffle input and finished worker calls.

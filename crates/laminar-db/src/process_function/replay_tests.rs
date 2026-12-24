@@ -16,10 +16,10 @@ use laminar_connectors::connector::{
 use laminar_connectors::error::ConnectorError;
 use laminar_connectors::registry::ConnectorRegistry;
 
-use super::tests::{descriptor, input_batch, received_rows, wait_for_fault};
+use super::tests::{descriptor, input_batch, received_rows, wait_for_fault, SlowTicks, TICK_US};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, TimerOperation, ValueMutation, ValueState,
+    ProcessFunctionDescriptor, ValueMutation, ValueState,
 };
 use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::{DbError, LaminarDB};
@@ -40,8 +40,8 @@ struct Probe {
     starts: parking_lot::Mutex<Vec<u64>>,
     activations: parking_lot::Mutex<Vec<u64>>,
     fail_second: AtomicBool,
-    /// The poll for the second batch waits here twice: to say that it is open, and to go on.
-    second_poll: Option<tokio::sync::Barrier>,
+    /// The poll for the last batch waits here twice: to say that it is open, and to go on.
+    last_poll: Option<tokio::sync::Barrier>,
     batches: Vec<arrow::array::RecordBatch>,
 }
 
@@ -53,7 +53,7 @@ impl Probe {
             starts: parking_lot::Mutex::new(Vec::new()),
             activations: parking_lot::Mutex::new(Vec::new()),
             fail_second: AtomicBool::new(false),
-            second_poll: None,
+            last_poll: None,
             batches: vec![
                 input_batch(&[("a", 60, 100_000)]),
                 input_batch(&[("a", 50, 100_050)]),
@@ -135,9 +135,11 @@ impl SourceConnector for ReplaySource {
         else {
             return Ok(None);
         };
-        if let Some(gate) = self.probe.second_poll.as_ref().filter(|_| self.cursor == 1) {
-            gate.wait().await;
-            gate.wait().await;
+        if self.cursor + 1 == self.probe.batches.len() as u64 {
+            if let Some(gate) = &self.probe.last_poll {
+                gate.wait().await;
+                gate.wait().await;
+            }
         }
         let batch = SourceBatch::new(records.clone());
         self.cursor += 1;
@@ -469,99 +471,90 @@ async fn a_changed_handler_continues_the_committed_state() {
     second.shutdown().await.unwrap();
 }
 
-const TICK_US: i64 = 1_000;
-
-/// One slow timer callback for every period the watermark passes.
-#[derive(Default)]
-struct SlowTicks(AtomicU64);
-
-impl NativeProcessFunction for SlowTicks {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        Ok(activations
-            .iter()
-            .map(|activation| {
-                if matches!(activation.callback, ProcessCallback::Timer { .. }) {
-                    std::thread::sleep(Duration::from_millis(1));
-                    self.0.fetch_add(1, Ordering::AcqRel);
-                }
-                ProcessActivationResult {
-                    activation_id: activation.id,
-                    value: ValueMutation::Set(0),
-                    timers: vec![TimerOperation::Set {
-                        name: "tick".into(),
-                        at_us: activation.event_time_us + TICK_US,
-                    }],
-                    output: Vec::new(),
-                    error: None,
-                }
-            })
-            .collect())
-    }
+/// Batches of which the second makes `ticks` timers of key `a` due, one after the other.
+fn catch_up_batches(ticks: usize) -> Vec<arrow::array::RecordBatch> {
+    let gap_us = i64::try_from(ticks).unwrap() * TICK_US;
+    vec![
+        input_batch(&[("a", 1, 0)]),
+        input_batch(&[("b", 1, gap_us)]),
+    ]
 }
 
-/// A pipeline whose second row makes `ticks` timers due, one after the other.
 async fn ticking_database(
     path: &std::path::Path,
-    ticks: u64,
-    second_poll: Option<tokio::sync::Barrier>,
+    batches: Vec<arrow::array::RecordBatch>,
+    last_poll: Option<tokio::sync::Barrier>,
 ) -> (Arc<LaminarDB>, Arc<Probe>, Arc<SlowTicks>) {
     let mut probe = Probe::new(SourceConsistency::Replayable);
     let fixture = Arc::get_mut(&mut probe).unwrap();
-    fixture.batches = vec![
-        input_batch(&[("a", 1, 0)]),
-        input_batch(&[("b", 1, i64::try_from(ticks).unwrap() * TICK_US)]),
-    ];
-    fixture.second_poll = second_poll;
-    probe.available.store(2, Ordering::Release);
+    fixture.batches = batches;
+    fixture.last_poll = last_poll;
+    probe
+        .available
+        .store(probe.batches.len() as u64, Ordering::Release);
     let db = database(path, &probe, DeliveryGuarantee::AtLeastOnce).await;
-    let mut binding = binding();
-    binding.timer_names = vec!["tick".into()];
-    binding.limits.max_timer_callbacks_per_step = 16;
     let handler = Arc::new(SlowTicks::default());
-    db.register_native_process_function("activity", "events", binding, Arc::clone(&handler) as _)
-        .await
-        .unwrap();
+    db.register_native_process_function(
+        "activity",
+        "events",
+        SlowTicks::descriptor(),
+        Arc::clone(&handler) as _,
+    )
+    .await
+    .unwrap();
     db.start().await.unwrap();
     (db, probe, handler)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_checkpoint_waits_for_a_timer_catch_up_longer_than_its_timeout() {
-    const TICKS: u64 = 1_000;
+async fn a_checkpoint_does_not_wait_for_a_timer_catch_up_and_a_restart_continues_it() {
+    const TICKS: usize = 1_000;
     let directory = tempfile::tempdir().unwrap();
-    let (db, _, ticks) = ticking_database(directory.path(), TICKS, None).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while ticks.0.load(Ordering::Acquire) == 0 {
-            tokio::task::yield_now().await;
+    let (first, _, before) =
+        ticking_database(directory.path(), catch_up_batches(TICKS), None).await;
+    before.begin().await;
+    assert!(first.checkpoint().await.unwrap().success);
+    assert!(before.fired() < TICKS);
+    first.shutdown().await.unwrap();
+    drop(first);
+
+    let (second, _, after) =
+        ticking_database(directory.path(), catch_up_batches(TICKS), None).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while after.times_of("a").last() != Some(&(i64::try_from(TICKS).unwrap() * TICK_US)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
+    second.shutdown().await.unwrap();
 
-    assert!(db
-        .checkpoint_with_timeout(Duration::from_millis(200))
-        .await
-        .is_err());
-    assert!(ticks.0.load(Ordering::Acquire) < TICKS);
-    assert_eq!(db.last_fault(), None);
-
-    assert!(db.checkpoint().await.unwrap().success);
-    assert_eq!(ticks.0.load(Ordering::Acquire), TICKS);
-    db.shutdown().await.unwrap();
+    let (before, after) = (before.times_of("a"), after.times_of("a"));
+    let from_the_cut = before
+        .iter()
+        .position(|fired_at| fired_at + TICK_US == after[0]);
+    assert!(
+        from_the_cut.is_some(),
+        "{} after {}",
+        after[0],
+        before.len()
+    );
+    assert!(after.windows(2).all(|pair| pair[1] == pair[0] + TICK_US));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_checkpoint_overtaken_by_a_timer_catch_up_is_skipped() {
-    const TICKS: u64 = 1_000;
+async fn a_checkpoint_overtaken_by_the_timers_of_a_waiting_row_is_skipped() {
+    const TICKS: usize = 2_000;
     let directory = tempfile::tempdir().unwrap();
+    let mut batches = catch_up_batches(TICKS);
+    let after_the_gap_us = i64::try_from(TICKS).unwrap() * TICK_US;
+    batches.push(input_batch(&[("a", 1, after_the_gap_us)]));
     let gate = tokio::sync::Barrier::new(2);
-    let (db, probe, ticks) = ticking_database(directory.path(), TICKS, Some(gate)).await;
-    let gate = probe.second_poll.as_ref().unwrap();
+    let (db, probe, ticks) = ticking_database(directory.path(), batches, Some(gate)).await;
+    let gate = probe.last_poll.as_ref().unwrap();
     gate.wait().await;
-    // The barrier follows the row that the open poll returns, and that row makes the timers due.
+    ticks.begin().await;
+    // The barrier follows the row that the open poll returns.
     let (overtaken, ()) = tokio::join!(
         db.checkpoint_with_timeout(Duration::from_millis(1_500)),
         async {
@@ -571,10 +564,10 @@ async fn a_checkpoint_overtaken_by_a_timer_catch_up_is_skipped() {
     );
     let error = overtaken.unwrap_err();
     assert!(error.to_string().contains("timer_catch_up"), "{error}");
-    assert!(ticks.0.load(Ordering::Acquire) < TICKS);
+    assert!(ticks.fired() < TICKS);
 
     assert!(db.checkpoint().await.unwrap().success);
-    assert_eq!(ticks.0.load(Ordering::Acquire), TICKS);
+    assert_eq!(ticks.fired(), TICKS);
     assert_eq!(db.last_fault(), None);
     db.shutdown().await.unwrap();
 }

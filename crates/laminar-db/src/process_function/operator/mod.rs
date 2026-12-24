@@ -12,7 +12,7 @@ use self::input::InputBacklog;
 pub(crate) use self::record_errors::DroppedInputCounters;
 use self::record_errors::SKIP_WARNING_INTERVAL;
 use self::step_output::StepOutput;
-use self::timers::{DueTimer, RegisteredTimer};
+use self::timers::{DueTimer, RegisteredTimer, RowsBehindTimers};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessCallback, ProcessFunctionDescriptor,
     ProcessHandler, ValueState,
@@ -77,6 +77,9 @@ pub(crate) struct ProcessFunctionOperator {
     activation_sequences: Vec<u64>,
     due: BTreeSet<DueTimer>,
     backlog: InputBacklog,
+    rows_behind_timers: Option<RowsBehindTimers>,
+    /// A checkpoint is draining this operator.
+    draining: bool,
     dropped_input: Option<DroppedInputCounters>,
     skip_warnings: LogThrottle,
     next_activation_id: u64,
@@ -173,6 +176,8 @@ impl ProcessFunctionOperator {
             activation_sequences: Vec::new(),
             due: BTreeSet::new(),
             backlog: InputBacklog::default(),
+            rows_behind_timers: None,
+            draining: false,
             dropped_input: None,
             skip_warnings: LogThrottle::every(SKIP_WARNING_INTERVAL),
             next_activation_id: 0,

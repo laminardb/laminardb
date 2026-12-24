@@ -17,9 +17,9 @@ use crate::operator::sql_query::ClusterShuffleConfig;
 pub(super) enum ProcessExecution {
     Local,
     AwaitingAssignment {
+        config: ClusterShuffleConfig,
         stage: String,
         runtime: tokio::runtime::Handle,
-        self_id: NodeId,
     },
     SingleOwner(ProcessExecutionAuthority),
     Distributed(ProcessExecutionAuthority),
@@ -125,7 +125,7 @@ impl ProcessFunctionOperator {
         &mut self,
         stage: &str,
         runtime: tokio::runtime::Handle,
-        self_id: NodeId,
+        config: &ClusterShuffleConfig,
     ) -> Result<(), DbError> {
         if !matches!(self.execution, ProcessExecution::Local)
             || self.next_activation_id != 0
@@ -152,9 +152,9 @@ impl ProcessFunctionOperator {
             })?;
         self.activation_sequences.resize(count, 0);
         self.execution = ProcessExecution::AwaitingAssignment {
+            config: config.clone(),
             stage: stage.to_owned(),
             runtime,
-            self_id,
         };
         Ok(())
     }

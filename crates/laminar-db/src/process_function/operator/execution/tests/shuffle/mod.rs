@@ -1,5 +1,6 @@
 use super::*;
 use crate::operator::RetainedBatch;
+use crate::operator_graph::GraphExecutionMode;
 use laminar_core::shuffle::{ReceivedShuffle, ShuffleMessage};
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -155,7 +156,7 @@ fn peer_frontier(watermark: Option<i64>, idle: bool) -> ShuffleMessage {
 async fn drain_local(operator: &mut ProcessFunctionOperator, watermark: i64) -> Vec<RecordBatch> {
     tokio::time::timeout(DEADLINE, async {
         let mut output = Vec::new();
-        while operator.checkpoint_drain_pending() {
+        while !operator.wants_input() {
             output.extend(
                 operator
                     .process_with_frontiers(&[], &frontier(watermark))
@@ -252,7 +253,7 @@ async fn peer_frontier_waits_for_prior_data_and_timer_outputs() {
         .unwrap();
     drain_local(&mut operator, 120).await;
     assert_eq!(operator.output_frontier(frontier(120)[0]).watermark, None);
-    let initial_charge = operator.managed_state_accounting().unwrap().live;
+    let charged = operator.managed_state_accounting().unwrap().live;
     let received = pair
         .ship(
             0,
@@ -268,7 +269,7 @@ async fn peer_frontier_waits_for_prior_data_and_timer_outputs() {
         &mut operator,
         pair.ship(0, peer_frontier(Some(120), false)).await,
     );
-    assert!(operator.managed_state_accounting().unwrap().live > initial_charge);
+    assert_eq!(operator.managed_state_accounting().unwrap().live, charged);
     assert!(!operator.wants_input());
     assert!(operator.checkpoint().is_err());
     assert!(operator.checkpoint_vnodes(&[0], 4, u64::MAX).is_err());

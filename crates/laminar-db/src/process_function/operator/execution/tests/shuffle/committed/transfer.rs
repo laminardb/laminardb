@@ -4,6 +4,88 @@ use crate::vnode_transition_staging::{
 };
 use laminar_core::checkpoint::StateFrameKey;
 
+/// Moves vnodes between running graphs from a committed cut.
+struct LiveTransfer<'a> {
+    cut: &'a SharedCut,
+    target: &'a CheckpointAssignmentFence,
+    owners: [u64; 4],
+    rotation: Arc<tokio::sync::RwLock<()>>,
+}
+
+struct StagedTransfer {
+    installed: InstalledVnodeStateHandle,
+    pending: PendingVnodeTransitionHandle,
+}
+
+impl<'a> LiveTransfer<'a> {
+    fn new(cut: &'a SharedCut, target: &'a CheckpointAssignmentFence, owners: [u64; 4]) -> Self {
+        Self {
+            cut,
+            target,
+            owners,
+            rotation: Arc::default(),
+        }
+    }
+
+    /// `installed` is what the node held at the cut: nothing for a node that joins.
+    async fn stage(
+        &self,
+        node: &Fixture,
+        graph: &mut OperatorGraph,
+        installed: Option<InstalledVnodeStateBinding>,
+        acquired: &[u32],
+    ) -> StagedTransfer {
+        let frames = if acquired.is_empty() {
+            Vec::new()
+        } else {
+            self.cut.handoff(node, acquired).await
+        };
+        let pending = PendingVnodeTransition::assignment_change(
+            self.cut.fence.clone(),
+            &[NodeId(7), NodeId(8), NodeId(7), NodeId(8)],
+            self.target.clone(),
+            &self.owners.map(NodeId),
+            CheckpointParticipant {
+                node_id: node.scope.self_id.0,
+                boot_incarnation: node.scope.sender.incarnation(),
+            },
+            PipelineIdentity::empty(),
+            frames,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let staged = StagedTransfer {
+            installed: Arc::new(parking_lot::Mutex::new(installed)),
+            pending: Arc::new(parking_lot::Mutex::new(Some(Arc::new(pending)))),
+        };
+        graph.set_installed_vnode_state_handle(Arc::clone(&staged.installed));
+        graph.set_pending_vnode_transition_handle(Arc::clone(&staged.pending));
+        graph.set_rotation_execution_fence(Arc::clone(&self.rotation));
+        staged
+    }
+
+    /// Give every node that held vnodes at the cut the target assignment.
+    async fn rotate(&self, nodes: &[Fixture]) {
+        let _rotation = self.rotation.write().await;
+        for node in nodes {
+            node.scope
+                .registry
+                .set_assignment_and_version(Arc::from(self.owners.map(NodeId)), 8);
+            node.scope
+                .sender
+                .install_assignment_fence(self.target, &self.owners)
+                .unwrap();
+            node.scope
+                .receiver
+                .install_assignment_fence(self.target, &self.owners)
+                .unwrap();
+            node.scope.sender.set_recovery_gen(4);
+            node.scope.receiver.set_recovery_gen(4);
+        }
+    }
+}
+
 #[tokio::test]
 async fn committed_shared_cut_restores_rescaled_owners_with_state_timers_and_source_positions() {
     let pair = Pair::new().await;
@@ -94,59 +176,20 @@ async fn live_graph_transfer_publishes_committed_donor_state_and_replaces_execut
     let owners = [8, 7, 8, 7];
     let target = target_fence(8, owners);
     cut.publish_target([7, 8, 7, 8], &target, owners).await;
-    let rotation = Arc::new(tokio::sync::RwLock::new(()));
-    let mut installed_slots = Vec::new();
-    let mut pending_slots = Vec::new();
+    let transfer = LiveTransfer::new(&cut, &target, owners);
+    let mut staged = Vec::new();
     for (index, graph) in graphs.iter_mut().enumerate() {
         let node = &pair.nodes[index];
         let acquired: &[u32] = if index == 0 { &[1, 3] } else { &[0, 2] };
-        let frames = cut.handoff(node, acquired).await;
-        let pending = PendingVnodeTransition::assignment_change(
-            cut.fence.clone(),
-            &[NodeId(7), NodeId(8), NodeId(7), NodeId(8)],
-            target.clone(),
-            &owners.map(NodeId),
-            CheckpointParticipant {
-                node_id: node.scope.self_id.0,
-                boot_incarnation: node.scope.sender.incarnation(),
-            },
-            PipelineIdentity::empty(),
-            frames,
-            Vec::new(),
-            None,
-        )
-        .unwrap();
-        let installed: InstalledVnodeStateHandle =
-            Arc::new(parking_lot::Mutex::new(Some(node.binding.clone())));
-        let staged: PendingVnodeTransitionHandle =
-            Arc::new(parking_lot::Mutex::new(Some(Arc::new(pending))));
-        graph.set_installed_vnode_state_handle(Arc::clone(&installed));
-        graph.set_pending_vnode_transition_handle(Arc::clone(&staged));
-        graph.set_rotation_execution_fence(Arc::clone(&rotation));
-        installed_slots.push(installed);
-        pending_slots.push(staged);
+        let installed = Some(node.binding.clone());
+        staged.push(transfer.stage(node, graph, installed, acquired).await);
     }
-    let guard = rotation.write().await;
-    for node in &pair.nodes {
-        node.scope
-            .registry
-            .set_assignment_and_version(Arc::from(owners.map(NodeId)), 8);
-        node.scope
-            .sender
-            .install_assignment_fence(&target, &owners)
-            .unwrap();
-        node.scope
-            .receiver
-            .install_assignment_fence(&target, &owners)
-            .unwrap();
-        node.scope.sender.set_recovery_gen(4);
-        node.scope.receiver.set_recovery_gen(4);
-    }
-    drop(guard);
+    transfer.rotate(&pair.nodes).await;
     assert!(progress(&mut graphs, 105).await.iter().all(Vec::is_empty));
     for (index, graph) in graphs.iter_mut().enumerate() {
-        assert!(pending_slots[index].lock().is_none());
-        assert!(installed_slots[index]
+        assert!(staged[index].pending.lock().is_none());
+        assert!(staged[index]
+            .installed
             .lock()
             .as_ref()
             .unwrap()
@@ -189,6 +232,55 @@ async fn live_graph_transfer_publishes_committed_donor_state_and_replaces_execut
         .collect::<Vec<_>>();
     totals.sort_unstable();
     assert_eq!(totals, [8, 12, 14, 18]);
+}
+
+#[tokio::test]
+async fn a_node_that_joins_takes_over_keys_without_a_restart() {
+    let native = || ProcessHandler::Native(Arc::new(AccountActivity));
+    let pair = Pair::new().await;
+    let mut graphs = populated(&pair, descriptor(), native()).await;
+    let cut = SharedCut::persist(&pair, &mut graphs).await;
+    let owners = [9, 8, 7, 8];
+    let target = target_fence(8, owners);
+    cut.publish_target([7, 8, 7, 8], &target, owners).await;
+    let joining = Fixture::for_assignment(
+        Arc::clone(&pair.nodes[0].authority),
+        NodeId(9),
+        target.clone(),
+        owners,
+        4,
+        Duration::from_secs(60),
+    )
+    .await;
+    for node in &pair.nodes {
+        let peer = &node.scope;
+        peer.sender
+            .register_peer(9, joining.scope.receiver.local_addr());
+        joining
+            .scope
+            .sender
+            .register_peer(peer.self_id.0, peer.receiver.local_addr());
+    }
+
+    let transfer = LiveTransfer::new(&cut, &target, owners);
+    for (node, graph) in pair.nodes.iter().zip(&mut graphs) {
+        let installed = Some(node.binding.clone());
+        transfer.stage(node, graph, installed, &[]).await;
+    }
+    let mut graph = joining.graph(descriptor(), native());
+    transfer.stage(&joining, &mut graph, None, &[0]).await;
+    graphs.push(graph);
+    transfer.rotate(&pair.nodes).await;
+
+    assert!(progress(&mut graphs, 105).await.iter().all(Vec::is_empty));
+    let row = source_batch(&[(&key_for(0), 1, 106_000)]);
+    run_cycle(&mut graphs[1], &row, 106).await.unwrap();
+    let totals = progress(&mut graphs, 106)
+        .await
+        .iter()
+        .map(|output| activity_rows(output).iter().map(|row| row.2).collect())
+        .collect::<Vec<Vec<_>>>();
+    assert_eq!(totals, [vec![], vec![], vec![8]]);
 }
 
 #[tokio::test]
@@ -308,4 +400,40 @@ async fn a_rescale_continues_from_the_lowest_donor_frontier() {
         8,
         "a row that the trailing donor would still take is on time"
     );
+}
+
+#[tokio::test]
+async fn timers_due_at_a_committed_cut_fire_once_on_their_new_owners() {
+    let mut binding = descriptor();
+    binding.limits.max_timer_callbacks_per_step = 1;
+    let native = || ProcessHandler::Native(Arc::new(AccountActivity));
+    let totals = |output: &[RecordBatch]| {
+        let rows = activity_rows(output);
+        rows.into_iter().map(|row| row.2).collect::<Vec<_>>()
+    };
+    let pair = Pair::new().await;
+    let mut original = populated(&pair, binding.clone(), native()).await;
+    let mut fired = totals(&reach(&mut original, 115).await);
+    assert_eq!(fired.len(), 2, "each node still has a due timer");
+    let cut = SharedCut::persist(&pair, &mut original).await;
+    for node in &pair.nodes {
+        node.controller.fence_process_lease();
+    }
+    drop(original);
+
+    let owners = [7, 9, 8, 9];
+    let target = target_fence(8, owners);
+    let nodes = target_nodes(&pair, &target, owners).await;
+    cut.publish_target([7, 8, 7, 8], &target, owners).await;
+    let mut graphs = Vec::new();
+    for node in &nodes {
+        let recovered = cut.recover(node).await.unwrap();
+        graphs.push(restore_graph(node, &recovered, binding.clone(), native()).unwrap());
+    }
+    for output in progress(&mut graphs, 115).await {
+        fired.extend(totals(&output));
+    }
+    fired.sort_unstable();
+    assert_eq!(fired, [7, 11, 13, 17]);
+    assert!(progress(&mut graphs, 120).await.iter().all(Vec::is_empty));
 }

@@ -5,8 +5,8 @@ use super::{vnode_frame, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator::capability::{OperatorCapability, OperatorImplementation};
 use crate::operator_graph::{
-    CapturedVnodeState, GraphOperator, InputFrontier, ManagedStateAccountingSnapshot,
-    OperatorCheckpoint, StateFrameCapture,
+    CapturedVnodeState, GraphExecutionMode, GraphOperator, InputFrontier,
+    ManagedStateAccountingSnapshot, OperatorCheckpoint, StateFrameCapture,
 };
 #[cfg(feature = "process-remote")]
 use crate::process_function::ProcessHandler;
@@ -122,14 +122,14 @@ impl GraphOperator for ProcessFunctionOperator {
             DbError::Checkpoint("process execution requires bound startup state".into())
         })?;
         let super::execution::ProcessExecution::AwaitingAssignment {
+            config: selected,
             stage,
             runtime,
-            self_id,
         } = &self.execution
         else {
             unreachable!("validated unbound process execution");
         };
-        if *self_id != config.self_id {
+        if selected.self_id != config.self_id {
             return Err(DbError::Checkpoint(
                 "process startup names another local node".into(),
             ));
@@ -237,15 +237,23 @@ impl GraphOperator for ProcessFunctionOperator {
         let mut output =
             input.with_watermark_ceiling(Some(self.applied_watermark_ms().unwrap_or(i64::MIN)));
         output.idle &= self.wants_input();
-        if let Some(timer) = self.next_due_timer() {
-            output = output.held_at(Some(timer.at_us.saturating_sub(1).div_euclid(1_000)));
+        let due_from_us = self.next_due_timer().map(|timer| timer.at_us);
+        for from_us in [due_from_us, self.held_output_from_us()]
+            .into_iter()
+            .flatten()
+        {
+            // Below the row's own time, so that a timer downstream cannot fire ahead of it.
+            output = output.held_at(Some(from_us.saturating_sub(1).div_euclid(1_000)));
         }
         output
     }
 
     fn deferred_work_is_runnable(&self) -> bool {
         if !self.step_pending() {
-            return !self.wants_input();
+            return !self.backlog.is_empty() || self.has_due_timer();
+        }
+        if self.rows_behind_timers.is_some() && !self.worker_pending() {
+            return true;
         }
         #[cfg(feature = "cluster")]
         if self
@@ -262,19 +270,21 @@ impl GraphOperator for ProcessFunctionOperator {
         false
     }
 
-    /// Timers that are due fire before the next step takes rows.
     fn wants_input(&self) -> bool {
-        !self.has_unfinished_step() && !self.has_due_timer()
+        !self.has_unfinished_step() && !self.timers_go_first()
     }
 
+    /// Timers that are due are part of the state, so a cut may leave them unfired.
     fn checkpoint_drain_pending(&self) -> bool {
-        !self.wants_input()
+        self.has_unfinished_step()
     }
 
-    /// Every due timer fires inside a checkpoint's drain, so a long catch-up would use up the
-    /// time of the attempt.
-    fn holds_checkpoint_admission(&self) -> bool {
-        self.has_due_timer()
+    fn drain_waits_for_timers(&self) -> bool {
+        self.rows_behind_timers.is_some()
+    }
+
+    fn set_execution_mode(&mut self, mode: GraphExecutionMode) {
+        self.draining = mode.is_checkpoint_pass();
     }
 
     fn advances_frontier_without_input(&self) -> bool {
@@ -533,7 +543,16 @@ impl ProcessFunctionOperator {
         (self.watermark_us != i64::MIN).then(|| self.watermark_us.div_euclid(1_000))
     }
 
-    pub(super) fn worker_pending(&self) -> bool {
+    /// The earliest row of the step's output that is not published yet.
+    fn held_output_from_us(&self) -> Option<i64> {
+        #[cfg(feature = "process-remote")]
+        if let Some(remote) = &self.remote {
+            return remote.held_output_from_us();
+        }
+        None
+    }
+
+    fn worker_pending(&self) -> bool {
         #[cfg(feature = "process-remote")]
         if let Some(remote) = &self.remote {
             return remote.is_pending();
@@ -556,7 +575,12 @@ impl ProcessFunctionOperator {
         {
             return true;
         }
-        self.worker_pending()
+        self.is_applying()
+    }
+
+    /// Whether rows handed to the handler's step are not applied yet.
+    pub(super) fn is_applying(&self) -> bool {
+        self.worker_pending() || self.rows_behind_timers.is_some()
     }
 
     /// Route one step's input to the vnodes this process owns, then apply it.
@@ -584,22 +608,45 @@ impl ProcessFunctionOperator {
         input: &[RecordBatch],
         frontier: InputFrontier,
     ) -> Result<Vec<RecordBatch>, DbError> {
+        if !self.is_applying() {
+            self.hold_rows_behind_timers(input, frontier)?;
+        }
         #[cfg(feature = "process-remote")]
         if matches!(&self.handler, ProcessHandler::Remote(_)) {
             return self.process_remote(input, frontier);
         }
         let mut output = StepOutput::new(&self.descriptor);
-        self.process_rows(input, &mut output)
-            .and_then(|()| {
-                if let Some(watermark_ms) = frontier.watermark {
-                    self.watermark_us = self.watermark_us.max(watermark_ms.saturating_mul(1_000));
-                }
-                self.fire_due_timers(&mut output)
-            })
+        self.apply_native_step(input, frontier, &mut output)
             .map_err(|error| {
                 halt_unless_recoverable(error, "process function rejected an activation")
             })?;
         output.into_batches()
+    }
+
+    fn apply_native_step(
+        &mut self,
+        input: &[RecordBatch],
+        frontier: InputFrontier,
+        output: &mut StepOutput,
+    ) -> Result<(), DbError> {
+        if self.rows_behind_timers.is_some() {
+            self.fire_due_timers(output)?;
+            let Some(released) = self.release_rows_behind_timers() else {
+                return Ok(());
+            };
+            self.process_rows(&released.rows, output)?;
+            self.advance_watermark(released.frontier);
+        } else {
+            self.process_rows(input, output)?;
+            self.advance_watermark(frontier);
+        }
+        self.fire_due_timers(output)
+    }
+
+    fn advance_watermark(&mut self, frontier: InputFrontier) {
+        if let Some(watermark_ms) = frontier.watermark {
+            self.watermark_us = self.watermark_us.max(watermark_ms.saturating_mul(1_000));
+        }
     }
 }
 

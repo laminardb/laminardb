@@ -8,7 +8,7 @@ use prometheus::IntCounter;
 
 use super::{DroppedInputCounters, ProcessFunctionOperator};
 use crate::error::DbError;
-use crate::operator_graph::{GraphOperator, InputFrontier};
+use crate::operator_graph::{GraphExecutionMode, GraphOperator, InputFrontier, OperatorCheckpoint};
 use crate::process_function::tests::{activity_rows, descriptor, input_batch, output_row, totals};
 use crate::process_function::{
     NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
@@ -184,6 +184,48 @@ impl Subject {
         .await
         .unwrap()
     }
+
+    /// Deliver input, then step as a checkpoint's drain does.
+    async fn drain(&mut self, batches: Vec<RecordBatch>, watermark_ms: i64) -> Vec<RecordBatch> {
+        self.operator
+            .set_execution_mode(GraphExecutionMode::CheckpointDrain);
+        let frontier = [active(watermark_ms)];
+        let mut output = self
+            .operator
+            .process_with_frontiers(&[batches], &frontier)
+            .await
+            .unwrap();
+        tokio::time::timeout(STEP_DEADLINE, async {
+            while self.operator.checkpoint_drain_pending() {
+                output.extend(
+                    self.operator
+                        .process_with_frontiers(&[], &frontier)
+                        .await
+                        .unwrap(),
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        self.operator.set_execution_mode(GraphExecutionMode::Normal);
+        output
+    }
+
+    /// Continue another subject's state.
+    fn restore(&mut self, from: &mut Self) {
+        let OperatorCheckpoint { data } = from.operator.checkpoint().unwrap().unwrap();
+        self.operator.restore(OperatorCheckpoint { data }).unwrap();
+        let vnodes = from
+            .operator
+            .checkpoint_vnodes(&[0, 1, 2, 3], 4, u64::MAX)
+            .unwrap()
+            .unwrap();
+        for vnode in vnodes {
+            let frame = vnode.state.unwrap().materialize(&mut 0, u64::MAX).unwrap();
+            self.operator.restore_vnode(vnode.vnode, 4, &frame).unwrap();
+        }
+    }
 }
 
 const STEP_DEADLINE: Duration = Duration::from_secs(5);
@@ -263,6 +305,40 @@ async fn a_step_merges_its_output_up_to_the_limit_of_one_call() {
     // Every activation answers with two rows, so a call of two fills the limit.
     let rows_per_batch = output.iter().map(RecordBatch::num_rows).collect::<Vec<_>>();
     assert_eq!(rows_per_batch, [4, 4, 2]);
+}
+
+#[cfg(feature = "process-remote")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_step_ends_with_one_batch_and_holds_the_watermark_until_then() {
+    let binding = ticking_descriptor(ProcessFunctionLimits::default());
+    let ticking = Arc::new(Ticking {
+        period_us: SECOND_US,
+    });
+    let mut subject = Subject::worker(binding, ticking).await;
+    let rows = ["a", "b", "c", "d", "e"].map(|key| (key, SECOND_US, 0));
+    let mut input = vec![input_batch(&rows)];
+    let output = tokio::time::timeout(STEP_DEADLINE, async {
+        loop {
+            let output = subject
+                .operator
+                .process_with_frontiers(&[std::mem::take(&mut input)], &[active(3_000)])
+                .await
+                .unwrap();
+            let published = subject.operator.output_frontier(active(3_000));
+            if !output.is_empty() {
+                assert_eq!(published, active(3_000));
+                return output;
+            }
+            assert!(published.watermark < Some(0), "{published:?}");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Five rows answered twice and the ticks at 1, 2 and 3 seconds of five keys.
+    let rows_per_batch = output.iter().map(RecordBatch::num_rows).collect::<Vec<_>>();
+    assert_eq!(rows_per_batch, [25]);
+    assert!(!subject.operator.checkpoint_drain_pending());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -355,7 +431,7 @@ async fn a_periodic_timer_catches_up_over_an_event_time_gap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn due_timers_fire_before_the_next_input_and_a_checkpoint() {
+async fn due_timers_fire_before_the_next_input() {
     let binding = ticking_descriptor(ProcessFunctionLimits {
         max_timer_callbacks_per_step: 2,
         ..ProcessFunctionLimits::default()
@@ -372,7 +448,6 @@ async fn due_timers_fire_before_the_next_input_and_a_checkpoint() {
             .unwrap();
         assert!(event_times(&ticks).len() <= 2, "{}", subject.runtime);
         assert!(!subject.operator.wants_input(), "{}", subject.runtime);
-        assert!(subject.operator.checkpoint_drain_pending());
 
         // The graph may already hold rows behind a newer frontier, so this one is not applied.
         ticks.extend(subject.deliver(Vec::new(), 9_000).await.unwrap());
@@ -382,12 +457,94 @@ async fn due_timers_fire_before_the_next_input_and_a_checkpoint() {
             "{}",
             subject.runtime
         );
-        assert!(!subject.operator.checkpoint_drain_pending());
         let output = subject
             .deliver(vec![input_batch(&[("a", 0, 5_600_000)])], 5_600)
             .await
             .unwrap();
         assert_eq!(totals(&output)[0], 2, "{}", subject.runtime);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_keeps_due_timers_and_each_fires_once_after_it() {
+    let binding = ticking_descriptor(ProcessFunctionLimits {
+        max_timer_callbacks_per_step: 2,
+        ..ProcessFunctionLimits::default()
+    });
+    let subjects = Subject::each(binding.clone(), SECOND_US).await;
+    let restored = Subject::each(binding, SECOND_US).await;
+    for (mut subject, mut restored) in subjects.into_iter().zip(restored) {
+        subject
+            .deliver(vec![input_batch(&[("a", SECOND_US, 0)])], 0)
+            .await
+            .unwrap();
+        let mut ticks = subject
+            .operator
+            .process_with_frontiers(&[], &[active(5_500)])
+            .await
+            .unwrap();
+        ticks.extend(subject.drain(Vec::new(), 5_500).await);
+        let fired = event_times(&ticks).len();
+        assert!((1..=2).contains(&fired), "{}: {fired}", subject.runtime);
+
+        restored.restore(&mut subject);
+        let first_unfired_ms = (i64::try_from(fired).unwrap() + 1) * 1_000;
+        for continued in [&mut subject, &mut restored] {
+            assert_eq!(
+                continued.operator.output_frontier(active(5_500)),
+                active(first_unfired_ms - 1),
+                "{}",
+                continued.runtime
+            );
+            let mut all = ticks.clone();
+            all.extend(continued.deliver(Vec::new(), 5_500).await.unwrap());
+            assert_eq!(
+                event_times(&all),
+                [1, 2, 3, 4, 5].map(|tick| tick * SECOND_US),
+                "{}",
+                continued.runtime
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_applies_a_row_after_the_due_timers_of_its_key_alone() {
+    let binding = ticking_descriptor(ProcessFunctionLimits {
+        max_timer_callbacks_per_step: 2,
+        ..ProcessFunctionLimits::default()
+    });
+    for mut subject in Subject::each(binding, SECOND_US).await {
+        let first_ticks = [("a", SECOND_US, 0), ("b", SECOND_US, 0)];
+        subject
+            .deliver(vec![input_batch(&first_ticks)], 0)
+            .await
+            .unwrap();
+        subject.drain(Vec::new(), 5_500).await;
+
+        let row = input_batch(&[("a", 0, 5_600_000)]);
+        let drained = activity_rows(&subject.drain(vec![row], 6_500).await);
+        assert!(drained.iter().all(|row| row.0 == "a"), "{drained:?}");
+        assert_eq!(
+            drained.iter().map(|row| (row.2, row.4)).collect::<Vec<_>>(),
+            [
+                (1, SECOND_US),
+                (1, 2 * SECOND_US),
+                (1, 3 * SECOND_US),
+                (1, 4 * SECOND_US),
+                (1, 5 * SECOND_US),
+                (2, 5_600_000),
+                (2, 5_600_000),
+            ],
+            "{}",
+            subject.runtime
+        );
+        assert_eq!(subject.dropped.late_rows.get(), 0);
+
+        // The frontier behind the row made one more tick of its key due.
+        let rest = activity_rows(&subject.deliver(Vec::new(), 6_500).await.unwrap());
+        let ticks_of = |key: &str| rest.iter().filter(|row| row.0 == key).count();
+        assert_eq!([ticks_of("a"), ticks_of("b")], [1, 6], "{rest:?}");
     }
 }
 

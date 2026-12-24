@@ -1,10 +1,14 @@
 //! Event-time timers: the due index, callbacks and the rules for setting them.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
+
+use arrow::array::RecordBatch;
 
 use super::step_output::StepOutput;
 use super::{KeyState, ProcessFunctionOperator};
 use crate::error::DbError;
+use crate::operator_graph::InputFrontier;
 use crate::process_function::{ProcessActivation, ProcessCallback, TimerOperation};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,7 +37,106 @@ pub(super) struct DueTimer {
     pub(super) generation: u64,
 }
 
+/// One step's rows that a checkpoint's drain applies while timers are due. The due timers of their
+/// own keys fire first, so no row overtakes a timer of its key.
+pub(super) struct RowsBehindTimers {
+    pub(super) rows: Vec<RecordBatch>,
+    pub(super) frontier: InputFrontier,
+    /// Keys whose timers may still be due.
+    keys: VecDeque<Vec<u8>>,
+}
+
 impl ProcessFunctionOperator {
+    /// Whether due timers fire before any row. A checkpoint's drain leaves them due, so that a long
+    /// catch-up does not use up its time.
+    pub(super) fn timers_go_first(&self) -> bool {
+        self.has_due_timer() && !self.draining
+    }
+
+    /// Keep a step's rows back while timers of their keys are due.
+    pub(super) fn hold_rows_behind_timers(
+        &mut self,
+        input: &[RecordBatch],
+        frontier: InputFrontier,
+    ) -> Result<(), DbError> {
+        if input.is_empty() || !self.has_due_timer() {
+            return Ok(());
+        }
+        let mut keys = BTreeSet::new();
+        for batch in input {
+            let keyed = self.key_input(batch)?;
+            keys.extend(
+                keyed
+                    .on_time_rows(self.watermark_us)
+                    .map(|row| row.key.data().to_vec())
+                    .filter(|key| self.due_timer_of(key).is_some()),
+            );
+        }
+        if !keys.is_empty() {
+            self.rows_behind_timers = Some(RowsBehindTimers {
+                rows: input.to_vec(),
+                frontier,
+                keys: keys.into_iter().collect(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The rows that waited, once no timer of their keys is due.
+    pub(super) fn release_rows_behind_timers(&mut self) -> Option<RowsBehindTimers> {
+        self.rows_behind_timers
+            .take_if(|waiting| waiting.keys.is_empty())
+    }
+
+    /// The next timer to fire, of a key that is not busy.
+    pub(super) fn next_timer(&mut self, is_busy: impl Fn(&[u8]) -> bool) -> Option<DueTimer> {
+        if let Some(mut waiting) = self.rows_behind_timers.take() {
+            let timer = self.next_timer_ahead_of(&mut waiting, is_busy);
+            self.rows_behind_timers = Some(waiting);
+            return timer;
+        }
+        if self.draining {
+            return None;
+        }
+        self.due
+            .iter()
+            .take_while(|timer| timer.at_us <= self.watermark_us)
+            .find(|timer| !is_busy(&timer.key))
+            .cloned()
+    }
+
+    /// Takes the keys in turn and forgets those that have no due timer left.
+    fn next_timer_ahead_of(
+        &self,
+        waiting: &mut RowsBehindTimers,
+        is_busy: impl Fn(&[u8]) -> bool,
+    ) -> Option<DueTimer> {
+        for _ in 0..waiting.keys.len() {
+            let key = waiting.keys.pop_front()?;
+            let timer = if is_busy(&key) {
+                None
+            } else if let Some(timer) = self.due_timer_of(&key) {
+                Some(timer)
+            } else {
+                continue;
+            };
+            waiting.keys.push_back(key);
+            if timer.is_some() {
+                return timer;
+            }
+        }
+        None
+    }
+
+    fn due_timer_of(&self, key: &[u8]) -> Option<DueTimer> {
+        self.state_for(key)
+            .timers
+            .iter()
+            .filter(|(_, timer)| timer.at_us <= self.watermark_us)
+            .min_by_key(|(name, timer)| (timer.at_us, *name))
+            .map(|(name, timer)| timer.due(key.to_vec(), name.clone()))
+    }
+
     pub(super) fn next_due_timer(&self) -> Option<&DueTimer> {
         self.due
             .first()
@@ -65,7 +168,7 @@ impl ProcessFunctionOperator {
 
     pub(super) fn fire_due_timers(&mut self, output: &mut StepOutput) -> Result<(), DbError> {
         for _ in 0..self.descriptor.limits.max_timer_callbacks_per_step {
-            let Some(timer) = self.next_due_timer().cloned() else {
+            let Some(timer) = self.next_timer(|_| false) else {
                 break;
             };
             let activation = self.timer_activation(timer)?;
