@@ -168,6 +168,9 @@ mod postgres_source;
 #[cfg(all(feature = "kafka", feature = "postgres-cdc", feature = "postgres-sink"))]
 #[path = "cluster_soak/postgres_upsert_copy_source.rs"]
 mod postgres_upsert_copy_source;
+#[cfg(all(feature = "kafka", feature = "process-remote"))]
+#[path = "cluster_soak/process_function.rs"]
+mod process_function;
 #[cfg(all(feature = "kafka", feature = "rabbitmq"))]
 #[path = "cluster_soak/rabbitmq_source.rs"]
 mod rabbitmq_source;
