@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::connector::DeliveryGuarantee;
+use crate::mongodb::sink::conversion::clamp_client_timeout;
 use crate::mongodb::MONGODB_8_WIRE_VERSION;
 
 use super::document::DocumentProjection;
@@ -77,26 +78,23 @@ pub(super) fn stream_servers(
 
 // ── Feature-gated I/O (real MongoDB driver) ──
 
-pub(super) fn clamp_source_startup_timeout(
-    configured: Option<std::time::Duration>,
-) -> std::time::Duration {
-    configured
-        .filter(|timeout| !timeout.is_zero())
-        .map_or(READER_STARTUP_TIMEOUT, |timeout| {
-            timeout.min(READER_STARTUP_TIMEOUT)
-        })
-}
-
+/// The options in `connection_uri`, waiting at most `connection_limit` to connect and to select a
+/// server.
 pub(super) async fn source_client_options(
     connection_uri: &str,
+    connection_limit: std::time::Duration,
 ) -> Result<mongodb::options::ClientOptions, ConnectorError> {
     let mut options = mongodb::options::ClientOptions::parse(connection_uri)
         .await
         .map_err(|error| ConnectorError::ConfigurationError(format!("parse URI: {error}")))?;
     super::super::sink::harden_mongodb_tls(&mut options)?;
-    options.connect_timeout = Some(clamp_source_startup_timeout(options.connect_timeout));
-    options.server_selection_timeout = Some(clamp_source_startup_timeout(
+    options.connect_timeout = Some(clamp_client_timeout(
+        options.connect_timeout,
+        connection_limit,
+    ));
+    options.server_selection_timeout = Some(clamp_client_timeout(
         options.server_selection_timeout,
+        connection_limit,
     ));
 
     if let Some(pool) = options.max_pool_size {
@@ -113,8 +111,9 @@ pub(super) async fn source_client_options(
 pub(super) async fn source_database(
     config: &MongoDbSourceConfig,
     delivery: DeliveryGuarantee,
+    connection_limit: std::time::Duration,
 ) -> Result<mongodb::Database, ConnectorError> {
-    let options = source_client_options(&config.connection_uri).await?;
+    let options = source_client_options(&config.connection_uri, connection_limit).await?;
     if options.load_balanced == Some(true) && delivery == DeliveryGuarantee::ExactlyOnce {
         return Err(ConnectorError::ConfigurationError(
             "MongoDB CDC exactly-once delivery cannot use loadBalanced=true, which hides the \
@@ -219,11 +218,12 @@ impl MongoDbCdcSource {
         let mut handle = tokio::spawn(async move {
             let _reader_guard = reader_guard;
             let result = async {
-                let db = match source_database(&reader_config, requirements.delivery).await {
+                let delivery = requirements.delivery;
+                let db = source_database(&reader_config, delivery, READER_STARTUP_TIMEOUT).await;
+                let db = match db {
                     Ok(database) => database,
                     Err(error) => {
-                        let admission_error = MongoReaderFailure::from_connector(&error);
-                        let _ = ready_tx.send(Err(admission_error));
+                        let _ = ready_tx.send(Err(MongoReaderFailure::from_connector(&error)));
                         return Err(error);
                     }
                 };

@@ -131,8 +131,8 @@ pub(super) async fn prepare_reader_admission(
             collection = %config.collection,
             "this sharded MongoDB cluster runs a version before 8.0: if a shard is removed, a \
              restart from an older checkpoint skips that shard's unread changes without an error. \
-             After a removal, write to the collection and stop the source only once it has \
-             committed that change"
+             After a removal, insert a document that the source reads, and stop the source only \
+             once it has committed that change"
         );
     }
     Ok(Some(ReaderAdmission {

@@ -463,6 +463,18 @@ impl Committed {
         }
     }
 
+    /// `kill_once_the_stream_is_open` replaces the documents in order of id, round after round, so
+    /// from the change that opened the stream on, the output holds an unbroken run of those writes.
+    fn holds_an_unbroken_run(&self, documents: i64) -> bool {
+        let mut writes: Vec<i64> = self
+            .versions
+            .keys()
+            .map(|(id, version, _)| version * documents + id)
+            .collect();
+        writes.sort_unstable();
+        writes.windows(2).all(|pair| pair[1] == pair[0] + 1)
+    }
+
     fn rows(&self) -> u64 {
         self.versions
             .values()
@@ -730,7 +742,13 @@ async fn kill_once_the_stream_is_open(
                 .await
                 .expect("replace");
         }
-        if Committed::read(output).await.opened.len() == seeded {
+        let committed = Committed::read(output).await;
+        if committed.opened.len() == seeded {
+            assert!(
+                committed.holds_an_unbroken_run(SHARDED_SEED),
+                "a replacement is missing after the stream opened: {:?}",
+                committed.versions
+            );
             break;
         }
         child.assert_running();
@@ -864,6 +882,21 @@ async fn process_kills_commit_every_change_of_a_sharded_collection_once() {
         "exactly-once sharded MongoDB run: {SHARDED_KILLS} kills, {moves} chunk moves, {rounds} write \
          rounds, {across_shards} transactions across shards, {rows} rows committed once"
     );
+}
+
+#[test]
+fn a_replacement_lost_after_the_stream_opens_breaks_the_run() {
+    let unbroken = |rows: &[(i64, i64)]| {
+        let committed = Committed {
+            versions: rows.iter().map(|(id, v)| ((*id, *v, 1), 1)).collect(),
+            ..Committed::default()
+        };
+        committed.holds_an_unbroken_run(3)
+    };
+    let mut rows = vec![(1, 4), (2, 4), (0, 5), (1, 5), (2, 5), (0, 6)];
+    assert!(unbroken(&rows));
+    rows.retain(|row| *row != (0, 5));
+    assert!(!unbroken(&rows));
 }
 
 /// A document inserted and deleted after the copy whose every change is missing leaves the

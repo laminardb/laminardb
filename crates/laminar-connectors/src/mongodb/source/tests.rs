@@ -1365,26 +1365,37 @@ async fn exactly_once_refuses_a_load_balancer() {
 
     let uri = "mongodb://localhost:27017/?loadBalanced=true&tls=false";
     let config = MongoDbSourceConfig::new(uri, "app", "docs");
-    let error = source_database(&config, ExactlyOnce).await.unwrap_err();
-    assert!(error.to_string().contains("loadBalanced=true"), "{error}");
-    assert!(!error.is_transient());
-    assert!(source_database(&config, AtLeastOnce).await.is_ok());
+    let limit = READER_STARTUP_TIMEOUT;
+    for error in [
+        source_database(&config, ExactlyOnce, limit)
+            .await
+            .unwrap_err(),
+        sealed_start::inspect(&config, ExactlyOnce, None)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("loadBalanced=true"), "{error}");
+        assert!(!error.is_transient());
+    }
+    assert!(source_database(&config, AtLeastOnce, limit).await.is_ok());
 }
 
 #[tokio::test]
 async fn every_source_client_creation_uses_the_verified_tls_policy() {
     use mongodb::options::Tls;
 
-    let defaults = source_client_options("mongodb://localhost:27017")
+    let limit = READER_STARTUP_TIMEOUT;
+    let defaults = source_client_options("mongodb://localhost:27017", limit)
         .await
         .unwrap();
     assert!(matches!(defaults.tls, Some(Tls::Enabled(_))));
-    let explicit_plaintext = source_client_options("mongodb://localhost:27017/?tls=false")
+    let explicit_plaintext = source_client_options("mongodb://localhost:27017/?tls=false", limit)
         .await
         .unwrap();
     assert_eq!(explicit_plaintext.tls, Some(Tls::Disabled));
     let error = source_client_options(
         "mongodb://localhost:27017/?tls=true&tlsAllowInvalidCertificates=true",
+        limit,
     )
     .await
     .unwrap_err();
@@ -1392,14 +1403,12 @@ async fn every_source_client_creation_uses_the_verified_tls_policy() {
 
     let capped = source_client_options(
         "mongodb://localhost:27017/?connectTimeoutMS=600000&serverSelectionTimeoutMS=600000",
+        limit,
     )
     .await
     .unwrap();
-    assert_eq!(capped.connect_timeout, Some(READER_STARTUP_TIMEOUT));
-    assert_eq!(
-        capped.server_selection_timeout,
-        Some(READER_STARTUP_TIMEOUT)
-    );
+    assert_eq!(capped.connect_timeout, Some(limit));
+    assert_eq!(capped.server_selection_timeout, Some(limit));
 }
 
 #[test]

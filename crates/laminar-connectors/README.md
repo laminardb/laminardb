@@ -469,8 +469,8 @@ cluster too. List several mongos in `connection.uri`, so that the source goes on
   of the shards, whatever `readPreference` the URI sets, and `loadBalanced=true` is refused.
 - **Let every source checkpoint past a shard removal.** The unread changes of a removed shard go
   with it. Keep the pipeline running while you remove a shard. When `removeShard` reports
-  `completed`, write to the collection, and stop the pipeline only after a checkpoint has committed
-  that change.
+  `completed`, insert a document that passes the source's `pipeline` filter (an update would stop an
+  `insert` source), and stop the pipeline only after a checkpoint has committed that change.
   - On MongoDB 8.0 a restart from a checkpoint older than the removal stops the source with an
     error, whether or not it missed a change. Rebuild the targets with fresh pipeline state.
   - On 6.0 and 7.0 such a restart can skip that shard's unread changes **without an error**, so
@@ -479,6 +479,9 @@ cluster too. List several mongos in `connection.uri`, so that the source goes on
   give the collection a new UUID. The source stops at that event in every output mode and does not
   resume from an earlier checkpoint: rebuild the targets with fresh pipeline state. Adding a
   shard, moving chunks and an election within a shard are safe.
+- **A rebuild leaves out the existing documents.** A sharded cluster has no initial copy, so targets
+  rebuilt with fresh pipeline state hold only the changes made after the source opens. LaminarDB
+  cannot add the earlier changes, or the documents that do not change again.
 - **A quiet shard delays changes.** A mongos returns a change only once every shard has reached its
   time, and a shard without writes reaches it at its next no-op write, every 10 s by default. If
   that is too slow, start the members of every shard and of the config server with a shorter

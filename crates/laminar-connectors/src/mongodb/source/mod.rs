@@ -633,7 +633,8 @@ impl MongoDbCdcSource {
             "MongoDB CDC source of {}.{} stopped at a reshardCollection event; no rows were \
              emitted for it. Resharding, unsharding or moving a collection gives it a new UUID, \
              which this source's checkpoints cannot follow: rebuild the targets with fresh \
-             pipeline state",
+             pipeline state. A sharded cluster has no initial copy, so the new start reads only \
+             later changes",
             self.config.database, self.config.collection
         ))
     }
