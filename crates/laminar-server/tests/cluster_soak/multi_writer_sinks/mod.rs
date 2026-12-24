@@ -56,7 +56,7 @@
 
 #[cfg(feature = "ibmmq")]
 pub(crate) mod ibmmq;
-mod kafka;
+pub(crate) mod kafka;
 #[cfg(feature = "mongodb-cdc")]
 pub(crate) mod mongo;
 #[cfg(feature = "nats")]

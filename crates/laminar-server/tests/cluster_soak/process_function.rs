@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -32,13 +32,12 @@ use chrono::Utc;
 use laminar_db::process_function::{
     ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
 };
-use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
 use sha2::{Digest, Sha256};
 
 use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, pause_round, per_node, rejoin, steady_phase, SoakSettings,
 };
+use super::multi_writer_sinks::kafka::{read_output, OUTPUT_PARTITIONS};
 use super::multi_writer_sinks::{InputProducer, InputRow};
 use super::paused_leader::{signal, PauseGate};
 use super::{
@@ -50,7 +49,6 @@ use super::{
 
 /// Prime, so that each account's rows are spread over every partition.
 const ACCOUNTS: i64 = 61;
-const OUTPUT_PARTITIONS: i32 = 4;
 /// Goes silent while a node leaves and rejoins.
 const SILENT_PARTITION: i32 = 0;
 /// A total holds its number of rows above this bit and the sum of their ids below it.
@@ -520,18 +518,17 @@ fn input_row(account: &str, id: i64, at_ms: i64) -> String {
 struct Written {
     rows: i64,
     totals: BTreeMap<String, i64>,
-    /// When every partition had a row of every account. Partitions are read in order, so whichever
-    /// row of an account comes first is not later.
-    started_by_ms: i64,
+    /// The time in the first row of each account.
+    started_ms: i64,
     /// The watermark that the closing rows bring.
     closed_at_ms: i64,
 }
 
-/// Paced rows with the current time, round-robin over the partitions.
+/// Paced rows, round-robin over the partitions.
 struct AccountWriter {
     topics: Topics,
     silent: Arc<AtomicBool>,
-    started_by_ms: Arc<AtomicI64>,
+    started_ms: i64,
     rows: InputProducer,
 }
 
@@ -540,18 +537,19 @@ impl AccountWriter {
         let silent = Arc::new(AtomicBool::new(false));
         let (is_silent, partitions) = (Arc::clone(&silent), topics.input_partitions);
         let (brokers, input) = (topics.brokers.clone(), topics.input.clone());
-        let started_by_ms = Arc::new(AtomicI64::new(i64::MIN));
-        let started_by = Arc::clone(&started_by_ms);
+        let started_ms = Utc::now().timestamp_millis();
         let rows = InputProducer::spawn(brokers, input, rps, move |id| {
             let id = i64::try_from(id).expect("a row id fits i64");
             let mut partition = i32::try_from(id % i64::from(partitions)).expect("a partition");
             if partition == SILENT_PARTITION && is_silent.load(Ordering::Acquire) {
                 partition = (SILENT_PARTITION + 1) % partitions;
             }
-            let at_ms = Utc::now().timestamp_millis();
-            if id < ACCOUNTS * i64::from(partitions) {
-                started_by.store(at_ms, Ordering::Release);
-            }
+            // The first row of an account can come from any partition, so all of them start alike.
+            let at_ms = if id < ACCOUNTS * i64::from(partitions) {
+                started_ms
+            } else {
+                Utc::now().timestamp_millis()
+            };
             InputRow {
                 partition,
                 payload: input_row(&account_of(id), id, at_ms),
@@ -560,7 +558,7 @@ impl AccountWriter {
         Self {
             topics: topics.clone(),
             silent,
-            started_by_ms,
+            started_ms,
             rows,
         }
     }
@@ -600,7 +598,7 @@ impl AccountWriter {
         Written {
             rows,
             totals,
-            started_by_ms: self.started_by_ms.load(Ordering::Acquire),
+            started_ms: self.started_ms,
             closed_at_ms,
         }
     }
@@ -634,6 +632,9 @@ impl Published {
 
     /// Returns how many rows were added again after a fault.
     fn require_every_row_once(&self, written: &Written, last_tick_ms: i64) -> i64 {
+        let first_tick_ms = (written.started_ms / TICK_MS + 1) * TICK_MS;
+        let expected =
+            usize::try_from((last_tick_ms - first_tick_ms) / TICK_MS + 1).expect("a tick count");
         for (account, total) in &written.totals {
             let ticks = &self.ticks[account];
             assert_eq!(
@@ -641,12 +642,11 @@ impl Published {
                 Some((&last_tick_ms, total)),
                 "{account} must close with every row once"
             );
-            let first = *ticks.first_key_value().expect("a tick").0;
-            assert!(
-                first <= written.started_by_ms + TICK_MS,
-                "{account} must tick from its first row, not from {first}"
+            assert_eq!(
+                ticks.keys().next(),
+                Some(&first_tick_ms),
+                "{account} must tick from its first row"
             );
-            let expected = usize::try_from((last_tick_ms - first) / TICK_MS + 1).expect("a count");
             assert_eq!(ticks.len(), expected, "{account} must tick every second");
         }
         self.additions - written.rows
@@ -662,32 +662,15 @@ struct TickReader {
 
 impl TickReader {
     fn spawn(topics: &Topics) -> Self {
-        let consumer: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", &topics.brokers)
-            .set("group.id", &topics.output)
-            .set("enable.auto.commit", "false")
-            .create()
-            .expect("output reader");
-        let mut assignment = TopicPartitionList::new();
-        for partition in 0..OUTPUT_PARTITIONS {
-            assignment
-                .add_partition_offset(&topics.output, partition, Offset::Beginning)
-                .expect("output offset");
-        }
-        consumer.assign(&assignment).expect("assign the output");
         let published = Arc::<Mutex<Published>>::default();
         let stop = Arc::new(AtomicBool::new(false));
         let handle = {
             let (published, stop) = (Arc::clone(&published), Arc::clone(&stop));
+            let (brokers, output) = (topics.brokers.clone(), topics.output.clone());
             std::thread::spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    let Some(message) = consumer.poll(Duration::from_millis(200)) else {
-                        continue;
-                    };
-                    let message = message.expect("read the output");
-                    let payload = message.payload().expect("an output row");
+                read_output(&brokers, &output, &stop, |payload| {
                     published.lock().expect("published rows").add(payload);
-                }
+                });
             })
         };
         Self {
@@ -722,6 +705,7 @@ impl TickReader {
             .count()
     }
 
+    /// Read the topic to its end and return what it held.
     fn finish(mut self) -> Published {
         self.stop.store(true, Ordering::Release);
         let handle = self.handle.take().expect("the reader runs until it ends");

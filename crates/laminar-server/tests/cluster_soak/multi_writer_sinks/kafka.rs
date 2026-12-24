@@ -10,13 +10,13 @@ use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::message::Message;
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 
-use super::{setting, Destination, Observed, Oracle};
+use super::{setting, Destination, Oracle};
 use crate::kill_rejoin::EVENTS_INGESTED;
 use crate::{kafka_create_compacted_topic, kafka_create_topic, JoinDelivery};
 
-/// Pinned in the sink, so every node routes a row over the same partitions.
-const OUTPUT_PARTITIONS: i32 = 4;
-/// How long the oracle may take to read the output topic to its end once it is stopped.
+/// Of each output topic. Pinned in this sink, so every node routes a row over the same partitions.
+pub(crate) const OUTPUT_PARTITIONS: i32 = 4;
+/// How long a reader may take to reach the end of the output topic once it is stopped.
 const DRAIN_DEADLINE: Duration = Duration::from_secs(60);
 
 pub(super) struct KafkaExactlyOnce {
@@ -89,18 +89,26 @@ topic = "{topic}"
 
     fn spawn_oracle(&self, topic: &str) -> Oracle {
         let (brokers, topic) = (self.brokers.clone(), topic.to_owned());
-        Oracle::spawn(move |observed, stop| consume(&brokers, &topic, &observed, &stop))
+        Oracle::spawn(move |observed, stop| {
+            read_output(&brokers, &topic, &stop, |payload| observed.add(payload));
+        })
     }
 }
 
-fn consume(brokers: &str, topic: &str, observed: &Observed, stop: &AtomicBool) {
+/// Read the topic from its beginning until `stop`, and then on to the end of every partition.
+pub(crate) fn read_output(
+    brokers: &str,
+    topic: &str,
+    stop: &AtomicBool,
+    mut record: impl FnMut(&[u8]),
+) {
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", brokers)
-        .set("group.id", format!("soak-oracle-{topic}"))
+        .set("group.id", format!("soak-reader-{topic}"))
         .set("enable.auto.commit", "false")
         .set("isolation.level", "read_committed")
         .create()
-        .expect("output oracle consumer");
+        .expect("output reader");
     let mut assignment = TopicPartitionList::new();
     for partition in 0..OUTPUT_PARTITIONS {
         assignment
@@ -111,10 +119,10 @@ fn consume(brokers: &str, topic: &str, observed: &Observed, stop: &AtomicBool) {
         .assign(&assignment)
         .expect("assign the output partitions");
     while !stop.load(Ordering::Acquire) {
-        poll_once(&consumer, observed);
+        poll_once(&consumer, &mut record);
     }
-    // Every id may already be seen while a committed duplicate sits later in a partition, so read
-    // each partition to its end before the counts are final.
+    // Every expected row may already be seen while another one sits later in a partition, so the
+    // counts are final only at the end of each partition.
     let ends = (0..OUTPUT_PARTITIONS)
         .map(|partition| {
             consumer
@@ -126,18 +134,18 @@ fn consume(brokers: &str, topic: &str, observed: &Observed, stop: &AtomicBool) {
     while !read_to(&consumer, topic, &ends) {
         assert!(
             Instant::now() < deadline,
-            "the output oracle did not reach the end of {topic} within {DRAIN_DEADLINE:?}"
+            "the output reader did not reach the end of {topic} within {DRAIN_DEADLINE:?}"
         );
-        poll_once(&consumer, observed);
+        poll_once(&consumer, &mut record);
     }
 }
 
-fn poll_once(consumer: &BaseConsumer, observed: &Observed) {
+fn poll_once(consumer: &BaseConsumer, record: &mut impl FnMut(&[u8])) {
     match consumer.poll(Duration::from_millis(250)) {
         Some(Ok(message)) => {
-            observed.add(message.payload().expect("an output row has a value"));
+            record(message.payload().expect("an output row has a value"));
         }
-        Some(Err(error)) => eprintln!("soak: Kafka output oracle poll: {error}"),
+        Some(Err(error)) => eprintln!("soak: Kafka output poll: {error}"),
         None => {}
     }
 }
