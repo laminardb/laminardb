@@ -26,7 +26,7 @@
 //!
 //! MongoDB serves a copy's reads only for `minSnapshotHistoryWindowInSeconds` (300 s by default),
 //! so each copy, with the takeover inside it, must end within that window; the soak prints how old
-//! each snapshot was when its copy ended.
+//! each snapshot was when its copy ended, and fails if that is past the window.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
@@ -626,7 +626,8 @@ fn copier_kill_round(
     )
 }
 
-/// Wait until every source's copy has ended, and print how old its snapshot was by then.
+/// Wait until every source's copy has ended, and require its snapshot to be younger than
+/// [`COPY_WINDOW`] by then.
 fn wait_for_copies(nodes: &[Node], live: &mut dyn FnMut(), sources: &[CopyingSource]) {
     for source in sources {
         let mut finished = None;
@@ -653,6 +654,12 @@ fn wait_for_copies(nodes: &[Node], live: &mut dyn FnMut(), sources: &[CopyingSou
             .expect("the event names the snapshot's age");
         eprintln!(
             "soak: source {} ended its copy with its snapshot {age} s old",
+            source.name
+        );
+        assert!(
+            age < COPY_WINDOW.as_secs(),
+            "source {}'s copy outlasted MongoDB's snapshot window: lower \
+             LAMINAR_SOAK_MONGODB_SEED_DOCUMENTS",
             source.name
         );
     }
