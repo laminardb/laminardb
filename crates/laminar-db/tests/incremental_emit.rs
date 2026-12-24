@@ -81,6 +81,23 @@ async fn read_query(db: &LaminarDB, sql: &str, ncols: usize) -> Vec<Vec<i64>> {
     rows
 }
 
+/// Poll `sql` until its result holds `row` and return all rows. A read at the latest level does not
+/// see a batch until the cycle that applies it has run.
+async fn rows_with(db: &LaminarDB, sql: &str, row: &[i64]) -> Vec<Vec<i64>> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let rows = read_query(db, sql, row.len()).await;
+        if rows.iter().any(|found| found == row) {
+            return rows;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{sql} did not return {row:?} within 30 seconds: {rows:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 fn append_i64_rows(batch: &RecordBatch, ncols: usize, rows: &mut Vec<Vec<i64>>) {
     for row in 0..batch.num_rows() {
         rows.push(
@@ -302,13 +319,15 @@ async fn chained_dim_enrich_join_is_correct_under_updates() {
 
     let source = db.source_untyped("events").unwrap();
     source.push_arrow(batch(&[1, 2], &[10, 20])).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(
+        rows_with(&db, "SELECT k, total, label FROM enriched", &[1, 10, 100]).await,
+        vec![vec![1, 10, 100], vec![2, 20, 200]]
+    );
     source.push_arrow(batch(&[1], &[5])).unwrap(); // k=1 total: 10 -> 15
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     // Enriched snapshot tracks the update (no stale (1,10,100)) and carries the dim column.
     assert_eq!(
-        read_query(&db, "SELECT k, total, label FROM enriched", 3).await,
+        rows_with(&db, "SELECT k, total, label FROM enriched", &[1, 15, 100]).await,
         vec![vec![1, 15, 100], vec![2, 20, 200]]
     );
     db.shutdown().await.unwrap();
@@ -335,18 +354,13 @@ async fn state_backed_left_dim_enrich_preserves_unmatched_rows_under_updates() {
     db.start().await.unwrap();
 
     let source = db.source_untyped("events").unwrap();
+    let enriched = "SELECT k, total, COALESCE(label, -1) FROM enriched_left";
     source.push_arrow(batch(&[1, 2], &[10, 20])).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    rows_with(&db, enriched, &[1, 10, 100]).await;
     source.push_arrow(batch(&[1, 2], &[5, 7])).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     assert_eq!(
-        read_query(
-            &db,
-            "SELECT k, total, COALESCE(label, -1) FROM enriched_left",
-            3,
-        )
-        .await,
+        rows_with(&db, enriched, &[1, 15, 100]).await,
         vec![vec![1, 15, 100], vec![2, 27, -1]],
         "the unmatched key must remain NULL-padded and both keys must retract stale totals"
     );
@@ -372,19 +386,21 @@ async fn chained_aggregate_over_incremental_nets_under_updates() {
 
     let source = db.source_untyped("events").unwrap();
     source.push_arrow(batch(&[1, 2], &[10, 20])).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    rows_with(&db, "SELECT k, s FROM per_key", &[1, 10]).await;
     source.push_arrow(batch(&[1], &[5])).unwrap(); // k=1 total: 10 -> 15 (an UPDATE)
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
     // agg snapshot is correct (k=1 saw two events: cnt=2, sum=15), and the roll-ups net the
     // retraction (no double-count).
-    assert_eq!(read_mv(&db, "agg").await, vec![(1, 15, 2), (2, 20, 1)]);
     assert_eq!(
-        read_query(&db, "SELECT s FROM total_sum", 1).await,
+        rows_with(&db, "SELECT * FROM agg", &[1, 15, 2]).await,
+        vec![vec![1, 15, 2], vec![2, 20, 1]]
+    );
+    assert_eq!(
+        rows_with(&db, "SELECT s FROM total_sum", &[35]).await,
         vec![vec![35]]
     );
     assert_eq!(
-        read_query(&db, "SELECT k, s FROM per_key", 2).await,
+        rows_with(&db, "SELECT k, s FROM per_key", &[1, 15]).await,
         vec![vec![1, 15], vec![2, 20]]
     );
     db.shutdown().await.unwrap();
@@ -409,18 +425,17 @@ async fn chained_projection_over_incremental_is_correct_under_updates() {
 
     let source = db.source_untyped("events").unwrap();
     source.push_arrow(batch(&[1, 2], &[10, 20])).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    rows_with(&db, "SELECT k, total FROM proj", &[1, 10]).await;
     source.push_arrow(batch(&[1], &[5])).unwrap(); // k=1 total: 10 -> 15
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
     // Projection snapshot tracks the update with NO stale (1,10) row.
     assert_eq!(
-        read_query(&db, "SELECT k, total FROM proj", 2).await,
+        rows_with(&db, "SELECT k, total FROM proj", &[1, 15]).await,
         vec![vec![1, 15], vec![2, 20]]
     );
     // Filter: k=1 crossed 12 (10->15), so it now appears alongside k=2.
     assert_eq!(
-        read_query(&db, "SELECT k, total FROM big", 2).await,
+        rows_with(&db, "SELECT k, total FROM big", &[1, 15]).await,
         vec![vec![1, 15], vec![2, 20]]
     );
     db.shutdown().await.unwrap();
@@ -703,30 +718,19 @@ async fn a_dropped_changelog_view_can_be_created_again_while_running() {
     db.start().await.unwrap();
     let source = db.source_untyped("events").unwrap();
     source.push_arrow(batch(&[1, 2], &[10, 20])).unwrap();
-    assert_eq!(first_rows(&db, "agg").await, vec![(1, 10, 1), (2, 20, 1)]);
+    assert_eq!(
+        rows_with(&db, "SELECT * FROM agg", &[1, 10, 1]).await,
+        vec![vec![1, 10, 1], vec![2, 20, 1]]
+    );
 
     db.execute("DROP MATERIALIZED VIEW agg").await.unwrap();
     db.execute(MV).await.unwrap();
     source.push_arrow(batch(&[3], &[30])).unwrap();
-    assert_eq!(first_rows(&db, "agg").await, vec![(3, 30, 1)]);
+    assert_eq!(
+        rows_with(&db, "SELECT * FROM agg", &[3, 30, 1]).await,
+        vec![vec![3, 30, 1]]
+    );
     db.shutdown().await.unwrap();
-}
-
-/// Poll `mv` until it has rows and return them. A read at the latest level is empty until the
-/// cycle that applies the view's first batch has run.
-async fn first_rows(db: &LaminarDB, mv: &str) -> Vec<(i64, i64, i64)> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let rows = read_mv(db, mv).await;
-        if !rows.is_empty() {
-            return rows;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{mv} had no rows within 30 seconds"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
 }
 
 /// View slices take the configured vnode count, and restore checks frames against it.
