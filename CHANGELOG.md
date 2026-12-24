@@ -51,7 +51,8 @@
   functions therefore do not run together. In Rust, `LocalPythonWorkerConfig` no longer has
   `function`, and `ProcessRuntime::RemotePython` holds the name, so `ProcessRuntime` is not `Copy`.
 - Process functions: a worker that you start yourself needs `--handler-file handler.py` instead of
-  `--handler module:callable`. It always checks the digest of the file.
+  `--handler module:callable`. It always checks the digest of the file, and loads it as a top-level
+  module, so a handler inside a package needs absolute imports.
 - Process functions: a checkpoint no longer binds the handler. After a stop (in a cluster, of every
   node) a new handler version continues the state of the previous one, with other limits or timer
   names if needed. The function id, `pipeline_state_id`, schemas, key, event-time columns and state
