@@ -23,6 +23,10 @@
   met the earlier requirement, a source with one channel and fixed replay batches. Which rows are
   late is decided again on a replay, so a row that was on time before a crash can be dropped as late
   after it; give the watermark a delay that covers the disorder of the source.
+- Process functions: a cluster runs them at-least-once over any source that single-node mode accepts
+  and a cluster can place, such as Kafka. Each node runs the function for the keys it owns, and
+  `[[process_function]]` starts a Python worker on every node. The nodes need the same handler and
+  manifest, and a node with another one does not start beside the others.
 - Process functions: a handler can report a record that it cannot process, with
   `ProcessActivationResult::failed` in Rust or `ActivationResult.failed` in Python. The manifest's
   `record_error_policy` stops the pipeline (`fail`) or drops the record and counts it in
@@ -39,33 +43,39 @@
 - Process functions: the manifest is now version 2, and a version 1 manifest is refused with a
   message that names both versions. To upgrade a manifest, set `version` to 2, put
   `"record_error_policy":"fail"` in the place of `late_event_policy`, and remove `determinism`,
-  `python_environment`, `input_changelog`, `output_changelog` and `state_codec_version`. In Rust,
-  `ProcessFunctionDescriptor` no longer has `version`.
-- Process functions: a checkpoint no longer binds the handler. After a stop, a new handler version
-  continues the state of the previous one, with other limits or timer names if needed. The function
-  id, `pipeline_state_id`, schemas, key, event-time columns and state name must stay the same. The
-  database refuses to start when a stored timer has a name that the new version does not declare, or
-  when the stored state is above the new limits.
+  `python_environment`, `input_changelog`, `output_changelog` and `state_codec_version`. For a
+  Python function, put `"handler_function":"handle"`, with the function's own name, directly after
+  `implementation_digest`. In Rust, `ProcessFunctionDescriptor` no longer has `version`.
+- Process functions: `handler_function` in the manifest replaces `function` in `[[process_function]]`,
+  and a configuration that still has `function` is refused. Cluster nodes that name different
+  functions therefore do not run together. In Rust, `LocalPythonWorkerConfig` no longer has
+  `function`, and `ProcessRuntime::RemotePython` holds the name, so `ProcessRuntime` is not `Copy`.
+- Process functions: a worker that you start yourself needs `--handler-file handler.py` instead of
+  `--handler module:callable`. It always checks the digest of the file, and loads it as a top-level
+  module, so a handler inside a package needs absolute imports.
+- Process functions: a checkpoint no longer binds the handler. After a stop (in a cluster, of every
+  node) a new handler version continues the state of the previous one, with other limits or timer
+  names if needed. The function id, `pipeline_state_id`, schemas, key, event-time columns and state
+  name must stay the same. The database refuses to start when a stored timer has a name that the new
+  version does not declare, or when the stored state is above the new limits.
 - Process functions: keyed state is checkpointed in a binary format. This release refuses to start
   from a checkpoint that an earlier one took of a pipeline with a process function, so start such a
   pipeline with a new checkpoint location.
 - Process functions: an error in a native handler, or state above its limits, stops the pipeline
   wherever it happens in an engine step. After the first handler call of a step it asked for a
   recovery, which met the same error again. A call to a worker that fails still asks for a recovery.
-- Process functions: a cluster refuses every shipped source by name, and `[[process_function]]` in
-  cluster mode is a configuration error. Neither worked before: no shipped source met the source
-  requirement.
 - Process functions: `max_output_rows` and `max_output_bytes` bound one handler call instead of one
   engine step, and `max_output_bytes` counts only the rows of a slice, not the buffer it shares.
 - Process functions: a timer that a row sets behind the watermark fires at the watermark, after the
   rows of the same step. A timer that a timer callback sets must be later than that callback's own
   time, and it no longer has to be later than the watermark. Both were errors that stopped the
   pipeline.
-- Process functions: timers that are due fire before the next step takes rows and before a
-  checkpoint. With more than `max_timer_callbacks_per_step` timers due, new rows could be applied
-  first. Outside a cluster, no checkpoint starts while timers are due, so a manual one can time out
-  during a long catch-up. One that had already started is skipped when the timers take more than half
-  of its remaining time, and counts in `checkpoints_failed_total`. Before, it stopped the pipeline.
+- Process functions: timers that are due fire before the next step takes rows. With more than
+  `max_timer_callbacks_per_step` timers due, new rows could be applied first. A checkpoint keeps the
+  timers that are due in the state and waits only for those of keys with rows already taken, so a
+  long catch-up seldom holds it up.
+- Process functions: a Python worker exits when its server does. After `kill -9` of the server it kept
+  running. The server starts it with a new option, so install the worker package of the same release.
 - Process functions: `RemoteInvocationScope` no longer has `input_watermark_us`, and the engine no
   longer sends it to workers.
 
@@ -86,6 +96,10 @@
 - Process functions: the output rows of one engine step are published together. Each input row's
   output was a batch of its own, and a Kafka sink waits for its broker once per batch, so it wrote
   about 150 rows per second.
+- Process functions: a worker no longer refuses the server's next call because the last one has not
+  quite ended, or because it still runs a call from before a recovery. The refusal
+  (`Concurrent RPC limit exceeded!`) stopped the pipeline for another recovery, mostly on a busy
+  machine. The call now waits, within its timeout.
 - Process functions: a row older than the watermark is dropped and counted instead of stopping the
   pipeline.
 - Process functions: a worker no longer refuses a call within `max_input_bytes` or `max_output_bytes`

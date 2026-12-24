@@ -253,7 +253,7 @@ fn assert_self_exit(id: usize, pid: u32, status: ExitStatus) {
 #[cfg(not(unix))]
 fn assert_self_exit(_id: usize, _pid: u32, _status: ExitStatus) {}
 
-fn signal(pid: u32, name: &str) {
+pub(super) fn signal(pid: u32, name: &str) {
     let status = Command::new("kill")
         .arg(format!("-{name}"))
         .arg(pid.to_string())

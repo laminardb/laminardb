@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use futures::stream::FuturesUnordered;
 use futures::StreamExt as _;
+#[cfg(feature = "cluster")]
+use laminar_db::process_function::remote::read_manifest;
 use laminar_db::process_function::remote::{LocalPythonWorker, LocalPythonWorkerConfig};
 use laminar_db::LaminarDB;
 use laminar_sql::parser::StreamingStatement;
@@ -19,12 +21,7 @@ pub(crate) async fn install(
     if config.process_functions.is_empty() {
         return Ok(Vec::new());
     }
-    let config_dir = config_path
-        .canonicalize()
-        .map_err(|error| ServerError::Build(format!("resolve process config file: {error}")))?
-        .parent()
-        .ok_or_else(|| ServerError::Build("process config file has no parent".into()))?
-        .to_path_buf();
+    let config_dir = config_directory(config_path)?;
     let mut workers = Vec::with_capacity(config.process_functions.len());
     for entry in &config.process_functions {
         match install_one(db, entry, &config_dir, config.server.mode).await {
@@ -40,6 +37,44 @@ pub(crate) async fn install(
         }
     }
     Ok(workers)
+}
+
+/// Digest of the configured manifests, which bind the handlers. Every node of a cluster must have
+/// the same one.
+#[cfg(feature = "cluster")]
+pub(crate) fn manifests_sha256(
+    config: &ServerConfig,
+    config_path: &Path,
+) -> Result<Option<String>, ServerError> {
+    if config.process_functions.is_empty() {
+        return Ok(None);
+    }
+    let config_dir = config_directory(config_path)?;
+    let mut descriptors = Vec::with_capacity(config.process_functions.len());
+    for entry in &config.process_functions {
+        let descriptor =
+            read_manifest(&resolve(&config_dir, &entry.manifest)).map_err(|error| {
+                ServerError::Build(format!("process output '{}': {error}", entry.output))
+            })?;
+        descriptors.push((entry.output.as_str(), descriptor));
+    }
+    laminar_db::process_function::manifests_sha256(
+        descriptors
+            .iter()
+            .map(|(output, descriptor)| (*output, descriptor)),
+    )
+    .map(Some)
+    .map_err(|error| ServerError::Build(error.to_string()))
+}
+
+fn config_directory(config_path: &Path) -> Result<PathBuf, ServerError> {
+    let config_path = config_path
+        .canonicalize()
+        .map_err(|error| ServerError::Build(format!("resolve process config file: {error}")))?;
+    config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| ServerError::Build("process config file has no parent".into()))
 }
 
 async fn install_one(
@@ -68,7 +103,6 @@ async fn install_one(
         python,
         manifest: resolve(config_dir, &entry.manifest),
         handler_file: resolve(config_dir, &entry.handler_file),
-        function: entry.function.clone(),
         python_paths: entry
             .python_paths
             .iter()

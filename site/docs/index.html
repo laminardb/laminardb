@@ -696,7 +696,7 @@ url = "s3://my-bucket/laminardb/prod"</code></pre></div>
 <tr><td class="field-name"><code>cache.ttl</code></td><td><code>"300s"</code></td><td>On-demand cache entry lifetime, in whole seconds.</td></tr>
 </tbody></table></div>
 <h3 id="process-functions">[[process_function]]</h3>
-<p>Binds one source to a Python process function with engine-owned keyed state and timers. At most 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once and cluster mode are refused. A process function turns <code>[supervision]</code> off.</p>
+<p>Binds one source to a Python process function with engine-owned keyed state and timers. At most 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once is refused. In a cluster every node needs the same entry and runs the function for the keys it owns. A process function turns <code>[supervision]</code> off.</p>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Key</th>
@@ -707,8 +707,7 @@ url = "s3://my-bucket/laminardb/prod"</code></pre></div>
 <tr><td class="field-name"><code>output</code></td><td>required</td><td>Output stream name, which a <code>[[sink]]</code> may read.</td></tr>
 <tr><td class="field-name"><code>source_sql</code></td><td>required</td><td>One <code>CREATE SOURCE</code> statement for <code>source</code>.</td></tr>
 <tr><td class="field-name"><code>manifest</code></td><td>required</td><td>Process manifest path, relative to the configuration file.</td></tr>
-<tr><td class="field-name"><code>handler_file</code></td><td>required</td><td>Python handler file.</td></tr>
-<tr><td class="field-name"><code>function</code></td><td>required</td><td>Handler function name.</td></tr>
+<tr><td class="field-name"><code>handler_file</code></td><td>required</td><td>Python file with the manifest's <code>handler_function</code>.</td></tr>
 <tr><td class="field-name"><code>python</code></td><td><code>"python"</code></td><td>Interpreter.</td></tr>
 <tr><td class="field-name"><code>python_paths</code></td><td>empty</td><td>Extra import paths.</td></tr>
 <tr><td class="field-name"><code>max_in_flight</code></td><td><code>2</code></td><td>Requests in flight to the Python worker, 1 to 32.</td></tr>

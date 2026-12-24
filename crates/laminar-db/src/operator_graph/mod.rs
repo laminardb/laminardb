@@ -473,8 +473,8 @@ pub(crate) trait GraphOperator: Send {
         false
     }
 
-    /// Whether work that can outlast a checkpoint's deadline must finish before one starts.
-    fn holds_checkpoint_admission(&self) -> bool {
+    /// Whether a checkpoint's drain waits for timers, which can outlast its deadline.
+    fn drain_waits_for_timers(&self) -> bool {
         false
     }
 
@@ -504,11 +504,7 @@ pub(crate) trait GraphOperator: Send {
     /// Bind process execution to the same lease and transport as its startup state image.
     /// This grants no cluster admission or source intake authority.
     #[cfg(feature = "cluster")]
-    fn bind_process_execution_authority(
-        &mut self,
-        _config: &crate::operator::sql_query::ClusterShuffleConfig,
-        _deadline: Arc<laminar_core::cluster::control::LeaseDeadline>,
-    ) -> Result<(), DbError> {
+    fn bind_process_execution_authority(&mut self) -> Result<(), DbError> {
         Ok(())
     }
 
@@ -519,7 +515,6 @@ pub(crate) trait GraphOperator: Send {
 
     /// The kind of pass the graph runs next. The graph calls this whenever the kind changes, so an
     /// aborted drain cannot leave an operator in drain behaviour.
-    #[cfg(feature = "cluster")]
     fn set_execution_mode(&mut self, _mode: GraphExecutionMode) {}
 
     /// Whether the operator owes a deferred snapshot that a settle pass must emit before the cut.
@@ -711,7 +706,7 @@ impl GraphExecutionMode {
         }
     }
 
-    const fn is_checkpoint_pass(self) -> bool {
+    pub(crate) const fn is_checkpoint_pass(self) -> bool {
         matches!(self, Self::CheckpointDrain | Self::CheckpointSettle)
     }
 }
@@ -1187,7 +1182,6 @@ pub(crate) struct OperatorGraph {
     cluster_shuffle: Option<crate::operator::sql_query::ClusterShuffleConfig>,
     #[cfg(feature = "cluster")]
     last_execution_assignment_version: Option<u64>,
-    #[cfg(feature = "cluster")]
     last_execution_mode: GraphExecutionMode,
     #[cfg(feature = "cluster")]
     snapshot_output_held: bool,
@@ -1269,7 +1263,6 @@ impl OperatorGraph {
             cluster_shuffle: None,
             #[cfg(feature = "cluster")]
             last_execution_assignment_version: None,
-            #[cfg(feature = "cluster")]
             last_execution_mode: GraphExecutionMode::Normal,
             #[cfg(feature = "cluster")]
             snapshot_output_held: false,
@@ -1457,13 +1450,27 @@ impl OperatorGraph {
     }
 
     pub(crate) fn has_runnable_deferred_work(&self) -> bool {
+        self.has_runnable_node(|_| true)
+    }
+
+    /// The same for a checkpoint's drain, which leaves operator work that the cut keeps.
+    pub(crate) fn has_runnable_drain_work(&self) -> bool {
+        self.has_runnable_node(|node_id| {
+            let operator = &self.nodes[node_id].operator;
+            self.node_has_buffered_input(node_id)
+                || operator.checkpoint_drain_pending()
+                || operator.checkpoint_aligned_replay_pending()
+        })
+    }
+
+    fn has_runnable_node(&self, needs_operator_work: impl Fn(usize) -> bool) -> bool {
         self.nodes
             .iter()
             .enumerate()
             .filter(|(_, node)| !node.removed)
             .any(|(node_id, node)| {
                 !matches!(self.gate_decision(node_id), GateDecision::Skip)
-                    && (node.operator.deferred_work_is_runnable()
+                    && ((node.operator.deferred_work_is_runnable() && needs_operator_work(node_id))
                         || (node.operator.wants_input() && self.node_has_buffered_input(node_id))
                         || self.frontier_step_is_deferred_work(node_id))
             })
@@ -1702,9 +1709,10 @@ impl OperatorGraph {
     /// uninitialized frontier for a source with no committed decision is deliberate: before the
     /// first durable cut, a speculative local frontier must not close temporal history.
     ///
-    /// Windows, aggregates, and bounded interval joins keep active local progress, but an idle
-    /// local shard closes only to the committed cut. An idle source revives at that cut (rows below it fail source
-    /// admission), so closing on a higher speculative idle frontier would reject its on-time rows.
+    /// Windows, aggregates, bounded interval joins and process functions keep active local
+    /// progress, but an idle local shard closes only to the committed cut. An idle source revives
+    /// at that cut (rows below it fail source admission), so closing on a higher speculative idle
+    /// frontier would reject its on-time rows.
     #[cfg(feature = "cluster")]
     pub(crate) fn cap_join_source_frontiers(
         &mut self,
@@ -2547,13 +2555,10 @@ impl OperatorGraph {
     fn place_prepared_operator_node(
         &mut self,
         name: &str,
-        #[cfg_attr(not(feature = "cluster"), allow(unused_mut))] mut operator: Box<
-            dyn GraphOperator,
-        >,
+        mut operator: Box<dyn GraphOperator>,
         input_port_count: usize,
     ) -> usize {
         // Modes reach operators only when they change, so a live install joins the current one.
-        #[cfg(feature = "cluster")]
         operator.set_execution_mode(self.last_execution_mode);
         if let Some(&id) = self.source_map.get(name) {
             self.nodes[id].replace_operator(operator);
@@ -3206,12 +3211,10 @@ impl OperatorGraph {
             || self.nodes[node_id]
                 .operator
                 .advances_frontier_without_input();
-        if passes_frontier {
+        let (mut inputs, mut input_bytes) = if accept {
             // Cleared even if the step fails, so an operator that always fails is not run again
             // before its input changes.
             self.nodes[node_id].frontier_pending = false;
-        }
-        let (mut inputs, mut input_bytes) = if accept {
             (
                 std::mem::take(&mut self.input_bufs[node_id]),
                 std::mem::take(&mut self.input_buf_bytes[node_id]),
@@ -3502,7 +3505,6 @@ impl OperatorGraph {
         .await
     }
 
-    #[cfg(feature = "cluster")]
     fn set_execution_mode(&mut self, mode: GraphExecutionMode) {
         if self.last_execution_mode != mode {
             self.last_execution_mode = mode;
@@ -3541,8 +3543,8 @@ impl OperatorGraph {
         #[cfg(feature = "cluster")]
         {
             self.execution_started = true;
-            self.set_execution_mode(mode);
         }
+        self.set_execution_mode(mode);
         let mut attempt = GraphExecutionAttemptGuard::new(self);
         let result = self
             .execute_cycle_attempt(source_batches, current_watermark, source_frontiers, mode)

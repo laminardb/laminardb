@@ -881,7 +881,6 @@ pub struct ProcessFunctionConfig {
     pub source_sql: String,
     pub manifest: std::path::PathBuf,
     pub handler_file: std::path::PathBuf,
-    pub function: String,
     #[serde(default = "default_process_python")]
     pub python: std::path::PathBuf,
     #[serde(default)]

@@ -206,7 +206,6 @@ async fn run_python(mode: &DemoMode) -> Result<(), Box<dyn Error>> {
             .map_or_else(|| PathBuf::from("python"), PathBuf::from),
         manifest: example.join("manifest.json"),
         handler_file: example.join("handler.py"),
-        function: "handle".into(),
         python_paths,
         max_in_flight: 2,
         timeout: DEADLINE,

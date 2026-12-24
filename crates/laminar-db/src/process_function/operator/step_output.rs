@@ -40,6 +40,11 @@ impl StepOutput {
         Ok(())
     }
 
+    #[cfg(feature = "process-remote")]
+    pub(super) fn fills_batch(&self, rows: usize) -> bool {
+        !self.merged.is_empty() || self.group_size.rows() >= rows
+    }
+
     pub(super) fn into_batches(mut self) -> Result<Vec<RecordBatch>, DbError> {
         if self.merged.is_empty() && self.group.len() < 2 {
             return Ok(self.group);

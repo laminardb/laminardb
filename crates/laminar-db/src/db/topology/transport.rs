@@ -4,10 +4,13 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use laminar_core::checkpoint::PipelineIdentity;
 use laminar_core::cluster::control::{TopologyError, TopologyRestoreInput, TopologyVersion};
 use laminar_core::shuffle::ShuffleTopologyFence;
 
 use super::{DbError, DbState, LaminarDB, PreparedTopologyRestore};
+use crate::pipeline_identity::compatibility_digest;
+use crate::process_function::manifests_sha256;
 
 impl LaminarDB {
     /// Activate the shuffle assignment certificate, then keep a fresh process on the committed
@@ -52,21 +55,43 @@ impl LaminarDB {
     }
 
     /// Peers refuse shuffle handshakes from a process bound to another pipeline identity, so
-    /// processes built from different binaries or catalogs never exchange frames. Startup binds
-    /// the identity it computed before the graph sends.
+    /// processes built from different binaries or catalogs never exchange frames. The identity does
+    /// not cover the handlers of process functions, whose state outlives them, so the binding adds
+    /// their manifests. Startup binds the identity it computed before the graph sends.
     pub(crate) fn bind_shuffle_pipeline_identity(
         &self,
-        identity: &laminar_core::checkpoint::PipelineIdentity,
+        identity: &PipelineIdentity,
     ) -> Result<(), DbError> {
         let sender = self.shuffle_sender.lock().clone();
         let receiver = self.shuffle_receiver.lock().clone();
         let (Some(sender), Some(receiver)) = (sender, receiver) else {
             return Ok(());
         };
+        let identity = self.shuffle_identity(identity)?;
         sender
-            .install_pipeline_identity_pair(&receiver, identity)
+            .install_pipeline_identity_pair(&receiver, &identity)
             .map_err(|error| DbError::Pipeline(format!("shuffle pipeline identity: {error}")))?;
         Ok(())
+    }
+
+    fn shuffle_identity(&self, identity: &PipelineIdentity) -> Result<PipelineIdentity, DbError> {
+        let functions = self.process_functions();
+        if functions.is_empty() {
+            return Ok(identity.clone());
+        }
+        let handlers = manifests_sha256(
+            functions
+                .iter()
+                .map(|function| (function.output_name.as_str(), &function.descriptor)),
+        )?;
+        Ok(PipelineIdentity {
+            sha256: compatibility_digest(&(
+                "laminardb-shuffle-identity-v1",
+                &identity.sha256,
+                handlers,
+            ))?,
+            ..identity.clone()
+        })
     }
 
     /// Topology generation an ordinary graph sends under: the endpoint's, or for a fresh process
@@ -283,5 +308,47 @@ impl LaminarDB {
         })
         .await
         .map_err(|_| TopologyError::Contended)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process_function::tests::{descriptor, AccountActivity};
+    use crate::process_function::ProcessFunctionDescriptor;
+
+    async fn bound_identity(function: Option<ProcessFunctionDescriptor>) -> PipelineIdentity {
+        let db = LaminarDB::builder().build().await.unwrap();
+        if let Some(descriptor) = function {
+            db.execute(
+                "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+                 ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)",
+            )
+            .await
+            .unwrap();
+            db.register_native_process_function(
+                "activity",
+                "events",
+                descriptor,
+                Arc::new(AccountActivity),
+            )
+            .await
+            .unwrap();
+        }
+        let bound = db.shuffle_identity(&PipelineIdentity::empty()).unwrap();
+        db.shutdown().await.unwrap();
+        bound
+    }
+
+    #[tokio::test]
+    async fn only_nodes_with_the_same_process_handlers_share_a_shuffle_identity() {
+        assert_eq!(bound_identity(None).await, PipelineIdentity::empty());
+        let first = bound_identity(Some(descriptor())).await;
+        assert_ne!(first, PipelineIdentity::empty());
+        assert_eq!(bound_identity(Some(descriptor())).await, first);
+
+        let mut upgraded = descriptor();
+        upgraded.implementation_digest = "b".repeat(64);
+        assert_ne!(bound_identity(Some(upgraded)).await, first);
     }
 }

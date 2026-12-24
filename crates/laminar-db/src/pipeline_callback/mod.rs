@@ -858,8 +858,8 @@ impl FollowerTailState {
             ));
         }
 
-        let advance_committed = if committed {
-            match progress.committed.as_ref() {
+        let advance_committed = committed
+            && match progress.committed.as_ref() {
                 None => true,
                 Some(current) => match current.attempt.relation_to(identity.attempt) {
                     CheckpointAttemptRelation::Older => true,
@@ -871,10 +871,7 @@ impl FollowerTailState {
                     }
                     CheckpointAttemptRelation::Exact | CheckpointAttemptRelation::Newer => false,
                 },
-            }
-        } else {
-            false
-        };
+            };
 
         // Validate the terminal and committed high-watermark before releasing the admission
         // fence. A rejected terminal remains in flight for recovery to resolve.
@@ -4198,7 +4195,9 @@ impl ConnectorPipelineCallback {
         let mut completed_pass = false;
         let give_way_at = catch_up_deadline(deadline);
         while let Some(mode) = self.graph.next_checkpoint_pass(handoff) {
-            if crate::pipeline::PipelineCallback::operators_hold_checkpoint_admission(self)
+            // A cluster cannot abandon an admitted attempt without a coordinated recovery.
+            if !self.in_cluster()
+                && self.graph.drain_waits_for_timers()
                 && tokio::time::Instant::now() >= give_way_at
             {
                 tracing::warn!("checkpoint gives way to timers that are still catching up");
@@ -4221,7 +4220,7 @@ impl ConnectorPipelineCallback {
             if mode != GraphExecutionMode::CheckpointSettle
                 && completed_pass
                 && !shuffle_work_ready
-                && !self.graph.has_runnable_deferred_work()
+                && !self.graph.has_runnable_drain_work()
             {
                 tokio::select! {
                     biased;
@@ -4241,7 +4240,7 @@ impl ConnectorPipelineCallback {
                 // A pending shuffle send deliberately remains non-runnable until its completion
                 // is polled by an operator pass. Both the receiver notification and the fallback
                 // timer are therefore progress hints, not proof that
-                // `has_runnable_deferred_work` has changed. Fall through and poll once.
+                // `has_runnable_drain_work` has changed. Fall through and poll once.
             }
 
             let results = match tokio::time::timeout_at(
@@ -5178,12 +5177,6 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
                 .as_ref()
                 .is_some_and(|controller| controller.periodic_checkpoints_held());
         held
-    }
-
-    fn operators_hold_checkpoint_admission(&self) -> bool {
-        // INVARIANT: cluster output pressure stops compute until a checkpoint starts, so held
-        // work could never finish there. A leader cannot see its followers' work either.
-        !self.in_cluster() && self.graph.holds_checkpoint_admission()
     }
 
     fn fault_on_cycle_error(&self) -> bool {

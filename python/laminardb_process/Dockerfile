@@ -38,7 +38,7 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
     CMD python -c "import grpc; c = grpc.insecure_channel('127.0.0.1:50051'); grpc.channel_ready_future(c).result(timeout=1); c.close()"
 USER 10001:10001
 ENTRYPOINT ["laminardb-process-worker"]
-CMD ["--manifest", "manifest.json", "--handler", "handler:handle", "--handler-file", "handler.py", "--bind", "127.0.0.1:50051"]
+CMD ["--manifest", "manifest.json", "--handler-file", "handler.py", "--bind", "127.0.0.1:50051"]
 
 FROM example-runtime AS account-example
 COPY --from=example-builder /build/target/debug/examples/process_account /usr/local/bin/process_account

@@ -15,7 +15,6 @@ CREATE SOURCE events (
 """
 manifest = "manifest.json"
 handler_file = "handler.py"
-function = "handle"
 python = "${LAMINAR_PROCESS_PYTHON:-python}"
 python_paths = ["../../python/laminardb_process"]
 max_in_flight = 2

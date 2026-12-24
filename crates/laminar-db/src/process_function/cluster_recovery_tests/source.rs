@@ -38,14 +38,12 @@ pub(super) struct ReplaySource {
 #[async_trait]
 impl SourceConnector for ReplaySource {
     fn contract(&self, _: &ConnectorConfig) -> Result<SourceContract, ConnectorError> {
-        Ok(laminar_connectors::testing::with_cluster_process_input(
-            SourceContract::new(
-                SourceConsistency::Replayable,
-                SourceTopology::Splittable,
-                SourceInputMode::AppendOnly,
-            )
-            .with_row_positions(SourceRowPositionCapability::OrderedDeterministic),
-        ))
+        Ok(SourceContract::new(
+            SourceConsistency::Replayable,
+            SourceTopology::Splittable,
+            SourceInputMode::AppendOnly,
+        )
+        .with_row_positions(SourceRowPositionCapability::OrderedDeterministic))
     }
 
     fn set_vnode_assignment(

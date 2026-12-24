@@ -58,7 +58,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         python,
         manifest: example.join("manifest.json"),
         handler_file: example.join("handler.py"),
-        function: "handle".into(),
         python_paths: vec![root.join("python/laminardb_process")],
         max_in_flight: 2,
         timeout: Duration::from_secs(5),

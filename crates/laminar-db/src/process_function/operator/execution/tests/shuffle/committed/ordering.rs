@@ -87,8 +87,7 @@ async fn ordered_replay(graphs: &mut [OperatorGraph], width: usize) -> Vec<Recor
     let mut output = Vec::new();
     for rows in rows.chunks(width) {
         let expected = output.iter().map(RecordBatch::num_rows).sum::<usize>() + rows.len();
-        let emitted = graphs[0]
-            .execute_cycle(&source_batch(rows), 105, None)
+        let emitted = run_cycle(&mut graphs[0], &source_batch(rows), 105)
             .await
             .unwrap();
         output.extend(emitted.get("activity").into_iter().flatten().cloned());

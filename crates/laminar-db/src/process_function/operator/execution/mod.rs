@@ -14,24 +14,26 @@ use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator::sql_query::ClusterShuffleConfig;
 
+/// What a process function needs to run as a stage of a cluster, whichever vnodes it owns.
+#[derive(Clone)]
+pub(super) struct ClusterStage {
+    config: ClusterShuffleConfig,
+    name: String,
+    runtime: tokio::runtime::Handle,
+}
+
 pub(super) enum ProcessExecution {
     Local,
-    AwaitingAssignment {
-        stage: String,
-        runtime: tokio::runtime::Handle,
-        self_id: NodeId,
-    },
+    AwaitingAssignment(ClusterStage),
     SingleOwner(ProcessExecutionAuthority),
     Distributed(ProcessExecutionAuthority),
 }
 
 pub(super) struct ProcessExecutionAuthority {
-    config: ClusterShuffleConfig,
+    stage: ClusterStage,
     assignment: VnodeAssignmentSnapshot,
     deadline: Arc<LeaseDeadline>,
     recovery_generation: u64,
-    stage: String,
-    runtime: tokio::runtime::Handle,
 }
 
 impl ProcessExecutionAuthority {
@@ -39,16 +41,14 @@ impl ProcessExecutionAuthority {
         self.assignment
             .owners()
             .iter()
-            .any(|owner| *owner != self.config.self_id)
+            .any(|owner| *owner != self.stage.config.self_id)
     }
 
     pub(super) fn bind(
-        config: &ClusterShuffleConfig,
+        stage: &ClusterStage,
         fence: &CheckpointAssignmentFence,
-        deadline: Arc<LeaseDeadline>,
-        stage: String,
-        runtime: tokio::runtime::Handle,
     ) -> Result<Self, DbError> {
+        let config = &stage.config;
         let assignment = config.topology_snapshot()?;
         let owners = assignment
             .owners()
@@ -87,17 +87,18 @@ impl ProcessExecutionAuthority {
                 ))
             }
         }
+        let deadline = config.sender.process_lease_deadline().ok_or_else(|| {
+            DbError::Checkpoint("process execution has no shared lease deadline".into())
+        })?;
         config
             .sender
             .bind_process_lease_deadline_pair(&config.receiver, Arc::clone(&deadline))
             .map_err(|error| DbError::Checkpoint(format!("process execution lease: {error}")))?;
         Ok(Self {
-            config: config.clone(),
+            stage: stage.clone(),
             assignment,
             deadline,
             recovery_generation: config.sender.recovery_gen(),
-            stage,
-            runtime,
         })
     }
 
@@ -106,13 +107,14 @@ impl ProcessExecutionAuthority {
         // newer registry/transport versions behind the graph rotation fence. These are atomic
         // checks; the record path never takes the registry or transport certificate locks.
         let version = self.assignment.version();
+        let config = &self.stage.config;
         if !self.deadline.is_live()
-            || self.config.registry.assignment_version() != version
-            || self.config.sender.assignment_version() != version
-            || self.config.receiver.assignment_version() != version
-            || self.config.sender.recovery_gen() != self.recovery_generation
-            || self.config.receiver.recovery_gen() != self.recovery_generation
-            || self.config.ensure_topology_current().is_err()
+            || config.registry.assignment_version() != version
+            || config.sender.assignment_version() != version
+            || config.receiver.assignment_version() != version
+            || config.sender.recovery_gen() != self.recovery_generation
+            || config.receiver.recovery_gen() != self.recovery_generation
+            || config.ensure_topology_current().is_err()
         {
             return Err(DbError::StatefulOperatorPartialApply("process execution lost its lease, assignment, topology, or recovery generation; recover the graph".into()));
         }
@@ -125,7 +127,7 @@ impl ProcessFunctionOperator {
         &mut self,
         stage: &str,
         runtime: tokio::runtime::Handle,
-        self_id: NodeId,
+        config: &ClusterShuffleConfig,
     ) -> Result<(), DbError> {
         if !matches!(self.execution, ProcessExecution::Local)
             || self.next_activation_id != 0
@@ -151,18 +153,18 @@ impl ProcessFunctionOperator {
                 DbError::BackpressureFail("process vnode sequencing allocation failed".into())
             })?;
         self.activation_sequences.resize(count, 0);
-        self.execution = ProcessExecution::AwaitingAssignment {
-            stage: stage.to_owned(),
+        self.execution = ProcessExecution::AwaitingAssignment(ClusterStage {
+            config: config.clone(),
+            name: stage.to_owned(),
             runtime,
-            self_id,
-        };
+        });
         Ok(())
     }
 
     pub(super) fn require_execution_current(&self) -> Result<(), DbError> {
         match &self.execution {
             ProcessExecution::Local => Ok(()),
-            ProcessExecution::AwaitingAssignment { .. } => Err(DbError::ShuffleNotReady(
+            ProcessExecution::AwaitingAssignment(_) => Err(DbError::ShuffleNotReady(
                 "process execution has no startup authority binding".into(),
             )),
             ProcessExecution::SingleOwner(authority) | ProcessExecution::Distributed(authority) => {
@@ -192,7 +194,7 @@ impl ProcessFunctionOperator {
                 })
             }
             ProcessExecution::Local => Ok(CallGenerations::LOCAL),
-            ProcessExecution::AwaitingAssignment { .. } => {
+            ProcessExecution::AwaitingAssignment(_) => {
                 unreachable!("unbound execution was rejected")
             }
         }
@@ -242,7 +244,7 @@ impl ProcessFunctionOperator {
                 batch,
                 &vnodes,
                 &authority.assignment,
-                authority.config.self_id,
+                authority.stage.config.self_id,
             )
             .map_err(|error| {
                 crate::operator::shuffle_routing_error("process input routing", &error)

@@ -196,9 +196,6 @@ pub struct SourceContract {
     /// Cluster exactly-once certification granted the same way.
     #[serde(skip)]
     unhashed_cluster_exact_delivery_certified: bool,
-    /// Test fixtures only: no shipped connector may feed a process function in a cluster yet.
-    #[serde(skip)]
-    cluster_process_input: bool,
 }
 
 impl SourceContract {
@@ -224,7 +221,6 @@ impl SourceContract {
             cluster_singleton_refusal: None,
             unhashed_exact_delivery_certified: false,
             unhashed_cluster_exact_delivery_certified: false,
-            cluster_process_input: false,
         }
     }
 
@@ -342,21 +338,6 @@ impl SourceContract {
     #[must_use]
     pub const fn cluster_singleton_refusal(self) -> Option<&'static str> {
         self.cluster_singleton_refusal
-    }
-
-    /// Let a fixture feed a process function in a cluster.
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    pub(crate) const fn with_cluster_process_input(mut self) -> Self {
-        self.cluster_process_input = true;
-        self
-    }
-
-    /// Whether this source may feed a process function in a cluster.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn supports_cluster_process_input(self) -> bool {
-        self.cluster_process_input
     }
 
     /// Whether a persisted source position can be replayed after recovery.

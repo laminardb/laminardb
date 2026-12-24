@@ -148,7 +148,7 @@ impl Fixture {
                 .require_cluster_execution(
                     "activity",
                     tokio::runtime::Handle::current(),
-                    self.scope.self_id,
+                    &self.scope,
                 )
                 .unwrap();
         }
@@ -169,12 +169,7 @@ impl Fixture {
                     .collect::<Vec<_>>(),
             )
             .unwrap();
-        operator
-            .bind_process_execution_authority(
-                &self.scope,
-                self.controller.process_lease_deadline().unwrap(),
-            )
-            .unwrap();
+        operator.bind_process_execution_authority().unwrap();
     }
 
     fn graph(&self, binding: ProcessFunctionDescriptor, handler: ProcessHandler) -> OperatorGraph {
@@ -216,6 +211,28 @@ fn frontier(watermark: i64) -> [InputFrontier; 1] {
         watermark: Some(watermark),
         idle: false,
     }]
+}
+
+/// One cycle as the coordinator runs it on a node whose own source reports `source`.
+async fn run_cycle_from(
+    graph: &mut OperatorGraph,
+    input: &rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>>,
+    source: InputFrontier,
+    committed_watermark: i64,
+) -> Result<rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>>, DbError> {
+    let frontiers = rustc_hash::FxHashMap::from_iter([(Arc::from("events"), source)]);
+    graph.set_local_source_frontiers(&frontiers);
+    graph.cap_join_source_frontiers(|_| Some(committed_watermark));
+    graph.execute_cycle(input, committed_watermark, None).await
+}
+
+/// One cycle on a node whose own source reached the committed watermark.
+async fn run_cycle(
+    graph: &mut OperatorGraph,
+    input: &rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>>,
+    watermark: i64,
+) -> Result<rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>>, DbError> {
+    run_cycle_from(graph, input, frontier(watermark)[0], watermark).await
 }
 
 fn state_image(operator: &ProcessFunctionOperator) -> String {
@@ -261,14 +278,13 @@ async fn graph_routes_single_owner_input_to_canonical_vnodes_and_preserves_key_o
         ("c", 1, 102_000),
     ]);
     let expected = laminar_core::shuffle::row_vnodes(&input, &[0], 4).unwrap();
-    let output = graph
-        .execute_cycle(
-            &rustc_hash::FxHashMap::from_iter([(Arc::from("events"), vec![input.clone()])]),
-            102,
-            None,
-        )
-        .await
-        .unwrap();
+    let output = run_cycle(
+        &mut graph,
+        &rustc_hash::FxHashMap::from_iter([(Arc::from("events"), vec![input.clone()])]),
+        102,
+    )
+    .await
+    .unwrap();
     let rows = activity_rows(&output["activity"]);
     assert!(rows.iter().any(|row| row.0 == "b" && row.2 == 8));
     let (whole, vnodes) = materialize(graph.capture_state(u64::MAX).unwrap());
@@ -295,8 +311,7 @@ async fn graph_routes_single_owner_input_to_canonical_vnodes_and_preserves_key_o
     let mut restored = restored
         .bind_startup_assignment(&fixture.binding, &fixture.controller)
         .unwrap();
-    let output = restored
-        .execute_cycle(&rustc_hash::FxHashMap::default(), 113, None)
+    let output = run_cycle(&mut restored, &rustc_hash::FxHashMap::default(), 113)
         .await
         .unwrap();
     let mut totals = activity_rows(&output["activity"])
@@ -316,7 +331,11 @@ async fn cluster_process_cannot_execute_before_authority_binding_or_transport_ac
     let mut operator =
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     operator
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
         .unwrap();
     let before = state_image(&operator);
     assert!(operator
@@ -329,12 +348,7 @@ async fn cluster_process_cannot_execute_before_authority_binding_or_transport_ac
     operator
         .bind_startup_assignment(fixture.binding.assignment(), &[0, 1, 2, 3])
         .unwrap();
-    operator
-        .bind_process_execution_authority(
-            &fixture.scope,
-            fixture.controller.process_lease_deadline().unwrap(),
-        )
-        .unwrap();
+    operator.bind_process_execution_authority().unwrap();
     assert!(operator
         .process_with_frontiers(&[vec![input_batch(&[("a", 1, 100_000)])]], &frontier(100))
         .await
@@ -391,6 +405,47 @@ async fn transfer_rejects_saturated_single_owner_frontier_without_changing_state
     assert!(error.to_string().contains("exact frontier"), "{error}");
     assert_eq!(state_image(&operator), before);
     assert!(operator.vnode_transition.is_idle());
+}
+
+#[tokio::test]
+async fn a_waiting_node_follows_assignments_that_give_it_no_vnodes() {
+    let fixture = Fixture::new(Uuid::from_u128(7), 7, 3, TTL).await;
+    let mut operator =
+        ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
+    operator
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
+        .unwrap();
+    let before = state_image(&operator);
+    let owned_by_another_node = |version| {
+        let owner = CheckpointParticipant {
+            node_id: 8,
+            boot_incarnation: Uuid::from_u128(8),
+        };
+        CheckpointAssignmentFence::from_owner_map(version, &[8; 4], vec![owner]).unwrap()
+    };
+    for version in [7, 8] {
+        operator
+            .prepare_vnode_transition(crate::operator_graph::ManagedVnodeTransition {
+                predecessor: &owned_by_another_node(version),
+                target: &owned_by_another_node(version + 1),
+                revoked: &rustc_hash::FxHashSet::default(),
+                restores: &[],
+                whole_restores: &[],
+                mode: crate::operator_graph::ManagedVnodeTransitionMode::Live,
+            })
+            .unwrap();
+        operator.publish_vnode_transition();
+        operator.finish_vnode_transition();
+    }
+    assert_eq!(state_image(&operator), before);
+    assert!(matches!(
+        operator.execution,
+        ProcessExecution::AwaitingAssignment(_)
+    ));
 }
 
 #[tokio::test]
@@ -552,8 +607,7 @@ async fn admitted_multi_owner_graph_still_requires_startup_authority() {
         Arc::from("events"),
         vec![input_batch(&[("a", 1, 100_000)])],
     )]);
-    assert!(unbound
-        .execute_cycle(&input, 100, None)
+    assert!(run_cycle(&mut unbound, &input, 100)
         .await
         .unwrap()
         .is_empty());

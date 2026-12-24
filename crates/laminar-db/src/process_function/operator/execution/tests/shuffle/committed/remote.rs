@@ -48,10 +48,13 @@ async fn delayed_lost_owner_reply_cannot_apply_after_committed_shared_checkpoint
     .await;
     let cut = SharedCut::persist(&pair, &mut original).await;
     let key = key_for(0);
-    original[0]
-        .execute_cycle(&source_batch(&[(&key, 999, 106_000)]), 106, None)
-        .await
-        .unwrap();
+    run_cycle(
+        &mut original[0],
+        &source_batch(&[(&key, 999, 106_000)]),
+        106,
+    )
+    .await
+    .unwrap();
     tokio::time::timeout(DEADLINE, async {
         let entered = handler.0.entered.notified();
         tokio::pin!(entered);
@@ -60,13 +63,15 @@ async fn delayed_lost_owner_reply_cannot_apply_after_committed_shared_checkpoint
                 () = &mut entered => break,
                 () = async {
                     for graph in &mut original {
-                        graph.execute_cycle(&rustc_hash::FxHashMap::default(), 106, None).await.unwrap();
+                        run_cycle(graph, &rustc_hash::FxHashMap::default(), 106).await.unwrap();
                     }
                     tokio::task::yield_now().await;
                 } => {}
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert!(!original[0].checkpoint_is_quiescent());
     assert!(original[0].capture_state(u64::MAX).is_err());
     let mut scopes = Vec::new();
@@ -94,8 +99,7 @@ async fn delayed_lost_owner_reply_cannot_apply_after_committed_shared_checkpoint
         ProcessHandler::Remote(Arc::clone(&worker.client)),
     )
     .unwrap();
-    restored
-        .execute_cycle(&source_batch(&[(&key, 1, 106_000)]), 106, None)
+    run_cycle(&mut restored, &source_batch(&[(&key, 1, 106_000)]), 106)
         .await
         .unwrap();
     let output = progress(std::slice::from_mut(&mut restored), 106).await;
@@ -116,11 +120,12 @@ async fn delayed_lost_owner_reply_cannot_apply_after_committed_shared_checkpoint
     })
     .await
     .unwrap();
-    assert!(original[0]
-        .execute_cycle(&rustc_hash::FxHashMap::default(), 120, None)
-        .await
-        .unwrap_err()
-        .requires_pipeline_recovery());
+    assert!(
+        run_cycle(&mut original[0], &rustc_hash::FxHashMap::default(), 120)
+            .await
+            .unwrap_err()
+            .requires_pipeline_recovery()
+    );
     drop(original);
     let output = progress(std::slice::from_mut(&mut restored), 115).await;
     let mut totals = activity_rows(&output[0])

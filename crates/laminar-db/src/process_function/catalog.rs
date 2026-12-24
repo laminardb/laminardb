@@ -5,14 +5,14 @@ use crate::db::DbState;
 use crate::{DbError, DdlInfo, ExecuteResult, LaminarDB};
 
 impl ProcessFunctionRegistration {
+    /// The definition binds only what the stored state depends on, so that a new handler version
+    /// can start over a sealed catalog.
     fn catalog_ddl(&self) -> Result<String, DbError> {
-        let manifest = String::from_utf8(self.descriptor.to_manifest_json()?)
-            .map_err(|error| DbError::InvalidOperation(error.to_string()))?;
         Ok(format!(
             "CREATE STREAM {} AS SELECT * FROM laminar_process('{}', '{}')",
             self.output_name,
             self.source_name,
-            manifest.replace('\'', "''"),
+            self.descriptor.state_contract_sha256()?,
         ))
     }
 }
@@ -20,11 +20,13 @@ impl ProcessFunctionRegistration {
 impl LaminarDB {
     /// Return the canonical invocation DDL for a registered cluster process binding.
     /// Include this statement after its source and before its consumers in
-    /// [`Self::execute_cluster_bootstrap_batch`]. Every owner must register the same immutable
-    /// implementation before bootstrapping or replaying that catalog. SQL never loads code.
+    /// [`Self::execute_cluster_bootstrap_batch`]. Every node must register the same handler before
+    /// it bootstraps or replays that catalog: nodes with different handlers refuse to exchange
+    /// rows. After every node has stopped, all of them may register a new handler version over the
+    /// same state. SQL never loads code.
     ///
     /// # Errors
-    /// Rejects an unknown binding or an incompatible manifest.
+    /// Rejects an unknown binding.
     #[cfg(feature = "cluster")]
     pub fn process_function_bootstrap_sql(&self, output_name: &str) -> Result<String, DbError> {
         self.connector_manager
@@ -57,9 +59,11 @@ impl LaminarDB {
         if crate::pipeline_identity::canonical_sql(sql)
             != crate::pipeline_identity::canonical_sql(&registration.catalog_ddl()?)
         {
-            return Err(DbError::Unsupported(
-                "process stream DDL differs from its immutable deployment binding".into(),
-            ));
+            return Err(DbError::Unsupported(format!(
+                "process function '{output_name}' differs from the catalog of the cluster in its \
+                 source, function id, `pipeline_state_id`, schemas, key, event-time columns, \
+                 state name or state format; such a change needs a new checkpoint location"
+            )));
         }
         self.install_process_function(&registration)?;
         Ok(Some(ExecuteResult::Ddl(DdlInfo {
@@ -124,14 +128,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn process_catalog_binding_rejects_reordering_and_package_drift() {
+    async fn a_catalog_definition_must_match_the_registered_state_contract() {
         let db = database(DeliveryGuarantee::AtLeastOnce).await;
-        let mut binding = descriptor();
-        binding.function_id = "account'activity".into();
         db.register_native_process_function(
             "activity",
             "events",
-            binding,
+            descriptor(),
             Arc::new(AccountActivity),
         )
         .await
@@ -141,13 +143,16 @@ mod tests {
         for changed in [
             format!("{ddl} WHERE amount > 0"),
             format!("{ddl} LIMIT 1"),
-            ddl.replace("account''activity", "another_activity"),
+            ddl.replace(
+                &descriptor().state_contract_sha256().unwrap(),
+                &"0".repeat(64),
+            ),
         ] {
             assert!(db
                 .create_bound_process_stream(&changed, "activity")
                 .unwrap_err()
                 .to_string()
-                .contains("immutable deployment binding"));
+                .contains("differs from the catalog of the cluster"));
             assert!(db.catalog.get_stream_entry("activity").is_none());
         }
         assert!(db

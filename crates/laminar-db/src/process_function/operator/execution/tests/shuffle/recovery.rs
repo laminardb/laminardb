@@ -38,7 +38,11 @@ async fn drained_restore_rebroadcasts_frontiers_and_retains_timer_and_activation
     let mut restored =
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     restored
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
         .unwrap();
     restored.restore(whole).unwrap();
     for (vnode, frame) in frames {
@@ -150,7 +154,11 @@ async fn restore_rejects_inconsistent_frontiers_and_a_different_assignment() {
     let mut candidate =
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     candidate
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &pair.nodes[0].scope,
+        )
         .unwrap();
     candidate
         .restore(OperatorCheckpoint {
@@ -160,12 +168,7 @@ async fn restore_rejects_inconsistent_frontiers_and_a_different_assignment() {
     candidate
         .bind_startup_assignment(pair.nodes[0].binding.assignment(), &[0, 2])
         .unwrap();
-    assert!(candidate
-        .bind_process_execution_authority(
-            &pair.nodes[0].scope,
-            pair.nodes[0].controller.process_lease_deadline().unwrap()
-        )
-        .is_err());
+    assert!(candidate.bind_process_execution_authority().is_err());
     assert!(candidate
         .process_with_frontiers(&[vec![input_batch(&[("a", 1, 100_000)])]], &frontier(100))
         .await

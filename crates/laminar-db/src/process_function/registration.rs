@@ -36,8 +36,7 @@ impl LaminarDB {
     ///
     /// At-least-once execution requires checkpointing and a replayable append-only connector
     /// source; both are verified before any connector starts. A source that the application pushes
-    /// rows into is available only with best-effort delivery. No connector source may feed a
-    /// process function in a cluster yet.
+    /// rows into is available only with best-effort delivery, and not in a cluster.
     /// Native code runs in the compute process and must be trusted and nonblocking.
     ///
     /// # Errors

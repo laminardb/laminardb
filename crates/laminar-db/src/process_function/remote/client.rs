@@ -6,7 +6,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use laminar_core::state::PartitionKeyCodecV1;
 use prost::Message;
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
 use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 
@@ -22,14 +21,13 @@ use crate::process_function::{
     ProcessActivation, ProcessActivationResult, ProcessFunctionDescriptor, ProcessRuntime,
 };
 
-/// Bounded v1 gRPC/Arrow client. Clones share one connection pool and one invocation credit pool.
+/// Bounded v1 gRPC/Arrow client. Clones share one connection pool.
 /// Only explicit IP loopback endpoints are accepted by this development transport.
 #[derive(Clone)]
 pub struct RemoteProcessClient {
     channel: Channel,
     descriptor: Arc<ProcessFunctionDescriptor>,
     digest: [u8; 32],
-    credits: Arc<Semaphore>,
     max_in_flight: usize,
     timeout: Duration,
 }
@@ -41,7 +39,7 @@ impl RemoteProcessClient {
         &self.descriptor
     }
 
-    /// Number of invocation credits shared by clones of this client.
+    /// The most calls that the worker runs at once. Further calls wait.
     #[must_use]
     pub const fn max_in_flight(&self) -> usize {
         self.max_in_flight
@@ -71,7 +69,7 @@ impl RemoteProcessClient {
             || descriptor.runtime == ProcessRuntime::NativeRust
         {
             return Err(DbError::InvalidOperation(
-                "remote process client requires a remote runtime, deadline, and 1..=32 credits"
+                "remote process client requires a remote runtime, deadline, and 1..=32 calls in flight"
                     .into(),
             ));
         }
@@ -88,14 +86,14 @@ impl RemoteProcessClient {
             channel,
             descriptor: Arc::new(descriptor),
             digest,
-            credits: Arc::new(Semaphore::new(max_in_flight)),
             max_in_flight,
             timeout,
         })
     }
 
     /// Invoke one key-distinct, single-vnode batch. A complete validated response is returned;
-    /// the caller must still validate and apply it under its authoritative ownership fence.
+    /// the caller must still validate and apply it under its authoritative ownership fence. The
+    /// timeout includes the wait for a free slot of the worker.
     ///
     /// # Errors
     /// Rejects malformed inputs/responses, budget excess, timeout, or transport failure.
@@ -104,10 +102,6 @@ impl RemoteProcessClient {
         scope: &RemoteInvocationScope,
         activations: &[ProcessActivation],
     ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        // Bounded admission: callers retry on backpressure rather than queueing unbounded RPCs.
-        let _permit = self.credits.try_acquire().map_err(|_| {
-            DbError::BackpressureFail("process worker invocation slots full".into())
-        })?;
         let request = self.encode_request(scope, activations)?;
         tokio::time::timeout(self.timeout, self.exchange(scope, activations, request))
             .await

@@ -318,18 +318,65 @@ async fn due_timers_fire_before_queued_peer_rows() {
 }
 
 #[tokio::test]
-async fn shuffle_queues_and_routing_obey_the_state_budget() {
+async fn a_drain_applies_queued_peer_rows_after_the_due_timers_of_their_keys_alone() {
     let pair = Pair::new().await;
-    let key = key_for(0);
-    let batch = input_batch(&[(&key, 1, 100_000)]);
-    let retained = || RetainedBatch::restored_channel(batch.clone(), 8, 7, 3, Arc::from([0]));
+    let mut operator = pair.operator(0);
+    operator
+        .process_with_frontiers(&[], &frontier(120))
+        .await
+        .unwrap();
+    drain_local(&mut operator, 120).await;
+    let (waiting, other) = (key_for(0), key_for(2));
+    let data = |vnode, key: &str, at_us| {
+        ShuffleMessage::checkpointed("activity".into(), vnode, input_batch(&[(key, 1, at_us)]))
+    };
+    for message in [
+        data(0, &waiting, 100_000),
+        data(2, &other, 100_000),
+        peer_frontier(Some(120), false),
+        data(0, &waiting, 130_000),
+        peer_frontier(Some(140), false),
+    ] {
+        let received = pair.ship(0, message).await;
+        stage(&mut operator, received);
+    }
+    operator.set_execution_mode(GraphExecutionMode::CheckpointDrain);
+    let mut drained = Vec::new();
+    while operator.checkpoint_drain_pending() || operator.watermark_us < 140_000 {
+        let step = operator.process_with_frontiers(&[], &frontier(140)).await;
+        drained.extend(step.unwrap());
+        tokio::task::yield_now().await;
+    }
+    let kinds = activity_rows(&drained)
+        .into_iter()
+        .map(|row| (row.0 == waiting, row.1))
+        .collect::<Vec<_>>();
+    let expected = [
+        (true, "running"),
+        (false, "running"),
+        (true, "inactive"),
+        (true, "running"),
+    ];
+    assert_eq!(
+        kinds,
+        expected.map(|(waits, kind)| (waits, kind.to_string()))
+    );
+    assert!(operator.checkpoint().is_ok());
+    assert!(operator.checkpoint_vnodes(&[0, 2], 4, u64::MAX).is_ok());
+
+    operator.set_execution_mode(GraphExecutionMode::Normal);
+    let rest = activity_rows(&drain_local(&mut operator, 140).await);
+    assert_eq!(rest.len(), 2, "{rest:?}");
+    assert!(rest.iter().all(|row| row.1 == "inactive"), "{rest:?}");
+}
+
+#[tokio::test]
+async fn routed_input_obeys_the_state_budget() {
+    let pair = Pair::new().await;
     let mut operator = pair.operator(0);
     let limit = operator.managed_state_accounting().unwrap().live;
     operator.set_managed_state_budget(limit);
-    assert!(operator
-        .stage_checkpointed_shuffle("activity", retained(), 100)
-        .is_err());
-    assert_eq!(operator.next_activation_id, 0);
+    let batch = input_batch(&[(&key_for(0), 1, 100_000)]);
     let error = operator
         .process_with_frontiers(&[vec![batch]], &frontier(100))
         .await
@@ -337,20 +384,46 @@ async fn shuffle_queues_and_routing_obey_the_state_budget() {
     assert!(matches!(error, DbError::BackpressureFail(_)), "{error}");
     assert_eq!(operator.next_activation_id, 0);
     assert_eq!(operator.key_count, 0);
+}
 
+#[tokio::test]
+async fn input_queued_behind_a_slow_function_is_not_charged_as_state() {
+    const BATCHES: i64 = 200;
+    let pair = Pair::new().await;
     let mut operator = pair.operator(0);
-    let limit = operator.managed_state_accounting().unwrap().live + 64 * 1_024;
-    operator.set_managed_state_budget(limit);
-    let error = (0..limit)
-        .find_map(|_| {
-            operator
-                .stage_checkpointed_shuffle_frontier("activity", 8, InputFrontier::default(), 7, 3)
-                .err()
-        })
+    operator
+        .process_with_frontiers(&[], &frontier(100))
+        .await
         .unwrap();
-    assert!(matches!(error, DbError::BackpressureFail(_)), "{error}");
-    assert!(operator.managed_state_accounting().unwrap().live <= limit);
-    assert_eq!(operator.next_activation_id, 0);
+    drain_local(&mut operator, 100).await;
+    let charged = operator.managed_state_accounting().unwrap().live;
+    operator.set_managed_state_budget(charged + 16 * 1_024);
+
+    let key = key_for(0);
+    let batch = input_batch(&[(&key, 1, 100_000)]);
+    for watermark in 0..BATCHES {
+        let rows = RetainedBatch::restored_channel(batch.clone(), 8, 7, 3, Arc::from([0]));
+        operator
+            .stage_checkpointed_shuffle("activity", rows, 100)
+            .unwrap();
+        for watermark in [watermark, watermark + 1] {
+            let peer = frontier(watermark)[0];
+            operator
+                .stage_checkpointed_shuffle_frontier("activity", 8, peer, 7, 3)
+                .unwrap();
+        }
+    }
+    assert_eq!(operator.managed_state_accounting().unwrap().live, charged);
+    let queued = operator.shuffle.active().unwrap().queued_inputs();
+    assert_eq!(
+        i64::try_from(queued).unwrap(),
+        2 * BATCHES,
+        "frontiers merge"
+    );
+
+    let updates = drain_local(&mut operator, 100).await;
+    assert_eq!(totals(&updates), (1..=BATCHES).collect::<Vec<_>>());
+    assert_eq!(operator.watermark_us, 100_000);
 }
 
 #[tokio::test]

@@ -46,8 +46,7 @@ pub(super) async fn replay_input(
         .collect::<Vec<_>>();
     let mut output = Vec::new();
     for chunk in rows.chunks(batch_rows) {
-        let emitted = graphs[0]
-            .execute_cycle(&source_batch(chunk), 105, None)
+        let emitted = run_cycle(&mut graphs[0], &source_batch(chunk), 105)
             .await
             .unwrap();
         output.extend(emitted.get("activity").into_iter().flatten().cloned());

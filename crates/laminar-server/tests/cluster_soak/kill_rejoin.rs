@@ -107,6 +107,7 @@ pub(super) fn source_reader(nodes: &[Node], name: &str) -> usize {
     feature = "delta-lake-s3",
     feature = "mongodb-cdc",
     feature = "nats",
+    feature = "process-remote",
     all(feature = "postgres-cdc", feature = "postgres-sink")
 ))]
 pub(super) fn per_node(nodes: &[Node], metric: &str) -> Vec<f64> {

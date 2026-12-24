@@ -180,7 +180,7 @@ impl ProcessFunctionOperator {
     /// Continue with due timers, a step that waits, or the next step of a large delivery. The
     /// graph may be holding newer input back, so its current frontier must not be applied here.
     pub(super) fn process_earlier_work(&mut self) -> Result<Vec<RecordBatch>, DbError> {
-        if self.backlog.is_empty() || self.step_pending() || self.has_due_timer() {
+        if self.backlog.is_empty() || self.step_pending() || self.timers_go_first() {
             return self.process_step(&[], self.installed_frontier());
         }
         let step = self.backlog.next_step(&self.descriptor.limits)?;

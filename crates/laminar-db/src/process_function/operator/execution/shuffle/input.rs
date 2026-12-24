@@ -4,7 +4,6 @@ use super::{
 use crate::error::DbError;
 use crate::operator::RetainedBatch;
 use crate::operator_graph::InputFrontier;
-use crate::process_function::batch_budget::batch_bytes;
 
 pub(super) fn validate_frontier(
     previous: InputFrontier,
@@ -38,27 +37,30 @@ impl ProcessShuffle {
             })
     }
 
-    /// Queue peer input behind the step in progress. Transport credits bound the rows a peer can
-    /// have queued; `available` bounds them as managed state.
-    fn retain(&mut self, event: PeerEvent, available: usize) -> Result<(), DbError> {
-        self.events.try_reserve(1).map_err(|_| budget_error())?;
-        if self
-            .retained_bytes()
-            .checked_add(event.bytes)
-            .is_none_or(|bytes| bytes > available)
-        {
-            self.events.shrink_to_fit();
-            return Err(budget_error());
-        }
+    /// Queue peer input behind the step in progress. A slow function must not fail for what its
+    /// peers send: rows keep their transport credits until they are applied, which bounds them, and
+    /// a frontier replaces the one queued just before it.
+    fn retain(&mut self, event: PeerEvent) -> Result<(), DbError> {
         let channel = self.peers.get_mut(&event.peer).ok_or_else(|| {
             DbError::ShuffleTerminal("process shuffle retention lost its peer".into())
         })?;
-        let next_queued = channel.queued.checked_add(1).ok_or_else(budget_error)?;
         if let PeerInput::Frontier(frontier) = event.input {
             channel.accepted = frontier;
+            let last = self
+                .events
+                .iter_mut()
+                .rev()
+                .find(|queued| queued.peer == event.peer);
+            if let Some(PeerEvent {
+                input: PeerInput::Frontier(queued),
+                ..
+            }) = last
+            {
+                *queued = frontier;
+                return Ok(());
+            }
         }
-        channel.queued = next_queued;
-        self.queued_bytes += event.bytes;
+        channel.queued += 1;
         self.events.push_back(event);
         Ok(())
     }
@@ -92,30 +94,20 @@ impl ProcessFunctionOperator {
             ));
         };
         let accepted = shuffle.require_peer(stage, peer)?;
-        let bytes = batch_bytes(batch.batch());
-        self.validate_peer_batch(&batch, bytes, accepted)?;
-        let available = self
-            .graph_budget
-            .checked_sub(self.live_bytes)
-            .ok_or_else(budget_error)?;
+        self.validate_peer_batch(&batch, accepted)?;
         let ShuffleState::Active(shuffle) = &mut self.shuffle else {
             unreachable!("validated active process shuffle");
         };
-        shuffle.retain(
-            PeerEvent {
-                peer,
-                input: PeerInput::Data(batch),
-                bytes,
-            },
-            available,
-        )?;
+        shuffle.retain(PeerEvent {
+            peer,
+            input: PeerInput::Data(batch),
+        })?;
         self.require_execution_current()
     }
 
     fn validate_peer_batch(
         &self,
         batch: &RetainedBatch,
-        bytes: usize,
         frontier: InputFrontier,
     ) -> Result<(), DbError> {
         if frontier.idle
@@ -134,24 +126,12 @@ impl ProcessFunctionOperator {
             unreachable!("peer validation requires distributed authority");
         };
         if batch.routed_vnodes().iter().any(|&vnode| {
-            authority.assignment.owners().get(vnode as usize) != Some(&authority.config.self_id)
+            authority.assignment.owners().get(vnode as usize)
+                != Some(&authority.stage.config.self_id)
         }) {
             return Err(DbError::ShuffleTerminal(
                 "process shuffle names a vnode outside local ownership".into(),
             ));
-        }
-        let scratch = input
-            .keys
-            .size()
-            .saturating_add(batch.routed_vnodes().len());
-        if self
-            .live_bytes
-            .saturating_add(self.shuffle.retained_bytes())
-            .saturating_add(scratch)
-            .saturating_add(bytes)
-            > self.graph_budget
-        {
-            return Err(budget_error());
         }
         let mut seen = vec![false; batch.routed_vnodes().len()];
         for vnode in input.vnodes(self.vnode_count) {
@@ -191,10 +171,6 @@ impl ProcessFunctionOperator {
                 "process shuffle frontier belongs to a stale assignment or recovery".into(),
             ));
         }
-        let available = self
-            .graph_budget
-            .checked_sub(self.live_bytes)
-            .ok_or_else(budget_error)?;
         let ShuffleState::Active(shuffle) = &mut self.shuffle else {
             return Err(DbError::ShuffleTerminal(
                 "process shuffle state is not bound".into(),
@@ -216,18 +192,10 @@ impl ProcessFunctionOperator {
             ..frontier
         };
         validate_frontier(previous, frontier)?;
-        shuffle.retain(
-            PeerEvent {
-                peer,
-                input: PeerInput::Frontier(frontier),
-                bytes: 0,
-            },
-            available,
-        )?;
+        shuffle.retain(PeerEvent {
+            peer,
+            input: PeerInput::Frontier(frontier),
+        })?;
         self.require_execution_current()
     }
-}
-
-pub(super) fn budget_error() -> DbError {
-    DbError::BackpressureFail("process shuffle input or retained-state budget exceeded".into())
 }

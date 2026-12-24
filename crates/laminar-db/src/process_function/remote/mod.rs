@@ -13,7 +13,7 @@ mod worker;
 mod tests;
 
 pub use client::RemoteProcessClient;
-pub use local_python::{LocalPythonWorker, LocalPythonWorkerConfig};
+pub use local_python::{read_manifest, LocalPythonWorker, LocalPythonWorkerConfig};
 pub use worker::RustReferenceWorker;
 
 #[allow(clippy::doc_markdown, clippy::default_trait_access)] // Generated tonic stubs.

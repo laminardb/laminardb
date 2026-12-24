@@ -2091,7 +2091,6 @@ output = "activity"
 source_sql = "CREATE SOURCE events (key VARCHAR NOT NULL, ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)"
 manifest = "manifest.json"
 handler_file = "handler.py"
-function = "handle"
 "#,
     )
     .unwrap();
@@ -2137,16 +2136,13 @@ function = "handle"
     config.sinks.clear();
 
     config.server.delivery = DeliveryGuarantee::AtLeastOnce;
-    assert_eq!(
-        validate_process_functions(&config).is_ok(),
-        cfg!(feature = "process-remote")
-    );
-    config.server.mode = ServerMode::Cluster;
-    assert!(validate_process_functions(&config)
-        .unwrap_err()
-        .to_string()
-        .contains("not supported in cluster mode"));
-    config.server.mode = ServerMode::Single;
+    for mode in [ServerMode::Single, ServerMode::Cluster] {
+        config.server.mode = mode;
+        assert_eq!(
+            validate_process_functions(&config).is_ok(),
+            cfg!(feature = "process-remote")
+        );
+    }
     config.server.delivery = DeliveryGuarantee::ExactlyOnce;
     assert!(validate_process_functions(&config)
         .unwrap_err()
