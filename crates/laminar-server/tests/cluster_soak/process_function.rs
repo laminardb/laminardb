@@ -525,7 +525,7 @@ struct Written {
     closed_at_ms: i64,
 }
 
-/// Paced rows, round-robin over the partitions.
+/// Rows round-robin over the partitions: one of each account on each partition at once, then paced.
 struct AccountWriter {
     topics: Topics,
     silent: Arc<AtomicBool>,
@@ -539,14 +539,16 @@ impl AccountWriter {
         let (is_silent, partitions) = (Arc::clone(&silent), topics.input_partitions);
         let (brokers, input) = (topics.brokers.clone(), topics.input.clone());
         let started_ms = Utc::now().timestamp_millis();
-        let rows = InputProducer::spawn(brokers, input, rps, move |id| {
+        let first_rows = ACCOUNTS * i64::from(partitions);
+        let burst = first_rows.unsigned_abs();
+        let rows = InputProducer::spawn(brokers, input, burst, rps, move |id| {
             let id = i64::try_from(id).expect("a row id fits i64");
             let mut partition = i32::try_from(id % i64::from(partitions)).expect("a partition");
             if partition == SILENT_PARTITION && is_silent.load(Ordering::Acquire) {
                 partition = (SILENT_PARTITION + 1) % partitions;
             }
             // The first row of an account can come from any partition, so all of them start alike.
-            let at_ms = if id < ACCOUNTS * i64::from(partitions) {
+            let at_ms = if id < first_rows {
                 started_ms
             } else {
                 Utc::now().timestamp_millis()

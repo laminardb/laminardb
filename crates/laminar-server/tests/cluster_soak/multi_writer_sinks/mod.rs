@@ -303,7 +303,7 @@ pub(super) struct InputRow {
     pub(super) payload: String,
 }
 
-/// Paced Kafka input with ids `0..`. A failed delivery fails the soak, so the acknowledged ids are
+/// Kafka input with ids `0..`. A failed delivery fails the soak, so the acknowledged ids are
 /// always the contiguous prefix `0..produced`.
 pub(super) struct InputProducer {
     stop: Arc<AtomicBool>,
@@ -312,10 +312,12 @@ pub(super) struct InputProducer {
 }
 
 impl InputProducer {
-    /// `row` makes the row of each id when it is due.
+    /// `row` makes the row of each id when it is due. The first `burst` ids are due at once, and
+    /// the later ones at `rps`.
     pub(super) fn spawn(
         brokers: String,
         topic: String,
+        burst: u64,
         rps: u64,
         row: impl Fn(u64) -> InputRow + Send + 'static,
     ) -> Self {
@@ -323,7 +325,9 @@ impl InputProducer {
         let enqueued = Arc::new(AtomicU64::new(0));
         let handle = {
             let (stop, enqueued) = (Arc::clone(&stop), Arc::clone(&enqueued));
-            std::thread::spawn(move || produce(&brokers, &topic, rps, &row, &stop, &enqueued))
+            std::thread::spawn(move || {
+                produce(&brokers, &topic, burst, rps, &row, &stop, &enqueued)
+            })
         };
         Self {
             stop,
@@ -371,6 +375,7 @@ impl Drop for InputProducer {
 fn produce(
     brokers: &str,
     topic: &str,
+    burst: u64,
     rps: u64,
     row: &dyn Fn(u64) -> InputRow,
     stop: &AtomicBool,
@@ -405,7 +410,8 @@ fn produce(
                 acknowledge(deliveries.next().await.expect("an in-flight delivery"));
                 continue;
             }
-            let due = start + Duration::from_secs_f64(produced as f64 / rps as f64);
+            let due =
+                start + Duration::from_secs_f64(produced.saturating_sub(burst) as f64 / rps as f64);
             tokio::select! {
                 Some(delivery) = deliveries.next(), if !deliveries.is_empty() => {
                     acknowledge(delivery);
@@ -527,7 +533,7 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
     );
     let exactly_once = delivery == JoinDelivery::ExactlyOnce;
     let input_partitions = u64::try_from(partitions).expect("positive partition count");
-    let mut producer = InputProducer::spawn(brokers, topic, settings.rps, move |id| InputRow {
+    let mut producer = InputProducer::spawn(brokers, topic, 0, settings.rps, move |id| InputRow {
         partition: i32::try_from(id % input_partitions).expect("partition fits i32"),
         payload: format!(r#"{{"id":{id},"payload":"p{id}"}}"#),
     });
