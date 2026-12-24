@@ -983,7 +983,7 @@ fn source_contract_admission_matrix_is_fail_closed() {
     }
 }
 
-#[cfg(feature = "rabbitmq")]
+#[cfg(all(feature = "cluster", feature = "rabbitmq"))]
 #[test]
 fn rabbitmq_runs_in_cluster_on_one_node_at_least_once() {
     use super::{admit_source_recovery_contract, cluster_assignment_scoped};
@@ -1026,7 +1026,7 @@ fn rabbitmq_runs_in_cluster_on_one_node_at_least_once() {
     .is_err());
 }
 
-#[cfg(feature = "nats")]
+#[cfg(all(feature = "cluster", feature = "nats"))]
 #[test]
 fn nats_replay_runs_in_cluster_on_one_node() {
     use super::{admit_source_recovery_contract, cluster_assignment_scoped};
@@ -1073,7 +1073,7 @@ fn nats_replay_runs_in_cluster_on_one_node() {
     .is_err());
 }
 
-#[cfg(feature = "nats")]
+#[cfg(all(feature = "cluster", feature = "nats"))]
 #[test]
 fn nats_replay_with_splits_runs_each_partition_on_its_vnode_owner() {
     use super::{admit_source_recovery_contract, cluster_assignment_scoped};
@@ -1103,7 +1103,7 @@ fn nats_replay_with_splits_runs_each_partition_on_its_vnode_owner() {
     assert_eq!(admit(DeliveryGuarantee::ExactlyOnce), Ok(()));
 }
 
-#[cfg(feature = "ibmmq")]
+#[cfg(all(feature = "cluster", feature = "ibmmq"))]
 #[test]
 fn ibmmq_runs_in_cluster_on_one_node_at_least_once() {
     use super::{admit_source_recovery_contract, cluster_assignment_scoped};
