@@ -25,9 +25,8 @@
   after it; give the watermark a delay that covers the disorder of the source.
 - Process functions: a cluster runs them at-least-once over any source that single-node mode accepts
   and a cluster can place, such as Kafka. Each node runs the function for the keys it owns, and
-  `[[process_function]]` starts a Python worker on every node. The nodes need the same handler, and a
-  node with another one does not start. A cluster cannot change its handler yet: a new version needs
-  a new checkpoint location.
+  `[[process_function]]` starts a Python worker on every node. The nodes need the same handler and
+  manifest, and a node with another one does not start beside the others.
 - Process functions: a handler can report a record that it cannot process, with
   `ProcessActivationResult::failed` in Rust or `ActivationResult.failed` in Python. The manifest's
   `record_error_policy` stops the pipeline (`fail`) or drops the record and counts it in
@@ -46,11 +45,11 @@
   `"record_error_policy":"fail"` in the place of `late_event_policy`, and remove `determinism`,
   `python_environment`, `input_changelog`, `output_changelog` and `state_codec_version`. In Rust,
   `ProcessFunctionDescriptor` no longer has `version`.
-- Process functions: outside a cluster a checkpoint no longer binds the handler. After a stop, a new
-  handler version continues the state of the previous one, with other limits or timer names if
-  needed. The function id, `pipeline_state_id`, schemas, key, event-time columns and state name must
-  stay the same. The database refuses to start when a stored timer has a name that the new version
-  does not declare, or when the stored state is above the new limits.
+- Process functions: a checkpoint no longer binds the handler. After a stop (in a cluster, of every
+  node) a new handler version continues the state of the previous one, with other limits or timer
+  names if needed. The function id, `pipeline_state_id`, schemas, key, event-time columns and state
+  name must stay the same. The database refuses to start when a stored timer has a name that the new
+  version does not declare, or when the stored state is above the new limits.
 - Process functions: keyed state is checkpointed in a binary format. This release refuses to start
   from a checkpoint that an earlier one took of a pipeline with a process function, so start such a
   pipeline with a new checkpoint location.
@@ -65,8 +64,8 @@
   pipeline.
 - Process functions: timers that are due fire before the next step takes rows. With more than
   `max_timer_callbacks_per_step` timers due, new rows could be applied first. A checkpoint keeps the
-  timers that are due instead of waiting for them, so a long catch-up no longer stops the pipeline at
-  the checkpoint timeout.
+  timers that are due in the state and waits only for those of keys with rows already taken, so a
+  long catch-up seldom holds it up.
 - Process functions: a Python worker exits when its server does. After `kill -9` of the server it kept
   running. The server starts it with a new option, so install the worker package of the same release.
 - Process functions: `RemoteInvocationScope` no longer has `input_watermark_us`, and the engine no

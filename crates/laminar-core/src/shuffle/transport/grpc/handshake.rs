@@ -48,7 +48,7 @@ impl ShuffleService {
             .transpose()?;
         if pipeline_identity != *self.pipeline_identity.read() {
             return Err(tonic::Status::failed_precondition(
-                "shuffle peers are not bound to the same pipeline identity",
+                "shuffle peers do not run the same pipeline and process function handlers",
             ));
         }
         if request.recovery_gen != scope.recovery_gen {

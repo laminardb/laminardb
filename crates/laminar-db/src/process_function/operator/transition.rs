@@ -175,7 +175,7 @@ impl ProcessFunctionOperator {
             .collect::<BTreeSet<_>>();
         let mut donors = BTreeMap::new();
         let mut metadata = self.checkpoint_frame();
-        let retained = match transition.mode {
+        let mut frontier = match transition.mode {
             ManagedVnodeTransitionMode::Live
                 if !self.execution.joins_after(transition.predecessor) =>
             {
@@ -188,7 +188,6 @@ impl ProcessFunctionOperator {
             ManagedVnodeTransitionMode::Live
             | ManagedVnodeTransitionMode::CheckpointBootstrap { .. } => None,
         };
-        let mut frontier = retained;
         for restore in transition.whole_restores {
             if !expected.contains(&restore.participant_id)
                 || donors.contains_key(&restore.participant_id)
@@ -203,7 +202,8 @@ impl ProcessFunctionOperator {
                 transition.predecessor,
                 Some(restore.participant_id),
             )?;
-            // Donors can differ after an idle channel: each one raises it to its own progress.
+            // Cuts can differ after an idle channel: each owner raises it to its own progress. The
+            // lowest one drops no row that a donor would still have taken.
             frontier = Some(frontier.map_or(donor_frontier, |lowest| InputFrontier {
                 watermark: lowest.watermark.min(donor_frontier.watermark),
                 idle: false,
@@ -221,12 +221,6 @@ impl ProcessFunctionOperator {
         }
         // A node that waits for vnodes also follows assignments that give it none.
         let frontier = frontier.unwrap_or_default();
-        if retained.is_some_and(|own| own.watermark > frontier.watermark) {
-            // This node has published its own watermark, so rows below it would be late downstream.
-            return Err(DbError::Checkpoint(
-                "process donor cut is behind the watermark of a node that keeps vnodes".into(),
-            ));
-        }
         metadata.watermark_us = frontier
             .watermark
             .map_or(i64::MIN, |ms| ms.saturating_mul(1_000));

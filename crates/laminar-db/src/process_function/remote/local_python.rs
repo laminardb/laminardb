@@ -65,6 +65,30 @@ struct VerifiedLaunch {
     import_roots: Vec<PathBuf>,
 }
 
+/// Read a canonical manifest file, which may end with one line break.
+///
+/// # Errors
+/// Rejects an unreadable, oversized or invalid manifest, and one that is not canonical.
+pub fn read_manifest(path: &Path) -> Result<ProcessFunctionDescriptor, DbError> {
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(MAX_MANIFEST_BYTES)
+        .map_err(|error| DbError::Config(format!("process manifest size limit: {error}")))?;
+    File::open(path)
+        .and_then(|file| file.take(limit + 3).read_to_end(&mut bytes))
+        .map_err(|error| DbError::Config(format!("read process manifest: {error}")))?;
+    let canonical = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(&bytes);
+    let descriptor = ProcessFunctionDescriptor::from_manifest_json(canonical)?;
+    if descriptor.to_manifest_json()? != canonical {
+        return Err(DbError::InvalidOperation(
+            "Python worker manifest is not canonical".into(),
+        ));
+    }
+    Ok(descriptor)
+}
+
 type StartupResult = Result<(Arc<RemoteProcessClient>, u16), DbError>;
 
 impl VerifiedLaunch {
@@ -92,25 +116,7 @@ impl VerifiedLaunch {
                 "local Python handler must be a .py file".into(),
             ));
         }
-        let mut manifest_bytes = Vec::new();
-        let manifest_limit = u64::try_from(MAX_MANIFEST_BYTES)
-            .map_err(|error| DbError::Config(format!("process manifest size limit: {error}")))?;
-        File::open(&manifest)
-            .and_then(|file| {
-                file.take(manifest_limit + 3)
-                    .read_to_end(&mut manifest_bytes)
-            })
-            .map_err(|error| DbError::Config(format!("read process manifest: {error}")))?;
-        let canonical = manifest_bytes
-            .strip_suffix(b"\r\n")
-            .or_else(|| manifest_bytes.strip_suffix(b"\n"))
-            .unwrap_or(&manifest_bytes);
-        let descriptor = ProcessFunctionDescriptor::from_manifest_json(canonical)?;
-        if descriptor.to_manifest_json()? != canonical {
-            return Err(DbError::InvalidOperation(
-                "Python worker manifest is not canonical".into(),
-            ));
-        }
+        let descriptor = read_manifest(&manifest)?;
         if descriptor.runtime != ProcessRuntime::RemotePython {
             return Err(DbError::Unsupported(
                 "local Python worker requires a Python process descriptor".into(),

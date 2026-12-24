@@ -4,10 +4,11 @@
 //!
 //! The leader and followers are hard-killed inside a checkpoint, the leader is then frozen until it
 //! is fenced, one node loses its worker, and a node leaves on SIGTERM and rejoins while one input
-//! partition is silent past the idle timeout. At the end each account must have ticked for every
-//! second, up to the same last one, and that tick must hold every produced row once, although rows
-//! are replayed after a fault. A row sent behind the watermark must be counted and added to nothing,
-//! and no killed server may leave its worker behind.
+//! partition is silent past the idle timeout. A node that then starts with a new handler must be
+//! refused beside the running ones, and all nodes must continue with it after a full stop. At the
+//! end each account must have ticked for every second, up to the same last one, and that tick must
+//! hold every produced row once, although rows are replayed after a fault. A row sent behind the
+//! watermark must be counted and added to nothing, and no killed server may leave its worker behind.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
@@ -21,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -123,6 +124,10 @@ fn three_node_process_function_kill9_soak() {
         input_partitions: cluster_kafka_partition_count(),
         brokers,
     };
+    assert!(
+        topics.input_partitions > 1,
+        "one input partition goes silent, so the soak needs at least two"
+    );
     kafka_create_topic(&topics.brokers, &topics.input, topics.input_partitions);
     kafka_create_topic(&topics.brokers, &topics.output, OUTPUT_PARTITIONS);
 
@@ -130,7 +135,7 @@ fn three_node_process_function_kill9_soak() {
     let log_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("soak-{run_id}"));
     std::fs::create_dir(&log_dir).expect("create exclusive soak log directory");
     eprintln!("soak: process function node logs in {}", log_dir.display());
-    let manifest = write_handler(dir.path());
+    let manifest = write_handler(dir.path(), HANDLER);
     let mut nodes = cluster_nodes(
         &executable,
         dir.path(),
@@ -175,6 +180,8 @@ fn three_node_process_function_kill9_soak() {
     }
     latest = lose_a_worker(&mut nodes, &mut writer, &manifest, &settings, latest);
     latest = rescale_with_a_silent_partition(&mut nodes, &mut writer, &ticks, &settings, latest);
+    write_handler(dir.path(), &format!("{HANDLER}\n# The second version.\n"));
+    latest = upgrade_the_handler(&mut nodes, &mut writer, &settings, latest);
     require_one_worker_per_node(&manifest);
 
     drop_late_rows(&nodes, &writer);
@@ -259,10 +266,7 @@ fn rescale_with_a_silent_partition(
     writer.set_silent(true);
     let silent_since_ms = Utc::now().timestamp_millis();
     let leaving = nodes.len() - 1;
-    let server = nodes[leaving].child.as_ref().expect("the server runs").id();
-    signal(server, "TERM");
-    let status = wait_for_exit(&mut nodes[leaving], settings.recovery_ceiling);
-    assert!(status.success(), "node {leaving} left with {status}");
+    terminate(&mut nodes[leaving], settings);
     let survived = wait_for_converged_durable_checkpoint(
         nodes,
         Instant::now() + settings.recovery_ceiling,
@@ -293,6 +297,71 @@ fn rescale_with_a_silent_partition(
         "soak: node {leaving} left and rejoined while partition {SILENT_PARTITION} was silent"
     );
     rejoined
+}
+
+/// The files hold a new handler version. Require one node to refuse it beside the others, then stop
+/// every node and require all of them to continue the state with it.
+fn upgrade_the_handler(
+    nodes: &mut [Node],
+    writer: &mut AccountWriter,
+    settings: &SoakSettings,
+    latest: DurableCheckpointStatus,
+) -> DurableCheckpointStatus {
+    let upgraded = nodes.len() - 1;
+    terminate(&mut nodes[upgraded], settings);
+    let permit = nodes[upgraded].verify_executable_for_spawn();
+    let logged = nodes[upgraded].log_len();
+    nodes[upgraded].spawn(permit);
+    let status = wait_for_exit(&mut nodes[upgraded], settings.recovery_ceiling);
+    assert!(!status.success(), "a second handler joined the cluster");
+    assert!(
+        nodes[upgraded]
+            .log_since(logged)
+            .contains("the process function manifests of this node"),
+        "node {upgraded} must name the handler as the reason why it stopped"
+    );
+    let mut survived = latest;
+    for progress in ["when a node with another handler was refused", "after it"] {
+        survived = wait_for_converged_durable_checkpoint(
+            nodes,
+            Instant::now() + settings.recovery_ceiling,
+            &format!("survivor progress {progress}"),
+            Some(survived),
+        );
+    }
+
+    for node in &mut nodes[..upgraded] {
+        signal(node.child.as_ref().expect("the server runs").id(), "TERM");
+    }
+    // The last nodes report an error, because nobody is left to take their keys.
+    for node in &mut nodes[..upgraded] {
+        wait_for_exit(node, settings.recovery_ceiling);
+    }
+    let logged = nodes.iter().map(Node::log_len).collect::<Vec<_>>();
+    let resumed = boot(
+        nodes,
+        &mut || writer.assert_running(),
+        settings,
+        EVENTS_EMITTED,
+    );
+    assert!(resumed.checkpoint_id > survived.checkpoint_id);
+    for (node, logged) in nodes.iter().zip(logged) {
+        assert!(
+            node.log_since(logged)
+                .contains("continues the state of another handler version"),
+            "node {} must continue the state of the first handler",
+            node.id
+        );
+    }
+    eprintln!("soak: every node continued with the second handler after a full stop");
+    resumed
+}
+
+/// Stop a node with SIGTERM and require a clean exit.
+fn terminate(node: &mut Node, settings: &SoakSettings) {
+    signal(node.child.as_ref().expect("the server runs").id(), "TERM");
+    let status = wait_for_exit(node, settings.recovery_ceiling);
+    assert!(status.success(), "node {} left with {status}", node.id);
 }
 
 fn wait_for_exit(node: &mut Node, window: Duration) -> std::process::ExitStatus {
@@ -362,13 +431,13 @@ impl Topics {
 }
 
 /// Write the handler and its manifest; returns the manifest's path.
-fn write_handler(dir: &Path) -> PathBuf {
+fn write_handler(dir: &Path, handler: &str) -> PathBuf {
     let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
     let descriptor = ProcessFunctionDescriptor {
         runtime: ProcessRuntime::RemotePython,
         function_id: "account_ticks".into(),
         pipeline_state_id: "account_ticks_v1".into(),
-        implementation_digest: format!("{:x}", Sha256::digest(HANDLER)),
+        implementation_digest: format!("{:x}", Sha256::digest(handler)),
         input_schema: Arc::new(Schema::new(vec![
             Field::new("account", DataType::Utf8, false),
             Field::new("id", DataType::Int64, false),
@@ -388,7 +457,7 @@ fn write_handler(dir: &Path) -> PathBuf {
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,
     };
-    std::fs::write(dir.join("account_ticks.py"), HANDLER).expect("write the handler");
+    std::fs::write(dir.join("account_ticks.py"), handler).expect("write the handler");
     let manifest = dir.join("manifest.json");
     let json = descriptor.to_manifest_json().expect("a valid manifest");
     std::fs::write(&manifest, json).expect("write the manifest");
@@ -451,6 +520,9 @@ fn input_row(account: &str, id: i64, at_ms: i64) -> String {
 struct Written {
     rows: i64,
     totals: BTreeMap<String, i64>,
+    /// When every partition had a row of every account. Partitions are read in order, so whichever
+    /// row of an account comes first is not later.
+    started_by_ms: i64,
     /// The watermark that the closing rows bring.
     closed_at_ms: i64,
 }
@@ -459,6 +531,7 @@ struct Written {
 struct AccountWriter {
     topics: Topics,
     silent: Arc<AtomicBool>,
+    started_by_ms: Arc<AtomicI64>,
     rows: InputProducer,
 }
 
@@ -467,20 +540,27 @@ impl AccountWriter {
         let silent = Arc::new(AtomicBool::new(false));
         let (is_silent, partitions) = (Arc::clone(&silent), topics.input_partitions);
         let (brokers, input) = (topics.brokers.clone(), topics.input.clone());
+        let started_by_ms = Arc::new(AtomicI64::new(i64::MIN));
+        let started_by = Arc::clone(&started_by_ms);
         let rows = InputProducer::spawn(brokers, input, rps, move |id| {
             let id = i64::try_from(id).expect("a row id fits i64");
             let mut partition = i32::try_from(id % i64::from(partitions)).expect("a partition");
             if partition == SILENT_PARTITION && is_silent.load(Ordering::Acquire) {
                 partition = (SILENT_PARTITION + 1) % partitions;
             }
+            let at_ms = Utc::now().timestamp_millis();
+            if id < ACCOUNTS * i64::from(partitions) {
+                started_by.store(at_ms, Ordering::Release);
+            }
             InputRow {
                 partition,
-                payload: input_row(&account_of(id), id, Utc::now().timestamp_millis()),
+                payload: input_row(&account_of(id), id, at_ms),
             }
         });
         Self {
             topics: topics.clone(),
             silent,
+            started_by_ms,
             rows,
         }
     }
@@ -520,6 +600,7 @@ impl AccountWriter {
         Written {
             rows,
             totals,
+            started_by_ms: self.started_by_ms.load(Ordering::Acquire),
             closed_at_ms,
         }
     }
@@ -561,6 +642,10 @@ impl Published {
                 "{account} must close with every row once"
             );
             let first = *ticks.first_key_value().expect("a tick").0;
+            assert!(
+                first <= written.started_by_ms + TICK_MS,
+                "{account} must tick from its first row, not from {first}"
+            );
             let expected = usize::try_from((last_tick_ms - first) / TICK_MS + 1).expect("a count");
             assert_eq!(ticks.len(), expected, "{account} must tick every second");
         }

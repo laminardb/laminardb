@@ -1,3 +1,6 @@
+#[cfg(feature = "cluster")]
+use std::collections::BTreeMap;
+
 use laminar_core::checkpoint::canonical_json_sha256;
 use laminar_core::state::PARTITIONING_ABI_VERSION;
 use serde::{Deserialize, Serialize};
@@ -184,4 +187,21 @@ impl ProcessFunctionDescriptor {
             DbError::InvalidOperation(format!("encode process state contract: {error}"))
         })
     }
+}
+
+/// Digest of the manifests of a deployment's process functions, by output name. The nodes of a
+/// cluster compare it, because they must all run the same handlers with the same limits.
+///
+/// # Errors
+/// Rejects a descriptor that has no valid manifest.
+#[cfg(feature = "cluster")]
+pub fn manifests_sha256<'a>(
+    functions: impl IntoIterator<Item = (&'a str, &'a ProcessFunctionDescriptor)>,
+) -> Result<String, DbError> {
+    let manifests = functions
+        .into_iter()
+        .map(|(output_name, descriptor)| Ok((output_name, Manifest::from_descriptor(descriptor)?)))
+        .collect::<Result<BTreeMap<_, _>, DbError>>()?;
+    canonical_json_sha256(&manifests)
+        .map_err(|error| DbError::InvalidOperation(format!("encode process manifests: {error}")))
 }

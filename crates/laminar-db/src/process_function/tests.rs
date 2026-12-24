@@ -1782,6 +1782,37 @@ mod vnode_transition {
     }
 
     #[tokio::test]
+    async fn a_new_handler_version_continues_the_state_of_a_stopped_cluster() {
+        let fixture = Fixture::new(descriptor()).await;
+        let mut upgraded = descriptor();
+        upgraded.implementation_digest = "b".repeat(64);
+        upgraded.timer_names.push("second".into());
+        let mut operator = fixture.installed_operator(upgraded.clone());
+        let output = operator
+            .process_with_frontiers(
+                &[vec![input_batch(&[("a", 1, 106_000)])]],
+                &[InputFrontier {
+                    watermark: Some(106),
+                    idle: false,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(totals(&output), [111]);
+
+        upgraded.timer_names = vec!["second".into()];
+        let mut operator =
+            ProcessFunctionOperator::new(upgraded, Arc::new(AccountActivity), 256).unwrap();
+        let error = fixture.bootstrap(&mut operator).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no longer declares timer 'inactive'"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn bootstrap_abort_retry_and_publish_preserve_state_and_timers() {
         let fixture = Fixture::new(descriptor()).await;
         let mut operator =
@@ -2227,21 +2258,32 @@ mod vnode_transition {
     }
 
     #[tokio::test]
-    async fn a_node_that_keeps_vnodes_refuses_a_donor_behind_its_watermark() {
+    async fn a_live_transfer_continues_from_the_lowest_watermark() {
         let mut fixture = Fixture::new(descriptor()).await;
         let mut operator = fixture.installed_operator(descriptor());
         let mut metadata: serde_json::Value =
             serde_json::from_slice(&fixture.acquired_metadata).unwrap();
-        let trailing_us = metadata["watermark_us"].as_i64().unwrap() - 1_000;
-        metadata["watermark_us"] = serde_json::json!(trailing_us);
+        assert_eq!(metadata["watermark_us"], 105_000);
+        metadata["watermark_us"] = serde_json::json!(103_000);
         fixture.acquired_metadata = serde_json::to_vec(&metadata).unwrap();
-        let before = image(&mut operator);
-        let error = fixture.transfer(&mut operator).unwrap_err();
-        assert!(
-            error.to_string().contains("behind the watermark"),
-            "{error}"
-        );
-        assert_eq!(image(&mut operator), before);
+        fixture.transfer(&mut operator).unwrap();
+        operator.publish_vnode_transition();
+        operator.finish_vnode_transition();
+        let output = operator
+            .process_with_frontiers(
+                &[vec![input_batch(&[
+                    ("a", 1, 104_000),
+                    ("c", 1, 104_000),
+                    ("c", 1, 102_000),
+                ])]],
+                &[InputFrontier {
+                    watermark: Some(104),
+                    idle: false,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(totals(&output), vec![111, 10]);
     }
 
     #[tokio::test]

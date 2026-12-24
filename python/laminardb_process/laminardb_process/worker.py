@@ -356,6 +356,9 @@ def main() -> None:
     module_name, separator, name = args.handler.partition(":")
     if not separator or not module_name or not name:
         parser.error("handler must be module:callable")
+    if args.exit_on_stdin_close:
+        # Before the handler loads, because an import can take long.
+        threading.Thread(target=_exit_on_stdin_close, daemon=True).start()
     manifest = Manifest.from_bytes(args.manifest.read_bytes())
     if args.handler_file is None:
         module = importlib.import_module(module_name)
@@ -367,8 +370,6 @@ def main() -> None:
     handler = getattr(module, name)
     if not callable(handler):
         parser.error("handler is not callable")
-    if args.exit_on_stdin_close:
-        threading.Thread(target=_exit_on_stdin_close, daemon=True).start()
     serve(manifest, handler, args.bind, args.max_in_flight)
 
 

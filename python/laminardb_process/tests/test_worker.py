@@ -124,9 +124,16 @@ class WorkerBoundaryTests(unittest.TestCase):
                 process.stdout.close()
 
     def test_worker_exits_when_its_host_closes_stdin(self) -> None:
+        self._assert_exits_with_its_host("def handle(_):\n    return ()\n", b"READY ")
+
+    def test_worker_exits_with_its_host_while_the_handler_loads(self) -> None:
+        self._assert_exits_with_its_host(
+            "import time\nprint('LOADING', flush=True)\ntime.sleep(60)\n", b"LOADING")
+
+    def _assert_exits_with_its_host(self, source: str, last_line: bytes) -> None:
         with tempfile.TemporaryDirectory() as directory:
             handler = Path(directory) / "handler.py"
-            handler.write_text("def handle(_):\n    return ()\n", encoding="utf-8")
+            handler.write_text(source, encoding="utf-8")
             data = json.loads(manifest_bytes())
             data["implementation_digest"] = sha256(handler.read_bytes()).hexdigest()
             manifest = Path(directory) / "manifest.json"
@@ -137,7 +144,7 @@ class WorkerBoundaryTests(unittest.TestCase):
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             ) as process:
                 try:
-                    self.assertTrue(process.stdout.readline().startswith(b"READY "))
+                    self.assertTrue(process.stdout.readline().startswith(last_line))
                     self.assertIsNone(process.poll())
                     process.stdin.close()
                     self.assertEqual(process.wait(timeout=5), 0)

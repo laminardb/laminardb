@@ -338,12 +338,6 @@ impl GraphOperator for ProcessFunctionOperator {
             ));
         }
         let frame = self.decode_metadata(&checkpoint.data)?;
-        if frame.implementation_digest != self.descriptor.implementation_digest {
-            tracing::info!(
-                function = %self.descriptor.function_id,
-                "process function continues the state of another handler version"
-            );
-        }
         #[cfg(feature = "cluster")]
         if frame.shuffle.is_some()
             && !matches!(
@@ -609,15 +603,15 @@ impl ProcessFunctionOperator {
     ) -> Result<(), DbError> {
         if self.rows_behind_timers.is_some() {
             self.fire_due_timers(output)?;
-            let Some(released) = self.release_rows_behind_timers() else {
-                return Ok(());
-            };
-            self.process_rows(&released.rows, output)?;
-            self.advance_watermark(released.frontier);
-        } else {
-            self.process_rows(input, output)?;
-            self.advance_watermark(frontier);
+            if let Some(released) = self.release_rows_behind_timers() {
+                self.process_rows(&released.rows, output)?;
+                self.advance_watermark(released.frontier);
+            }
+            // The callback limit covers the whole step, so the next one fires what became due.
+            return Ok(());
         }
+        self.process_rows(input, output)?;
+        self.advance_watermark(frontier);
         self.fire_due_timers(output)
     }
 

@@ -9,6 +9,7 @@
 //!   shutdown;
 //! - `discovery` — strategy dispatch, membership observation, announcements;
 //! - `leases` — process-identity and leader lease runtimes and fencing;
+//! - `process_handlers` — one set of process function handlers per cluster;
 //! - `assignment` — roster verification, assignment CAS, certification;
 //! - `control_kv` — static and durable object-store cluster KV;
 //! - `services` — control store, TLS, controller, shuffle, HTTP binding.
@@ -19,6 +20,7 @@ mod bootstrap;
 mod control_kv;
 mod discovery;
 mod leases;
+mod process_handlers;
 #[cfg(all(test, feature = "aws"))]
 mod recovery_round_tests;
 mod services;

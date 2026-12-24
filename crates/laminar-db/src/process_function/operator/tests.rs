@@ -466,6 +466,48 @@ async fn due_timers_fire_before_the_next_input() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_that_releases_waiting_rows_keeps_the_callback_limit() {
+    let binding = ticking_descriptor(ProcessFunctionLimits {
+        max_timer_callbacks_per_step: 2,
+        ..ProcessFunctionLimits::default()
+    });
+    let mut operator = ProcessFunctionOperator::new(
+        binding,
+        Arc::new(Ticking {
+            period_us: SECOND_US,
+        }),
+        4,
+    )
+    .unwrap();
+    operator
+        .process_with_frontiers(&[vec![input_batch(&[("a", SECOND_US, 0)])]], &[active(0)])
+        .await
+        .unwrap();
+    // Only a drain takes a row while ticks are due. The row waits for the fifth, and the watermark
+    // that came with it then makes four more due.
+    let row = input_batch(&[("a", 0, 5_600_000)]);
+    let mut fired = Vec::new();
+    for (mode, input, watermark_ms) in [
+        (GraphExecutionMode::Normal, vec![], 5_500),
+        (GraphExecutionMode::CheckpointDrain, vec![row], 9_000),
+        (GraphExecutionMode::Normal, vec![], 9_000),
+        (GraphExecutionMode::Normal, vec![], 9_000),
+        (GraphExecutionMode::Normal, vec![], 9_000),
+    ] {
+        operator.set_execution_mode(mode);
+        let output = operator
+            .process_with_frontiers(&[input], &[active(watermark_ms)])
+            .await
+            .unwrap();
+        let ticks = event_times(&output)
+            .into_iter()
+            .filter(|at_us| at_us % SECOND_US == 0);
+        fired.push(ticks.count());
+    }
+    assert_eq!(fired, [2, 2, 1, 2, 2]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpoint_keeps_due_timers_and_each_fires_once_after_it() {
     let binding = ticking_descriptor(ProcessFunctionLimits {
         max_timer_callbacks_per_step: 2,

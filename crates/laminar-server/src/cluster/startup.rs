@@ -35,6 +35,7 @@ use super::bootstrap::{construct_cluster_runtime, install_leader_lease_and_boots
 use super::control_kv::OBJECT_STORE_CONTROL_IO_TIMEOUT;
 use super::discovery::{stop_discovery_with_bound, DiscoveryImpl};
 use super::leases::{acquire_process_lease, LeaderLeaseRuntime, ProcessLeaseRuntime};
+use super::process_handlers;
 use super::services::{build_control_store, install_cluster_tls, num_cpus, shuffle_advertise_addr};
 use super::{numeric_node_id, ClusterHandle, ClusterStartupError, PROCESS_INCARNATION_TAG};
 use crate::cluster_config::ClusterConfig;
@@ -88,11 +89,13 @@ pub(super) struct PreparedClusterBootstrap {
     pub(super) advertise_host: String,
     pub(super) key_groups: laminar_core::state::vnode::KeyGroupCount,
     pub(super) shuffle_send_stall_timeout: Option<Duration>,
+    pub(super) process_manifests_sha256: Option<String>,
 }
 
 fn prepare_cluster_bootstrap(
     config: &ServerConfig,
     cluster_cfg: &ClusterConfig,
+    process_manifests_sha256: Option<String>,
 ) -> Result<PreparedClusterBootstrap, ClusterStartupError> {
     config
         .server
@@ -176,6 +179,7 @@ fn prepare_cluster_bootstrap(
         advertise_host,
         key_groups,
         shuffle_send_stall_timeout: config.server.shuffle_send_stall_timeout,
+        process_manifests_sha256,
     })
 }
 
@@ -339,6 +343,10 @@ async fn form_cluster_discovery(
         &process_lease_terminal,
     )
     .await?;
+    if let Err(error) = process_handlers::require_shared(&local_node, &peers) {
+        let _ = discovery.stop().await;
+        return Err(ClusterStartupError::EngineConstruction(error));
+    }
     let startup_participants = verify_startup_roster(
         cluster_cfg,
         node_id,
@@ -381,6 +389,7 @@ async fn bind_shuffle_and_local_node(
         http_port,
         bind_host,
         advertise_host,
+        process_manifests_sha256,
         ..
     } = prepared;
     let bind_host = bind_host.clone();
@@ -425,6 +434,9 @@ async fn bind_shuffle_and_local_node(
         PROCESS_INCARNATION_TAG.to_string(),
         process_incarnation.to_string(),
     );
+    if let Some(digest) = process_manifests_sha256 {
+        process_handlers::advertise(&mut local_node, digest);
+    }
 
     // 1. Start discovery layer
     info!(
@@ -619,7 +631,13 @@ pub async fn start_cluster(
     cluster_cfg: ClusterConfig,
     config_path: PathBuf,
 ) -> Result<ClusterHandle, ClusterStartupError> {
-    let prepared = prepare_cluster_bootstrap(&config, &cluster_cfg)?;
+    #[cfg(feature = "process-remote")]
+    let process_manifests_sha256 =
+        crate::process_functions::manifests_sha256(&config, &config_path)
+            .map_err(|error| ClusterStartupError::EngineConstruction(error.to_string()))?;
+    #[cfg(not(feature = "process-remote"))]
+    let process_manifests_sha256 = None;
+    let prepared = prepare_cluster_bootstrap(&config, &cluster_cfg, process_manifests_sha256)?;
     let mut identity = acquire_cluster_identity(&config, &cluster_cfg, prepared.node_id).await?;
     let mut formed = form_cluster_discovery(&cluster_cfg, &prepared, &mut identity).await?;
     let runtime =

@@ -40,6 +40,8 @@ mod replay_tests;
 #[cfg(feature = "benchmark-internals")]
 pub mod benchmark;
 
+#[cfg(feature = "cluster")]
+pub use descriptor::manifests_sha256;
 pub use descriptor::MANIFEST_VERSION;
 pub(crate) use operator::{DroppedInputCounters, ProcessFunctionOperator};
 pub(crate) use schema::canonical_fields;

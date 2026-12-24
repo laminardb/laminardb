@@ -68,6 +68,12 @@ impl ProcessFunctionOperator {
                     .into(),
             ));
         }
+        if frame.implementation_digest != self.descriptor.implementation_digest {
+            tracing::info!(
+                function = %self.descriptor.function_id,
+                "process function continues the state of another handler version"
+            );
+        }
         #[cfg(feature = "cluster")]
         if frame.activation_id_abi
             != self

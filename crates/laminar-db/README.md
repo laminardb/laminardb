@@ -117,7 +117,8 @@ uses engine-owned keyed state and timers.
 and an append-only connector source that can be replayed from a checkpoint, such as Kafka or
 `FILES`. A source that the application pushes rows into works only with `BestEffort`. In a cluster
 each node runs the function for the keys it owns, over any such source that a cluster can place, and
-every node must register the same version of the handler.
+every node must register the same handler with the same limits. To change them, stop every node and
+start them all with the new version, which continues the state.
 
 After a crash the function's state and timers are restored and the input after the checkpoint is
 replayed, so an output row can be published again. A handler that reads a clock, a random number or
@@ -157,7 +158,9 @@ checkpoint, each one after the due timers of its own key.
   start a catch-up that hardly ends.
 
 The watermark of a function in a cluster is the lowest of all nodes that read the source. A node whose
-partitions are all idle does not hold it back.
+partitions are all idle does not hold it back. When keys move between running nodes, the function
+continues from the lowest watermark of the nodes that held them, so that no row becomes late by the
+move.
 
 Local subscriptions use in-memory replay history. Cluster subscriptions expose committed output
 for materialised views and, partition-ordered, for certified non-windowed keyed aggregates.

@@ -1,7 +1,7 @@
 #![cfg(all(feature = "process-remote", feature = "files"))]
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -249,15 +249,16 @@ fn kill_host(host: &mut Child, root: &Path) -> Result<()> {
     host.kill()?;
     anyhow::ensure!(!host.wait()?.success(), "server host was not terminated");
     let worker: u16 = std::fs::read_to_string(root.join("worker-alive-port"))?.parse()?;
+    let worker = SocketAddr::from(([127, 0, 0, 1], worker));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", worker)).is_ok() {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "the Python worker outlived its server"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+    while Instant::now() < deadline {
+        // Only a refusal proves that nothing listens any more.
+        match TcpStream::connect_timeout(&worker, Duration::from_secs(1)) {
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => return Ok(()),
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
     }
-    Ok(())
+    anyhow::bail!("the Python worker outlived its server")
 }
 
 fn run_host_loss_cut(cut: HostLossCut) -> Result<()> {
