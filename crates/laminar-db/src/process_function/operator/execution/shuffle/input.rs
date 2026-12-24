@@ -126,7 +126,8 @@ impl ProcessFunctionOperator {
             unreachable!("peer validation requires distributed authority");
         };
         if batch.routed_vnodes().iter().any(|&vnode| {
-            authority.assignment.owners().get(vnode as usize) != Some(&authority.config.self_id)
+            authority.assignment.owners().get(vnode as usize)
+                != Some(&authority.stage.config.self_id)
         }) {
             return Err(DbError::ShuffleTerminal(
                 "process shuffle names a vnode outside local ownership".into(),
@@ -197,8 +198,4 @@ impl ProcessFunctionOperator {
         })?;
         self.require_execution_current()
     }
-}
-
-pub(super) fn budget_error() -> DbError {
-    DbError::BackpressureFail("process shuffle input or retained-state budget exceeded".into())
 }

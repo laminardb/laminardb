@@ -350,7 +350,7 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
         .require_cluster_execution(
             "activity",
             tokio::runtime::Handle::current(),
-            &fixture.scope,
+            &replacement.scope,
         )
         .unwrap();
     restored
@@ -363,10 +363,7 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
     }
     assert!(restored
         .bind_startup_assignment(fixture.binding.assignment(), &[0, 1, 2, 3])
-        .and_then(|()| restored.bind_process_execution_authority(
-            &replacement.scope,
-            replacement.controller.process_lease_deadline().unwrap()
-        ))
+        .and_then(|()| restored.bind_process_execution_authority())
         .is_err());
     // The rejected boot binding never opened intake; rebuild the private restore image.
     drop(restored);
@@ -383,7 +380,7 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
         .require_cluster_execution(
             "activity",
             tokio::runtime::Handle::current(),
-            &fixture.scope,
+            &replacement.scope,
         )
         .unwrap();
     restored

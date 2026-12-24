@@ -61,8 +61,8 @@ impl PendingSend {
                 "process shuffle lost its retained send plan".into(),
             )
         })?;
-        let sender = Arc::clone(&authority.config.sender);
-        let topology = authority.config.topology;
+        let sender = Arc::clone(&authority.stage.config.sender);
+        let topology = authority.stage.config.topology;
         let version = authority.assignment.version();
         let recovery = authority.recovery_generation;
         let wake = SendWake {
@@ -194,7 +194,7 @@ impl ProcessShuffle {
             .saturating_add(send_bytes)
             > graph_budget
         {
-            return Err(super::input::budget_error());
+            return Err(budget_error());
         }
         if outbound.is_empty() {
             return self.apply(operator, application, graph_budget);
@@ -242,7 +242,7 @@ impl ProcessShuffle {
             .checked_sub(operator.live_bytes)
             .and_then(|bytes| bytes.checked_sub(self.retained_bytes()))
             .and_then(|bytes| bytes.checked_sub(input_bytes))
-            .ok_or_else(super::input::budget_error)?;
+            .ok_or_else(budget_error)?;
         let mut local = Vec::new();
         let mut outbound = Vec::new();
         let mut local_bytes = 0usize;
@@ -255,13 +255,13 @@ impl ProcessShuffle {
                 .size()
                 .saturating_add(vnodes.capacity().saturating_mul(std::mem::size_of::<u32>()));
             if scratch.saturating_add(routed_bytes) > available {
-                return Err(super::input::budget_error());
+                return Err(budget_error());
             }
             let plan = laminar_core::shuffle::route_checkpointed_batch(
                 batch,
                 &vnodes,
                 &authority.assignment,
-                authority.config.self_id,
+                authority.stage.config.self_id,
             )
             .map_err(|error| {
                 crate::operator::shuffle_routing_error("process input routing", &error)
@@ -293,7 +293,7 @@ impl ProcessShuffle {
                 ));
             }
             if scratch.saturating_add(routed_bytes) > available {
-                return Err(super::input::budget_error());
+                return Err(budget_error());
             }
         }
         Ok((
@@ -307,6 +307,10 @@ impl ProcessShuffle {
             routed_bytes,
         ))
     }
+}
+
+fn budget_error() -> DbError {
+    DbError::BackpressureFail("process shuffle exceeds its retained-state budget".into())
 }
 
 fn batch_charge(batch: &RecordBatch) -> usize {

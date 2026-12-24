@@ -103,44 +103,23 @@ impl GraphOperator for ProcessFunctionOperator {
     }
 
     #[cfg(feature = "cluster")]
-    fn bind_process_execution_authority(
-        &mut self,
-        config: &crate::operator::sql_query::ClusterShuffleConfig,
-        deadline: std::sync::Arc<laminar_core::cluster::control::LeaseDeadline>,
-    ) -> Result<(), DbError> {
-        if !matches!(
-            self.execution,
-            super::execution::ProcessExecution::AwaitingAssignment { .. }
-        ) || !self.vnode_transition.is_idle()
-            || self.has_unfinished_step()
-        {
-            return Err(DbError::Checkpoint(
-                "process execution binding requires a private startup graph".into(),
-            ));
-        }
+    fn bind_process_execution_authority(&mut self) -> Result<(), DbError> {
+        let stage = match &self.execution {
+            super::execution::ProcessExecution::AwaitingAssignment(stage)
+                if self.vnode_transition.is_idle() && !self.has_unfinished_step() =>
+            {
+                stage
+            }
+            _ => {
+                return Err(DbError::Checkpoint(
+                    "process execution binding requires a private startup graph".into(),
+                ))
+            }
+        };
         let assignment = self.assignment_fence.as_ref().ok_or_else(|| {
             DbError::Checkpoint("process execution requires bound startup state".into())
         })?;
-        let super::execution::ProcessExecution::AwaitingAssignment {
-            config: selected,
-            stage,
-            runtime,
-        } = &self.execution
-        else {
-            unreachable!("validated unbound process execution");
-        };
-        if selected.self_id != config.self_id {
-            return Err(DbError::Checkpoint(
-                "process startup names another local node".into(),
-            ));
-        }
-        let authority = super::execution::ProcessExecutionAuthority::bind(
-            config,
-            assignment,
-            deadline,
-            stage.clone(),
-            runtime.clone(),
-        )?;
+        let authority = super::execution::ProcessExecutionAuthority::bind(stage, assignment)?;
         if authority.is_distributed() {
             if self.metadata_restored
                 && matches!(
@@ -152,12 +131,8 @@ impl GraphOperator for ProcessFunctionOperator {
                     "distributed process restore requires persisted shuffle frontiers".into(),
                 ));
             }
-            let shuffle = super::execution::shuffle::ProcessShuffle::new(
-                stage.clone(),
-                runtime.clone(),
-                &authority,
-                &self.shuffle,
-            )?;
+            let shuffle =
+                super::execution::shuffle::ProcessShuffle::new(&authority, &self.shuffle)?;
             if self
                 .live_bytes
                 .saturating_add(self.cluster_retained_bytes())
@@ -182,6 +157,11 @@ impl GraphOperator for ProcessFunctionOperator {
             self.execution = super::execution::ProcessExecution::SingleOwner(authority);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "cluster")]
+    fn bind_cluster_topology(&mut self, topology: laminar_core::shuffle::ShuffleTopologyFence) {
+        self.execution.bind_topology(topology);
     }
 
     async fn initialize_managed_state(&mut self) -> Result<(), DbError> {
@@ -238,10 +218,8 @@ impl GraphOperator for ProcessFunctionOperator {
             input.with_watermark_ceiling(Some(self.applied_watermark_ms().unwrap_or(i64::MIN)));
         output.idle &= self.wants_input();
         let due_from_us = self.next_due_timer().map(|timer| timer.at_us);
-        for from_us in [due_from_us, self.held_output_from_us()]
-            .into_iter()
-            .flatten()
-        {
+        let unpublished_from_us = due_from_us.into_iter().chain(self.held_output_from_us());
+        if let Some(from_us) = unpublished_from_us.min() {
             // Below the row's own time, so that a timer downstream cannot fire ahead of it.
             output = output.held_at(Some(from_us.saturating_sub(1).div_euclid(1_000)));
         }
@@ -370,7 +348,7 @@ impl GraphOperator for ProcessFunctionOperator {
         if frame.shuffle.is_some()
             && !matches!(
                 self.execution,
-                super::execution::ProcessExecution::AwaitingAssignment { .. }
+                super::execution::ProcessExecution::AwaitingAssignment(_)
             )
         {
             return Err(DbError::Checkpoint(

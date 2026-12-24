@@ -504,11 +504,7 @@ pub(crate) trait GraphOperator: Send {
     /// Bind process execution to the same lease and transport as its startup state image.
     /// This grants no cluster admission or source intake authority.
     #[cfg(feature = "cluster")]
-    fn bind_process_execution_authority(
-        &mut self,
-        _config: &crate::operator::sql_query::ClusterShuffleConfig,
-        _deadline: Arc<laminar_core::cluster::control::LeaseDeadline>,
-    ) -> Result<(), DbError> {
+    fn bind_process_execution_authority(&mut self) -> Result<(), DbError> {
         Ok(())
     }
 
@@ -1454,13 +1450,27 @@ impl OperatorGraph {
     }
 
     pub(crate) fn has_runnable_deferred_work(&self) -> bool {
+        self.has_runnable_node(|_| true)
+    }
+
+    /// The same for a checkpoint's drain, which leaves operator work that the cut keeps.
+    pub(crate) fn has_runnable_drain_work(&self) -> bool {
+        self.has_runnable_node(|node_id| {
+            let operator = &self.nodes[node_id].operator;
+            self.node_has_buffered_input(node_id)
+                || operator.checkpoint_drain_pending()
+                || operator.checkpoint_aligned_replay_pending()
+        })
+    }
+
+    fn has_runnable_node(&self, needs_operator_work: impl Fn(usize) -> bool) -> bool {
         self.nodes
             .iter()
             .enumerate()
             .filter(|(_, node)| !node.removed)
             .any(|(node_id, node)| {
                 !matches!(self.gate_decision(node_id), GateDecision::Skip)
-                    && (node.operator.deferred_work_is_runnable()
+                    && ((node.operator.deferred_work_is_runnable() && needs_operator_work(node_id))
                         || (node.operator.wants_input() && self.node_has_buffered_input(node_id))
                         || self.frontier_step_is_deferred_work(node_id))
             })
@@ -3201,12 +3211,10 @@ impl OperatorGraph {
             || self.nodes[node_id]
                 .operator
                 .advances_frontier_without_input();
-        if accept {
+        let (mut inputs, mut input_bytes) = if accept {
             // Cleared even if the step fails, so an operator that always fails is not run again
             // before its input changes.
             self.nodes[node_id].frontier_pending = false;
-        }
-        let (mut inputs, mut input_bytes) = if accept {
             (
                 std::mem::take(&mut self.input_bufs[node_id]),
                 std::mem::take(&mut self.input_buf_bytes[node_id]),

@@ -423,10 +423,8 @@ impl ProcessFunctionOperator {
                 remote.begin_input(self, input, frontier)?;
             }
             remote.drain_completed(self)?;
-            if remote.running == 0 {
-                if let Some(released) = self.release_rows_behind_timers() {
-                    remote.begin_input(self, &released.rows, released.frontier)?;
-                }
+            if let Some(released) = self.release_rows_behind_timers() {
+                remote.begin_input(self, &released.rows, released.frontier)?;
             }
             remote.dispatch_input(self, &client)?;
             remote.finish_input(self);

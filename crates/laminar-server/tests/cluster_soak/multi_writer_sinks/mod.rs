@@ -298,21 +298,32 @@ impl Drop for Oracle {
     }
 }
 
-/// Paced Kafka input with ids `0..` round-robin over the partitions. A failed delivery fails the
-/// soak, so the acknowledged ids are always the contiguous prefix `0..produced`.
-struct InputProducer {
+pub(super) struct InputRow {
+    pub(super) partition: i32,
+    pub(super) payload: String,
+}
+
+/// Paced Kafka input with ids `0..`. A failed delivery fails the soak, so the acknowledged ids are
+/// always the contiguous prefix `0..produced`.
+pub(super) struct InputProducer {
     stop: Arc<AtomicBool>,
     enqueued: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl InputProducer {
-    fn spawn(brokers: String, topic: String, partitions: i32, rps: u64) -> Self {
+    /// `row` makes the row of each id when it is due.
+    pub(super) fn spawn(
+        brokers: String,
+        topic: String,
+        rps: u64,
+        row: impl Fn(u64) -> InputRow + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let enqueued = Arc::new(AtomicU64::new(0));
         let handle = {
             let (stop, enqueued) = (Arc::clone(&stop), Arc::clone(&enqueued));
-            std::thread::spawn(move || produce(&brokers, &topic, partitions, rps, &stop, &enqueued))
+            std::thread::spawn(move || produce(&brokers, &topic, rps, &row, &stop, &enqueued))
         };
         Self {
             stop,
@@ -326,7 +337,7 @@ impl InputProducer {
         self.enqueued.load(Ordering::Acquire)
     }
 
-    fn assert_running(&mut self) {
+    pub(super) fn assert_running(&mut self) {
         if !self.handle.as_ref().is_some_and(JoinHandle::is_finished) {
             return;
         }
@@ -337,7 +348,7 @@ impl InputProducer {
     }
 
     /// Stop producing and wait for every delivery; returns the number of ids produced.
-    fn stop(mut self) -> u64 {
+    pub(super) fn stop(mut self) -> u64 {
         self.stop.store(true, Ordering::Release);
         self.handle
             .take()
@@ -360,8 +371,8 @@ impl Drop for InputProducer {
 fn produce(
     brokers: &str,
     topic: &str,
-    partitions: i32,
     rps: u64,
+    row: &dyn Fn(u64) -> InputRow,
     stop: &AtomicBool,
     enqueued: &AtomicU64,
 ) {
@@ -385,7 +396,6 @@ fn produce(
         .set("enable.idempotence", "true")
         .create()
         .expect("producer");
-    let partitions = u64::try_from(partitions).expect("positive partition count");
     block_on(async {
         let start = tokio::time::Instant::now();
         let mut deliveries = FuturesUnordered::new();
@@ -403,13 +413,12 @@ fn produce(
                 }
                 () = tokio::time::sleep_until(due) => {}
             }
-            let partition = i32::try_from(produced % partitions).expect("partition fits i32");
-            let payload = format!(r#"{{"id":{produced},"payload":"p{produced}"}}"#);
+            let row = row(produced);
             let delivery = producer
                 .send_result(
                     FutureRecord::<(), _>::to(topic)
-                        .payload(&payload)
-                        .partition(partition),
+                        .payload(&row.payload)
+                        .partition(row.partition),
                 )
                 .unwrap_or_else(|(error, _)| panic!("Kafka enqueue failed: {error}"));
             deliveries.push(delivery);
@@ -517,7 +526,11 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
         &workload,
     );
     let exactly_once = delivery == JoinDelivery::ExactlyOnce;
-    let mut producer = InputProducer::spawn(brokers, topic, partitions, settings.rps);
+    let input_partitions = u64::try_from(partitions).expect("positive partition count");
+    let mut producer = InputProducer::spawn(brokers, topic, settings.rps, move |id| InputRow {
+        partition: i32::try_from(id % input_partitions).expect("partition fits i32"),
+        payload: format!(r#"{{"id":{id},"payload":"p{id}"}}"#),
+    });
     let metric = destination.written_metric();
 
     let mut latest = boot(

@@ -80,16 +80,11 @@ impl BatchBudget {
         if retained <= even_share {
             retained
         } else {
-            batch_bytes(batch)
+            // Arrow reports the whole buffer for a slice, and for every column that was decoded
+            // from one shared buffer.
+            logical_batch_bytes(batch).map_or(retained, |bytes| bytes.min(retained))
         }
     }
-}
-
-/// Bytes of the batch's own rows. Arrow reports the whole buffer for a slice, and for every
-/// column that was decoded from one shared buffer.
-fn batch_bytes(batch: &RecordBatch) -> usize {
-    let retained = batch.get_array_memory_size();
-    logical_batch_bytes(batch).map_or(retained, |bytes| bytes.min(retained))
 }
 
 #[cfg(test)]

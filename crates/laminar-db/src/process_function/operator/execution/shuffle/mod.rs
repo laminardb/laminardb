@@ -125,32 +125,27 @@ impl ProcessShuffle {
     }
 
     pub(in super::super::super) fn new(
-        stage: String,
-        runtime: tokio::runtime::Handle,
         authority: &ProcessExecutionAuthority,
         restored: &ShuffleState,
     ) -> Result<Self, DbError> {
+        let config = &authority.stage.config;
         let peers = authority
             .assignment
             .owners()
             .iter()
             .filter_map(|owner| {
-                (*owner != authority.config.self_id).then_some((owner.0, PeerFrontiers::default()))
+                (*owner != config.self_id).then_some((owner.0, PeerFrontiers::default()))
             })
             .collect();
         let mut shuffle = Self {
-            stage,
-            runtime,
-            wake: authority.config.receiver.work_ready_notify(),
+            stage: authority.stage.name.clone(),
+            runtime: authority.stage.runtime.clone(),
+            wake: config.receiver.work_ready_notify(),
             assignment_version: authority.assignment.version(),
-            assignment_digest: authority
-                .config
-                .sender
-                .active_assignment_digest()
-                .ok_or_else(|| {
-                    DbError::Checkpoint("process shuffle requires an installed assignment".into())
-                })?,
-            self_id: authority.config.self_id.0,
+            assignment_digest: config.sender.active_assignment_digest().ok_or_else(|| {
+                DbError::Checkpoint("process shuffle requires an installed assignment".into())
+            })?,
+            self_id: config.self_id.0,
             peers,
             events: VecDeque::new(),
             pending: None,

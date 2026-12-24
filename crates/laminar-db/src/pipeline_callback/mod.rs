@@ -4223,7 +4223,7 @@ impl ConnectorPipelineCallback {
             if mode != GraphExecutionMode::CheckpointSettle
                 && completed_pass
                 && !shuffle_work_ready
-                && !self.graph.has_runnable_deferred_work()
+                && !self.graph.has_runnable_drain_work()
             {
                 tokio::select! {
                     biased;
@@ -4243,7 +4243,7 @@ impl ConnectorPipelineCallback {
                 // A pending shuffle send deliberately remains non-runnable until its completion
                 // is polled by an operator pass. Both the receiver notification and the fallback
                 // timer are therefore progress hints, not proof that
-                // `has_runnable_deferred_work` has changed. Fall through and poll once.
+                // `has_runnable_drain_work` has changed. Fall through and poll once.
             }
 
             let results = match tokio::time::timeout_at(

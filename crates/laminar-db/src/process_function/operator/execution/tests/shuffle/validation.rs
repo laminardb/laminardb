@@ -421,9 +421,8 @@ async fn input_queued_behind_a_slow_function_is_not_charged_as_state() {
         "frontiers merge"
     );
 
-    let updates = activity_rows(&drain_local(&mut operator, 100).await);
-    let totals = updates.iter().map(|row| row.2).collect::<Vec<_>>();
-    assert_eq!(totals, (1..=BATCHES).collect::<Vec<_>>());
+    let updates = drain_local(&mut operator, 100).await;
+    assert_eq!(totals(&updates), (1..=BATCHES).collect::<Vec<_>>());
     assert_eq!(operator.watermark_us, 100_000);
 }
 

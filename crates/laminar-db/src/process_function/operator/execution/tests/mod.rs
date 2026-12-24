@@ -169,12 +169,7 @@ impl Fixture {
                     .collect::<Vec<_>>(),
             )
             .unwrap();
-        operator
-            .bind_process_execution_authority(
-                &self.scope,
-                self.controller.process_lease_deadline().unwrap(),
-            )
-            .unwrap();
+        operator.bind_process_execution_authority().unwrap();
     }
 
     fn graph(&self, binding: ProcessFunctionDescriptor, handler: ProcessHandler) -> OperatorGraph {
@@ -353,12 +348,7 @@ async fn cluster_process_cannot_execute_before_authority_binding_or_transport_ac
     operator
         .bind_startup_assignment(fixture.binding.assignment(), &[0, 1, 2, 3])
         .unwrap();
-    operator
-        .bind_process_execution_authority(
-            &fixture.scope,
-            fixture.controller.process_lease_deadline().unwrap(),
-        )
-        .unwrap();
+    operator.bind_process_execution_authority().unwrap();
     assert!(operator
         .process_with_frontiers(&[vec![input_batch(&[("a", 1, 100_000)])]], &frontier(100))
         .await
@@ -454,7 +444,7 @@ async fn a_waiting_node_follows_assignments_that_give_it_no_vnodes() {
     assert_eq!(state_image(&operator), before);
     assert!(matches!(
         operator.execution,
-        ProcessExecution::AwaitingAssignment { .. }
+        ProcessExecution::AwaitingAssignment(_)
     ));
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::recovery_manager::RecoveredStateFrame;
 use crate::vnode_transition_staging::{
     InstalledVnodeStateHandle, PendingVnodeTransition, PendingVnodeTransitionHandle,
 };
@@ -28,18 +29,13 @@ impl<'a> LiveTransfer<'a> {
     }
 
     /// `installed` is what the node held at the cut: nothing for a node that joins.
-    async fn stage(
+    fn stage(
         &self,
         node: &Fixture,
         graph: &mut OperatorGraph,
         installed: Option<InstalledVnodeStateBinding>,
-        acquired: &[u32],
+        frames: Vec<RecoveredStateFrame>,
     ) -> StagedTransfer {
-        let frames = if acquired.is_empty() {
-            Vec::new()
-        } else {
-            self.cut.handoff(node, acquired).await
-        };
         let pending = PendingVnodeTransition::assignment_change(
             self.cut.fence.clone(),
             &[NodeId(7), NodeId(8), NodeId(7), NodeId(8)],
@@ -182,7 +178,8 @@ async fn live_graph_transfer_publishes_committed_donor_state_and_replaces_execut
         let node = &pair.nodes[index];
         let acquired: &[u32] = if index == 0 { &[1, 3] } else { &[0, 2] };
         let installed = Some(node.binding.clone());
-        staged.push(transfer.stage(node, graph, installed, acquired).await);
+        let frames = cut.handoff(node, acquired).await;
+        staged.push(transfer.stage(node, graph, installed, frames));
     }
     transfer.rotate(&pair.nodes).await;
     assert!(progress(&mut graphs, 105).await.iter().all(Vec::is_empty));
@@ -265,22 +262,20 @@ async fn a_node_that_joins_takes_over_keys_without_a_restart() {
     let transfer = LiveTransfer::new(&cut, &target, owners);
     for (node, graph) in pair.nodes.iter().zip(&mut graphs) {
         let installed = Some(node.binding.clone());
-        transfer.stage(node, graph, installed, &[]).await;
+        transfer.stage(node, graph, installed, Vec::new());
     }
     let mut graph = joining.graph(descriptor(), native());
-    transfer.stage(&joining, &mut graph, None, &[0]).await;
+    let frames = cut.handoff(&joining, &[0]).await;
+    transfer.stage(&joining, &mut graph, None, frames);
     graphs.push(graph);
     transfer.rotate(&pair.nodes).await;
 
     assert!(progress(&mut graphs, 105).await.iter().all(Vec::is_empty));
     let row = source_batch(&[(&key_for(0), 1, 106_000)]);
     run_cycle(&mut graphs[1], &row, 106).await.unwrap();
-    let totals = progress(&mut graphs, 106)
-        .await
-        .iter()
-        .map(|output| activity_rows(output).iter().map(|row| row.2).collect())
-        .collect::<Vec<Vec<_>>>();
-    assert_eq!(totals, [vec![], vec![], vec![8]]);
+    let updates = progress(&mut graphs, 106).await;
+    let updates = updates.iter().map(|output| totals(output));
+    assert_eq!(updates.collect::<Vec<_>>(), [vec![], vec![], vec![8]]);
 }
 
 #[tokio::test]
@@ -396,8 +391,8 @@ async fn a_rescale_continues_from_the_lowest_donor_frontier() {
         .await
         .unwrap();
     assert_eq!(
-        activity_rows(&output["activity"])[0].2,
-        8,
+        totals(&output["activity"]),
+        [8],
         "a row that the trailing donor would still take is on time"
     );
 }
@@ -407,10 +402,6 @@ async fn timers_due_at_a_committed_cut_fire_once_on_their_new_owners() {
     let mut binding = descriptor();
     binding.limits.max_timer_callbacks_per_step = 1;
     let native = || ProcessHandler::Native(Arc::new(AccountActivity));
-    let totals = |output: &[RecordBatch]| {
-        let rows = activity_rows(output);
-        rows.into_iter().map(|row| row.2).collect::<Vec<_>>()
-    };
     let pair = Pair::new().await;
     let mut original = populated(&pair, binding.clone(), native()).await;
     let mut fired = totals(&reach(&mut original, 115).await);

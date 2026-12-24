@@ -168,12 +168,7 @@ async fn restore_rejects_inconsistent_frontiers_and_a_different_assignment() {
     candidate
         .bind_startup_assignment(pair.nodes[0].binding.assignment(), &[0, 2])
         .unwrap();
-    assert!(candidate
-        .bind_process_execution_authority(
-            &pair.nodes[0].scope,
-            pair.nodes[0].controller.process_lease_deadline().unwrap()
-        )
-        .is_err());
+    assert!(candidate.bind_process_execution_authority().is_err());
     assert!(candidate
         .process_with_frontiers(&[vec![input_batch(&[("a", 1, 100_000)])]], &frontier(100))
         .await

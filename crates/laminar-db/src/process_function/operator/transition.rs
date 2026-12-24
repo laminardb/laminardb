@@ -71,23 +71,6 @@ impl ProcessVnodeTransition {
 }
 
 impl ProcessFunctionOperator {
-    /// Whether this node owned nothing at the predecessor's cut, so it hands over no state or
-    /// frontier of its own.
-    fn joins_after(&self, predecessor: &CheckpointAssignmentFence) -> bool {
-        self.execution
-            .local_id()
-            .is_some_and(|node| !predecessor.contains(node.0))
-    }
-
-    /// A node that waits for vnodes also follows assignments that give it none.
-    fn owns_nothing_across(&self, transition: &ManagedVnodeTransition<'_>) -> bool {
-        self.joins_after(transition.predecessor)
-            && self
-                .execution
-                .local_id()
-                .is_some_and(|node| !transition.target.contains(node.0))
-    }
-
     fn validate_transition(&self, transition: &ManagedVnodeTransition<'_>) -> Result<(), DbError> {
         if !self.vnode_transition.is_idle() || self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
@@ -107,7 +90,7 @@ impl ProcessFunctionOperator {
             ManagedVnodeTransitionMode::Live => {
                 // The graph validates exact owner rosters and donor provenance. This participant
                 // binds preparation to the installed cut before publication under graph authority.
-                let is_bound = if self.joins_after(transition.predecessor) {
+                let is_bound = if self.execution.joins_after(transition.predecessor) {
                     self.key_count == 0 && transition.revoked.is_empty()
                 } else {
                     self.assignment_fence.as_ref() == Some(transition.predecessor)
@@ -192,8 +175,10 @@ impl ProcessFunctionOperator {
             .collect::<BTreeSet<_>>();
         let mut donors = BTreeMap::new();
         let mut metadata = self.checkpoint_frame();
-        let mut frontier = match transition.mode {
-            ManagedVnodeTransitionMode::Live if !self.joins_after(transition.predecessor) => {
+        let retained = match transition.mode {
+            ManagedVnodeTransitionMode::Live
+                if !self.execution.joins_after(transition.predecessor) =>
+            {
                 Some(self.transition_frontier(
                     &metadata,
                     transition.predecessor,
@@ -203,6 +188,7 @@ impl ProcessFunctionOperator {
             ManagedVnodeTransitionMode::Live
             | ManagedVnodeTransitionMode::CheckpointBootstrap { .. } => None,
         };
+        let mut frontier = retained;
         for restore in transition.whole_restores {
             if !expected.contains(&restore.participant_id)
                 || donors.contains_key(&restore.participant_id)
@@ -233,15 +219,14 @@ impl ProcessFunctionOperator {
                 "process vnode transition requires every donor's bound metadata".into(),
             ));
         }
-        let frontier = match frontier {
-            Some(frontier) => frontier,
-            None if self.owns_nothing_across(transition) => InputFrontier::default(),
-            None => {
-                return Err(DbError::Checkpoint(
-                    "process transition has no drained frontier cut".into(),
-                ));
-            }
-        };
+        // A node that waits for vnodes also follows assignments that give it none.
+        let frontier = frontier.unwrap_or_default();
+        if retained.is_some_and(|own| own.watermark > frontier.watermark) {
+            // This node has published its own watermark, so rows below it would be late downstream.
+            return Err(DbError::Checkpoint(
+                "process donor cut is behind the watermark of a node that keeps vnodes".into(),
+            ));
+        }
         metadata.watermark_us = frontier
             .watermark
             .map_or(i64::MIN, |ms| ms.saturating_mul(1_000));

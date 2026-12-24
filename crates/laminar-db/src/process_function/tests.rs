@@ -1005,6 +1005,10 @@ async fn due_timers_remain_scheduled_after_callback_limit() {
     assert_eq!(totals(&first["activity"]), vec![1]);
     assert!(graph.has_deferred_work());
     assert!(graph.has_runnable_deferred_work());
+    assert!(
+        !graph.has_runnable_drain_work(),
+        "a drain leaves due timers to the cut, so it has nothing to run"
+    );
     let second = graph
         .execute_cycle(&FxHashMap::default(), 112, None)
         .await
@@ -2223,7 +2227,7 @@ mod vnode_transition {
     }
 
     #[tokio::test]
-    async fn transfer_continues_from_the_lowest_donor_watermark() {
+    async fn a_node_that_keeps_vnodes_refuses_a_donor_behind_its_watermark() {
         let mut fixture = Fixture::new(descriptor()).await;
         let mut operator = fixture.installed_operator(descriptor());
         let mut metadata: serde_json::Value =
@@ -2231,11 +2235,13 @@ mod vnode_transition {
         let trailing_us = metadata["watermark_us"].as_i64().unwrap() - 1_000;
         metadata["watermark_us"] = serde_json::json!(trailing_us);
         fixture.acquired_metadata = serde_json::to_vec(&metadata).unwrap();
-        fixture.transfer(&mut operator).unwrap();
-        operator.publish_vnode_transition();
-        let continued = operator.checkpoint().unwrap().unwrap().data;
-        let continued: serde_json::Value = serde_json::from_slice(&continued).unwrap();
-        assert_eq!(continued["watermark_us"], trailing_us);
+        let before = image(&mut operator);
+        let error = fixture.transfer(&mut operator).unwrap_err();
+        assert!(
+            error.to_string().contains("behind the watermark"),
+            "{error}"
+        );
+        assert_eq!(image(&mut operator), before);
     }
 
     #[tokio::test]

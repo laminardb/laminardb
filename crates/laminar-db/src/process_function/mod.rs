@@ -5,12 +5,12 @@
 //! on the compute thread and must be trusted, bounded, and nonblocking. The optional remote
 //! transport is restricted to loopback workers on each database host.
 //!
-//! At-least-once delivery takes any replayable, append-only connector source on an embedded or
-//! single-node database with durable checkpoints. A checkpoint holds state, timers, watermarks and
-//! source cursors of one consistent cut, and a restart replays the input after it. The replay may
-//! interleave independent channels differently, so a restart may publish rows again and, with a
-//! handler that is not deterministic, publish different ones. Clusters and exactly-once delivery
-//! are refused.
+//! At-least-once delivery takes any replayable, append-only connector source, in every runtime
+//! mode with durable checkpoints. A checkpoint holds state, timers, watermarks and source cursors
+//! of one consistent cut, and a restart replays the input after it. The replay may interleave
+//! independent channels differently, so a restart may publish rows again and, with a handler that
+//! is not deterministic, publish different ones. In a cluster each node runs the function for the
+//! keys it owns. Exactly-once delivery is refused.
 
 use std::sync::Arc;
 
@@ -183,7 +183,7 @@ pub enum ProcessCallback {
 }
 
 /// One engine-assigned activation. Local `id` values follow the checkpointed operator sequence;
-/// private cluster execution encodes a checkpointed vnode sequence and its fixed vnode index.
+/// cluster execution encodes a checkpointed vnode sequence and its fixed vnode index.
 /// The key is the canonical partition ABI encoding and must never be rehashed by the handler.
 #[derive(Clone, Debug)]
 pub struct ProcessActivation {

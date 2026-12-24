@@ -68,8 +68,8 @@ impl ProcessFunctionOperator {
             keys.extend(
                 keyed
                     .on_time_rows(self.watermark_us)
-                    .map(|row| row.key.data().to_vec())
-                    .filter(|key| self.due_timer_of(key).is_some()),
+                    .filter(|row| self.has_due_timer_of(row.key.data()))
+                    .map(|row| row.key.data().to_vec()),
             );
         }
         if !keys.is_empty() {
@@ -113,19 +113,19 @@ impl ProcessFunctionOperator {
     ) -> Option<DueTimer> {
         for _ in 0..waiting.keys.len() {
             let key = waiting.keys.pop_front()?;
-            let timer = if is_busy(&key) {
-                None
+            if is_busy(&key) {
+                waiting.keys.push_back(key);
             } else if let Some(timer) = self.due_timer_of(&key) {
-                Some(timer)
-            } else {
-                continue;
-            };
-            waiting.keys.push_back(key);
-            if timer.is_some() {
-                return timer;
+                waiting.keys.push_back(key);
+                return Some(timer);
             }
         }
         None
+    }
+
+    fn has_due_timer_of(&self, key: &[u8]) -> bool {
+        let mut timers = self.state_for(key).timers.values();
+        timers.any(|timer| timer.at_us <= self.watermark_us)
     }
 
     fn due_timer_of(&self, key: &[u8]) -> Option<DueTimer> {

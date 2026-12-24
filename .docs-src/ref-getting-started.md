@@ -411,7 +411,8 @@ Each structured table becomes one SQL statement, so anything here can also be wr
 
 Binds one source to a Python process function with engine-owned keyed state and timers. At most
 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once
-and cluster mode are refused. A process function turns `[supervision]` off.
+is refused. In a cluster every node needs the same entry and runs the function for the keys it owns.
+A process function turns `[supervision]` off.
 
 | Key | Default | Description |
 |---|---|---|

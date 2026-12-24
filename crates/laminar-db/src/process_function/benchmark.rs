@@ -246,7 +246,7 @@ async fn cluster_operator(
     );
     let deadline = Arc::new(LeaseDeadline::live_for(Duration::from_secs(300)));
     sender
-        .bind_process_lease_deadline_pair(&receiver, Arc::clone(&deadline))
+        .bind_process_lease_deadline_pair(&receiver, deadline)
         .map_err(|error| DbError::Config(error.to_string()))?;
     sender
         .install_assignment_fence(assignment, owners)
@@ -275,6 +275,6 @@ async fn cluster_operator(
             })
             .collect::<Vec<_>>(),
     )?;
-    operator.bind_process_execution_authority(&scope, deadline)?;
+    operator.bind_process_execution_authority()?;
     Ok((operator, scope))
 }

@@ -21,29 +21,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use chrono::Utc;
 use laminar_db::process_function::{
     ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
 };
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use rdkafka::{ClientConfig, Message, Offset, TopicPartitionList};
 use sha2::{Digest, Sha256};
 
 use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, pause_round, per_node, rejoin, steady_phase, SoakSettings,
 };
+use super::multi_writer_sinks::{InputProducer, InputRow};
 use super::paused_leader::{signal, PauseGate};
 use super::{
-    assert_running_nodes, cluster_kafka_partition_count, kafka_create_topic,
-    scoped_soak_storage_url, soak_run_id, wait_for, wait_for_converged_durable_checkpoint,
-    DurableCheckpointStatus, JoinDelivery, Node, ResolvedExecutable, NODES,
-    SOAK_SOURCE_IDLE_TIMEOUT,
+    assert_running_nodes, cluster_kafka_partition_count, json_timestamp_ms, kafka_create_topic,
+    produce_temporal_payloads, scoped_soak_storage_url, soak_run_id, wait_for,
+    wait_for_converged_durable_checkpoint, DurableCheckpointStatus, JoinDelivery, Node,
+    ResolvedExecutable, NODES, SOAK_SOURCE_IDLE_TIMEOUT,
 };
 
 /// Prime, so that each account's rows are spread over every partition.
@@ -52,7 +53,7 @@ const OUTPUT_PARTITIONS: i32 = 4;
 /// Goes silent while a node leaves and rejoins.
 const SILENT_PARTITION: i32 = 0;
 /// A total holds its number of rows above this bit and the sum of their ids below it.
-const ROW_COUNT: i64 = 1 << 40;
+const ONE_ROW: i64 = 1 << 40;
 const TICK_MS: i64 = 1_000;
 /// Covers the disorder between partitions that are read again after a fault.
 const WATERMARK_DELAY_MS: i64 = 60_000;
@@ -72,7 +73,7 @@ const HANDLER: &str = r#"import pyarrow as pa
 
 from laminardb_process import ActivationResult, Mutation, TimerSet
 
-ROW_COUNT = 1 << 40
+ONE_ROW = 1 << 40
 TICK_US = 1_000_000
 OUTPUT = pa.schema([
     pa.field("account", pa.utf8(), nullable=False),
@@ -91,7 +92,7 @@ def _apply(activation):
     ticked = activation.timer_name is not None
     total = activation.state.value or 0
     if not ticked:
-        total += ROW_COUNT + activation.input.column(1)[0].as_py()
+        total += ONE_ROW + activation.input.column(1)[0].as_py()
     timers = ()
     if ticked or not activation.state.present:
         timers = (TimerSet("tick", at_us - at_us % TICK_US + TICK_US),)
@@ -119,10 +120,10 @@ fn three_node_process_function_kill9_soak() {
     let topics = Topics {
         input: format!("soak-process-in-{run_id}"),
         output: format!("soak-process-out-{run_id}"),
-        partitions: cluster_kafka_partition_count(),
+        input_partitions: cluster_kafka_partition_count(),
         brokers,
     };
-    kafka_create_topic(&topics.brokers, &topics.input, topics.partitions);
+    kafka_create_topic(&topics.brokers, &topics.input, topics.input_partitions);
     kafka_create_topic(&topics.brokers, &topics.output, OUTPUT_PARTITIONS);
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -139,7 +140,7 @@ fn three_node_process_function_kill9_soak() {
         "",
         &workload(&topics, dir.path(), &manifest),
     );
-    let writer = AccountWriter::spawn(&topics, settings.rps);
+    let mut writer = AccountWriter::spawn(&topics, settings.rps);
     let ticks = TickReader::spawn(&topics);
 
     let mut latest = boot(
@@ -161,8 +162,8 @@ fn three_node_process_function_kill9_soak() {
         );
         require_one_worker_per_node(&manifest);
     }
-    // Pausing signals the process, which only Unix does, at gates only debug builds compile.
-    if cfg!(unix) && cfg!(debug_assertions) {
+    // Only debug builds compile the gate.
+    if cfg!(debug_assertions) {
         latest = pause_round(
             &mut nodes,
             &mut || writer.assert_running(),
@@ -172,8 +173,8 @@ fn three_node_process_function_kill9_soak() {
             latest,
         );
     }
-    latest = lose_a_worker(&mut nodes, &writer, &manifest, &settings, latest);
-    latest = rescale_with_a_silent_partition(&mut nodes, &writer, &ticks, &settings, latest);
+    latest = lose_a_worker(&mut nodes, &mut writer, &manifest, &settings, latest);
+    latest = rescale_with_a_silent_partition(&mut nodes, &mut writer, &ticks, &settings, latest);
     require_one_worker_per_node(&manifest);
 
     drop_late_rows(&nodes, &writer);
@@ -217,7 +218,7 @@ fn three_node_process_function_kill9_soak() {
 /// Kill one node's worker, require its server to stop itself with an error, and start it again.
 fn lose_a_worker(
     nodes: &mut [Node],
-    writer: &AccountWriter,
+    writer: &mut AccountWriter,
     manifest: &Path,
     settings: &SoakSettings,
     latest: DurableCheckpointStatus,
@@ -250,12 +251,13 @@ fn lose_a_worker(
 /// start the node again before the partition resumes.
 fn rescale_with_a_silent_partition(
     nodes: &mut [Node],
-    writer: &AccountWriter,
+    writer: &mut AccountWriter,
     ticks: &TickReader,
     settings: &SoakSettings,
     latest: DurableCheckpointStatus,
 ) -> DurableCheckpointStatus {
-    let silent_since_ms = writer.silence_partition(true);
+    writer.set_silent(true);
+    let silent_since_ms = Utc::now().timestamp_millis();
     let leaving = nodes.len() - 1;
     let server = nodes[leaving].child.as_ref().expect("the server runs").id();
     signal(server, "TERM");
@@ -275,7 +277,7 @@ fn rescale_with_a_silent_partition(
             + settings.recovery_ceiling,
         || {
             assert_running_nodes(nodes);
-            ticks.latest_ms() > silent_since_ms
+            ticks.latest_ms() > Some(silent_since_ms)
         },
     );
     let rejoined = rejoin(
@@ -286,7 +288,7 @@ fn rescale_with_a_silent_partition(
         EVENTS_EMITTED,
         survived,
     );
-    writer.silence_partition(false);
+    writer.set_silent(false);
     eprintln!(
         "soak: node {leaving} left and rejoined while partition {SILENT_PARTITION} was silent"
     );
@@ -349,37 +351,13 @@ struct Topics {
     brokers: String,
     input: String,
     output: String,
-    /// Of the input.
-    partitions: i32,
+    input_partitions: i32,
 }
 
 impl Topics {
-    fn producer(&self) -> BaseProducer {
-        ClientConfig::new()
-            .set("bootstrap.servers", &self.brokers)
-            .set("enable.idempotence", "true")
-            .set("linger.ms", "5")
-            .create()
-            .expect("producer")
-    }
-
-    fn send_input(
-        &self,
-        producer: &BaseProducer,
-        partition: i32,
-        account: &str,
-        id: i64,
-        at_ms: i64,
-    ) {
-        let row = format!(r#"{{"account":"{account}","id":{id},"ts":{at_ms}}}"#);
-        producer
-            .send(
-                BaseRecord::<(), _>::to(&self.input)
-                    .partition(partition)
-                    .payload(&row),
-            )
-            .map_err(|(error, _)| error)
-            .expect("enqueue a row");
+    /// Send rows as (partition, key, payload) and wait until Kafka has them.
+    fn send_input(&self, rows: &[(i32, String, String)]) {
+        produce_temporal_payloads(&self.brokers, &self.input, self.input_partitions, rows);
     }
 }
 
@@ -461,15 +439,12 @@ topic = "{output}"
     )
 }
 
-fn now_ms() -> i64 {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("a clock after 1970");
-    i64::try_from(elapsed.as_millis()).expect("milliseconds fit i64")
-}
-
 fn account_of(id: i64) -> String {
     format!("account-{}", id % ACCOUNTS)
+}
+
+fn input_row(account: &str, id: i64, at_ms: i64) -> String {
+    format!(r#"{{"account":"{account}","id":{id},"ts":{at_ms}}}"#)
 }
 
 /// What the function must end up with.
@@ -480,75 +455,67 @@ struct Written {
     closed_at_ms: i64,
 }
 
-/// Paced rows with ids `0..` and the current time, round-robin over the partitions.
+/// Paced rows with the current time, round-robin over the partitions.
 struct AccountWriter {
     topics: Topics,
     silent: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<i64>>,
+    rows: InputProducer,
 }
 
 impl AccountWriter {
     fn spawn(topics: &Topics, rps: u64) -> Self {
         let silent = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let handle = {
-            let (topics, silent, stop) = (topics.clone(), Arc::clone(&silent), Arc::clone(&stop));
-            std::thread::spawn(move || write_rows(&topics, rps, &silent, &stop))
-        };
+        let (is_silent, partitions) = (Arc::clone(&silent), topics.input_partitions);
+        let (brokers, input) = (topics.brokers.clone(), topics.input.clone());
+        let rows = InputProducer::spawn(brokers, input, rps, move |id| {
+            let id = i64::try_from(id).expect("a row id fits i64");
+            let mut partition = i32::try_from(id % i64::from(partitions)).expect("a partition");
+            if partition == SILENT_PARTITION && is_silent.load(Ordering::Acquire) {
+                partition = (SILENT_PARTITION + 1) % partitions;
+            }
+            InputRow {
+                partition,
+                payload: input_row(&account_of(id), id, Utc::now().timestamp_millis()),
+            }
+        });
         Self {
             topics: topics.clone(),
             silent,
-            stop,
-            handle: Some(handle),
+            rows,
         }
     }
 
-    fn assert_running(&self) {
-        assert!(
-            self.handle.as_ref().is_some_and(|rows| !rows.is_finished()),
-            "the Kafka writer stopped before the soak completed"
-        );
+    fn assert_running(&mut self) {
+        self.rows.assert_running();
     }
 
-    /// Returns the event time from which on the partition is silent or not.
-    fn silence_partition(&self, silent: bool) -> i64 {
+    fn set_silent(&self, silent: bool) {
         self.silent.store(silent, Ordering::Release);
-        now_ms()
     }
 
     /// Send rows an hour behind the first one.
     fn send_late_rows(&self) {
-        let at_ms = now_ms() - 3_600_000;
-        let producer = self.topics.producer();
-        for id in 0..LATE_ROWS {
-            let partition = i32::try_from(id).expect("small id") % self.topics.partitions;
-            self.topics
-                .send_input(&producer, partition, &account_of(id), id, at_ms);
-        }
-        producer
-            .flush(Duration::from_secs(10))
-            .expect("flush the late rows");
+        let at_ms = Utc::now().timestamp_millis() - 3_600_000;
+        let rows = (0..LATE_ROWS).map(|id| {
+            let partition = i32::try_from(id).expect("a small id") % self.topics.input_partitions;
+            let account = account_of(id);
+            let row = input_row(&account, id, at_ms);
+            (partition, account, row)
+        });
+        self.topics.send_input(&rows.collect::<Vec<_>>());
     }
 
     /// Stop the rows and take the watermark past the last one on every partition.
-    fn close(mut self) -> Written {
-        self.stop.store(true, Ordering::Release);
-        let handle = self.handle.take().expect("the writer runs until it closes");
-        let rows = handle.join().expect("the Kafka writer failed");
-        let closed_at_ms = now_ms() + CLOSING_GAP_MS;
-        let producer = self.topics.producer();
-        for partition in 0..self.topics.partitions {
-            let at_ms = closed_at_ms + WATERMARK_DELAY_MS;
-            self.topics
-                .send_input(&producer, partition, CLOSING_ACCOUNT, 0, at_ms);
-        }
-        producer
-            .flush(Duration::from_secs(10))
-            .expect("flush the closing rows");
+    fn close(self) -> Written {
+        let rows = i64::try_from(self.rows.stop()).expect("the row count fits i64");
+        let closed_at_ms = Utc::now().timestamp_millis() + CLOSING_GAP_MS;
+        let row = input_row(CLOSING_ACCOUNT, 0, closed_at_ms + WATERMARK_DELAY_MS);
+        let closing = (0..self.topics.input_partitions)
+            .map(|partition| (partition, CLOSING_ACCOUNT.to_owned(), row.clone()));
+        self.topics.send_input(&closing.collect::<Vec<_>>());
         let mut totals = BTreeMap::new();
         for id in 0..rows {
-            *totals.entry(account_of(id)).or_default() += ROW_COUNT + id;
+            *totals.entry(account_of(id)).or_default() += ONE_ROW + id;
         }
         Written {
             rows,
@@ -556,37 +523,6 @@ impl AccountWriter {
             closed_at_ms,
         }
     }
-}
-
-impl Drop for AccountWriter {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn write_rows(topics: &Topics, rps: u64, silent: &AtomicBool, stop: &AtomicBool) -> i64 {
-    let producer = topics.producer();
-    let interval = Duration::from_secs_f64(1.0 / rps as f64);
-    let start = Instant::now();
-    let mut id = 0_i64;
-    while !stop.load(Ordering::Acquire) {
-        let mut partition = i32::try_from(id % i64::from(topics.partitions)).expect("partition");
-        if partition == SILENT_PARTITION && silent.load(Ordering::Acquire) {
-            partition = (SILENT_PARTITION + 1) % topics.partitions;
-        }
-        topics.send_input(&producer, partition, &account_of(id), id, now_ms());
-        id += 1;
-        producer.poll(Duration::ZERO);
-        let due = start + interval * u32::try_from(id).expect("soak row count fits u32");
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-    }
-    producer
-        .flush(Duration::from_secs(10))
-        .expect("flush the input");
-    id
 }
 
 /// Everything the function published.
@@ -599,21 +535,20 @@ struct Published {
 }
 
 impl Published {
-    fn add(&mut self, payload: &[u8]) -> Option<i64> {
+    fn add(&mut self, payload: &[u8]) {
         let row: serde_json::Value = serde_json::from_slice(payload).expect("a JSON output row");
         let account = row["account"].as_str().expect("account");
         if account == CLOSING_ACCOUNT {
-            return None;
+            return;
         }
         if !row["ticked"].as_bool().expect("ticked") {
             self.additions += 1;
-            return None;
+            return;
         }
-        let at_ms = event_time_ms(&row["ts"]);
+        let at_ms = json_timestamp_ms(&row, "ts", "tick").unwrap_or_else(|error| panic!("{error}"));
         let total = row["total"].as_i64().expect("total");
         let ticks = self.ticks.entry(account.to_owned()).or_default();
         ticks.insert(at_ms, total);
-        Some(at_ms)
     }
 
     /// Returns how many rows were added again after a fault.
@@ -633,17 +568,9 @@ impl Published {
     }
 }
 
-/// The Kafka sink writes a timestamp as RFC 3339 text.
-fn event_time_ms(value: &serde_json::Value) -> i64 {
-    let text = value.as_str().expect("an event time");
-    let parsed = arrow_cast::parse::string_to_timestamp_nanos(text).expect("an RFC 3339 time");
-    parsed / 1_000_000
-}
-
 /// Reads the output topic from its beginning.
 struct TickReader {
     published: Arc<Mutex<Published>>,
-    latest_ms: Arc<AtomicI64>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -664,11 +591,9 @@ impl TickReader {
         }
         consumer.assign(&assignment).expect("assign the output");
         let published = Arc::<Mutex<Published>>::default();
-        let latest_ms = Arc::new(AtomicI64::new(i64::MIN));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = {
-            let (published, latest_ms) = (Arc::clone(&published), Arc::clone(&latest_ms));
-            let stop = Arc::clone(&stop);
+            let (published, stop) = (Arc::clone(&published), Arc::clone(&stop));
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     let Some(message) = consumer.poll(Duration::from_millis(200)) else {
@@ -676,16 +601,12 @@ impl TickReader {
                     };
                     let message = message.expect("read the output");
                     let payload = message.payload().expect("an output row");
-                    let tick = published.lock().expect("published rows").add(payload);
-                    if let Some(at_ms) = tick {
-                        latest_ms.fetch_max(at_ms, Ordering::AcqRel);
-                    }
+                    published.lock().expect("published rows").add(payload);
                 }
             })
         };
         Self {
             published,
-            latest_ms,
             stop,
             handle: Some(handle),
         }
@@ -698,8 +619,13 @@ impl TickReader {
         );
     }
 
-    fn latest_ms(&self) -> i64 {
-        self.latest_ms.load(Ordering::Acquire)
+    fn latest_ms(&self) -> Option<i64> {
+        let published = self.published.lock().expect("published rows");
+        let latest = published
+            .ticks
+            .values()
+            .filter_map(|ticks| ticks.last_key_value());
+        latest.map(|(at_ms, _)| *at_ms).max()
     }
 
     fn accounts_ticked_at(&self, at_ms: i64) -> usize {
