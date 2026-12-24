@@ -29,6 +29,7 @@ use std::time::Duration;
 use checkpointed_db::{checkpoint, open, open_built};
 use killed_pipeline::{run_until_killed, ChildPipeline};
 use laminar_connectors::connector::DeliveryGuarantee;
+use laminar_core::checkpoint_decision::{CheckpointDecisionStore, DecisionError};
 use laminar_db::{
     BackpressurePolicy, ExecuteResult, LaminarDB, LaminarDbBuilder, ObjectChange,
     TopologyDeclaration, TopologyMigrationPhase, TopologyMigrationReceipt,
@@ -82,16 +83,32 @@ async fn reopen(storage: &Path) -> Arc<LaminarDB> {
     open(storage, DELIVERY, &[] as &[&str]).await
 }
 
-fn committed_epochs(storage: &Path) -> usize {
-    std::fs::read_dir(storage.join("committed-checkpoints")).map_or(0, Iterator::count)
+/// Counts the stored committed checkpoints. The seal that a start leaves in the place of an
+/// interrupted checkpoint is not one.
+async fn committed_checkpoints(store: &CheckpointDecisionStore) -> Result<usize, DecisionError> {
+    let mut committed = 0;
+    for checkpoint in store
+        .stored_checkpoints_before(u64::MAX, usize::MAX)
+        .await?
+    {
+        committed += usize::from(store.load_stored_checkpoint(&checkpoint).await?.is_some());
+    }
+    Ok(committed)
 }
 
 /// Waits until retention leaves only the latest committed checkpoint.
 async fn assert_parents_retired(storage: &Path) {
+    let store = CheckpointDecisionStore::local_filesystem(storage).expect("checkpoint store");
     wait_for(
-        "the parent's committed checkpoints remain",
+        "storage does not hold exactly one committed checkpoint",
         Duration::from_millis(100),
-        async || (committed_epochs(storage) <= 1).then_some(()),
+        async || match committed_checkpoints(&store).await {
+            Ok(committed) => (committed == 1).then_some(()),
+            Err(error) => {
+                eprintln!("read the stored checkpoints: {error}");
+                None
+            }
+        },
     )
     .await;
 }
@@ -538,7 +555,7 @@ async fn run_child(child: &MigratedChild) {
         .iter()
         .map(|&statement| statement.to_owned())
         .collect();
-    run_until_killed(Path::new(&storage), &statements, DELIVERY, None).await;
+    run_until_killed(Path::new(&storage), &statements, DELIVERY).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
