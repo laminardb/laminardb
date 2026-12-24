@@ -371,10 +371,13 @@ async fn sealed_start_resolves_validates_and_installs() {
     );
 
     let mut source = NatsSource::new(schema(), None);
-    let sealed = source.resolve_initial_position(&config).await.unwrap();
+    let sealed = source
+        .resolve_initial_position(&config, DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap();
     assert_eq!(sealed.get_offset("next_sequence"), Some("5"));
     source
-        .validate_initial_position(&config, &sealed)
+        .validate_initial_position(&config, DeliveryGuarantee::AtLeastOnce, &sealed)
         .await
         .unwrap();
 
@@ -393,7 +396,7 @@ async fn sealed_start_resolves_validates_and_installs() {
 
     reset_stream(&ctx, stream).await;
     let error = source
-        .validate_initial_position(&config, &sealed)
+        .validate_initial_position(&config, DeliveryGuarantee::AtLeastOnce, &sealed)
         .await
         .unwrap_err()
         .to_string();

@@ -231,7 +231,7 @@ Reads one collection's change stream with the official MongoDB driver: `CREATE S
 The `history` schema is `event_id`, `event_version`, `operation`, `database`, `collection`, `collection_uuid`, `document_key`, `full_document`, `update_description`, `event_details`, `resume_token`, `cluster_time_seconds`, `cluster_time_increment`, `wall_time`, `txn_number`, `lsid`, `snapshot_id`. Document values are canonical Extended JSON v2, and `event_id` stays the same when an event is replayed.
 
 **Runs in:** embedded, single-node server, cluster (one node at a time; `change.time.idle.advance` only with `document` and `snapshot.mode = 'never'`, and `event.time.idle.column` is rejected).
-**Delivery:** exactly-once on a replica set, in every mode the source runs in; otherwise at-least-once; best effort only with `snapshot.mode = 'never'`; `snapshot.mode = 'initial'` requires checkpointing.
+**Delivery:** exactly-once in every mode the source runs in, on a replica set or on a sharded cluster running MongoDB 8.0 or later; otherwise at-least-once; best effort only with `snapshot.mode = 'never'`; `snapshot.mode = 'initial'` requires checkpointing.
 **Build:** `mongodb-cdc` feature, on by default; included in every release binary and the Docker image.
 
 #### Prerequisites
@@ -240,7 +240,7 @@ The `history` schema is `event_id`, `event_version`, `operation`, `database`, `c
 - The collection must exist and must not be a view or a time series collection.
 - Privileges: `changeStream` and `find` on the collection, `listCollections` on the database, and `replSetGetConfig` (replica set) or read on `config.version` (sharded cluster).
 - `document`, `changelog` and `full.document.mode = 'required'` need pre- and post-images on the collection: `db.runCommand({ collMod: "users", changeStreamPreAndPostImages: { enabled: true } })`. `changelog` reads the pre-image too, so images must outlive the source's lag (`expireAfterSeconds` in the server's `changeStreamOptions`).
-- `snapshot.mode = 'initial'` works on replica sets only.
+- `snapshot.mode = 'initial'`, and so `output.mode = 'changelog'`, works on replica sets only.
 
 #### Connection and capture
 
@@ -276,6 +276,9 @@ Removed keys fail with a reason: `batch.size`, `max.buffered.events`, `max.await
 
 - A checkpointed resume token does not reserve oplog history. Size the oplog for the longest outage: a position the oplog no longer holds stops the source, and recovery means rebuilding the targets from a new snapshot.
 - A missing pre- or post-image stops the source and is never treated as a delete. A drop, rename or recreate of the collection, or a different deployment behind the URI, stops the source, because checkpoints bind the deployment identity and the collection UUID.
+- On a sharded cluster, let every source commit a checkpoint after a shard is removed before you stop it. On MongoDB 8.0 a restart from an older checkpoint stops the source with an error. On 6.0 and 7.0 it can skip the removed shard's unread changes without an error.
+- `reshardCollection`, `unshardCollection` and `moveCollection` give the collection a new UUID and stop the source; recovery means rebuilding the targets with fresh pipeline state. Adding a shard and moving chunks are safe.
+- A mongos returns a change only once every shard has reached its time, so a shard without writes can delay changes until its next no-op write, every 10 s by default (`periodicNoopIntervalSecs`).
 - Network errors, elections and resumable server errors retry with bounded backoff. Authentication failures, rejected resume tokens, missing images and rejected options stop the source with a specific error.
 - An event larger than 16 MiB, or one larger than `max.buffered.bytes`, fails the source; `$changeStreamSplitLargeEvent` is not supported.
 - The initial copy reads in `_id` order at snapshot time T and must finish within the server's `minSnapshotHistoryWindowInSeconds`; otherwise the source fails and the targets must be emptied. A restart during the copy resumes after the last checkpointed `_id`. Every output mode streams from just after T, so each write arrives once. Use new or empty targets.

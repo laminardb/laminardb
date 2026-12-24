@@ -611,6 +611,33 @@ fn document_mode_stops_before_destructive_lifecycle_events() {
 }
 
 #[test]
+fn every_output_mode_stops_at_a_reshard() {
+    for mut source in [
+        history_source(),
+        document_source(),
+        changelog_source(),
+        insert_source(insert_config()),
+    ] {
+        enqueue(
+            &mut source,
+            change("t1", "reshardCollection", Document::new()),
+        );
+        let error = source.drain_to_batch(1).unwrap_err();
+        assert!(
+            error.to_string().contains("reshardCollection"),
+            "{}: {error}",
+            source.config.output_mode
+        );
+        assert!(!error.is_transient());
+        assert_eq!(
+            source.checkpoint().get_offset(RESUME_TOKEN_OFFSET),
+            Some(r#"{"_data":"anchor"}"#),
+            "the checkpoint stays before the reshard"
+        );
+    }
+}
+
+#[test]
 fn document_mode_rejects_key_shape_and_in_place_key_changes() {
     let mut source = document_source();
     enqueue(
@@ -1190,23 +1217,48 @@ fn exactly_once_certification_leaves_the_hashed_contract_as_released() {
 }
 
 #[test]
-fn exactly_once_refuses_a_sharded_cluster() {
+fn exactly_once_needs_a_mongos_that_refuses_a_removed_shard() {
     use super::admission::admit_deployment_for_delivery;
     use crate::connector::DeliveryGuarantee;
+    use crate::mongodb::MONGODB_8_WIRE_VERSION;
 
+    let deployment = |identity, max_wire_version| MongoDeploymentObservation {
+        identity,
+        max_wire_version,
+    };
+    let (before, since) = (MONGODB_8_WIRE_VERSION - 1, MONGODB_8_WIRE_VERSION);
     let sharded = MongoDeploymentIdentity::ShardedCluster("cluster".into());
-    let error =
-        admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &sharded).unwrap_err();
-    assert!(error.to_string().contains("replica sets only"), "{error}");
+    let old = deployment(sharded.clone(), before);
+    let error = admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &old).unwrap_err();
+    assert!(error.to_string().contains("MongoDB 8.0"), "{error}");
     assert!(!error.is_transient());
     for delivery in [
         DeliveryGuarantee::AtLeastOnce,
         DeliveryGuarantee::BestEffort,
     ] {
-        assert!(admit_deployment_for_delivery(delivery, &sharded).is_ok());
+        assert!(admit_deployment_for_delivery(delivery, &old).is_ok());
     }
-    let replica_set = MongoDeploymentIdentity::ReplicaSet("rs0".into());
-    assert!(admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &replica_set).is_ok());
+    for admitted in [
+        deployment(sharded, since),
+        deployment(MongoDeploymentIdentity::ReplicaSet("rs0".into()), before),
+    ] {
+        assert!(admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &admitted).is_ok());
+    }
+}
+
+#[test]
+fn only_an_index_change_repeats_a_resume_token() {
+    use super::reader::repeats_last_event;
+
+    let repeats = |last, operation| repeats_last_event(last, "2", operation, "app.users");
+    for last in [None, Some("1")] {
+        assert!(!repeats(last, ChangeOperation::Metadata).unwrap());
+        assert!(!repeats(last, ChangeOperation::Update).unwrap());
+    }
+    assert!(repeats(Some("2"), ChangeOperation::Metadata).unwrap());
+    let error = repeats(Some("2"), ChangeOperation::Update).unwrap_err();
+    assert!(error.to_string().contains("no checkpoint"), "{error}");
+    assert!(!error.is_transient());
 }
 
 #[tokio::test]
@@ -1216,7 +1268,10 @@ async fn a_copy_cannot_start_sealed() {
 
     let mut copied = valid_connector_config();
     copied.set("snapshot.mode", "initial");
-    let error = source.resolve_initial_position(&copied).await.unwrap_err();
+    let error = source
+        .resolve_initial_position(&copied, crate::connector::DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap_err();
     assert!(
         error.to_string().contains("needs snapshot.mode=never"),
         "{error}"

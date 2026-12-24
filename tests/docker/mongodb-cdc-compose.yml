@@ -54,6 +54,24 @@ services:
       timeout: 10s
       retries: 40
 
+  mongo-sharded:
+    # Two shards, a spare one and two mongos in one container.
+    image: mongo:8.0
+    container_name: laminardb-mongo-sharded
+    environment:
+      GLIBC_TUNABLES: glibc.pthread.rseq=1
+    entrypoint: ["bash", "/start.sh", "27401"]
+    volumes:
+      - ./mongodb-sharded.sh:/start.sh:ro
+    ports:
+      - "127.0.0.1:27401:27401"
+      - "127.0.0.1:27402:27402"
+    healthcheck:
+      test: ["CMD", "test", "-f", "/data/ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
   postgres:
     image: postgres:17
     container_name: laminardb-cdc-postgres

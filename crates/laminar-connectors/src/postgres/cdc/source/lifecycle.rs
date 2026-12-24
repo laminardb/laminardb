@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use crate::checkpoint::SourceCheckpoint;
 use crate::config::{ConnectorConfig, ConnectorState};
 use crate::connector::{
-    ConnectorTaskTracker, SourceBatch, SourceCheckpointUnavailablePolicy, SourceConnector,
-    SourceConsistency, SourceContract, SourceInputMode, SourcePosition,
+    ConnectorTaskTracker, DeliveryGuarantee, SourceBatch, SourceCheckpointUnavailablePolicy,
+    SourceConnector, SourceConsistency, SourceContract, SourceInputMode, SourcePosition,
     SourceRowPositionCapability, SourceStart, SourceTopology,
 };
 use crate::error::ConnectorError;
@@ -254,6 +254,7 @@ impl SourceConnector for PostgresCdcSource {
     async fn resolve_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
     ) -> Result<SourceCheckpoint, ConnectorError> {
         let parsed = parsed_config(&self.config, config)?;
         super::sealed_start::resolve(&parsed, config, guard(&self.task_owner)?).await
@@ -262,6 +263,7 @@ impl SourceConnector for PostgresCdcSource {
     async fn validate_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
         checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
         let parsed = parsed_config(&self.config, config)?;

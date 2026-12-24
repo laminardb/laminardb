@@ -7,9 +7,11 @@ use mongodb::change_stream::event::ResumeToken;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use crate::connector::DeliveryGuarantee;
+
 use super::super::change_event::ChangeOperation;
 use super::super::config::SourceOutputMode;
-use super::admission::AdmissionRequirements;
+use super::admission::{admit_deployment_for_delivery, AdmissionRequirements};
 use super::buffering::{buffered_retained_bytes, BufferedMongoPayload, ChangeRecord};
 use super::checkpoint::{
     canonical_resume_token, decode_resume_token, encode_resume_token, MongoCheckpointPosition,
@@ -165,8 +167,8 @@ pub(super) fn change_stream_options(
     options
 }
 
-/// The first cluster time after `at`. Every operation of a transaction shares its commit time,
-/// so starting here skips exactly the writes a snapshot at `at` already holds.
+/// The first cluster time after `at`. On a replica set every operation of a transaction shares its
+/// commit time, so starting here skips exactly the writes a snapshot at `at` already holds.
 fn next_cluster_time(at: Timestamp) -> Timestamp {
     match at.increment.checked_add(1) {
         Some(increment) => Timestamp {
@@ -201,6 +203,7 @@ pub(super) async fn forward_change_stream(
     consecutive_failures: &mut u32,
     namespace: &str,
 ) -> Result<ChangeStreamRead, ConnectorError> {
+    let mut last_token = None;
     loop {
         if reader_stopping(shutdown_rx) {
             tracing::info!("change stream reader shutting down");
@@ -230,6 +233,10 @@ pub(super) async fn forward_change_stream(
                     .record_bytes(u64::try_from(wire_bytes).unwrap_or(u64::MAX));
                 let operation = event_operation(&raw)?;
                 let token = canonical_resume_token(&event_token(&raw)?)?;
+                if repeats_last_event(last_token.as_deref(), &token, operation, namespace)? {
+                    continue;
+                }
+                last_token = Some(token.clone());
                 let invalidated = operation == ChangeOperation::Invalidate;
                 let event_resume_token = decode_resume_token(&token)?;
                 let record = ChangeRecord {
@@ -303,6 +310,28 @@ pub(super) async fn forward_change_stream(
             },
         }
     }
+}
+
+/// Whether the event at `token` is another shard's copy of the last one. A mongos reports an index
+/// change once per shard, at each shard's own time; where two of those times are equal, the copies
+/// share a token, and a resume after either skips the other. No document change repeats a token;
+/// one that did would be lost here, so it stops the source.
+pub(super) fn repeats_last_event(
+    last_token: Option<&str>,
+    token: &str,
+    operation: ChangeOperation,
+    namespace: &str,
+) -> Result<bool, ConnectorError> {
+    if last_token != Some(token) {
+        return Ok(false);
+    }
+    if operation == ChangeOperation::Metadata {
+        return Ok(true);
+    }
+    Err(ConnectorError::ConfigurationError(format!(
+        "MongoDB CDC read a {operation:?} event of {namespace} with the resume token of the event \
+         before it, so no checkpoint can fall between them"
+    )))
 }
 
 fn canonical_post_batch_token(token: &ResumeToken) -> Result<String, ConnectorError> {
@@ -444,10 +473,12 @@ pub(super) fn verify_mongodb_admission(
     config: &MongoDbSourceConfig,
     expected_deployment: &MongoDeploymentIdentity,
     expected_uuid: Uuid,
+    delivery: DeliveryGuarantee,
     observation: &MongoAdmissionObservation,
 ) -> Result<(), ConnectorError> {
-    verify_mongodb_deployment_identity(expected_deployment, &observation.deployment_identity)?;
-    verify_mongodb_collection(config, expected_uuid, &observation.collection)
+    verify_mongodb_deployment_identity(expected_deployment, &observation.deployment.identity)?;
+    verify_mongodb_collection(config, expected_uuid, &observation.collection)?;
+    admit_deployment_for_delivery(delivery, &observation.deployment)
 }
 
 pub(super) fn fresh_stream_anchor(

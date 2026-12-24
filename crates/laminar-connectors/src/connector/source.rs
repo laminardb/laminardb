@@ -420,11 +420,14 @@ pub trait SourceConnector: Send {
     /// recovery keep their current policy until target installation explicitly consumes this cut.
     ///
     /// # Errors
-    /// Rejects configurations without a certified initialization contract. The default fails
-    /// closed; adding a connector requires an implementation and recovery/activation evidence.
+    /// Rejects configurations without a certified initialization contract, and an external system
+    /// that cannot keep `delivery`: the source could not start once the topology change commits.
+    /// The default fails closed; adding a connector requires an implementation and
+    /// recovery/activation evidence.
     async fn resolve_initial_position(
         &mut self,
         _config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
     ) -> Result<SourceCheckpoint, ConnectorError> {
         Err(ConnectorError::ConfigurationError(
             "connector has no sealed topology initialization contract".into(),
@@ -438,6 +441,7 @@ pub trait SourceConnector: Send {
     async fn validate_initial_position(
         &mut self,
         _config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
         _checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
         Err(ConnectorError::ConfigurationError(

@@ -30,9 +30,9 @@ use crate::checkpoint::SourceCheckpoint;
 use crate::config::ConnectorConfig;
 use crate::connector::queue_start::{queue_start_cursor, validate_queue_start_cursor};
 use crate::connector::{
-    ConnectorTaskAdmission, ConnectorTaskOwner, ConnectorTaskTracker, SourceBatch, SourceConnector,
-    SourceConsistency, SourceContract, SourceInputMode, SourcePosition, SourceStart,
-    SourceTopology,
+    ConnectorTaskAdmission, ConnectorTaskOwner, ConnectorTaskTracker, DeliveryGuarantee,
+    SourceBatch, SourceConnector, SourceConsistency, SourceContract, SourceInputMode,
+    SourcePosition, SourceStart, SourceTopology,
 };
 use crate::error::{ConnectorError, SerdeError};
 use crate::serde::{self, Format, RecordDeserializer};
@@ -721,6 +721,7 @@ impl SourceConnector for RabbitMqSource {
     async fn resolve_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
     ) -> Result<SourceCheckpoint, ConnectorError> {
         RabbitMqSourceConfig::from_config(config)?;
         Ok(queue_start_cursor("rabbitmq"))
@@ -729,6 +730,7 @@ impl SourceConnector for RabbitMqSource {
     async fn validate_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
         checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
         RabbitMqSourceConfig::from_config(config)?;

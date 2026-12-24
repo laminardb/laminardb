@@ -29,7 +29,7 @@ use crate::checkpoint::SourceCheckpoint;
 use crate::config::ConnectorConfig;
 use crate::connector::split_ownership::{SplitAssignment, SPLIT_ROUTE};
 use crate::connector::{
-    ConnectorTaskGuard, ConnectorTaskOwner, ConnectorTaskTracker, SourceBatch,
+    ConnectorTaskGuard, ConnectorTaskOwner, ConnectorTaskTracker, DeliveryGuarantee, SourceBatch,
     SourceChannelPlacement, SourceConnector, SourceConsistency, SourceContract, SourceDrainRequest,
     SourceDrainSettlement, SourceInputMode, SourcePosition, SourceRowPositionCapability,
     SourceStart, SourceTopology,
@@ -659,6 +659,7 @@ impl SourceConnector for NatsSource {
     async fn resolve_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
     ) -> Result<SourceCheckpoint, ConnectorError> {
         replay::resolve_sealed_start(&replay_config(config)?, &self.task_owner).await
     }
@@ -666,6 +667,7 @@ impl SourceConnector for NatsSource {
     async fn validate_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
         checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
         replay::validate_sealed_start(&replay_config(config)?, &self.task_owner, checkpoint).await

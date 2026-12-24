@@ -5,7 +5,8 @@
 //! stream consumption, resume token handling, sink writes, and time series
 //! collection support.
 //!
-//! Run with: `cargo test --test mongodb_integration --features mongodb-cdc`
+//! Run with: `cargo test --test mongodb_integration --features mongodb-cdc`, and with
+//! `-- --include-ignored` for the tests on sharded clusters.
 
 #![cfg(feature = "mongodb-cdc")]
 #![cfg(not(target_os = "windows"))]
@@ -15,7 +16,7 @@ use std::time::Duration;
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use mongodb::bson::doc;
 use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::IndexModel;
@@ -29,11 +30,13 @@ use laminar_connectors::config::{encode_arrow_schema_ipc, ConnectorConfig};
 use laminar_connectors::connector::{
     DeliveryGuarantee, SinkConnector, SourceConnector, SourcePosition, SourceStart,
 };
+use laminar_connectors::error::ConnectorError;
 use laminar_connectors::mongodb::lookup::{MongoLookupSource, MongoLookupSourceConfig};
 use laminar_connectors::mongodb::{
     CollectionKind, FullDocumentMode, MongoDbCdcSource, MongoDbSink, MongoDbSinkConfig,
     MongoDbSourceConfig, SourceOutputMode, TimeSeriesConfig, TimeSeriesGranularity, WriteMode,
 };
+use testcontainers::core::ExecCommand;
 use testcontainers::ImageExt;
 
 fn initial_source_start(config: &ConnectorConfig) -> SourceStart {
@@ -619,7 +622,7 @@ async fn a_sealed_start_reads_changes_made_after_it_was_resolved() {
     let source_config = MongoDbSourceConfig::new(&uri, "test_sealed", "docs");
 
     let mut sealed = MongoDbCdcSource::new(source_config.clone(), None)
-        .resolve_initial_position(&config)
+        .resolve_initial_position(&config, DeliveryGuarantee::AtLeastOnce)
         .await
         .unwrap();
     for seq in 0..3 {
@@ -627,7 +630,7 @@ async fn a_sealed_start_reads_changes_made_after_it_was_resolved() {
     }
     let mut source = MongoDbCdcSource::new(source_config.clone(), None);
     source
-        .validate_initial_position(&config, &sealed)
+        .validate_initial_position(&config, DeliveryGuarantee::AtLeastOnce, &sealed)
         .await
         .unwrap();
     sealed
@@ -651,7 +654,7 @@ async fn a_sealed_start_reads_changes_made_after_it_was_resolved() {
     docs.drop().await.unwrap();
     db.create_collection("docs").await.unwrap();
     let error = MongoDbCdcSource::new(source_config, None)
-        .validate_initial_position(&config, &sealed)
+        .validate_initial_position(&config, DeliveryGuarantee::AtLeastOnce, &sealed)
         .await
         .unwrap_err();
     assert!(
@@ -751,16 +754,7 @@ async fn invalidate_checkpoint_rejects_recreated_collection() {
         .is_some());
     assert!(invalidate_checkpoint.get_offset("resume_token").is_none());
 
-    let reconnect_error = timeout(Duration::from_secs(30), async {
-        loop {
-            match source.poll_batch(100).await {
-                Ok(_) => sleep(Duration::from_millis(20)).await,
-                Err(error) => break error,
-            }
-        }
-    })
-    .await
-    .expect("reader did not reject the dropped collection on reconnect");
+    let reconnect_error = poll_until_stopped(&mut source).await;
     assert!(
         reconnect_error.to_string().contains("does not exist")
             || reconnect_error
@@ -806,6 +800,8 @@ fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> &'a StringArray {
 
 /// A history change the source emitted alone, and the checkpoint taken right after it.
 struct EmittedChange {
+    /// Empty for an event of no document.
+    document_key: String,
     event_id: String,
     resume_token: String,
     checkpoint: SourceCheckpoint,
@@ -818,6 +814,9 @@ async fn emit_one_by_one(source: &mut MongoDbCdcSource, count: usize) -> Vec<Emi
         while emitted.len() < count {
             match source.poll_batch(1).await.unwrap() {
                 Some(batch) if batch.num_rows() == 1 => emitted.push(EmittedChange {
+                    document_key: string_column(&batch.records, "document_key")
+                        .value(0)
+                        .into(),
                     event_id: string_column(&batch.records, "event_id").value(0).into(),
                     resume_token: string_column(&batch.records, "resume_token")
                         .value(0)
@@ -833,6 +832,48 @@ async fn emit_one_by_one(source: &mut MongoDbCdcSource, count: usize) -> Vec<Emi
     .expect("the source did not emit every change")
 }
 
+/// Insert document `id`, then emit one change at a time until its insert.
+async fn emit_through_insert(
+    source: &mut MongoDbCdcSource,
+    coll: &mongodb::Collection<mongodb::bson::Document>,
+    id: &str,
+) -> Vec<EmittedChange> {
+    coll.insert_one(doc! { "_id": id }).await.unwrap();
+    let key = format!(r#"{{"_id":"{id}"}}"#);
+    let mut emitted = Vec::new();
+    while emitted
+        .last()
+        .is_none_or(|change: &EmittedChange| change.document_key != key)
+    {
+        emitted.extend(emit_one_by_one(source, 1).await);
+    }
+    emitted
+}
+
+/// Start a history source over `docs` exactly-once at `position`.
+async fn start_exact_history(
+    uri: &str,
+    database: &str,
+    position: SourcePosition,
+) -> Result<MongoDbCdcSource, ConnectorError> {
+    let config = MongoDbSourceConfig::new(uri, database, "docs");
+    let mut source = MongoDbCdcSource::new(config, None);
+    let start = SourceStart::new(
+        ConnectorConfig::new("mongodb-cdc"),
+        position,
+        DeliveryGuarantee::ExactlyOnce,
+    )?;
+    source.start(start).await?;
+    Ok(source)
+}
+
+fn resume_from(checkpoint: SourceCheckpoint) -> SourcePosition {
+    SourcePosition::Resume {
+        attempt: laminar_core::checkpoint::CheckpointAttempt::canonical(1),
+        checkpoint,
+    }
+}
+
 /// The event ids a history source resumed from `checkpoint` emits until it emits `last`.
 async fn event_ids_resumed_through(
     uri: &str,
@@ -840,20 +881,7 @@ async fn event_ids_resumed_through(
     checkpoint: SourceCheckpoint,
     last: &str,
 ) -> Vec<String> {
-    let config = MongoDbSourceConfig::new(uri, database, "docs");
-    let mut source = MongoDbCdcSource::new(config, None);
-    source
-        .start(
-            SourceStart::new(
-                ConnectorConfig::new("mongodb-cdc"),
-                SourcePosition::Resume {
-                    attempt: laminar_core::checkpoint::CheckpointAttempt::canonical(1),
-                    checkpoint,
-                },
-                DeliveryGuarantee::ExactlyOnce,
-            )
-            .unwrap(),
-        )
+    let mut source = start_exact_history(uri, database, resume_from(checkpoint))
         .await
         .unwrap();
     let mut ids = Vec::new();
@@ -879,17 +907,48 @@ async fn assert_every_cut_resumes_at_the_next_change(
         emitted.iter().map(|change| &change.resume_token).collect();
     assert_eq!(tokens.len(), emitted.len(), "changes share a resume token");
     let last = &emitted.last().expect("changes").event_id;
-    for (cut, change) in emitted.iter().enumerate().take(emitted.len() - 1) {
-        let after: Vec<_> = emitted[cut + 1..]
-            .iter()
-            .map(|change| change.event_id.clone())
-            .collect();
-        assert_eq!(
-            event_ids_resumed_through(uri, database, change.checkpoint.clone(), last).await,
-            after,
-            "resumed after change {cut}"
-        );
+    let cuts = emitted.iter().enumerate().take(emitted.len() - 1);
+    futures_util::stream::iter(cuts)
+        .for_each_concurrent(8, |(cut, change)| async move {
+            let after: Vec<_> = emitted[cut + 1..]
+                .iter()
+                .map(|change| change.event_id.clone())
+                .collect();
+            assert_eq!(
+                event_ids_resumed_through(uri, database, change.checkpoint.clone(), last).await,
+                after,
+                "resumed after change {cut}"
+            );
+        })
+        .await;
+}
+
+/// Three updates of document `a`, an insert of `b`, another update of `a` and a delete of `b`, in one
+/// transaction: six changes.
+async fn write_transaction(
+    client: &mongodb::Client,
+    coll: &mongodb::Collection<mongodb::bson::Document>,
+    a: &str,
+    b: &str,
+) -> mongodb::error::Result<()> {
+    let mut session = client.start_session().await?;
+    session.start_transaction().await?;
+    let increment = doc! { "$inc": { "v": 1 } };
+    for _ in 0..3 {
+        coll.update_one(doc! { "_id": a }, increment.clone())
+            .session(&mut session)
+            .await?;
     }
+    coll.insert_one(doc! { "_id": b, "v": 0 })
+        .session(&mut session)
+        .await?;
+    coll.update_one(doc! { "_id": a }, increment)
+        .session(&mut session)
+        .await?;
+    coll.delete_one(doc! { "_id": b })
+        .session(&mut session)
+        .await?;
+    session.commit_transaction().await
 }
 
 /// Several updates to one document, an insert and a delete in one transaction, then a write
@@ -910,27 +969,7 @@ async fn every_cut_inside_a_transaction_resumes_at_the_next_change() {
         .await
         .unwrap();
 
-    let mut session = client.start_session().await.unwrap();
-    session.start_transaction().await.unwrap();
-    for v in 1..=3 {
-        coll.update_one(doc! { "_id": "a" }, doc! { "$set": { "v": v } })
-            .session(&mut session)
-            .await
-            .unwrap();
-    }
-    coll.insert_one(doc! { "_id": "b", "v": 0 })
-        .session(&mut session)
-        .await
-        .unwrap();
-    coll.update_one(doc! { "_id": "a" }, doc! { "$set": { "v": 4 } })
-        .session(&mut session)
-        .await
-        .unwrap();
-    coll.delete_one(doc! { "_id": "b" })
-        .session(&mut session)
-        .await
-        .unwrap();
-    session.commit_transaction().await.unwrap();
+    write_transaction(&client, &coll, "a", "b").await.unwrap();
     coll.insert_one(doc! { "_id": "after" }).await.unwrap();
 
     let emitted = emit_one_by_one(&mut source, 7).await;
@@ -985,6 +1024,320 @@ async fn every_cut_inside_a_transaction_of_several_oplog_entries_resumes_at_the_
     let emitted = emit_one_by_one(&mut source, usize::try_from(DOCUMENTS).unwrap() + 1).await;
     source.close().await.unwrap();
     assert_every_cut_resumes_at_the_next_change(&uri, database, &emitted).await;
+}
+
+/// The sharded cluster of `tests/docker/mongodb-sharded.sh` on a MongoDB `version`, and the URI of
+/// each mongos.
+async fn start_sharded_mongo(
+    version: &str,
+) -> (testcontainers::ContainerAsync<GenericImage>, [String; 2]) {
+    const MONGOS_PORTS: [u16; 2] = [27401, 27402];
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/docker/mongodb-sharded.sh");
+    let container = GenericImage::new("mongo", version)
+        .with_wait_for(testcontainers::core::WaitFor::message_on_stdout(
+            "sharded cluster ready",
+        ))
+        .with_exposed_port(MONGOS_PORTS[0].into())
+        .with_exposed_port(MONGOS_PORTS[1].into())
+        .with_entrypoint("bash")
+        .with_copy_to("/start.sh", script)
+        .with_env_var("GLIBC_TUNABLES", "glibc.pthread.rseq=1")
+        .with_startup_timeout(Duration::from_secs(120))
+        .with_cmd(["/start.sh".to_string(), MONGOS_PORTS[0].to_string()])
+        .start()
+        .await
+        .expect("failed to start the sharded MongoDB container");
+    let mut uris = Vec::new();
+    for port in MONGOS_PORTS {
+        let host_port = container.get_host_port_ipv4(port).await.expect("get port");
+        uris.push(format!("mongodb://127.0.0.1:{host_port}/?tls=false"));
+    }
+    (container, uris.try_into().expect("two mongos"))
+}
+
+async fn admin_command(client: &mongodb::Client, command: mongodb::bson::Document) {
+    client
+        .database("admin")
+        .run_command(command.clone())
+        .await
+        .unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+/// Move the ids from "m" up of `namespace` to `shard`.
+async fn move_upper_ids(client: &mongodb::Client, namespace: &str, shard: &str) {
+    admin_command(
+        client,
+        doc! { "moveChunk": namespace, "find": { "_id": "m" }, "to": shard },
+    )
+    .await;
+}
+
+/// Collection `docs` of `database`, sharded by `_id`: ids below "m" are on sh1, the others on sh2.
+async fn sharded_docs(
+    client: &mongodb::Client,
+    database: &str,
+) -> mongodb::Collection<mongodb::bson::Document> {
+    let namespace = format!("{database}.docs");
+    for command in [
+        doc! { "enableSharding": database, "primaryShard": "sh1" },
+        doc! { "shardCollection": &namespace, "key": { "_id": 1 } },
+        doc! { "split": &namespace, "middle": { "_id": "m" } },
+    ] {
+        admin_command(client, command).await;
+    }
+    move_upper_ids(client, &namespace, "sh2").await;
+    client.database(database).collection("docs")
+}
+
+async fn add_spare_shard(client: &mongodb::Client) {
+    admin_command(client, doc! { "addShard": "sh3/127.0.0.1:27041" }).await;
+}
+
+/// Make another member of shard sh1 its primary.
+async fn step_down_sh1(container: &testcontainers::ContainerAsync<GenericImage>) {
+    const STEP_DOWN: &str = r#"
+        const before = db.hello().primary;
+        db.adminCommand({replSetStepDown: 30, secondaryCatchUpPeriodSecs: 20});
+        for (let i = 0; i < 300; i++) {
+            const primary = db.hello().primary;
+            if (primary && primary !== before) quit(0);
+            sleep(100);
+        }
+        quit(1);"#;
+    let mut step_down = container
+        .exec(ExecCommand::new([
+            "mongosh",
+            "--quiet",
+            "mongodb://127.0.0.1:27021,127.0.0.1:27022,127.0.0.1:27023/?replicaSet=sh1",
+            "--eval",
+            STEP_DOWN,
+        ]))
+        .await
+        .expect("step down the primary of sh1");
+    let output = step_down.stdout_to_vec().await.unwrap();
+    assert_eq!(
+        step_down.exit_code().await.unwrap(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+}
+
+/// Every cut between the changes of transactions that span two shards resumes, through the other
+/// mongos, at exactly the next change, although a shard is added, a chunk moves and a shard elects
+/// another primary while the stream is open.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a sharded cluster of eight processes"]
+async fn every_cut_of_a_sharded_change_stream_resumes_at_the_next_change() {
+    let (container, [uri, other_uri]) = start_sharded_mongo("8.0").await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let database = "test_sharded_cuts";
+    let coll = sharded_docs(&client, database).await;
+    coll.insert_one(doc! { "_id": "a", "v": 0 }).await.unwrap();
+    let mut source = start_exact_history(&uri, database, SourcePosition::Initial)
+        .await
+        .unwrap();
+    let opening = source.checkpoint();
+
+    write_transaction(&client, &coll, "a", "x").await.unwrap();
+    coll.create_index(IndexModel::builder().keys(doc! { "v": 1 }).build())
+        .await
+        .unwrap();
+    add_spare_shard(&client).await;
+    move_upper_ids(&client, &format!("{database}.docs"), "sh3").await;
+    write_transaction(&client, &coll, "a", "y").await.unwrap();
+    let mut emitted = emit_through_insert(&mut source, &coll, "b").await;
+
+    step_down_sh1(&container).await;
+    timeout(Duration::from_secs(60), async {
+        while let Err(error) = write_transaction(&client, &coll, "a", "z").await {
+            eprintln!("transaction after the election: {error}");
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("sh1 took no transaction after its election");
+    emitted.extend(emit_through_insert(&mut source, &coll, "c").await);
+    source.close().await.unwrap();
+    let document_changes = emitted
+        .iter()
+        .filter(|change| !change.document_key.is_empty());
+    assert_eq!(
+        document_changes.count(),
+        20,
+        "three transactions of six changes and two inserts"
+    );
+    // Each of the two shards reports the index change, once for both if their times are equal.
+    assert!((21..=22).contains(&emitted.len()));
+
+    let status = client
+        .database("admin")
+        .run_command(doc! { "serverStatus": 1 })
+        .await
+        .unwrap();
+    let two_phase_commits = status
+        .get_document("transactions")
+        .and_then(|transactions| transactions.get_document("commitTypes"))
+        .and_then(|types| types.get_document("twoPhaseCommit"))
+        .and_then(|commits| commits.get_i64("successful"))
+        .unwrap();
+    assert!(
+        two_phase_commits >= 3,
+        "only {two_phase_commits} transactions spanned two shards"
+    );
+    assert_every_cut_resumes_at_the_next_change(&other_uri, database, &emitted).await;
+    let last = &emitted.last().unwrap().event_id;
+    let all: Vec<_> = emitted
+        .iter()
+        .map(|change| change.event_id.clone())
+        .collect();
+    assert_eq!(
+        event_ids_resumed_through(&other_uri, database, opening, last).await,
+        all
+    );
+}
+
+/// The error that stops `source`.
+async fn poll_until_stopped(source: &mut MongoDbCdcSource) -> ConnectorError {
+    timeout(Duration::from_secs(120), async {
+        loop {
+            match source.poll_batch(1).await {
+                Ok(_) => sleep(Duration::from_millis(20)).await,
+                Err(error) => return error,
+            }
+        }
+    })
+    .await
+    .expect("the source never stopped")
+}
+
+/// A mongos before 8.0 resumes after a shard removal without reporting the changes lost with the
+/// shard, so exactly-once is refused there, also before a topology change adds the source.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a sharded cluster of eight processes"]
+async fn exactly_once_is_refused_on_a_sharded_cluster_before_mongodb_8() {
+    let (_container, [uri, _]) = start_sharded_mongo("7.0").await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let database = "test_sharded_version";
+    sharded_docs(&client, database).await;
+    let config = ConnectorConfig::new("mongodb-cdc");
+    let source = || MongoDbCdcSource::new(MongoDbSourceConfig::new(&uri, database, "docs"), None);
+    let start =
+        |delivery| SourceStart::new(config.clone(), SourcePosition::Initial, delivery).unwrap();
+
+    for error in [
+        source()
+            .start(start(DeliveryGuarantee::ExactlyOnce))
+            .await
+            .unwrap_err(),
+        source()
+            .resolve_initial_position(&config, DeliveryGuarantee::ExactlyOnce)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("needs MongoDB 8.0"), "{error}");
+        assert!(!error.is_transient());
+    }
+
+    source()
+        .resolve_initial_position(&config, DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap();
+    let mut at_least_once = source();
+    at_least_once
+        .start(start(DeliveryGuarantee::AtLeastOnce))
+        .await
+        .unwrap();
+    at_least_once.close().await.unwrap();
+}
+
+/// Resharding gives the collection a new UUID, so the source stops at that event, not at a later
+/// restart.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a sharded cluster of eight processes"]
+async fn a_reshard_stops_the_source() {
+    let (_container, [uri, _]) = start_sharded_mongo("8.0").await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let database = "test_reshard";
+    let coll = sharded_docs(&client, database).await;
+    let mut source = start_exact_history(&uri, database, SourcePosition::Initial)
+        .await
+        .unwrap();
+    coll.insert_one(doc! { "_id": "a", "v": 0 }).await.unwrap();
+    let emitted = emit_one_by_one(&mut source, 1).await;
+
+    admin_command(
+        &client,
+        doc! { "unshardCollection": format!("{database}.docs"), "toShard": "sh1" },
+    )
+    .await;
+    let error = poll_until_stopped(&mut source).await;
+    assert!(error.to_string().contains("reshardCollection"), "{error}");
+    assert!(!error.is_transient());
+    source.close().await.unwrap();
+
+    let position = resume_from(emitted[0].checkpoint.clone());
+    let resumed = start_exact_history(&uri, database, position).await;
+    let error = resumed.err().expect("a resharded collection");
+    assert!(
+        error.to_string().contains("collection identity changed"),
+        "{error}"
+    );
+}
+
+/// A stream open while a shard is removed goes on, but a checkpoint from before the removal is
+/// refused, since the removed shard may hold changes after it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a sharded cluster of eight processes"]
+async fn a_checkpoint_older_than_a_shard_removal_is_refused() {
+    let (_container, [uri, _]) = start_sharded_mongo("8.0").await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let database = "test_shard_removal";
+    let namespace = format!("{database}.docs");
+    let coll = sharded_docs(&client, database).await;
+    add_spare_shard(&client).await;
+    move_upper_ids(&client, &namespace, "sh3").await;
+    let mut source = start_exact_history(&uri, database, SourcePosition::Initial)
+        .await
+        .unwrap();
+    coll.insert_many([doc! { "_id": "a" }, doc! { "_id": "x" }])
+        .await
+        .unwrap();
+    let before = emit_one_by_one(&mut source, 2).await;
+
+    move_upper_ids(&client, &namespace, "sh2").await;
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let removal = client
+                .database("admin")
+                .run_command(doc! { "removeShard": "sh3" })
+                .await
+                .unwrap();
+            if removal.get_str("state") == Ok("completed") {
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("sh3 was not removed");
+    coll.insert_many([doc! { "_id": "b" }, doc! { "_id": "y" }])
+        .await
+        .unwrap();
+    let after = emit_one_by_one(&mut source, 2).await;
+    source.close().await.unwrap();
+
+    let position = resume_from(before[1].checkpoint.clone());
+    let resumed = start_exact_history(&uri, database, position).await;
+    let error = resumed.err().expect("a checkpoint before the removal");
+    assert!(error.to_string().contains("shard was removed"), "{error}");
+    assert!(!error.is_transient());
+    let last = &after[1].event_id;
+    assert_eq!(
+        event_ids_resumed_through(&uri, database, after[0].checkpoint.clone(), last).await,
+        std::slice::from_ref(last)
+    );
 }
 
 /// A copying source of `mode` over `database.collection`, declaring `_id` and `v`.

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "kafka")]
 use laminar_connectors::{
     config::ConnectorConfig,
-    connector::SourceConnector,
+    connector::{DeliveryGuarantee, SourceConnector},
     kafka::{KafkaSource, KafkaSourceConfig},
 };
 use laminar_core::checkpoint::{CheckpointStore, ConnectorCheckpoint, ObjectStoreCheckpointStore};
@@ -342,7 +342,10 @@ pub(super) fn prepare_old_cut(
                             None,
                         );
                         let checkpoint = source
-                            .resolve_initial_position(initialization_config)
+                            .resolve_initial_position(
+                                initialization_config,
+                                DeliveryGuarantee::AtLeastOnce,
+                            )
                             .await
                             .map_err(|e| TopologyError::Unsupported(e.to_string()))?;
                         Ok(vec![TopologySourceInitialization {
@@ -487,7 +490,7 @@ pub(super) fn prepare_old_cut(
             None,
         );
         source
-            .validate_initial_position(&probe_config, &checkpoint)
+            .validate_initial_position(&probe_config, DeliveryGuarantee::AtLeastOnce, &checkpoint)
             .await
             .unwrap();
     });

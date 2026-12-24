@@ -595,7 +595,11 @@ pub(super) async fn prepare_source_positions_at_cut(
                 .pin_native_schema(registration.catalog_generation, &mut config)
                 .await?;
             connector
-                .validate_initial_position(&config, &checkpoint)
+                .validate_initial_position(
+                    &config,
+                    candidate.config.delivery_guarantee,
+                    &checkpoint,
+                )
                 .await
                 .map_err(|error| {
                     TopologyError::Unsupported(format!(

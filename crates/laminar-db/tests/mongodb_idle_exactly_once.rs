@@ -1,8 +1,8 @@
 //! Exactly-once windows over a MongoDB insert stream whose event time moves on while the
 //! collection is quiet, across process kills. The parent inserts bursts of documents with ids
 //! `0..` while a child process (this test binary, re-executed) writes each id to one Delta append
-//! table and the one-second windows that count them to another. No insert follows a burst until
-//! its last window has closed, so only the source's event-time floor, which follows the server's
+//! table and the windows that count them to another. No insert follows a burst until its last
+//! window has closed, so only the source's event-time floor, which follows the server's
 //! cluster time, closes that window. The parent kills the child without warning twice per burst:
 //! once the ids are committed and their last window is still open, so the next generation's floor
 //! must close it, and again once that window is committed, when the committed resume token is one
@@ -38,12 +38,16 @@ mod killed_pipeline;
 // An insert stream needs neither images nor the three-member replica set.
 #[allow(dead_code)]
 mod mongodb_fixture;
+#[path = "common/sharded_mongodb.rs"]
+mod sharded_mongodb;
 
 use delta_table::query_table;
 use killed_pipeline::{location, run_until_killed, ChildPipeline};
 use mongodb_fixture::{mongo, unique, MONGO_URI};
+use sharded_mongodb::{shard_by_hashed_id, MONGO_SHARDED_URI};
 
 const CHILD_DIR: &str = "LAMINAR_MONGODB_IDLE_DIR";
+const CHILD_URI: &str = "LAMINAR_MONGODB_IDLE_URI";
 const CHILD_DATABASE: &str = "LAMINAR_MONGODB_IDLE_DATABASE";
 const CHILD_EVENT_TIME: &str = "LAMINAR_MONGODB_IDLE_EVENT_TIME";
 const BURSTS: u32 = 3;
@@ -54,6 +58,16 @@ const INSERT_INTERVAL: Duration = Duration::from_millis(10);
 const TICK: Duration = Duration::from_millis(100);
 /// How long a generation may take to commit what it is waited for.
 const COMMIT: Duration = Duration::from_secs(60);
+
+/// The length of a window: longer than a burst takes to be committed, which on a sharded cluster
+/// includes the wait for a quiet shard's next no-op write.
+fn window_seconds(uri: &str) -> i64 {
+    if uri == MONGO_SHARDED_URI {
+        4
+    } else {
+        1
+    }
+}
 
 /// Where a document's event time comes from.
 #[derive(Clone, Copy, Debug)]
@@ -72,7 +86,8 @@ impl EventTime {
         }
     }
 
-    fn statements(self, database: &str, dir: &Path) -> Vec<String> {
+    fn statements(self, uri: &str, database: &str, dir: &Path) -> Vec<String> {
+        let window = window_seconds(uri);
         let (column, options) = match self {
             Self::Change => (
                 "changed_at",
@@ -87,18 +102,20 @@ impl EventTime {
             format!(
                 "CREATE SOURCE events (_id BIGINT NOT NULL, {column} TIMESTAMP NOT NULL, \
                  WATERMARK FOR {column} AS {column} - INTERVAL '100' MILLISECOND) \
-                 FROM \"mongodb-cdc\" ('connection.uri' = '{MONGO_URI}', \
+                 FROM \"mongodb-cdc\" ('connection.uri' = '{uri}', \
                  'database' = '{database}', 'collection' = 'events', 'output.mode' = 'insert', \
                  {options})"
             ),
             format!(
-                "CREATE STREAM per_second AS SELECT tumble({column}, INTERVAL '1' SECOND) \
+                "CREATE STREAM counted AS SELECT \
+                 tumble({column}, INTERVAL '{window}' SECOND) \
                  AS window_start, _id, COUNT(*) AS n FROM events \
-                 GROUP BY tumble({column}, INTERVAL '1' SECOND), _id EMIT ON WINDOW CLOSE"
+                 GROUP BY tumble({column}, INTERVAL '{window}' SECOND), _id \
+                 EMIT ON WINDOW CLOSE"
             ),
             "CREATE STREAM forwarded AS SELECT _id FROM events".to_string(),
             append_sink("ids", "forwarded", &ids_table(dir)),
-            append_sink("windows", "per_second", &windows_table(dir)),
+            append_sink("windows", "counted", &windows_table(dir)),
         ]
     }
 }
@@ -122,8 +139,9 @@ fn windows_table(dir: &Path) -> PathBuf {
 /// Child role: run the pipeline until the parent kills this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_child_pipeline() {
-    let (Some(dir), Ok(database), Ok(event_time)) = (
+    let (Some(dir), Ok(uri), Ok(database), Ok(event_time)) = (
         std::env::var_os(CHILD_DIR).map(PathBuf::from),
+        std::env::var(CHILD_URI),
         std::env::var(CHILD_DATABASE),
         std::env::var(CHILD_EVENT_TIME),
     ) else {
@@ -136,17 +154,18 @@ async fn idle_child_pipeline() {
     };
     run_until_killed(
         &dir.join("storage"),
-        &event_time.statements(&database, &dir),
+        &event_time.statements(&uri, &database, &dir),
         laminar_db::DeliveryGuarantee::ExactlyOnce,
     )
     .await;
 }
 
-fn spawn_child(dir: &Path, database: &str, event_time: EventTime) -> ChildPipeline {
+fn spawn_child(dir: &Path, uri: &str, database: &str, event_time: EventTime) -> ChildPipeline {
     ChildPipeline::spawn(
         "idle_child_pipeline",
         &[
             (CHILD_DIR, dir.as_os_str()),
+            (CHILD_URI, OsStr::new(uri)),
             (CHILD_DATABASE, OsStr::new(database)),
             (CHILD_EVENT_TIME, OsStr::new(event_time.name())),
         ],
@@ -203,7 +222,7 @@ async fn committed_ids(dir: &Path) -> Range<i64> {
 /// One committed row of the second table: how often a closed window counted an id.
 #[derive(Debug)]
 struct CountedId {
-    /// In seconds; the window is one second long.
+    /// In seconds.
     window_start: i64,
     id: i64,
     count: i64,
@@ -266,16 +285,20 @@ async fn committed_up_to(
 
 /// Kill the child pipeline twice per burst, with the burst's last window open and then closed,
 /// and require every insert in the ids once and in one window once.
-async fn process_kills_count_every_insert_once(event_time: EventTime) {
+async fn process_kills_count_every_insert_once(uri: &str, event_time: EventTime) {
     if std::env::var_os(CHILD_DIR).is_some() {
         return;
     }
-    let Some(client) = mongo(MONGO_URI).await else {
+    let Some(client) = mongo(uri).await else {
         return;
     };
+    let window = window_seconds(uri);
     let database = unique(&format!("idle_{}", event_time.name()));
     let db = client.database(&database);
     db.create_collection("events").await.expect("create events");
+    if uri == MONGO_SHARDED_URI {
+        shard_by_hashed_id(&client, &database, "events").await;
+    }
     let events = db.collection::<Document>("events");
     let dir = tempfile::tempdir().expect("dir");
     let ids = async || committed_ids(dir.path()).await;
@@ -283,7 +306,7 @@ async fn process_kills_count_every_insert_once(event_time: EventTime) {
     let ticker = tokio::spawn(tick(db.clone()));
 
     // The stream starts at the latest change, so the first committed id is the first it read.
-    let spawn = || spawn_child(dir.path(), &database, event_time);
+    let spawn = || spawn_child(dir.path(), uri, &database, event_time);
     let mut child = spawn();
     let mut written = 0;
     let started = Instant::now();
@@ -297,6 +320,9 @@ async fn process_kills_count_every_insert_once(event_time: EventTime) {
 
     let mut killed_with_an_open_window = 0;
     for _ in 0..BURSTS {
+        while cluster_second(&db).await % window != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         for _ in 0..BURST {
             insert(&events, written).await;
             written += 1;
@@ -310,7 +336,7 @@ async fn process_kills_count_every_insert_once(event_time: EventTime) {
         // A window missing from the table may be closed in a checkpoint whose sink has yet to
         // publish it. The killed generation saw no floor above `killed_at`, though, and the
         // watermark trails the floor, so up to the window's end no checkpoint holds it closed.
-        if killed_at <= last.window_start + 1 {
+        if killed_at <= last.window_start + window {
             killed_with_an_open_window += 1;
         }
         child.kill();
@@ -341,10 +367,20 @@ async fn process_kills_count_every_insert_once(event_time: EventTime) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn process_kills_count_every_insert_once_on_change_time() {
-    process_kills_count_every_insert_once(EventTime::Change).await;
+    process_kills_count_every_insert_once(MONGO_URI, EventTime::Change).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn process_kills_count_every_insert_once_on_document_time() {
-    process_kills_count_every_insert_once(EventTime::Document).await;
+    process_kills_count_every_insert_once(MONGO_URI, EventTime::Document).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_count_every_sharded_insert_once_on_change_time() {
+    process_kills_count_every_insert_once(MONGO_SHARDED_URI, EventTime::Change).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_count_every_sharded_insert_once_on_document_time() {
+    process_kills_count_every_insert_once(MONGO_SHARDED_URI, EventTime::Document).await;
 }

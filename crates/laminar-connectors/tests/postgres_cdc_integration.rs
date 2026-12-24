@@ -1478,12 +1478,15 @@ async fn a_sealed_claim_starts_the_stream_on_the_node_that_opens_it() {
     };
     let config = fixture.config(&orders_schema(), &["id"], &[("snapshot.mode", "never")]);
     let mut sealer = PostgresCdcSource::new(PostgresCdcConfig::default(), None);
-    let sealed = sealer.resolve_initial_position(&config).await.unwrap();
+    let sealed = sealer
+        .resolve_initial_position(&config, DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap();
     assert_eq!(phase(&sealed), "claimed");
     let slot = slot_of(&sealed);
     assert_eq!(fixture.slot(&slot).await, None, "sealing creates nothing");
     sealer
-        .validate_initial_position(&config, &sealed)
+        .validate_initial_position(&config, DeliveryGuarantee::AtLeastOnce, &sealed)
         .await
         .unwrap();
 
@@ -1495,14 +1498,17 @@ async fn a_sealed_claim_starts_the_stream_on_the_node_that_opens_it() {
     assert_eq!(delivered_until(&mut source, 1).await, [1]);
     let streaming = source.try_checkpoint().unwrap().unwrap();
     let error = sealer
-        .validate_initial_position(&config, &streaming)
+        .validate_initial_position(&config, DeliveryGuarantee::AtLeastOnce, &streaming)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("not yet created"), "{error}");
     source.close().await.unwrap();
 
     let initial = fixture.config(&orders_schema(), &["id"], &[]);
-    let error = sealer.resolve_initial_position(&initial).await.unwrap_err();
+    let error = sealer
+        .resolve_initial_position(&initial, DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("snapshot.mode=never"), "{error}");
 }
 
@@ -1514,7 +1520,7 @@ async fn a_fenced_process_does_not_create_its_sealed_slot() {
     };
     let config = fixture.config(&orders_schema(), &["id"], &[("snapshot.mode", "never")]);
     let sealed = PostgresCdcSource::new(PostgresCdcConfig::default(), None)
-        .resolve_initial_position(&config)
+        .resolve_initial_position(&config, DeliveryGuarantee::AtLeastOnce)
         .await
         .unwrap();
     let slot = slot_of(&sealed);

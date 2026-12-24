@@ -60,7 +60,7 @@ pub(super) async fn resolve(
                 ),
                 (
                     "deployment".into(),
-                    observation.deployment_identity.encode(),
+                    observation.deployment.identity.encode(),
                 ),
                 ("database".into(), parsed.database),
                 ("collection".into(), parsed.collection),

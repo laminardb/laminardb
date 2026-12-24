@@ -2,11 +2,12 @@
 
 use super::{
     async_trait, info, join_background_task, reap_last_arc_off_runtime, warn, Arc, CommitMode,
-    ConnectorConfig, ConnectorError, ConnectorState, ConnectorTaskTracker, Consumer, Format,
-    KafkaReaderDrainCommand, KafkaSource, KafkaSourceConfig, KafkaSourceDrain, Notify,
-    OffsetTracker, Ordering, SchemaRef, SourceBatch, SourceCheckpoint, SourceConnector,
-    SourceConsistency, SourceContract, SourceDrainRequest, SourceDrainSettlement, SourceInputMode,
-    SourceRowPositionCapability, SourceStart, SourceTopology, KAFKA_BACKGROUND_CLOSE_BUDGET,
+    ConnectorConfig, ConnectorError, ConnectorState, ConnectorTaskTracker, Consumer,
+    DeliveryGuarantee, Format, KafkaReaderDrainCommand, KafkaSource, KafkaSourceConfig,
+    KafkaSourceDrain, Notify, OffsetTracker, Ordering, SchemaRef, SourceBatch, SourceCheckpoint,
+    SourceConnector, SourceConsistency, SourceContract, SourceDrainRequest, SourceDrainSettlement,
+    SourceInputMode, SourceRowPositionCapability, SourceStart, SourceTopology,
+    KAFKA_BACKGROUND_CLOSE_BUDGET,
 };
 
 #[async_trait]
@@ -18,6 +19,7 @@ impl SourceConnector for KafkaSource {
     async fn resolve_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
     ) -> Result<SourceCheckpoint, ConnectorError> {
         self.resolve_initial_position_inner(config).await
     }
@@ -25,6 +27,7 @@ impl SourceConnector for KafkaSource {
     async fn validate_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
         checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
         self.inspect_initial_position_inner(config, Some(checkpoint))

@@ -11,8 +11,9 @@ use uuid::Uuid;
 use crate::checkpoint::SourceCheckpoint;
 use crate::config::{ConnectorConfig, ConnectorState};
 use crate::connector::{
-    ConnectorTaskTracker, SourceBatch, SourceConnector, SourceConsistency, SourceContract,
-    SourceInputMode, SourcePosition, SourceRowPositionCapability, SourceStart, SourceTopology,
+    ConnectorTaskTracker, DeliveryGuarantee, SourceBatch, SourceConnector, SourceConsistency,
+    SourceContract, SourceInputMode, SourcePosition, SourceRowPositionCapability, SourceStart,
+    SourceTopology,
 };
 use crate::error::ConnectorError;
 
@@ -354,16 +355,19 @@ impl SourceConnector for MongoDbCdcSource {
     async fn resolve_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        delivery: DeliveryGuarantee,
     ) -> Result<SourceCheckpoint, ConnectorError> {
-        super::sealed_start::inspect(&parsed_config(&self.config, config)?, None).await
+        super::sealed_start::inspect(&parsed_config(&self.config, config)?, delivery, None).await
     }
 
     async fn validate_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        delivery: DeliveryGuarantee,
         checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
-        super::sealed_start::inspect(&parsed_config(&self.config, config)?, Some(checkpoint))
+        let parsed = parsed_config(&self.config, config)?;
+        super::sealed_start::inspect(&parsed, delivery, Some(checkpoint))
             .await
             .map(|_| ())
     }

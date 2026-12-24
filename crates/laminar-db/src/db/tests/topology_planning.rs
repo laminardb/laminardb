@@ -7,8 +7,8 @@ use futures::TryStreamExt;
 use laminar_connectors::checkpoint::SourceCheckpoint;
 use laminar_connectors::config::{ConnectorConfig, ConnectorInfo};
 use laminar_connectors::connector::{
-    SinkConnector, SinkConsistency, SinkContract, SinkInputMode, SinkTopology, SourceBatch,
-    SourceConnector, SourceConsistency, SourceContract, SourceInputMode,
+    DeliveryGuarantee, SinkConnector, SinkConsistency, SinkContract, SinkInputMode, SinkTopology,
+    SourceBatch, SourceConnector, SourceConsistency, SourceContract, SourceInputMode,
     SourceRowPositionCapability, SourceStart, SourceTopology, WriteResult,
 };
 use laminar_connectors::error::ConnectorError;
@@ -123,6 +123,9 @@ async fn cluster_refuses_a_process_function_over_kafka_before_broker_io() {
     base.shutdown().await.unwrap();
 }
 
+/// The guarantee of the harness's pipelines, which every added source must be told.
+const HARNESS_DELIVERY: DeliveryGuarantee = DeliveryGuarantee::AtLeastOnce;
+
 #[derive(Default)]
 struct RestoreValidationControl {
     block: std::sync::atomic::AtomicBool,
@@ -194,8 +197,10 @@ impl SourceConnector for PlanningSource {
     async fn validate_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        delivery: DeliveryGuarantee,
         checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
+        assert_eq!(delivery, HARNESS_DELIVERY);
         if config.get("topic") == Some("new")
             && config.get("start") == Some("latest")
             && checkpoint
@@ -217,7 +222,9 @@ impl SourceConnector for PlanningSource {
     async fn resolve_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        delivery: DeliveryGuarantee,
     ) -> Result<SourceCheckpoint, ConnectorError> {
+        assert_eq!(delivery, HARNESS_DELIVERY);
         if config.get("topic") != Some("new") || config.get("start") != Some("latest") {
             return Err(forbidden_effect(&self.0));
         }
@@ -474,7 +481,7 @@ impl Fixture {
             )))
             .shuffle_receiver(receiver)
             .vnode_registry(Arc::new(VnodeRegistry::single_owner(8, NodeId(1))))
-            .delivery_guarantee(laminar_connectors::connector::DeliveryGuarantee::AtLeastOnce)
+            .delivery_guarantee(HARNESS_DELIVERY)
             .temporal_join_idle_history_retention(Duration::from_secs(60))
             .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
                 interval_ms: None,

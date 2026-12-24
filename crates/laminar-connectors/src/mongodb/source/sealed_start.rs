@@ -2,6 +2,7 @@
 //! when the topology change is sealed and validated again before the source is installed.
 
 use crate::checkpoint::SourceCheckpoint;
+use crate::connector::DeliveryGuarantee;
 
 use super::super::config::SnapshotMode;
 use super::super::schema_metadata;
@@ -33,10 +34,11 @@ pub(super) fn require(config: &MongoDbSourceConfig) -> Result<(), ConnectorError
 
 /// Resolve a new sealed start, or validate `sealed`. Either way the collection and deployment
 /// identity are bound and an empty change stream is opened at the position, so a recreated
-/// collection or a token the oplog no longer holds fails here. Nothing is read, and no cursor
-/// stays open.
+/// collection, a token the oplog no longer holds or a deployment without `delivery` fails here.
+/// Nothing is read, and no cursor stays open.
 pub(super) async fn inspect(
     config: &MongoDbSourceConfig,
+    delivery: DeliveryGuarantee,
     sealed: Option<&SourceCheckpoint>,
 ) -> Result<SourceCheckpoint, ConnectorError> {
     require(config)?;
@@ -48,7 +50,7 @@ pub(super) async fn inspect(
     } else {
         READER_STARTUP_TIMEOUT
     };
-    tokio::time::timeout(limit, probe(config, sealed))
+    tokio::time::timeout(limit, probe(config, delivery, sealed))
         .await
         .map_err(|_| {
             ConnectorError::ConnectionFailed(format!(
@@ -59,6 +61,7 @@ pub(super) async fn inspect(
 
 async fn probe(
     config: &MongoDbSourceConfig,
+    delivery: DeliveryGuarantee,
     sealed: Option<ParsedMongoCheckpoint>,
 ) -> Result<SourceCheckpoint, ConnectorError> {
     // Validation after the cut keeps the reader's own client and limits.
@@ -73,10 +76,10 @@ async fn probe(
         Some(sealed) => (sealed.collection_uuid, sealed.deployment_identity.clone()),
         None => (
             observation.collection.collection_uuid,
-            observation.deployment_identity.clone(),
+            observation.deployment.identity.clone(),
         ),
     };
-    verify_mongodb_admission(config, &deployment, collection_uuid, &observation)?;
+    verify_mongodb_admission(config, &deployment, collection_uuid, delivery, &observation)?;
     let Some(sealed) = sealed else {
         let cursor = open_bootstrap_cursor(&db, config, None).await?;
         let (_, token) = fresh_stream_anchor(&cursor)?;

@@ -7,15 +7,16 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::connector::DeliveryGuarantee;
+use crate::mongodb::MONGODB_8_WIRE_VERSION;
 
 use super::document::DocumentProjection;
 use super::reader::ReaderOutput;
 use super::{
     run_change_stream_reader, BufferedMongoEvent, ConnectorError, ConnectorState, EmittedPosition,
     MongoAdmissionObservation, MongoCheckpointPosition, MongoCollectionObservation,
-    MongoDbCdcSource, MongoDbSourceConfig, MongoDeploymentIdentity, MongoReaderAdmissionGuard,
-    MongoReaderFailure, MongoReaderReady, ReaderStart, READER_SHUTDOWN_TIMEOUT,
-    READER_STARTUP_TIMEOUT,
+    MongoDbCdcSource, MongoDbSourceConfig, MongoDeploymentIdentity, MongoDeploymentObservation,
+    MongoReaderAdmissionGuard, MongoReaderFailure, MongoReaderReady, ReaderStart,
+    READER_SHUTDOWN_TIMEOUT, READER_STARTUP_TIMEOUT,
 };
 
 /// Everything a reader generation needs before it starts.
@@ -36,18 +37,26 @@ pub(super) struct AdmissionRequirements {
     pub(super) delivery: DeliveryGuarantee,
 }
 
-/// Exactly-once is certified on replica sets only: no test covers the order a sharded cluster's
-/// change stream merges its shards in.
+/// Whether a resume can skip, without an error, the unread changes of a shard removed since the
+/// checkpoint. The mongos decides, whatever version the shards run, and `MongoDB` 8.0 is the first
+/// whose mongos refuses such a resume.
+pub(super) fn may_skip_removed_shard(deployment: &MongoDeploymentObservation) -> bool {
+    matches!(
+        deployment.identity,
+        MongoDeploymentIdentity::ShardedCluster(_)
+    ) && deployment.max_wire_version < MONGODB_8_WIRE_VERSION
+}
+
+/// Exactly-once needs every resume to read all later changes or fail.
 pub(super) fn admit_deployment_for_delivery(
     delivery: DeliveryGuarantee,
-    deployment: &MongoDeploymentIdentity,
+    deployment: &MongoDeploymentObservation,
 ) -> Result<(), ConnectorError> {
-    if delivery == DeliveryGuarantee::ExactlyOnce
-        && matches!(deployment, MongoDeploymentIdentity::ShardedCluster(_))
-    {
+    if delivery == DeliveryGuarantee::ExactlyOnce && may_skip_removed_shard(deployment) {
         return Err(ConnectorError::ConfigurationError(
-            "MongoDB CDC exactly-once delivery supports replica sets only; this collection is on \
-             a sharded cluster, so use at-least-once delivery"
+            "MongoDB CDC exactly-once delivery from a sharded cluster needs MongoDB 8.0 or later \
+             on every mongos: an older one resumes after a shard was removed without reporting \
+             the changes lost with it. Upgrade the cluster or use at-least-once delivery"
                 .into(),
         ));
     }
@@ -341,7 +350,7 @@ fn connection_failure(action: &str, error: &mongodb::error::Error) -> ConnectorE
 
 pub(super) async fn observe_mongodb_deployment(
     db: &mongodb::Database,
-) -> Result<MongoDeploymentIdentity, ConnectorError> {
+) -> Result<MongoDeploymentObservation, ConnectorError> {
     let hello = db
         .run_command(mongodb::bson::doc! { "hello": 1 })
         .await
@@ -355,6 +364,12 @@ pub(super) async fn observe_mongodb_deployment(
             connection_failure("inspect MongoDB deployment topology with hello", &error)
         })?;
 
+    // A server that reports no wire version counts as the oldest.
+    let max_wire_version = hello.get_i32("maxWireVersion").unwrap_or(0);
+    let observed = |identity| MongoDeploymentObservation {
+        identity,
+        max_wire_version,
+    };
     if hello.get_str("msg").ok() == Some("isdbgrid") {
         let version = db
             .client()
@@ -387,7 +402,9 @@ pub(super) async fn observe_mongodb_deployment(
                 "MongoDB config.version.clusterId is missing or not an ObjectId: {error}"
             ))
         })?;
-        return Ok(MongoDeploymentIdentity::ShardedCluster(cluster_id.to_hex()));
+        return Ok(observed(MongoDeploymentIdentity::ShardedCluster(
+            cluster_id.to_hex(),
+        )));
     }
 
     if hello.get_str("setName").is_ok() {
@@ -418,7 +435,9 @@ pub(super) async fn observe_mongodb_deployment(
                     "MongoDB replSetGetConfig omitted settings.replicaSetId: {error}"
                 ))
             })?;
-        return Ok(MongoDeploymentIdentity::ReplicaSet(replica_set_id.to_hex()));
+        return Ok(observed(MongoDeploymentIdentity::ReplicaSet(
+            replica_set_id.to_hex(),
+        )));
     }
 
     Err(ConnectorError::ConfigurationError(
@@ -432,12 +451,12 @@ pub(super) async fn observe_mongodb_admission(
     database: &str,
     collection: &str,
 ) -> Result<MongoAdmissionObservation, ConnectorError> {
-    let (deployment_identity, collection) = tokio::try_join!(
+    let (deployment, collection) = tokio::try_join!(
         observe_mongodb_deployment(db),
         observe_mongodb_collection(db, database, collection),
     )?;
     Ok(MongoAdmissionObservation {
-        deployment_identity,
+        deployment,
         collection,
     })
 }

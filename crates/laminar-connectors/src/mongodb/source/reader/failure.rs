@@ -54,10 +54,11 @@ pub(super) fn classify_stream_error(error: &mongodb::error::Error, namespace: &s
     };
     match command.code {
         CHANGE_STREAM_HISTORY_LOST => permanent(format!(
-            "MongoDB CDC resume position for {namespace} is no longer in the oplog; changes \
-             after the last checkpoint were lost. A saved token does not reserve oplog \
-             history: increase the oplog window, then rebuild the targets from a new snapshot \
-             with fresh pipeline state: {error}"
+            "MongoDB CDC resume position for {namespace} is no longer in the oplog, or a shard \
+             was removed since it was saved; changes after the last checkpoint may be lost. A \
+             saved token does not reserve oplog history: increase the oplog window, and before \
+             removing a shard let the source checkpoint every change. Then rebuild the targets \
+             from a new snapshot with fresh pipeline state: {error}"
         )),
         INVALID_RESUME_TOKEN | CHANGE_STREAM_FATAL => permanent(format!(
             "MongoDB CDC cannot resume {namespace} from its checkpointed token; the server \

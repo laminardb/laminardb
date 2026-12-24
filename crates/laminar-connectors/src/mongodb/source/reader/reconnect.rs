@@ -1,13 +1,13 @@
 //! Bounded identity verification, cursor opening, and reconnect admission.
 
-use super::super::admission::{admit_deployment_for_delivery, AdmissionRequirements};
+use super::super::admission::{may_skip_removed_shard, AdmissionRequirements};
 use super::failure::{classify_stream_error, ReadFailure};
 use super::{
     bootstrap_change_stream_options, change_stream_options, namespace, observe_mongodb_admission,
     parse_change_stream_pipeline, report_mongo_reader_admission_error, retry_interrupted,
-    verify_mongodb_admission, ConnectorError, MongoAdmissionObservation, MongoChangeStream,
-    MongoDbCdcMetrics, MongoDbSourceConfig, MongoDeploymentIdentity, MongoResumePosition, ReadyTx,
-    Uuid, MAX_FAILURES,
+    verify_mongodb_admission, ConnectorError, DeliveryGuarantee, MongoAdmissionObservation,
+    MongoChangeStream, MongoDbCdcMetrics, MongoDbSourceConfig, MongoDeploymentIdentity,
+    MongoResumePosition, ReadyTx, Uuid, MAX_FAILURES,
 };
 
 enum AdmissionPhase {
@@ -32,6 +32,7 @@ pub(super) struct ReaderAdmission {
     pub(super) pipeline: Vec<mongodb::bson::Document>,
     pub(super) collection_uuid: Uuid,
     pub(super) deployment_identity: MongoDeploymentIdentity,
+    delivery: DeliveryGuarantee,
 }
 
 /// Count one transient failure and back off. `Ok(false)` means shutdown interrupted the wait.
@@ -111,20 +112,32 @@ pub(super) async fn prepare_reader_admission(
         .unwrap_or(observation.collection.collection_uuid);
     let deployment_identity = requirements
         .deployment_identity
-        .unwrap_or_else(|| observation.deployment_identity.clone());
-    if let Err(error) =
-        verify_mongodb_admission(config, &deployment_identity, collection_uuid, &observation)
-            .and_then(|()| {
-                admit_deployment_for_delivery(requirements.delivery, &deployment_identity)
-            })
-    {
+        .unwrap_or_else(|| observation.deployment.identity.clone());
+    let delivery = requirements.delivery;
+    if let Err(error) = verify_mongodb_admission(
+        config,
+        &deployment_identity,
+        collection_uuid,
+        delivery,
+        &observation,
+    ) {
         report_mongo_reader_admission_error(ready_tx, &error);
         return Err(error);
+    }
+    if may_skip_removed_shard(&observation.deployment) {
+        tracing::warn!(
+            database = %config.database,
+            collection = %config.collection,
+            "this sharded MongoDB cluster runs a version before 8.0: if a shard is removed, a \
+             restart from an older checkpoint skips that shard's unread changes without an error. \
+             Let the source read and checkpoint every change before removing a shard"
+        );
     }
     Ok(Some(ReaderAdmission {
         pipeline,
         collection_uuid,
         deployment_identity,
+        delivery,
     }))
 }
 
@@ -144,6 +157,7 @@ async fn verify_reconnect_admission(
                 config,
                 &admission.deployment_identity,
                 admission.collection_uuid,
+                admission.delivery,
                 &observation,
             ) {
                 report_mongo_reader_admission_error(ready_tx, &error);

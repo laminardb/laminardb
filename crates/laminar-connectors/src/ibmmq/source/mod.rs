@@ -27,9 +27,9 @@ use crate::checkpoint::SourceCheckpoint;
 use crate::config::ConnectorConfig;
 use crate::connector::queue_start::{queue_start_cursor, validate_queue_start_cursor};
 use crate::connector::{
-    ConnectorCancellationPolicy, ConnectorTaskOwner, ConnectorTaskTracker, SourceBatch,
-    SourceConnector, SourceConsistency, SourceContract, SourceInputMode, SourcePosition,
-    SourceStart, SourceTopology,
+    ConnectorCancellationPolicy, ConnectorTaskOwner, ConnectorTaskTracker, DeliveryGuarantee,
+    SourceBatch, SourceConnector, SourceConsistency, SourceContract, SourceInputMode,
+    SourcePosition, SourceStart, SourceTopology,
 };
 use crate::error::ConnectorError;
 use crate::serde::{self, RecordDeserializer};
@@ -369,6 +369,7 @@ impl SourceConnector for IbmMqSource {
     async fn resolve_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
     ) -> Result<SourceCheckpoint, ConnectorError> {
         IbmMqSourceConfig::from_config(config)?;
         Ok(queue_start_cursor("ibmmq"))
@@ -377,6 +378,7 @@ impl SourceConnector for IbmMqSource {
     async fn validate_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        _delivery: DeliveryGuarantee,
         checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
         IbmMqSourceConfig::from_config(config)?;

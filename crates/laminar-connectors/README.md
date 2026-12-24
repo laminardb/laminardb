@@ -15,7 +15,7 @@ External system connectors for LaminarDB. Exactly-once admission requires an exa
 |-----------|-------------|----------|--------|
 | Kafka | `kafka` | Replayable ALO with typed record metadata; exact-certified input for coordinated EO pipelines | Implemented |
 | PostgreSQL CDC | `postgres-cdc` | Logical replication of one table as typed keyed upserts or a retractable changelog; optional initial snapshot; replayable at-least-once, embedded/single-node, and in a cluster on one node at a time | Implemented |
-| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations, a retractable changelog or typed rows of inserted documents; optional initial snapshot; exactly-once on a replica set; in a cluster, on one node at a time (`document` as a temporal join's right side) | Implemented |
+| MongoDB CDC | `mongodb-cdc` | Change streams as history records, keyed document mutations, a retractable changelog or typed rows of inserted documents; optional initial snapshot; exactly-once on a replica set, or on a sharded cluster from MongoDB 8.0; in a cluster, on one node at a time (`document` as a temporal join's right side) | Implemented |
 | NATS | `nats` | Core or JetStream ingestion, ephemeral with a durable consumer; with `consumer.mode = 'replay'` the checkpoint keeps the stream sequence and the source is exactly-once certified, embedded/single-node, and in a cluster on one node at a time, or with `splits` one channel per subject partition on its vnode owner ([replay](#nats-jetstream-replay)) | Implemented |
 | RabbitMQ | `rabbitmq` | AMQP 0-9-1 classic/quorum queue consumer; manual acknowledgements released only by a durable checkpoint (commit-coupled at-least-once), embedded/single-node, and in a cluster on one node at a time except with `FORMAT FPML` ([guide](../../docs/RABBITMQ.md)) | Implemented |
 | IBM MQ | `ibmmq` | MQI syncpoint gets committed with each durable checkpoint; queue-defined poison moves to `BOQNAME` in the same unit of work; IBM client loaded at run time; embedded/single-node, and in a cluster on one node at a time with `queue.manager` set and a format other than FPML ([guide](../../docs/IBMMQ.md)) | Implemented |
@@ -136,9 +136,9 @@ again.
 
 #### Setup
 
-The source needs MongoDB 6.0+ (tested with 8.0) as a replica set or sharded cluster; a MongoDB
-sink needs 8.0+. Sharded clusters are untested, and their `PRIMARY KEY` must include the shard
-key. The sink writes boolean, integer, floating-point, string and `TIMESTAMP` columns; it
+The source needs MongoDB 6.0+ (tested with 8.0) as a replica set or a
+[sharded cluster](#sharded-clusters); a MongoDB sink needs 8.0+ and is untested on sharded
+clusters. The sink writes boolean, integer, floating-point, string and `TIMESTAMP` columns; it
 rejects other input types, such as `DECIMAL`, `DATE`, `BYTEA`, unsigned 64-bit integers and
 nested values, at startup. `document` mode and `full.document.mode=required` need pre/post-images
 on the source collection:
@@ -205,7 +205,8 @@ own change stream; several sinks may read one source.
 - Repeated changes are never collapsed. A delete is a `delete` record; append targets keep the
   older records.
 - Lifecycle and metadata events (`drop`, `rename`, `invalidate`, `createIndexes`, `modify`, …)
-  are recorded with their remaining fields in `event_details`. After an `invalidate` the source
+  are recorded with their remaining fields in `event_details`, except `reshardCollection`, which
+  [stops the source](#sharded-clusters). After an `invalidate` the source
   resumes with `startAfter` and stops if the collection was recreated.
 - Operation names are data. No column is named `_op` or `__weight`, so no sink applies a history
   record as a delete. `cdc_replay` interprets them explicitly: insert/replace/snapshot replace by
@@ -429,7 +430,8 @@ token's contents.
   [`docs/DELIVERY_GUARANTEES.md`](../../docs/DELIVERY_GUARANTEES.md) lists the pairs). A checkpoint's resume token covers exactly the changes emitted before it, so a
   restart reads every later change once and the sink publishes it once. A checkpoint can fall
   between the changes of one MongoDB transaction; the rest follow in the next one.
-  - Replica sets only: on a sharded cluster the source refuses to start.
+  - A [sharded cluster](#sharded-clusters) needs MongoDB 8.0; the source refuses to start on an
+    older one.
   - [Idle event time](#quiet-collections) is covered too: a restart resumes it from the
     checkpoint's resume token, so a closed window stays closed. A document that trails by more
     than the declared `event.time.idle.max.lag.ms` may be dropped as late or kept.
@@ -456,6 +458,35 @@ token's contents.
 - Events are limited to 16 MiB unsplit;
   `$changeStreamSplitLargeEvent` is not supported.
 
+#### Sharded clusters
+
+The source reads a sharded cluster through its mongos, with `snapshot.mode=never` only: the
+`history`, `insert` and `document` output modes, in every delivery guarantee and in a LaminarDB
+cluster too. List several mongos in `connection.uri`, so that the source goes on when one is down.
+
+- **Exactly-once needs MongoDB 8.0.** The source checks the version of the mongos it connects to
+  and refuses to start below 8.0. Upgrade every mongos before you ask for exactly-once.
+- **Let every source checkpoint past a shard removal.** The unread changes of a removed shard go
+  with it. Keep the pipeline running while you remove a shard, and do not stop it before it has
+  committed a checkpoint afterwards.
+  - On MongoDB 8.0 a restart from a checkpoint older than the removal stops the source with an
+    error, whether or not it missed a change. Rebuild the targets with fresh pipeline state.
+  - On 6.0 and 7.0 such a restart can skip that shard's unread changes **without an error**, so
+    the output silently lacks them. The source logs a warning about this when it starts.
+- **Resharding stops the source.** `reshardCollection`, `unshardCollection` and `moveCollection`
+  give the collection a new UUID. The source stops at that event in every output mode and does not
+  resume from an earlier checkpoint: rebuild the targets with fresh pipeline state. Adding a
+  shard, moving chunks and an election within a shard are safe.
+- **A quiet shard delays changes.** A mongos returns a change only once every shard has reached its
+  time, and a shard without writes reaches it at its next no-op write, every 10 s by default. If
+  that is too slow, start the members of every shard and of the config server with a shorter
+  interval, for example `--setParameter periodicNoopIntervalSecs=1`.
+- The `PRIMARY KEY` of a `document` source must include the shard key. Avoid changing the shard key
+  of a document. When that moves the document to another shard, it arrives as a delete and an
+  insert, in either order, so an `insert` source emits the document a second time. Otherwise it
+  arrives as an update, which stops a `document` source.
+- In `history` an index change can be recorded once per shard.
+
 #### Cluster
 
 - One node at a time follows the change stream: the node that owns the source's home vnode.
@@ -477,8 +508,8 @@ token's contents.
   in the oplog when the owner opens the source. A `changelog` source always copies, so it has to
   be there when the cluster first starts.
 - A failure that a restart cannot clear stops the source: a position MongoDB refuses, such as one
-  the oplog no longer holds or one of a recreated collection, a copy that outlasts the snapshot
-  window, or an update that `output.mode=insert` meets. Cluster recovery restores the same
+  the oplog no longer holds or one of a recreated or resharded collection, a copy that outlasts the
+  snapshot window, or an update that `output.mode=insert` meets. Cluster recovery restores the same
   checkpoint, so the cluster keeps retrying recovery until the pipeline is reset. After a copy,
   reset it onto empty targets.
 - Every output mode runs. With `output.mode=document`, an upsert source, a cluster allows only a
