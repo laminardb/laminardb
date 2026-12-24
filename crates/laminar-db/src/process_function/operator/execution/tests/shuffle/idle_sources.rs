@@ -93,11 +93,11 @@ async fn silent_nodes_close_only_to_the_committed_cut() {
     let pair = Pair::new().await;
     let mut graphs = [pair.graph(0), pair.graph(1)];
     let key = key_for(0);
-    cycle(&mut graphs[0], &[(&key, 3, 100_000)], active(100), 90).await;
-    run_until_emitted(&mut graphs, [active(100), active(100)], 90, 1).await;
+    cycle(&mut graphs[0], &[(&key, 3, 100_000)], active(120), 90).await;
+    run_until_emitted(&mut graphs, [active(120), active(100)], 90, 1).await;
 
-    // Both stop at 120, but the cluster has decided no further than 105: a source revives there.
-    let both_silent = [silent(Some(120)), silent(Some(120))];
+    // One node read ahead to 120, but the cluster has decided no further than 105.
+    let both_silent = [silent(Some(120)), silent(Some(100))];
     let nothing = run_until_emitted(&mut graphs, both_silent, 105, 0).await;
     assert_eq!(nothing, []);
     cycle(&mut graphs[1], &[(&key, 4, 106_000)], active(106), 105).await;
