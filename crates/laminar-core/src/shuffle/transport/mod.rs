@@ -2190,6 +2190,12 @@ mod grpc {
             self.process_lease.install(deadline)
         }
 
+        /// The process lease that outbound admission is bound to, once one is installed.
+        #[must_use]
+        pub fn process_lease_deadline(&self) -> Option<Arc<LeaseDeadline>> {
+            self.process_lease.deadline.get().cloned()
+        }
+
         /// Bind both directions of one local shuffle fabric to the same process lease.
         ///
         /// Validation and installation are serialized across both handles, so an incompatible

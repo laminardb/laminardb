@@ -27,12 +27,7 @@ impl LaminarDB {
                      rows pushed into '{source_name}' cannot be replayed"
                 ))
             })?;
-        admit_process_source(
-            output_name,
-            source_name,
-            contract,
-            self.is_cluster_runtime(),
-        )
+        admit_process_source(output_name, source_name, contract)
     }
 
     pub(crate) fn admit_registered_process_sources(
@@ -68,7 +63,6 @@ fn admit_process_source(
     output_name: &str,
     source_name: &str,
     contract: SourceContract,
-    is_cluster: bool,
 ) -> Result<(), DbError> {
     let refuse = |reason: &str| {
         Err(DbError::Unsupported(format!(
@@ -81,9 +75,6 @@ fn admit_process_source(
     }
     if contract.input_mode != SourceInputMode::AppendOnly {
         return refuse("the source is not append-only");
-    }
-    if is_cluster && !contract.supports_cluster_process_input() {
-        return refuse("no connector source may feed a process function in a cluster yet");
     }
     Ok(())
 }
@@ -122,12 +113,7 @@ mod tests {
             ),
         ] {
             let contract = contract(consistency, input_mode);
-            let result = admit_process_source("activity", "events", contract, false);
-            assert_eq!(result.is_ok(), admitted, "{contract:?}: {result:?}");
-            assert!(admit_process_source("activity", "events", contract, true).is_err());
-
-            let fixture = laminar_connectors::testing::with_cluster_process_input(contract);
-            let result = admit_process_source("activity", "events", fixture, true);
+            let result = admit_process_source("activity", "events", contract);
             assert_eq!(result.is_ok(), admitted, "{contract:?}: {result:?}");
         }
     }

@@ -104,7 +104,7 @@ async fn a_worker_result_rings_the_wake_that_shuffle_arrivals_ring() {
     ));
     let input =
         std::iter::once((Arc::from("events"), vec![input_batch(&[("a", 7, 100_000)])])).collect();
-    graph.execute_cycle(&input, 100, None).await.unwrap();
+    run_cycle(&mut graph, &input, 100).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !graph.has_runnable_deferred_work() {
             wake.notified().await;
@@ -291,7 +291,11 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
     )
     .unwrap();
     operator
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
         .unwrap();
     operator
         .restore(OperatorCheckpoint {
@@ -343,7 +347,11 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
     )
     .unwrap();
     restored
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &replacement.scope,
+        )
         .unwrap();
     restored
         .restore(OperatorCheckpoint {
@@ -355,10 +363,7 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
     }
     assert!(restored
         .bind_startup_assignment(fixture.binding.assignment(), &[0, 1, 2, 3])
-        .and_then(|()| restored.bind_process_execution_authority(
-            &replacement.scope,
-            replacement.controller.process_lease_deadline().unwrap()
-        ))
+        .and_then(|()| restored.bind_process_execution_authority())
         .is_err());
     // The rejected boot binding never opened intake; rebuild the private restore image.
     drop(restored);
@@ -372,7 +377,11 @@ async fn lost_owner_reply_is_rejected_and_new_boot_restores_the_selected_state_a
     )
     .unwrap();
     restored
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &replacement.scope,
+        )
         .unwrap();
     restored
         .restore(OperatorCheckpoint { data: metadata })

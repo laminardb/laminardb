@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import importlib
 import importlib.util
 from hashlib import sha256
 import ipaddress
+import os
 from pathlib import Path
 import signal
 import sys
@@ -238,18 +238,15 @@ def _encode_results(open_frame: wire.Open, activations: tuple[Activation, ...],
 
 
 class ProcessWorker:
-    def __init__(self, manifest: Manifest, handler: Handler, max_in_flight: int):
+    def __init__(self, manifest: Manifest, handler: Handler):
         self.manifest = manifest
         self.handler = handler
-        self.credits = threading.BoundedSemaphore(max_in_flight)
 
     def exchange(self, requests: Iterator[wire.HostFrame], context: grpc.ServicerContext) -> Iterator[wire.WorkerFrame]:
         remaining = context.time_remaining()
         if remaining is None or not 0 < remaining <= 30:
             context.abort(grpc.StatusCode.DEADLINE_EXCEEDED,
                           "process invocation requires a deadline of at most 30 seconds")
-        if not self.credits.acquire(blocking=False):
-            context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "process worker invocation slots full")
         try:
             open_frame, activations = _read_request(requests, self.manifest)
             results = self.handler(activations)
@@ -261,8 +258,6 @@ class ProcessWorker:
             yield wire.WorkerFrame(failure=wire.Failure(message=message))
         else:
             yield from frames
-        finally:
-            self.credits.release()
 
 
 def serve(manifest: Manifest, handler: Handler, bind: str, max_in_flight: int = 2) -> None:
@@ -278,14 +273,15 @@ def serve(manifest: Manifest, handler: Handler, bind: str, max_in_flight: int = 
         raise ValueError("invalid worker port or concurrency")
     pa.set_cpu_count(max_in_flight)
     pa.set_io_thread_count(max_in_flight)
-    worker = ProcessWorker(manifest, handler, max_in_flight)
+    worker = ProcessWorker(manifest, handler)
+    # No maximum_concurrent_rpcs, which refuses calls: the host can send one before the thread of its
+    # last one is free, and a call that it gave up keeps its thread until the handler returns.
     with ThreadPoolExecutor(max_workers=max_in_flight) as pool:
         server = grpc.server(
             pool,
             options=(("grpc.max_receive_message_length", GRPC_MESSAGE_BYTES),
                      ("grpc.max_send_message_length", GRPC_MESSAGE_BYTES),
                      ("grpc.so_reuseport", 0)),
-            maximum_concurrent_rpcs=max_in_flight,
         )
         service = wire.DESCRIPTOR.services_by_name["ProcessWorker"].full_name
         method = grpc.stream_stream_rpc_method_handler(
@@ -311,9 +307,10 @@ def serve(manifest: Manifest, handler: Handler, bind: str, max_in_flight: int = 
                 raise TimeoutError("process worker failed to stop")
 
 
-def _load_bound_module(module_name: str, handler_file: Path, digest: bytes) -> ModuleType:
-    if handler_file.suffix != ".py" or module_name.rpartition(".")[2] != handler_file.stem:
-        raise ValueError("handler module differs from verified handler file")
+def _load_bound_module(handler_file: Path, digest: bytes) -> ModuleType:
+    module_name = handler_file.stem
+    if handler_file.suffix != ".py":
+        raise ValueError("handler file is not a .py file")
     if module_name in sys.modules:
         raise ValueError("handler module was loaded before verification")
     source = handler_file.read_bytes()
@@ -334,28 +331,35 @@ def _load_bound_module(module_name: str, handler_file: Path, digest: bytes) -> M
     return module
 
 
+def _exit_on_stdin_close() -> None:
+    # Read the descriptor itself: a thread that waits in sys.stdin would break a normal exit.
+    while os.read(sys.stdin.fileno(), 4096):
+        pass
+    # The host is gone, so no call has a reader. A blocked handler must not hold up the exit.
+    os._exit(0)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="LaminarDB loopback Python process worker")
     parser.add_argument("--manifest", required=True, type=Path)
-    parser.add_argument("--handler", required=True, help="module:callable")
-    parser.add_argument("--handler-file", type=Path, help="verified local handler module file")
+    parser.add_argument("--handler-file", required=True, type=Path,
+                        help="module file with the manifest's handler function and digest")
     parser.add_argument("--bind", default="127.0.0.1:0")
     parser.add_argument("--max-in-flight", type=int, default=2)
+    parser.add_argument("--exit-on-stdin-close", action="store_true",
+                        help="stop when the host's end of stdin closes, as when the host dies")
     args = parser.parse_args()
-    module_name, separator, name = args.handler.partition(":")
-    if not separator or not module_name or not name:
-        parser.error("handler must be module:callable")
+    if args.exit_on_stdin_close:
+        # Before the handler loads, because an import can take long.
+        threading.Thread(target=_exit_on_stdin_close, daemon=True).start()
     manifest = Manifest.from_bytes(args.manifest.read_bytes())
-    if args.handler_file is None:
-        module = importlib.import_module(module_name)
-    else:
-        try:
-            module = _load_bound_module(module_name, args.handler_file, manifest.implementation_digest)
-        except (OSError, ValueError) as exc:
-            parser.error(str(exc))
-    handler = getattr(module, name)
+    try:
+        module = _load_bound_module(args.handler_file, manifest.implementation_digest)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    handler = getattr(module, manifest.handler_function, None)
     if not callable(handler):
-        parser.error("handler is not callable")
+        parser.error(f"handler module has no function '{manifest.handler_function}'")
     serve(manifest, handler, args.bind, args.max_in_flight)
 
 

@@ -43,7 +43,8 @@ Python executable is not named `python`. The worker accepts only an explicit
 loopback IP because plaintext nonlocal transport is not admitted. Each client
 RPC must carry a deadline of at most
 30 seconds so an incomplete request cannot occupy a worker slot indefinitely.
-Local worker concurrency is capped at 32 calls per process.
+Local worker concurrency is capped at 32 calls per process. A call above the
+worker's limit waits for a free slot, and the wait counts towards its deadline.
 The supervised local launcher and container set `OMP_NUM_THREADS=1` and
 `OPENBLAS_NUM_THREADS=1` before Python imports native libraries. Arrow's CPU and
 I/O pools use the configured call limit. These settings limit nested native
@@ -139,14 +140,19 @@ is observed by the server even without another call. The server revokes serving,
 stops the database and exits with an error after either loss. A process manager
 can restart the entire server with the same checkpoint and artefacts. There is
 no in-place worker replacement, and uncommitted direct-source input is lost.
+The worker exits when its server does, also after `kill -9`. Native code in the
+handler that holds the GIL delays this until it returns. Install the worker
+package of the server's own release: an earlier one does not know the option
+that the server starts it with for this.
 For replayable server input, set `server.delivery = "at_least_once"` and create a
 replayable connector source in `source_sql`; see [Delivery guarantees](#delivery-guarantees).
 The HTTP control API uses the
 existing console bearer token policy; configure `server.console_token` before
 binding it beyond loopback.
 
-The manifest fixes schema, key, timer names, resource limits, runtime and an
-implementation digest. The worker checks the canonical manifest digest on every
+The manifest fixes schema, key, timer names, resource limits, runtime, an
+implementation digest and `handler_function`, the function of the handler file
+that the worker calls. The worker checks the canonical manifest digest on every
 invocation; one final file newline is ignored. `LocalPythonWorker` verifies the
 direct handler file before launch. The child checks the same digest and executes
 the verified source bytes, including when a stale Python bytecode cache exists.
@@ -181,14 +187,16 @@ allows, so return `failed` for a record that no retry can process.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
-of one handler call, so size them for `max_batch_rows` activations.
+of one handler call, so size them for `max_batch_rows` activations. The output of a
+step leaves the function when the step ends, or earlier once it reaches
+`max_batch_rows` rows or one of the output limits.
 
 ## Delivery guarantees
 
 | Mode | `best_effort` | `at_least_once` | `exactly_once` |
 |---|---|---|---|
 | Embedded, single-node server | An append-only source | A replayable append-only connector source, checkpoints on durable storage and an at-least-once sink | Refused |
-| Cluster | Refused | Refused for now | Refused |
+| Cluster | Refused | The same, with a source that a cluster can place and the same handler and manifest on every node | Refused |
 
 After a failure, at-least-once restores state and timers from the last checkpoint and replays the
 input that followed it. Each input row that is not late changes the state once, but output rows can
@@ -214,15 +222,16 @@ the manifest, or the worker does not start:
 sha256sum handler.py
 ```
 
-Stop the pipeline, deploy the new files and start it again. The new version continues the state and
-the timers of the last checkpoint. The function id, `pipeline_state_id`, schemas, key, event-time
-columns and state name must stay the same. To change one of them, start with a new checkpoint
-location.
+Stop the pipeline, deploy the new files and start it again. In a cluster, stop every node before the
+first one starts with the new files: a node does not start beside nodes that run another handler or
+manifest. The new version continues the state and the timers of the last checkpoint. The function id,
+`pipeline_state_id`, schemas, key, event-time columns and state name must stay the same. To change
+one of them, start with a new checkpoint location.
 
-The new version may also change `record_error_policy`, `limits` and `timer_names`. The database
-refuses to start when the stored state is above the new limits, or when a stored timer has a name
-that `timer_names` no longer lists. To retire a periodic timer, first deploy a version that lists it
-but no longer sets it, and remove the name once the last one has fired.
+The new version may also change `handler_function`, `record_error_policy`, `limits` and
+`timer_names`. The database refuses to start when the stored state is above the new limits, or when a
+stored timer has a name that `timer_names` no longer lists. To retire a periodic timer, first deploy a
+version that lists it but no longer sets it, and remove the name once the last one has fired.
 
 Imported modules and installed packages are not part of the digest. Pin them in the image or the
 virtual environment that the worker runs in.

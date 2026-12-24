@@ -491,35 +491,31 @@ fn process_failure_handler(
 
     let fail_literal = serde_json::to_string(&root.join("fail-second").to_string_lossy()).unwrap();
     let exit_literal = serde_json::to_string(&root.join("exit-worker").to_string_lossy()).unwrap();
-    let exit_ack_literal =
-        serde_json::to_string(&root.join("worker-exiting").to_string_lossy()).unwrap();
+    let alive_literal =
+        serde_json::to_string(&root.join("worker-alive-port").to_string_lossy()).unwrap();
     let entered_literal =
         serde_json::to_string(&root.join("second-entered").to_string_lossy()).unwrap();
     let hold_literal =
         serde_json::to_string(&root.join("hold-invocation").to_string_lossy()).unwrap();
-    let release_literal =
-        serde_json::to_string(&root.join("release-invocation").to_string_lossy()).unwrap();
     let base =
         std::fs::read_to_string(repository.join("examples/process_python/handler.py")).unwrap();
     let handler = format!(
         r#"{base}
 import os as _os
+import socket as _socket
 import threading as _threading
 import time as _time
 from pathlib import Path as _Path
 _fail = _Path({fail_literal})
 _exit = _Path({exit_literal})
-_exit_ack = _Path({exit_ack_literal})
+_alive = _socket.create_server(('127.0.0.1', 0))
+_Path({alive_literal}).write_text(str(_alive.getsockname()[1]))
 _entered = _Path({entered_literal})
 _hold = _Path({hold_literal})
-_release = _Path({release_literal})
-def _exit_now():
-    _exit_ack.write_text(str(_os.getpid()))
-    _os._exit(47)
 def _watch_exit():
     while not _exit.exists():
         _time.sleep(0.01)
-    _exit_now()
+    _os._exit(47)
 _threading.Thread(target=_watch_exit, daemon=True).start()
 _original_handle = handle
 def handle(activations):
@@ -529,13 +525,10 @@ def handle(activations):
     ):
         with _entered.open('a') as marker:
             marker.write(f"{{activations[0].id}}\n")
-        if _hold.exists():
-            while not _release.exists():
-                _time.sleep(0.01)
-            if _exit.exists():
-                _exit_now()
+        while _hold.exists():
+            _time.sleep(0.01)
         if _fail.exists():
-            _exit_now()
+            _os._exit(47)
     return _original_handle(activations)
 "#
     );
@@ -762,22 +755,24 @@ async fn assert_configured_process_recovery_after_host_loss(
     }
     .await;
     let kill_result = host.start_kill();
-    // Abrupt host termination bypasses its worker supervisor.
-    let exit_signal = std::fs::write(root.join("exit-worker"), []);
-    let release_signal = std::fs::write(root.join("release-invocation"), []);
     let host_status = tokio::time::timeout(Duration::from_secs(5), host.wait()).await;
-    let worker_exit = tokio::time::timeout(Duration::from_secs(10), async {
-        while !root.join("worker-exiting").exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
     cut_result.unwrap();
     kill_result.unwrap();
     assert!(!host_status.unwrap().unwrap().success());
-    exit_signal.unwrap();
-    release_signal.unwrap();
-    worker_exit.expect("Python worker did not acknowledge exit after host loss");
+    let worker_port: u16 = std::fs::read_to_string(root.join("worker-alive-port"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", worker_port))
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Python worker outlived its server");
 
     let before_replay = match cut {
         ServerHostLossCut::PendingInvocation => vec![60],
@@ -791,9 +786,6 @@ async fn assert_configured_process_recovery_after_host_loss(
             .collect::<Vec<_>>(),
         ["1"]
     );
-    std::fs::remove_file(root.join("exit-worker")).unwrap();
-    std::fs::remove_file(root.join("release-invocation")).unwrap();
-    std::fs::remove_file(root.join("worker-exiting")).unwrap();
     if matches!(cut, ServerHostLossCut::PendingInvocation) {
         std::fs::remove_file(root.join("hold-invocation")).unwrap();
     }
@@ -891,7 +883,6 @@ async fn configured_python_process_limits_worker_slots_and_input_bytes() {
     std::fs::write(manifest, descriptor.to_manifest_json().unwrap()).unwrap();
 
     let hold = root.join("hold-invocation");
-    let release = root.join("release-invocation");
     let entered = root.join("second-entered");
     std::fs::write(&hold, []).unwrap();
     let server = run_server(config, config_path).await.unwrap();
@@ -931,7 +922,7 @@ async fn configured_python_process_limits_worker_slots_and_input_bytes() {
     let held_output = process_sink_totals(&root.join("output"));
     let held_fault = db.last_fault();
 
-    std::fs::write(release, []).unwrap();
+    std::fs::remove_file(&hold).unwrap();
     let published = tokio::time::timeout(Duration::from_secs(10), async {
         while process_sink_totals(&root.join("output")) != vec![50; 32] {
             tokio::time::sleep(Duration::from_millis(20)).await;

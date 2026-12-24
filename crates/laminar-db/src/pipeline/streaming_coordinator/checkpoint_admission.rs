@@ -100,9 +100,6 @@ impl StreamingCoordinator {
             }
             return None;
         }
-        if callback.operators_hold_checkpoint_admission() {
-            return None;
-        }
         // The end-to-end deadline starts here and assignment admission may block, so wait for the
         // in-flight durable tail first. Only this coordinator starts a tail, so the slot cannot be
         // taken while admission awaits.

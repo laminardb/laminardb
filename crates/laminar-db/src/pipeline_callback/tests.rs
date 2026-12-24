@@ -2256,11 +2256,11 @@ async fn reserve_attempt_uses_durable_order_after_unannounced_leader_crash() {
 }
 
 #[cfg(feature = "cluster")]
-struct CheckpointHoldingOperator;
+struct TimerCatchUpOperator;
 
 #[cfg(feature = "cluster")]
 #[async_trait::async_trait]
-impl crate::operator_graph::GraphOperator for CheckpointHoldingOperator {
+impl crate::operator_graph::GraphOperator for TimerCatchUpOperator {
     fn cluster_capability(&self) -> crate::operator::capability::OperatorCapability {
         crate::operator::capability::OperatorCapability::test_probe()
     }
@@ -2273,7 +2273,7 @@ impl crate::operator_graph::GraphOperator for CheckpointHoldingOperator {
         Ok(Vec::new())
     }
 
-    fn holds_checkpoint_admission(&self) -> bool {
+    fn drain_waits_for_timers(&self) -> bool {
         true
     }
 
@@ -2292,27 +2292,13 @@ impl crate::operator_graph::GraphOperator for CheckpointHoldingOperator {
 }
 
 #[cfg(feature = "cluster")]
-#[tokio::test]
-async fn operators_hold_checkpoint_admission_only_outside_a_cluster() {
-    let mut callback = empty_callback_fixture();
-    assert!(!callback.operators_hold_checkpoint_admission());
-    callback
-        .graph
-        .push_test_node("catch-up", Box::new(CheckpointHoldingOperator));
-    assert!(callback.operators_hold_checkpoint_admission());
-
-    callback.cluster_controller = Some(local_controller());
-    assert!(!callback.operators_hold_checkpoint_admission());
-}
-
-#[cfg(feature = "cluster")]
 #[tokio::test(start_paused = true)]
 async fn a_drain_gives_way_to_a_timer_catch_up_only_outside_a_cluster() {
     const TIMEOUT: Duration = Duration::from_secs(10);
     let mut callback = empty_callback_fixture();
     callback
         .graph
-        .push_test_node("catch-up", Box::new(CheckpointHoldingOperator));
+        .push_test_node("catch-up", Box::new(TimerCatchUpOperator));
 
     let started = tokio::time::Instant::now();
     let drain = callback

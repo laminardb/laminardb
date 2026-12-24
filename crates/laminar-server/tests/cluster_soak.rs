@@ -168,6 +168,9 @@ mod postgres_source;
 #[cfg(all(feature = "kafka", feature = "postgres-cdc", feature = "postgres-sink"))]
 #[path = "cluster_soak/postgres_upsert_copy_source.rs"]
 mod postgres_upsert_copy_source;
+#[cfg(all(feature = "kafka", feature = "process-remote"))]
+#[path = "cluster_soak/process_function.rs"]
+mod process_function;
 #[cfg(all(feature = "kafka", feature = "rabbitmq"))]
 #[path = "cluster_soak/rabbitmq_source.rs"]
 mod rabbitmq_source;
@@ -4568,12 +4571,12 @@ impl CheckpointLatencySnapshot {
 
     fn pipeline_stall_within_slo_percent(self) -> Option<f64> {
         (self.pipeline_stall_observations > 0.0)
-            .then(|| self.pipeline_stall_within_slo / self.pipeline_stall_observations * 100.0)
+            .then_some(self.pipeline_stall_within_slo / self.pipeline_stall_observations * 100.0)
     }
 
     fn state_capture_within_slo_percent(self) -> Option<f64> {
         (self.state_capture_observations > 0.0)
-            .then(|| self.state_capture_within_slo / self.state_capture_observations * 100.0)
+            .then_some(self.state_capture_within_slo / self.state_capture_observations * 100.0)
     }
 
     fn validate_state_capture_slo(self, label: &str) -> Result<(), String> {

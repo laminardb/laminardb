@@ -383,6 +383,7 @@ impl OperatorGraph {
                         | ManagedStateContract::SqlAggregateV1
                         | ManagedStateContract::BoundedIntervalJoinV3
                         | ManagedStateContract::TemporalJoinV1
+                        | ManagedStateContract::ProcessFunctionV1
                 )
             );
         // A managed stage's idle output can revive below the frontier its peers merged to: an
@@ -405,7 +406,8 @@ impl OperatorGraph {
             Some(
                 ManagedStateContract::CoreWindowV1
                 | ManagedStateContract::SqlAggregateV1
-                | ManagedStateContract::BoundedIntervalJoinV3,
+                | ManagedStateContract::BoundedIntervalJoinV3
+                | ManagedStateContract::ProcessFunctionV1,
             ) => Some(&self.idle_source_frontiers),
             _ => None,
         };

@@ -68,7 +68,6 @@ enum PeerInput {
 struct PeerEvent {
     peer: u64,
     input: PeerInput,
-    bytes: usize,
 }
 
 enum ApplicationPhase {
@@ -81,6 +80,7 @@ struct Application {
     // Keep transport credits until the existing worker scheduler finishes the application.
     retained: Option<RetainedBatch>,
     local_frontier: Option<InputFrontier>,
+    /// Charged as state. Transport credits bound a peer's rows instead.
     bytes: usize,
 }
 
@@ -110,48 +110,49 @@ pub(in super::super::super) struct ProcessShuffle {
     self_id: u64,
     peers: BTreeMap<u64, PeerFrontiers>,
     events: VecDeque<PeerEvent>,
-    queued_bytes: usize,
     pending: Option<PendingInput>,
     local: InputFrontier,
     last_broadcast: InputFrontier,
     effective: InputFrontier,
+    /// This node's idle graph input, the committed cut, which an all-idle merge must not pass.
+    idle_close_ceiling: Option<i64>,
 }
 
 impl ProcessShuffle {
+    #[cfg(test)]
+    pub(super) fn queued_inputs(&self) -> usize {
+        self.events.len()
+    }
+
     pub(in super::super::super) fn new(
-        stage: String,
-        runtime: tokio::runtime::Handle,
         authority: &ProcessExecutionAuthority,
         restored: &ShuffleState,
     ) -> Result<Self, DbError> {
+        let config = &authority.stage.config;
         let peers = authority
             .assignment
             .owners()
             .iter()
             .filter_map(|owner| {
-                (*owner != authority.config.self_id).then_some((owner.0, PeerFrontiers::default()))
+                (*owner != config.self_id).then_some((owner.0, PeerFrontiers::default()))
             })
             .collect();
         let mut shuffle = Self {
-            stage,
-            runtime,
-            wake: authority.config.receiver.work_ready_notify(),
+            stage: authority.stage.name.clone(),
+            runtime: authority.stage.runtime.clone(),
+            wake: config.receiver.work_ready_notify(),
             assignment_version: authority.assignment.version(),
-            assignment_digest: authority
-                .config
-                .sender
-                .active_assignment_digest()
-                .ok_or_else(|| {
-                    DbError::Checkpoint("process shuffle requires an installed assignment".into())
-                })?,
-            self_id: authority.config.self_id.0,
+            assignment_digest: config.sender.active_assignment_digest().ok_or_else(|| {
+                DbError::Checkpoint("process shuffle requires an installed assignment".into())
+            })?,
+            self_id: config.self_id.0,
             peers,
             events: VecDeque::new(),
-            queued_bytes: 0,
             pending: None,
             local: InputFrontier::default(),
             last_broadcast: InputFrontier::default(),
             effective: InputFrontier::default(),
+            idle_close_ceiling: Some(i64::MIN),
         };
         if let ShuffleState::Restored(checkpoint) = restored {
             shuffle.restore_frontiers(checkpoint)?;
@@ -189,7 +190,7 @@ impl ProcessShuffle {
             Some(PendingInput::Apply(apply)) => apply.bytes,
             None => 0,
         };
-        // Estimate B-tree allocations, including a sparse root and unused queue slots.
+        // Estimate B-tree allocations, including a sparse root.
         std::mem::size_of::<Self>()
             .saturating_add(1_024)
             .saturating_add(self.stage.capacity())
@@ -198,12 +199,6 @@ impl ProcessShuffle {
                     .len()
                     .saturating_mul(std::mem::size_of::<PeerFrontiers>() + 128),
             )
-            .saturating_add(
-                self.events
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PeerEvent>()),
-            )
-            .saturating_add(self.queued_bytes)
             .saturating_add(pending)
     }
 
@@ -222,11 +217,10 @@ impl ProcessShuffle {
                 )
             }
         });
-        // Process input is not capped at the committed cut, so an idle local input is the ceiling.
         let merged = crate::operator::frontier::hold_all_idle_merge(
             merge_input_frontier_iter(std::iter::once(local).chain(remote), i64::MIN),
             self.effective.watermark,
-            crate::operator::frontier::idle_close_ceiling(local),
+            self.idle_close_ceiling,
         );
         input::validate_frontier(self.effective, merged)?;
         Ok(merged)
@@ -253,11 +247,10 @@ impl ProcessShuffle {
                 PendingInput::Apply(application) => self.apply(operator, application, graph_budget),
             };
         }
-        if operator.has_due_timer() {
+        if operator.timers_go_first() {
             return self.apply(operator, Application::without_input(), graph_budget);
         }
         if let Some(event) = self.events.pop_front() {
-            self.queued_bytes -= event.bytes;
             let channel = self.peers.get_mut(&event.peer).ok_or_else(|| {
                 DbError::StatefulOperatorPartialApply(
                     "process retained an unknown shuffle peer".into(),
@@ -273,7 +266,7 @@ impl ProcessShuffle {
                             phase: ApplicationPhase::Ready(input),
                             retained: Some(batch),
                             local_frontier: None,
-                            bytes: event.bytes,
+                            bytes: 0,
                         },
                         graph_budget,
                     )
@@ -318,7 +311,7 @@ impl ProcessShuffle {
             ApplicationPhase::Running => operator.apply_process_step(&[], effective)?,
         };
         operator.require_execution_current()?;
-        if operator.worker_pending() {
+        if operator.is_applying() {
             self.pending = Some(PendingInput::Apply(application));
         } else {
             if let Some(local) = application.local_frontier {

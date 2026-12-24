@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from hashlib import sha256
 import os
 import py_compile
@@ -35,6 +36,7 @@ def manifest_bytes() -> bytes:
         "function_id": "unit_test",
         "pipeline_state_id": "unit_test_pipeline",
         "implementation_digest": "a" * 64,
+        "handler_function": "handle",
         "partitioning_abi": 2,
         "record_error_policy": "fail",
         "value_state_name": "value",
@@ -51,41 +53,57 @@ def manifest_bytes() -> bytes:
     }).encode()
 
 
-class WorkerBoundaryTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == "posix", "requires POSIX SIGTERM")
-    def test_sigterm_drains_an_active_call_and_rejects_new_calls(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as reader:
-            handler = Path(directory) / "handler.py"
-            handler.write_text(
-                "import sys\nfrom laminardb_process import ActivationResult\n"
-                "def handle(activations):\n"
-                "    print('ENTERED', flush=True)\n"
-                "    if sys.stdin.buffer.read(1) != b'x':\n"
-                "        raise RuntimeError('missing release')\n"
-                "    return tuple(ActivationResult(a.id) for a in activations)\n",
-                encoding="utf-8",
-            )
-            data = json.loads(manifest_bytes())
-            data["implementation_digest"] = sha256(handler.read_bytes()).hexdigest()
-            manifest_file = Path(directory) / "manifest.json"
-            manifest_file.write_text(json.dumps(data), encoding="utf-8")
-            manifest = Manifest.from_bytes(manifest_file.read_bytes())
-            process = subprocess.Popen(
-                [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest_file),
-                 "--handler", "handler:handle", "--handler-file", str(handler), "--max-in-flight", "1"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
-            )
-            try:
-                ready = reader.submit(process.stdout.readline).result(timeout=5)
-                self.assertTrue(ready.startswith(b"READY "), ready)
-                with grpc.insecure_channel(f"127.0.0.1:{int(ready.split()[1])}") as channel:
-                    grpc.channel_ready_future(channel).result(timeout=5)
-                    exchange = channel.stream_stream(
-                        "/laminar.process.v1.ProcessWorker/Exchange",
-                        request_serializer=wire.HostFrame.SerializeToString,
-                        response_deserializer=wire.WorkerFrame.FromString,
-                    )
-                    frames = [
+def write_handler(directory: str, source: str, digest: str | None = None) -> tuple[Path, Path]:
+    """Write a handler file and a manifest with its digest, or with ``digest``. Return both paths."""
+    handler = Path(directory) / "handler.py"
+    handler.write_text(source, encoding="utf-8")
+    data = json.loads(manifest_bytes())
+    data["implementation_digest"] = digest or sha256(handler.read_bytes()).hexdigest()
+    manifest = Path(directory) / "manifest.json"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    return handler, manifest
+
+
+@contextmanager
+def held_worker():
+    """A worker with one call slot, whose handler prints ENTERED and returns after a byte on stdin.
+
+    Yields the process, a function that reads its next output line, and one that calls it.
+    """
+    with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as reader:
+        handler, manifest_file = write_handler(
+            directory,
+            "import sys\nfrom laminardb_process import ActivationResult\n"
+            "def handle(activations):\n"
+            "    print('ENTERED', flush=True)\n"
+            "    if sys.stdin.buffer.read(1) != b'x':\n"
+            "        raise RuntimeError('missing release')\n"
+            "    return tuple(ActivationResult(a.id) for a in activations)\n",
+        )
+        manifest = Manifest.from_bytes(manifest_file.read_bytes())
+        process = subprocess.Popen(
+            [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest_file),
+             "--handler-file", str(handler), "--max-in-flight", "1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+        )
+
+        def next_line() -> bytes:
+            return reader.submit(process.stdout.readline).result(timeout=5)
+
+        try:
+            ready = next_line()
+            if not ready.startswith(b"READY "):
+                raise AssertionError(ready)
+            with grpc.insecure_channel(f"127.0.0.1:{int(ready.split()[1])}") as channel:
+                grpc.channel_ready_future(channel).result(timeout=5)
+                exchange = channel.stream_stream(
+                    "/laminar.process.v1.ProcessWorker/Exchange",
+                    request_serializer=wire.HostFrame.SerializeToString,
+                    response_deserializer=wire.WorkerFrame.FromString,
+                )
+
+                def call(timeout: float) -> grpc.Call:
+                    return exchange(iter([
                         wire.HostFrame(open=wire.Open(
                             protocol_version=1, descriptor_sha256=manifest.digest, operator_id="test",
                             vnode_count=1, batch_id=b"a" * 16, attempt_id=b"b" * 16,
@@ -96,58 +114,91 @@ class WorkerBoundaryTests(unittest.TestCase):
                             timer_name="flush", absent=True,
                         )),
                         wire.HostFrame(end=wire.End(count=1)),
-                    ]
-                    call = exchange(iter(frames), timeout=10)
-                    self.assertEqual(reader.submit(process.stdout.readline).result(timeout=5), b"ENTERED\n")
-                    process.send_signal(signal.SIGTERM)
-                    for _ in range(20):
-                        try:
-                            list(exchange(iter(frames), timeout=0.1))
-                            self.fail("worker admitted a call while draining")
-                        except grpc.RpcError as error:
-                            if error.code() in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED):
-                                break
-                            self.assertEqual(error.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
-                        time.sleep(0.05)
-                    else:
-                        self.fail("worker did not stop admission")
-                    process.stdin.write(b"x")
-                    response = list(call)
-                    self.assertEqual([frame.WhichOneof("kind") for frame in response], ["ack", "result", "complete"])
-                    self.assertEqual(response[-1].complete.result_count, 1)
-                self.assertEqual(process.wait(timeout=5), 0)
-            finally:
-                if process.poll() is None:
+                    ]), timeout=timeout)
+
+                yield process, next_line, call
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            process.stdin.close()
+            process.stdout.close()
+
+
+class WorkerBoundaryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires POSIX SIGTERM")
+    def test_sigterm_drains_an_active_call_and_rejects_new_calls(self) -> None:
+        with held_worker() as (process, next_line, call):
+            active = call(timeout=10)
+            self.assertEqual(next_line(), b"ENTERED\n")
+            process.send_signal(signal.SIGTERM)
+            for _ in range(20):
+                try:
+                    list(call(timeout=0.1))
+                    self.fail("worker admitted a call while draining")
+                except grpc.RpcError as error:
+                    if error.code() in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED):
+                        break
+                    self.assertEqual(error.code(), grpc.StatusCode.DEADLINE_EXCEEDED)
+            else:
+                self.fail("worker did not stop admission")
+            process.stdin.write(b"x")
+            self._assert_complete(active)
+            self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_a_call_waits_for_the_handler_of_a_cancelled_call(self) -> None:
+        with held_worker() as (process, next_line, call):
+            given_up = call(timeout=10)
+            self.assertEqual(next_line(), b"ENTERED\n")
+            given_up.cancel()
+            second = call(timeout=10)
+            process.stdin.write(b"x")
+            self.assertEqual(next_line(), b"ENTERED\n")
+            process.stdin.write(b"x")
+            self._assert_complete(second)
+
+    def _assert_complete(self, call: grpc.Call) -> None:
+        response = list(call)
+        self.assertEqual([frame.WhichOneof("kind") for frame in response], ["ack", "result", "complete"])
+        self.assertEqual(response[-1].complete.result_count, 1)
+
+    def test_worker_exits_when_its_host_closes_stdin(self) -> None:
+        self._assert_exits_with_its_host("def handle(_):\n    return ()\n", b"READY ")
+
+    def test_worker_exits_with_its_host_while_the_handler_loads(self) -> None:
+        self._assert_exits_with_its_host(
+            "import time\nprint('LOADING', flush=True)\ntime.sleep(60)\n", b"LOADING")
+
+    def _assert_exits_with_its_host(self, source: str, last_line: bytes) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            handler, manifest = write_handler(directory, source)
+            with subprocess.Popen(
+                [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
+                 "--handler-file", str(handler), "--exit-on-stdin-close"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ) as process:
+                try:
+                    self.assertTrue(process.stdout.readline().startswith(last_line))
+                    self.assertIsNone(process.poll())
+                    process.stdin.close()
+                    self.assertEqual(process.wait(timeout=5), 0)
+                finally:
                     process.kill()
-                    process.wait(timeout=5)
-                process.stdin.close()
-                process.stdout.close()
 
-    def test_worker_rejects_handler_from_another_file(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            manifest = Path(directory) / "manifest.json"
-            manifest.write_bytes(manifest_bytes())
-            result = subprocess.run(
-                [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
-                 "--handler", "laminardb_process.worker:main", "--handler-file", __file__],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("handler module differs", result.stderr)
-
-    def test_worker_rejects_changed_handler_source(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            manifest = Path(directory) / "manifest.json"
-            manifest.write_bytes(manifest_bytes())
-            handler = Path(directory) / "handler.py"
-            handler.write_text("def handle(_):\n    return ()\n", encoding="utf-8")
-            result = subprocess.run(
-                [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
-                 "--handler", "handler:handle", "--handler-file", str(handler)],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("handler file digest differs", result.stderr)
+    def test_worker_rejects_a_handler_that_its_manifest_does_not_bind(self) -> None:
+        for source, digest, reason in (
+            ("def handle(_):\n    return ()\n", "a" * 64, "handler file digest differs"),
+            ("def other(_):\n    return ()\n", None, "handler module has no function 'handle'"),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                handler, manifest = write_handler(directory, source, digest)
+                result = subprocess.run(
+                    [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
+                     "--handler-file", str(handler)],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
 
     def test_bound_handler_executes_verified_source_even_with_stale_bytecode(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -159,7 +210,7 @@ class WorkerBoundaryTests(unittest.TestCase):
             handler.write_bytes(source)
             os.utime(handler, ns=(timestamp.st_atime_ns, timestamp.st_mtime_ns))
             try:
-                module = _load_bound_module(handler.stem, handler, sha256(source).digest())
+                module = _load_bound_module(handler, sha256(source).digest())
                 self.assertEqual(module.VALUE, 2)
             finally:
                 sys.modules.pop(handler.stem, None)
@@ -178,6 +229,11 @@ class WorkerBoundaryTests(unittest.TestCase):
         invalid["timer_names"] = ["flush", "flush"]
         with self.assertRaises(ValueError):
             Manifest.from_bytes(json.dumps(invalid).encode())
+        for handler_function in (None, "", "handler:handle", "handle\n", "é"):
+            invalid = json.loads(raw)
+            invalid["handler_function"] = handler_function
+            with self.subTest(handler_function=handler_function), self.assertRaises(ValueError):
+                Manifest.from_bytes(json.dumps(invalid).encode())
         invalid = json.loads(raw)
         invalid["unexpected"] = True
         with self.assertRaises(ValueError):

@@ -413,7 +413,7 @@ impl NativeProcessFunction for BlockingOnceHandler {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_call_keeps_worker_credit_until_handler_finishes() {
+async fn a_call_waits_for_the_handler_of_a_cancelled_call() {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let handler = Arc::new(BlockingOnceHandler {
@@ -442,16 +442,19 @@ async fn cancelled_call_keeps_worker_credit_until_handler_finishes() {
     first.abort();
     let _ = first.await;
 
-    let second_client =
-        RemoteProcessClient::connect_loopback(&endpoint, descriptor(), 1, Duration::from_secs(5))
+    let next = [activation(2, "beta", 1, ValueState::Absent)];
+    let next_scope = scope();
+    let mut second = std::pin::pin!(client.invoke(&next_scope, &next));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut second)
             .await
-            .unwrap();
-    let denied = second_client
-        .invoke(&scope(), &[activation(2, "beta", 1, ValueState::Absent)])
-        .await;
-    assert!(denied.unwrap_err().to_string().contains("slots full"));
+            .is_err(),
+        "the next call must wait"
+    );
     assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
     release_tx.send(()).unwrap();
+    assert_eq!(second.await.unwrap().len(), 1);
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
     shutdown.cancel();
     server.await.unwrap().unwrap();
 }

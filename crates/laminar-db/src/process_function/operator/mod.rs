@@ -12,10 +12,10 @@ use self::input::InputBacklog;
 pub(crate) use self::record_errors::DroppedInputCounters;
 use self::record_errors::SKIP_WARNING_INTERVAL;
 use self::step_output::StepOutput;
-use self::timers::{DueTimer, RegisteredTimer};
+use self::timers::{DueTimer, RegisteredTimer, RowsBehindTimers};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessCallback, ProcessFunctionDescriptor,
-    ProcessHandler, ValueState,
+    ProcessHandler, ProcessRuntime, ValueState,
 };
 use crate::error::DbError;
 use crate::log_throttle::LogThrottle;
@@ -77,6 +77,9 @@ pub(crate) struct ProcessFunctionOperator {
     activation_sequences: Vec<u64>,
     due: BTreeSet<DueTimer>,
     backlog: InputBacklog,
+    rows_behind_timers: Option<RowsBehindTimers>,
+    /// A checkpoint is draining this operator.
+    draining: bool,
     dropped_input: Option<DroppedInputCounters>,
     skip_warnings: LogThrottle,
     next_activation_id: u64,
@@ -173,6 +176,8 @@ impl ProcessFunctionOperator {
             activation_sequences: Vec::new(),
             due: BTreeSet::new(),
             backlog: InputBacklog::default(),
+            rows_behind_timers: None,
+            draining: false,
             dropped_input: None,
             skip_warnings: LogThrottle::every(SKIP_WARNING_INTERVAL),
             next_activation_id: 0,
@@ -332,6 +337,12 @@ fn charged_key(key: &[u8], state: &KeyState) -> Result<usize, DbError> {
         .ok_or_else(|| DbError::BackpressureFail("process state byte accounting overflow".into()))
 }
 
+fn is_python_identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 pub(super) fn validate_descriptor(
     descriptor: &ProcessFunctionDescriptor,
 ) -> Result<(PartitionKeyCodecV1, Vec<usize>, usize, usize), DbError> {
@@ -355,6 +366,13 @@ pub(super) fn validate_descriptor(
     {
         return Err(DbError::InvalidOperation(
             "invalid process function identity, state name, or SHA-256 digest".into(),
+        ));
+    }
+    if matches!(&descriptor.runtime, ProcessRuntime::RemotePython { handler_function }
+        if !is_python_identifier(handler_function))
+    {
+        return Err(DbError::InvalidOperation(
+            "the handler function of a Python process function must be an ASCII identifier".into(),
         ));
     }
     let limits = descriptor.limits;

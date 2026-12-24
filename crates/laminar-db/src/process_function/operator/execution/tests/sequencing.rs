@@ -53,7 +53,11 @@ async fn cleared_keys_keep_callback_identity_across_capture_and_restore() {
     let vnode = u32::try_from(first_id % 4).unwrap();
     let mut restored = ProcessFunctionOperator::new(descriptor(), handler.clone(), 4).unwrap();
     restored
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
         .unwrap();
     restored.restore(metadata).unwrap();
     for (vnode, bytes) in &frames {
@@ -94,10 +98,15 @@ async fn exhausted_vnode_rolls_back_earlier_reservations_before_calling_handler(
 
 #[tokio::test]
 async fn incompatible_cluster_callback_frames_reject_before_state_installation() {
+    let fixture = Fixture::new(Uuid::from_u128(7), 7, 3, TTL).await;
     let mut operator =
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     operator
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope,
+        )
         .unwrap();
     let before = state_image(&operator);
     for abi in [None, Some(2)] {
@@ -126,6 +135,10 @@ async fn incompatible_cluster_callback_frames_reject_before_state_installation()
     let checkpoint = local.checkpoint().unwrap().unwrap();
     local.restore(checkpoint).unwrap();
     assert!(local
-        .require_cluster_execution("activity", tokio::runtime::Handle::current(), NodeId(7))
+        .require_cluster_execution(
+            "activity",
+            tokio::runtime::Handle::current(),
+            &fixture.scope
+        )
         .is_err());
 }

@@ -411,7 +411,8 @@ Each structured table becomes one SQL statement, so anything here can also be wr
 
 Binds one source to a Python process function with engine-owned keyed state and timers. At most
 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once
-and cluster mode are refused. A process function turns `[supervision]` off.
+is refused. In a cluster every node needs the same entry and runs the function for the keys it owns.
+A process function turns `[supervision]` off.
 
 | Key | Default | Description |
 |---|---|---|
@@ -419,8 +420,7 @@ and cluster mode are refused. A process function turns `[supervision]` off.
 | `output` | required | Output stream name, which a `[[sink]]` may read. |
 | `source_sql` | required | One `CREATE SOURCE` statement for `source`. |
 | `manifest` | required | Process manifest path, relative to the configuration file. |
-| `handler_file` | required | Python handler file. |
-| `function` | required | Handler function name. |
+| `handler_file` | required | Python file with the manifest's `handler_function`. |
 | `python` | `"python"` | Interpreter. |
 | `python_paths` | empty | Extra import paths. |
 | `max_in_flight` | `2` | Requests in flight to the Python worker, 1 to 32. |

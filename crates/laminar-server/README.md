@@ -59,9 +59,10 @@ curl http://localhost:8080/health
 The [configuration reference](https://laminardb.io/docs/) describes every field. The example below
 shows the common ones.
 
-`[[process_function]]` configures a supervised Python worker and its source on a single-node
-server. Best-effort delivery accepts any append-only source; at-least-once needs a replayable
-connector source and durable checkpoints. A cluster refuses it. See the
+`[[process_function]]` configures a supervised Python worker and its source. Best-effort delivery,
+on a single node only, accepts any append-only source; at-least-once needs a replayable connector
+source and durable checkpoints. In a cluster every node runs its own worker for the keys it owns and
+needs the same section, manifest and handler file. See the
 [Python worker package](../../python/laminardb_process/README.md#delivery-guarantees) for source and
 worker-loss requirements.
 

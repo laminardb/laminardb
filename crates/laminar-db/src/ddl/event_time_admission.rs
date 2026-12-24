@@ -89,7 +89,7 @@ impl LaminarDB {
 
     /// The event time an input carries for a consumer that orders by it: a source's declared
     /// watermark, or the event time of an append-only stream.
-    pub(super) async fn input_event_time(&self, input: &str) -> Result<Option<EventTime>, DbError> {
+    pub(crate) async fn input_event_time(&self, input: &str) -> Result<Option<EventTime>, DbError> {
         if let Some(source) = self.catalog.get_source(input) {
             return Ok(crate::exchange_plan::source_event_time(&source));
         }

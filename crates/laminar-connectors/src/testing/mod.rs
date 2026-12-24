@@ -31,15 +31,6 @@ pub fn with_cluster_singleton_placement(
     contract.with_cluster_singleton_placement()
 }
 
-/// Let a test connector feed a process function in a cluster, which no shipped connector may do
-/// yet.
-#[must_use]
-pub fn with_cluster_process_input(
-    contract: crate::connector::SourceContract,
-) -> crate::connector::SourceContract {
-    contract.with_cluster_process_input()
-}
-
 /// Creates a test schema with `id` (Int64) and `value` (Utf8) columns.
 #[must_use]
 pub fn mock_schema() -> SchemaRef {

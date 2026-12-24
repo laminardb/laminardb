@@ -121,10 +121,11 @@ def _schema(fields: list[dict]) -> pa.Schema:
 
 @dataclass(frozen=True)
 class Manifest:
-    """Canonical descriptor bytes bind invocations and the handler source."""
+    """Canonical descriptor bytes bind invocations, the handler source and its function."""
 
     digest: bytes
     implementation_digest: bytes
+    handler_function: str
     input_schema: pa.Schema
     output_schema: pa.Schema
     key_column: str
@@ -143,7 +144,7 @@ class Manifest:
         data = json.loads(raw)
         fields = {
             "version", "protocol_version", "runtime", "function_id", "pipeline_state_id",
-            "implementation_digest", "input_schema", "output_schema", "key_columns",
+            "implementation_digest", "handler_function", "input_schema", "output_schema", "key_columns",
             "partitioning_abi", "event_time_column", "output_event_time_column",
             "record_error_policy", "value_state_name", "timer_names", "limits",
         }
@@ -166,6 +167,10 @@ class Manifest:
                 or not isinstance(digest, str) or len(digest) != 64
                 or any(character not in "0123456789abcdefABCDEF" for character in digest)):
             raise ValueError("invalid process identity or implementation digest")
+        handler_function = data["handler_function"]
+        if (not isinstance(handler_function, str)
+                or not (handler_function.isascii() and handler_function.isidentifier())):
+            raise ValueError("process handler function must be an ASCII identifier")
         key_columns = data.get("key_columns")
         if not isinstance(key_columns, list) or len(key_columns) != 1 or not isinstance(key_columns[0], str):
             raise ValueError("worker requires one key column")
@@ -201,6 +206,7 @@ class Manifest:
         return cls(
             digest=sha256(raw).digest(),
             implementation_digest=bytes.fromhex(digest),
+            handler_function=handler_function,
             input_schema=input_schema,
             output_schema=output_schema,
             key_column=key_column,

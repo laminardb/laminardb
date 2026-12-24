@@ -20,6 +20,12 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use super::*;
 use crate::{ClusterTopologyObjectTransition, TopologyInitialization, TopologyValidationScope};
 
+async fn bootstrap(candidate: &LaminarDB, sql: &str) -> Result<ExecuteResult, DbError> {
+    CATALOG_BOOTSTRAP
+        .scope((), candidate.execute_single_already_gated(sql))
+        .await
+}
+
 #[cfg(all(feature = "kafka", feature = "cluster"))]
 #[tokio::test]
 async fn isolated_catalog_resolves_installed_process_output_for_sink_admission() {
@@ -63,11 +69,7 @@ async fn isolated_catalog_resolves_installed_process_output_for_sink_admission()
             .into(),
     ];
     for sql in definitions {
-        let statement = laminar_sql::parse_streaming_sql(&sql).unwrap().remove(0);
-        CATALOG_BOOTSTRAP
-            .scope((), candidate.execute_parsed_single(&sql, &statement))
-            .await
-            .unwrap();
+        bootstrap(&candidate, &sql).await.unwrap();
     }
     let plan = candidate.plan_topology_graph().await.unwrap();
     assert_eq!(plan.schemas["activity"], descriptor().output_schema);
@@ -79,7 +81,7 @@ async fn isolated_catalog_resolves_installed_process_output_for_sink_admission()
 
 #[cfg(feature = "kafka")]
 #[tokio::test]
-async fn cluster_refuses_a_process_function_over_kafka_before_broker_io() {
+async fn cluster_admits_a_process_function_over_kafka_before_broker_io() {
     use crate::process_function::tests::{descriptor, AccountActivity, KAFKA_SOURCE};
 
     let base = LaminarDB::builder()
@@ -102,23 +104,112 @@ async fn cluster_refuses_a_process_function_over_kafka_before_broker_io() {
     let binding = candidate
         .process_function_bootstrap_sql("activity")
         .unwrap();
-    let bootstrap = async |sql: &str| {
-        let statement = laminar_sql::parse_streaming_sql(sql).unwrap().remove(0);
-        CATALOG_BOOTSTRAP
-            .scope((), candidate.execute_parsed_single(sql, &statement))
-            .await
-    };
-    bootstrap(KAFKA_SOURCE).await.unwrap();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(1), bootstrap(&binding))
+    bootstrap(&candidate, KAFKA_SOURCE).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        bootstrap(&candidate, &binding),
+    )
+    .await
+    .expect("admission must precede broker I/O")
+    .unwrap();
+    candidate.shutdown().await.unwrap();
+    base.shutdown().await.unwrap();
+}
+
+/// When keys move to a node, the watermark of its process output can go back. Only a consumer that
+/// orders by that event time would drop rows as late.
+#[tokio::test]
+async fn no_cluster_query_orders_by_the_event_time_of_process_output() {
+    use crate::process_function::cluster_recovery_tests::source::{register, SourceProbe, SOURCE};
+    use crate::process_function::tests::{descriptor, AccountActivity};
+
+    let base = LaminarDB::builder()
+        .delivery_guarantee(laminar_connectors::connector::DeliveryGuarantee::AtLeastOnce)
+        .temporal_join_idle_history_retention(std::time::Duration::from_secs(60))
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig::default())
+        .register_connector(register(
+            Arc::new(SourceProbe::default()),
+            Vec::new().into(),
+        ))
+        .build()
         .await
-        .expect("the refusal must precede broker I/O")
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("process function in a cluster yet"),
-        "{error}"
-    );
+        .unwrap();
+    let mut candidate = base.isolated_topology_catalog().unwrap();
+    candidate.topology_planning_ownership_scope = Some(true);
+    candidate
+        .register_native_process_function(
+            "activity",
+            "events",
+            descriptor(),
+            Arc::new(AccountActivity),
+        )
+        .await
+        .unwrap();
+    let source = |name: &str| {
+        format!(
+            "CREATE SOURCE {name} (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+             ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '1' SECOND) \
+             FROM \"{SOURCE}\""
+        )
+    };
+    for sql in [
+        source("events"),
+        source("other_events"),
+        source("versions").replace("WATERMARK", "PRIMARY KEY (account), WATERMARK"),
+        candidate
+            .process_function_bootstrap_sql("activity")
+            .unwrap(),
+        "CREATE STREAM forwarded AS SELECT account, ts FROM activity".into(),
+    ] {
+        bootstrap(&candidate, &sql).await.unwrap();
+    }
+    for input in ["other_events", "activity", "forwarded"] {
+        let is_source = input == "other_events";
+        let event_time = candidate.input_event_time(input).await.unwrap();
+        assert_eq!(event_time.is_some(), is_source, "{input}: {event_time:?}");
+        for (kind, query) in [
+            (
+                "window",
+                format!(
+                    "SELECT account, COUNT(*) AS rows FROM {input} \
+                     GROUP BY account, TUMBLE(ts, INTERVAL '1' MINUTE) EMIT ON WINDOW CLOSE"
+                ),
+            ),
+            (
+                "interval_join",
+                format!(
+                    "SELECT e.account AS account, e.ts AS ts, i.ts AS other_ts \
+                     FROM events e JOIN {input} i ON e.account = i.account \
+                     AND i.ts BETWEEN e.ts AND e.ts + INTERVAL '1' MINUTE"
+                ),
+            ),
+            (
+                "temporal_join",
+                format!(
+                    "SELECT i.account AS account, i.ts AS ts, v.amount AS amount \
+                     FROM {input} i JOIN versions FOR SYSTEM_TIME AS OF i.ts AS v \
+                     ON i.account = v.account"
+                ),
+            ),
+        ] {
+            let created = bootstrap(
+                &candidate,
+                &format!("CREATE STREAM {kind}_{input} AS {query}"),
+            )
+            .await;
+            if is_source {
+                created.unwrap_or_else(|error| panic!("{kind} over a source: {error}"));
+                continue;
+            }
+            let error = created.err().map(|error| error.to_string());
+            assert!(
+                error
+                    .as_ref()
+                    .is_some_and(|error| error.contains("event-time")),
+                "{kind} over {input}: {error:?}"
+            );
+        }
+    }
     candidate.shutdown().await.unwrap();
     base.shutdown().await.unwrap();
 }
@@ -1967,11 +2058,7 @@ async fn cluster_planning_rejects_a_connector_sink_reading_a_source_directly() {
         ),
     ];
     for sql in definitions {
-        let statement = laminar_sql::parse_streaming_sql(&sql).unwrap().remove(0);
-        CATALOG_BOOTSTRAP
-            .scope((), candidate.execute_parsed_single(&sql, &statement))
-            .await
-            .unwrap();
+        bootstrap(&candidate, &sql).await.unwrap();
     }
     let Err(error) = candidate.plan_topology_graph().await else {
         panic!("cluster planning admitted a sink reading a source directly");

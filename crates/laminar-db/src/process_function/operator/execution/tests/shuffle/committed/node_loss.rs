@@ -42,10 +42,13 @@ async fn child_run(root: &std::path::Path) {
             .unwrap();
         durable.put(&object.location, payload.into()).await.unwrap();
     }
-    graphs[0]
-        .execute_cycle(&source_batch(&[(&key_for(0), 999, 106_000)]), 106, None)
-        .await
-        .unwrap();
+    run_cycle(
+        &mut graphs[0],
+        &source_batch(&[(&key_for(0), 999, 106_000)]),
+        106,
+    )
+    .await
+    .unwrap();
     let output = progress(&mut graphs, 106).await;
     assert_eq!(activity_rows(&output[0])[0].2, 1006);
     std::fs::write(root.join("uncommitted-application"), b"1006").unwrap();
@@ -123,8 +126,7 @@ async fn killed_host_restores_only_the_committed_shared_state_and_timer_cut() {
     totals.sort_unstable();
     assert_eq!(totals, [7, 11, 13, 17]);
     assert!(progress(std::slice::from_mut(&mut graph), 115).await[0].is_empty());
-    let output = graph
-        .execute_cycle(&source_batch(&[(&key_for(0), 1, 120_000)]), 120, None)
+    let output = run_cycle(&mut graph, &source_batch(&[(&key_for(0), 1, 120_000)]), 120)
         .await
         .unwrap();
     assert_eq!(activity_rows(&output["activity"])[0].2, 8);

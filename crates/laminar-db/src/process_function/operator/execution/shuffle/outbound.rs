@@ -61,8 +61,8 @@ impl PendingSend {
                 "process shuffle lost its retained send plan".into(),
             )
         })?;
-        let sender = Arc::clone(&authority.config.sender);
-        let topology = authority.config.topology;
+        let sender = Arc::clone(&authority.stage.config.sender);
+        let topology = authority.stage.config.topology;
         let version = authority.assignment.version();
         let recovery = authority.recovery_generation;
         let wake = SendWake {
@@ -154,6 +154,7 @@ impl ProcessShuffle {
             ));
         }
         let frontier = if self.last_broadcast == self.local {
+            self.idle_close_ceiling = crate::operator::frontier::idle_close_ceiling(supplied);
             crate::operator::frontier::normalize_local_frontier_without_peer_echo(
                 supplied,
                 self.local,
@@ -163,29 +164,24 @@ impl ProcessShuffle {
             self.local
         };
         super::input::validate_frontier(self.local, frontier)?;
-        let (application, mut outbound, bytes) =
+        let (application, rows, row_bytes) =
             self.plan_local(operator, input, frontier, graph_budget)?;
-        let broadcast = frontier != self.last_broadcast;
-        if broadcast {
-            for &peer in self.peers.keys() {
-                outbound.push((
-                    peer,
-                    ShuffleMessage::Frontier {
-                        stage: self.stage.clone(),
-                        watermark: frontier.watermark,
-                        idle: frontier.idle,
-                    },
-                ));
-            }
+        let row_messages = rows.len();
+        let mut outbound = Outbound::new();
+        if has_data && self.last_broadcast.idle {
+            // A peer refuses rows from an idle channel.
+            outbound.extend(self.frontier_to_peers(InputFrontier {
+                idle: false,
+                ..self.last_broadcast
+            }));
         }
-        let frontier_bytes = if broadcast {
-            self.peers
-                .len()
-                .saturating_mul(std::mem::size_of::<(u64, ShuffleMessage)>() + self.stage.len())
-        } else {
-            0
-        };
-        let retained_bytes = bytes.saturating_add(frontier_bytes);
+        outbound.extend(rows);
+        if frontier != self.last_broadcast {
+            outbound.extend(self.frontier_to_peers(frontier));
+        }
+        let frontier_bytes = (outbound.len() - row_messages)
+            .saturating_mul(std::mem::size_of::<(u64, ShuffleMessage)>() + self.stage.len());
+        let retained_bytes = row_bytes.saturating_add(frontier_bytes);
         let send_bytes = if outbound.is_empty() {
             0
         } else {
@@ -198,7 +194,7 @@ impl ProcessShuffle {
             .saturating_add(send_bytes)
             > graph_budget
         {
-            return Err(super::input::budget_error());
+            return Err(budget_error());
         }
         if outbound.is_empty() {
             return self.apply(operator, application, graph_budget);
@@ -213,6 +209,20 @@ impl ProcessShuffle {
         send.start(operator, self)?;
         self.pending = Some(PendingInput::Send(send));
         Ok(Vec::new())
+    }
+
+    fn frontier_to_peers(
+        &self,
+        frontier: InputFrontier,
+    ) -> impl Iterator<Item = (u64, ShuffleMessage)> + '_ {
+        self.peers.keys().map(move |&peer| {
+            let message = ShuffleMessage::Frontier {
+                stage: self.stage.clone(),
+                watermark: frontier.watermark,
+                idle: frontier.idle,
+            };
+            (peer, message)
+        })
     }
 
     fn plan_local(
@@ -232,7 +242,7 @@ impl ProcessShuffle {
             .checked_sub(operator.live_bytes)
             .and_then(|bytes| bytes.checked_sub(self.retained_bytes()))
             .and_then(|bytes| bytes.checked_sub(input_bytes))
-            .ok_or_else(super::input::budget_error)?;
+            .ok_or_else(budget_error)?;
         let mut local = Vec::new();
         let mut outbound = Vec::new();
         let mut local_bytes = 0usize;
@@ -245,13 +255,13 @@ impl ProcessShuffle {
                 .size()
                 .saturating_add(vnodes.capacity().saturating_mul(std::mem::size_of::<u32>()));
             if scratch.saturating_add(routed_bytes) > available {
-                return Err(super::input::budget_error());
+                return Err(budget_error());
             }
             let plan = laminar_core::shuffle::route_checkpointed_batch(
                 batch,
                 &vnodes,
                 &authority.assignment,
-                authority.config.self_id,
+                authority.stage.config.self_id,
             )
             .map_err(|error| {
                 crate::operator::shuffle_routing_error("process input routing", &error)
@@ -283,7 +293,7 @@ impl ProcessShuffle {
                 ));
             }
             if scratch.saturating_add(routed_bytes) > available {
-                return Err(super::input::budget_error());
+                return Err(budget_error());
             }
         }
         Ok((
@@ -297,6 +307,10 @@ impl ProcessShuffle {
             routed_bytes,
         ))
     }
+}
+
+fn budget_error() -> DbError {
+    DbError::BackpressureFail("process shuffle exceeds its retained-state budget".into())
 }
 
 fn batch_charge(batch: &RecordBatch) -> usize {

@@ -3004,24 +3004,21 @@ impl LaminarDB {
                 } else {
                     None
                 };
-            let stopped_commit_owner_pin_is_active =
-                if stopped_recovery_topology_common && stopped_committed_owner_topology_shape {
-                    assignment_authority::handoff_pin_is_active(
-                        &controller,
-                        &target_fence,
-                        handoff_cut
-                            .as_ref()
-                            .expect("committed drain authority has a handoff checkpoint"),
-                        &format!(
-                            "assignment {} stopped-Commit handoff-pin audit",
-                            snapshot.version
-                        ),
-                        deadline,
-                    )
-                    .await?
-                } else {
-                    false
-                };
+            let stopped_commit_owner_pin_is_active = stopped_recovery_topology_common
+                && stopped_committed_owner_topology_shape
+                && assignment_authority::handoff_pin_is_active(
+                    &controller,
+                    &target_fence,
+                    handoff_cut
+                        .as_ref()
+                        .expect("committed drain authority has a handoff checkpoint"),
+                    &format!(
+                        "assignment {} stopped-Commit handoff-pin audit",
+                        snapshot.version
+                    ),
+                    deadline,
+                )
+                .await?;
             let stopped_recovery_topology = stopped_recovery_topology_common
                 && ((ownerless_acquisition_shape && prepared_recovery_fault_is_active)
                     || (stopped_aborted_topology_shape && stopped_abort_round.is_some())
@@ -3400,16 +3397,12 @@ impl LaminarDB {
                     snapshot.version
                 )));
             }
-            let handoff_cut_mismatch = if mode == AssignmentAdoptionMode::LiveTransition
+            let handoff_cut_mismatch = mode == AssignmentAdoptionMode::LiveTransition
                 && !vnodes_requiring_restore.is_empty()
                 && !startup_restore_deferred
-            {
-                guard.as_ref().and_then(
+                && guard.as_ref().and_then(
                     crate::checkpoint_coordinator::CheckpointCoordinator::last_committed_ref,
-                ) != committed_handoff_checkpoint
-            } else {
-                false
-            };
+                ) != committed_handoff_checkpoint;
             if prepared_handoff_cut_mismatch && !handoff_cut_mismatch {
                 // The local checkpoint advanced while the handoff read boundary was released.
                 // Retry so acquired frames are loaded from the now-coherent exact cut.

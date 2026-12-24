@@ -5,12 +5,12 @@
 //! on the compute thread and must be trusted, bounded, and nonblocking. The optional remote
 //! transport is restricted to loopback workers on each database host.
 //!
-//! At-least-once delivery takes any replayable, append-only connector source on an embedded or
-//! single-node database with durable checkpoints. A checkpoint holds state, timers, watermarks and
-//! source cursors of one consistent cut, and a restart replays the input after it. The replay may
-//! interleave independent channels differently, so a restart may publish rows again and, with a
-//! handler that is not deterministic, publish different ones. Clusters and exactly-once delivery
-//! are refused.
+//! At-least-once delivery takes any replayable, append-only connector source, in every runtime
+//! mode with durable checkpoints. A checkpoint holds state, timers, watermarks and source cursors
+//! of one consistent cut, and a restart replays the input after it. The replay may interleave
+//! independent channels differently, so a restart may publish rows again and, with a handler that
+//! is not deterministic, publish different ones. In a cluster each node runs the function for the
+//! keys it owns. Exactly-once delivery is refused.
 
 use std::sync::Arc;
 
@@ -40,6 +40,8 @@ mod replay_tests;
 #[cfg(feature = "benchmark-internals")]
 pub mod benchmark;
 
+#[cfg(feature = "cluster")]
+pub use descriptor::manifests_sha256;
 pub use descriptor::MANIFEST_VERSION;
 pub(crate) use operator::{DroppedInputCounters, ProcessFunctionOperator};
 pub(crate) use schema::canonical_fields;
@@ -47,14 +49,17 @@ pub(crate) use schema::canonical_fields;
 pub(crate) const STATE_CODEC_VERSION: u32 = 3;
 
 /// Execution boundary bound by the function manifest.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProcessRuntime {
     /// Trusted Rust code running on the compute thread.
     NativeRust,
     /// Rust code in a separate worker process over the local reference transport.
     RemoteRust,
     /// Python worker over the local loopback transport.
-    RemotePython,
+    RemotePython {
+        /// Function in the handler file that the worker calls.
+        handler_function: String,
+    },
 }
 
 /// What a record error does. A handler reports one with [`ProcessActivationResult::failed`]; a
@@ -183,7 +188,7 @@ pub enum ProcessCallback {
 }
 
 /// One engine-assigned activation. Local `id` values follow the checkpointed operator sequence;
-/// private cluster execution encodes a checkpointed vnode sequence and its fixed vnode index.
+/// cluster execution encodes a checkpointed vnode sequence and its fixed vnode index.
 /// The key is the canonical partition ABI encoding and must never be rehashed by the handler.
 #[derive(Clone, Debug)]
 pub struct ProcessActivation {

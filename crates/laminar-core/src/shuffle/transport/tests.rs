@@ -2568,7 +2568,7 @@ async fn receiver_refuses_handshakes_bound_to_another_pipeline_identity() {
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(
             error.message(),
-            "shuffle peers are not bound to the same pipeline identity"
+            "shuffle peers do not run the same pipeline and process function handlers"
         );
     }
     client

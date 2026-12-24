@@ -82,8 +82,12 @@ fn expected() -> Vec<ActivityRow> {
 }
 
 async fn finish(processes: &mut [Process]) -> Result<Transcript> {
-    prefix(processes, 7).await?;
-    rows(processes, 5).await?;
+    // One row at a time keeps the callback order fixed: each row's watermark fires the timers
+    // behind it, without waiting for a checkpoint.
+    for (count, published) in [(4, 2), (5, 5), (6, 7), (7, 9)] {
+        prefix(processes, count).await?;
+        rows(processes, published).await?;
+    }
     source_cut(&mut processes[0], "7", 164).await?;
     let transcript = rows(processes, 9).await?;
     assert_eq!(transcript.1, expected());
@@ -128,7 +132,7 @@ async fn restore(
     assert_eq!(resume.channels, [CHANNEL.to_vec()]);
     assert_eq!(held.release.as_ref().unwrap().round, first.round);
     survivor.done(&Command::ClearProcessObservation).await?;
-    survivor.done(&Command::Prefix(7)).await?;
+    survivor.done(&Command::Prefix(4)).await?;
     tokio::time::sleep(Duration::from_millis(150)).await;
     let still = survivor.observe().await?;
     assert!(still.fenced);

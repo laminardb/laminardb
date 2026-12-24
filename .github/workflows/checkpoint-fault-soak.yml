@@ -684,6 +684,23 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs
+          - label: Cluster ALO Python process function (gossip)
+            test: process_function::three_node_process_function_kill9_soak
+            features: cluster,aws,kafka,process-remote
+            candidate: "true"
+            delivery: alo
+            topology: cluster-process-function
+            discovery: gossip
+            emulator: "0"
+            checkpoint_ms: "500"
+            # Every node runs a Python worker for the accounts it owns, through kills, a paused
+            # leader and a node that leaves and rejoins while a partition is silent; every account
+            # must tick each second of event time and close with every row once.
+            rps: "250"
+            visibility_ms: "10000"
+            slo_mode: observe
+            visibility_slo_mode: certify
+            services: seaweedfs redpanda
           - label: Cluster ALO Delta change feed source (gossip)
             test: delta_cdf_source::three_node_delta_cdf_kill9_soak
             features: cluster,aws,kafka,delta-lake-s3
@@ -773,6 +790,15 @@ jobs:
           docker compose -f tests/docker/compose.yml exec -T seaweedfs /bin/sh -c \
             'echo "s3.bucket.create -name laminardb-soak" | weed shell'
 
+      - uses: actions/setup-python@v7
+        if: contains(matrix.features, 'process-remote')
+        with:
+          python-version: '3.13'
+
+      - name: Install the Python process worker's dependencies
+        if: contains(matrix.features, 'process-remote')
+        run: python -m pip install -r python/laminardb_process/requirements.lock
+
       - name: Start Iceberg REST catalog and storage
         if: matrix.iceberg == '1'
         run: docker compose -p laminardb-iceberg-soak -f tests/docker/iceberg-compose.yml up -d --wait --wait-timeout 180
@@ -835,6 +861,7 @@ jobs:
           LAMINAR_SOAK_POSTGRES_PASSWORD: laminar-test-secret
           LAMINAR_SOAK_MONGODB_URI: mongodb://127.0.0.1:27217/?directConnection=true&tls=false
           LAMINAR_SOAK_MONGODB_SOURCE_URI: mongodb://127.0.0.1:27317/?directConnection=true&tls=false
+          LAMINAR_PROCESS_PYTHON: python3
 
       - name: Upload join soak logs
         if: always()

@@ -15,7 +15,7 @@ use laminar_core::cluster::control::{
 use laminar_core::cluster::discovery::NodeId;
 use laminar_core::state::{NodeId as StateNodeId, VnodeRegistry};
 
-use super::tests::{descriptor, input_batch, AccountActivity};
+use super::tests::{descriptor, input_batch, AccountActivity, SlowTicks, TICK_US};
 #[cfg(feature = "process-remote")]
 use super::ProcessRuntime;
 use super::{
@@ -233,12 +233,20 @@ impl runtime::Rig {
     }
 
     async fn finish_suffix(&mut self) {
-        self.available(7);
-        // Timers remain capped by the committed prefix until this source decision is durable.
-        wait_until(|| self.output_ready(5)).await;
-        let (_, index) = self.commit_source_cut("7", 164).await;
+        self.available(5);
+        wait_until(|| self.output_ready(5) || self.output.len() >= 3).await;
+        // A recovered node that owns no source channel holds timers back until a checkpoint's
+        // barrier reports its empty inventory.
+        let (_, index) = self.commit_source_cut("5", 124).await;
         assert_eq!(index.checkpoint_id, 2);
-        wait_until(|| self.output_ready(9)).await;
+        wait_until(|| self.output_ready(5)).await;
+        for (prefix, outputs) in [(6, 7), (7, 9)] {
+            self.available(prefix);
+            wait_until(|| self.output_ready(outputs)).await;
+        }
+        let (_, index) = self.commit_source_cut("7", 164).await;
+        assert_eq!(index.checkpoint_id, 3);
+        assert!(self.output_ready(9));
     }
 
     async fn replay_after_fault(
@@ -259,7 +267,7 @@ impl runtime::Rig {
             peer.probe.hold.store(true, Ordering::Release);
         }
         self.fail.store(true, Ordering::Release);
-        self.available(7);
+        self.available(5);
         wait_until(|| {
             self.peers
                 .iter()
@@ -484,4 +492,55 @@ async fn remote_single_owner_database_round_restores_process_state_and_timer_cut
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_distributed_database_round_restores_process_state_and_timer_cuts() {
     qualify(true, &[7, 8]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_checkpoint_does_not_wait_for_a_timer_catch_up() {
+    const TICKS: usize = 1_000;
+    let start_us = 100_000;
+    let after_the_gap_us = start_us + i64::try_from(TICKS).unwrap() * TICK_US;
+    let ticking = [key_for(0, "a"), key_for(1, "b")];
+    let waiting = [key_for(0, "c"), key_for(1, "d")];
+    let mut rig = runtime::Rig::new(&[7, 8]);
+    rig.batches = Arc::from(vec![
+        input_batch(&[(&ticking[0], 0, start_us), (&ticking[1], 0, start_us)]),
+        input_batch(&[(&waiting[0], 0, after_the_gap_us + TICK_US)]),
+        input_batch(&[
+            (&waiting[0], 0, after_the_gap_us + 2 * TICK_US),
+            (&waiting[1], 0, after_the_gap_us + 2 * TICK_US),
+        ]),
+    ]);
+    let handler = Arc::new(SlowTicks::default());
+    rig.setup_process(
+        SlowTicks::descriptor(),
+        ProcessHandler::Native(Arc::clone(&handler) as _),
+    )
+    .await;
+    rig.available(1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    rig.commit_source_cut("1", 99).await;
+
+    rig.available(2);
+    wait_until(|| ticking.iter().all(|key| !handler.times_of(key).is_empty())).await;
+    // Both nodes keep these rows behind their catch-up.
+    rig.available(3);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after_the_gap_ms = after_the_gap_us / 1_000;
+    rig.commit_source_cut("3", after_the_gap_ms + 1).await;
+    for key in &ticking {
+        assert!(handler.times_of(key).len() < TICKS, "the cut waited");
+    }
+
+    wait_until(|| {
+        ticking
+            .iter()
+            .all(|key| handler.times_of(key).len() > TICKS)
+    })
+    .await;
+    for key in &ticking {
+        let expected =
+            (1..=TICKS + 1).map(|tick| start_us + i64::try_from(tick).unwrap() * TICK_US);
+        assert!(handler.times_of(key).into_iter().eq(expected), "{key}");
+    }
+    assert_eq!(rig.close().await, Vec::<String>::new());
 }

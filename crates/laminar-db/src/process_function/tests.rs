@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{
     Array, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
@@ -106,12 +107,50 @@ fn manifest_round_trips_supported_arrow_types_and_binds_semantics() {
 }
 
 #[test]
+fn only_a_python_manifest_names_its_handler_function() {
+    let native = descriptor();
+    let python = ProcessFunctionDescriptor {
+        runtime: ProcessRuntime::RemotePython {
+            handler_function: "handle".into(),
+        },
+        ..descriptor()
+    };
+    let bytes = python.to_manifest_json().unwrap();
+    let restored = ProcessFunctionDescriptor::from_manifest_json(&bytes).unwrap();
+    assert_eq!(restored.runtime, python.runtime);
+    let renamed = ProcessFunctionDescriptor {
+        runtime: ProcessRuntime::RemotePython {
+            handler_function: "renamed".into(),
+        },
+        ..descriptor()
+    };
+    assert_ne!(renamed.to_manifest_json().unwrap(), bytes);
+
+    for (descriptor, handler_function) in [
+        (&python, None),
+        (&python, Some("")),
+        (&python, Some("handler:handle")),
+        (&native, Some("handle")),
+    ] {
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&descriptor.to_manifest_json().unwrap()).unwrap();
+        manifest["handler_function"] = handler_function.into();
+        let error =
+            ProcessFunctionDescriptor::from_manifest_json(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap_err();
+        assert!(error.to_string().contains("handler"), "{error}");
+    }
+}
+
+#[test]
 fn state_contract_covers_the_state_and_not_the_handler() {
     let original = descriptor();
     let contract = original.state_contract_sha256().unwrap();
 
     let mut upgraded = original.clone();
-    upgraded.runtime = ProcessRuntime::RemotePython;
+    upgraded.runtime = ProcessRuntime::RemotePython {
+        handler_function: "handle".into(),
+    };
     upgraded.implementation_digest = "b".repeat(64);
     upgraded.timer_names.push("another_timer".into());
     upgraded.limits.max_output_rows -= 1;
@@ -506,6 +545,73 @@ fn source(rows: &[(&str, i64, i64)]) -> FxHashMap<Arc<str>, Vec<RecordBatch>> {
     let mut source = FxHashMap::default();
     source.insert(Arc::from("events"), vec![input_batch(rows)]);
     source
+}
+
+pub(crate) const TICK_US: i64 = 1_000;
+
+/// One slow timer callback per key for every period the watermark passes, with its key and time.
+#[derive(Default)]
+pub(crate) struct SlowTicks(parking_lot::Mutex<Vec<(String, i64)>>);
+
+impl SlowTicks {
+    pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
+        let mut binding = descriptor();
+        binding.timer_names = vec!["tick".into()];
+        binding.limits.max_timer_callbacks_per_step = 16;
+        binding
+    }
+
+    pub(crate) fn fired(&self) -> usize {
+        self.0.lock().len()
+    }
+
+    pub(crate) fn times_of(&self, key: &str) -> Vec<i64> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|(fired, _)| fired == key)
+            .map(|(_, at_us)| *at_us)
+            .collect()
+    }
+
+    pub(crate) async fn begin(&self) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.fired() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+impl NativeProcessFunction for SlowTicks {
+    fn invoke(
+        &self,
+        activations: &[ProcessActivation],
+    ) -> Result<Vec<ProcessActivationResult>, DbError> {
+        Ok(activations
+            .iter()
+            .map(|activation| {
+                if matches!(activation.callback, ProcessCallback::Timer { .. }) {
+                    std::thread::sleep(Duration::from_millis(1));
+                    self.0
+                        .lock()
+                        .push((activation.key_text.clone(), activation.event_time_us));
+                }
+                ProcessActivationResult {
+                    activation_id: activation.id,
+                    value: ValueMutation::Set(0),
+                    timers: vec![TimerOperation::Set {
+                        name: "tick".into(),
+                        at_us: activation.event_time_us + TICK_US,
+                    }],
+                    output: Vec::new(),
+                    error: None,
+                }
+            })
+            .collect())
+    }
 }
 
 pub(crate) fn materialize(
@@ -937,11 +1043,48 @@ async fn due_timers_remain_scheduled_after_callback_limit() {
     assert_eq!(totals(&first["activity"]), vec![1]);
     assert!(graph.has_deferred_work());
     assert!(graph.has_runnable_deferred_work());
+    assert!(
+        !graph.has_runnable_drain_work(),
+        "a drain leaves due timers to the cut, so it has nothing to run"
+    );
     let second = graph
         .execute_cycle(&FxHashMap::default(), 112, None)
         .await
         .unwrap();
     assert_eq!(totals(&second["activity"]), vec![2]);
+    assert!(!graph.has_deferred_work());
+}
+
+#[tokio::test]
+async fn a_watermark_that_arrives_during_a_timer_catch_up_is_applied_after_it() {
+    let mut binding = descriptor();
+    binding.limits.max_timer_callbacks_per_step = 1;
+    let mut graph = build_graph(binding, Arc::new(AccountActivity))
+        .initialize_managed_state()
+        .await
+        .unwrap();
+    let rows = source(&[("a", 1, 100_000), ("b", 2, 101_000), ("c", 3, 108_000)]);
+    graph.execute_cycle(&rows, 105, None).await.unwrap();
+
+    let mut fired = Vec::new();
+    for watermark in [112, 120] {
+        let output = graph
+            .execute_cycle(&FxHashMap::default(), watermark, None)
+            .await
+            .unwrap();
+        fired.extend(totals(&output["activity"]));
+    }
+    assert_eq!(
+        fired,
+        [1, 2],
+        "the second step continues the first catch-up"
+    );
+    assert!(graph.has_runnable_deferred_work(), "120 still waits");
+    let output = graph
+        .execute_cycle(&FxHashMap::default(), 120, None)
+        .await
+        .unwrap();
+    assert_eq!(totals(&output["activity"]), [3]);
     assert!(!graph.has_deferred_work());
 }
 
@@ -1263,7 +1406,7 @@ async fn native_function_emits_through_running_database() {
         .unwrap()
         .push_arrow(input_batch(&[("a", 60, 100_000), ("b", 5, 101_000)]))
         .unwrap();
-    let rows = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let rows = tokio::time::timeout(Duration::from_secs(3), async {
         let mut values = Vec::new();
         while values.len() < 2 {
             match portal.next_frame().await {
@@ -1277,7 +1420,7 @@ async fn native_function_emits_through_running_database() {
     .await
     .unwrap();
     assert_eq!(rows, vec![60, 5]);
-    let forwarded = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let forwarded = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match downstream.next_frame().await {
                 Some(PortalFrame::Batch { batch, .. }) => break batch,
@@ -1299,12 +1442,12 @@ async fn native_function_emits_through_running_database() {
 }
 
 pub(super) async fn wait_for_fault(db: &LaminarDB) -> String {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(fault) = db.last_fault() {
                 return fault;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -1315,7 +1458,7 @@ pub(super) async fn received_rows(
     portal: &mut SubscriptionPortal,
     rows: usize,
 ) -> Vec<RecordBatch> {
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         let mut batches = Vec::new();
         while batches.iter().map(RecordBatch::num_rows).sum::<usize>() < rows {
             match portal.next_frame().await {
@@ -1410,7 +1553,7 @@ async fn native_function_restores_from_database_checkpoint() {
         .unwrap()
         .push_arrow(input_batch(&[("a", 60, 100_000)]))
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match first_portal.next_frame().await {
                 Some(PortalFrame::Batch { .. }) => break,
@@ -1436,7 +1579,7 @@ async fn native_function_restores_from_database_checkpoint() {
         .unwrap()
         .push_arrow(input_batch(&[("a", 50, 102_000)]))
         .unwrap();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match portal.next_frame().await {
                 Some(PortalFrame::Batch { batch, .. }) => break batch,
@@ -1454,7 +1597,7 @@ async fn native_function_restores_from_database_checkpoint() {
         .push_arrow(input_batch(&[("b", 1, 115_000)]))
         .unwrap();
     let mut seen = Vec::new();
-    let timer = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let timer = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match portal.next_frame().await {
                 Some(PortalFrame::Batch { batch, .. }) => {
@@ -1674,6 +1817,37 @@ mod vnode_transition {
             operator.finish_vnode_transition();
             operator
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_handler_version_continues_the_state_of_a_stopped_cluster() {
+        let fixture = Fixture::new(descriptor()).await;
+        let mut upgraded = descriptor();
+        upgraded.implementation_digest = "b".repeat(64);
+        upgraded.timer_names.push("second".into());
+        let mut operator = fixture.installed_operator(upgraded.clone());
+        let output = operator
+            .process_with_frontiers(
+                &[vec![input_batch(&[("a", 1, 106_000)])]],
+                &[InputFrontier {
+                    watermark: Some(106),
+                    idle: false,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(totals(&output), [111]);
+
+        upgraded.timer_names = vec!["second".into()];
+        let mut operator =
+            ProcessFunctionOperator::new(upgraded, Arc::new(AccountActivity), 256).unwrap();
+        let error = fixture.bootstrap(&mut operator).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no longer declares timer 'inactive'"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -2014,7 +2188,7 @@ mod vnode_transition {
             ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 256).unwrap();
         let before = image(&mut operator);
         let target = fence(7, &vec![NodeId(7); 256]);
-        for change in 0..5 {
+        for change in 0..4 {
             let mut frames = fixture.original.clone();
             frames.push((vnode("c"), fixture.acquired.clone()));
             frames.sort_unstable_by_key(|(vnode, _)| *vnode);
@@ -2029,12 +2203,6 @@ mod vnode_transition {
                 1 => whole.push(whole[0].clone()),
                 2 => whole[1].0 = 9,
                 3 => {
-                    let mut metadata: serde_json::Value =
-                        serde_json::from_slice(&whole[1].1).unwrap();
-                    metadata["watermark_us"] = serde_json::json!(104_000);
-                    whole[1].1 = serde_json::to_vec(&metadata).unwrap();
-                }
-                4 => {
                     let mut metadata: serde_json::Value =
                         serde_json::from_slice(&whole[1].1).unwrap();
                     metadata["next_timer_generation"] = serde_json::json!(0);
@@ -2128,22 +2296,32 @@ mod vnode_transition {
     }
 
     #[tokio::test]
-    async fn transfer_rejects_donor_cut_mismatch_without_revoking_live_state() {
-        let fixture = Fixture::new(descriptor()).await;
+    async fn a_live_transfer_continues_from_the_lowest_watermark() {
+        let mut fixture = Fixture::new(descriptor()).await;
         let mut operator = fixture.installed_operator(descriptor());
-        let before = image(&mut operator);
-        let mut invalid = fixture.clone();
         let mut metadata: serde_json::Value =
-            serde_json::from_slice(&invalid.acquired_metadata).unwrap();
-        metadata["watermark_us"] = serde_json::json!(104_000);
-        invalid.acquired_metadata = serde_json::to_vec(&metadata).unwrap();
-        assert!(invalid
-            .transfer(&mut operator)
-            .unwrap_err()
-            .to_string()
-            .contains("watermarks"));
-        assert_eq!(image(&mut operator), before);
-        assert_eq!(operator.managed_state_accounting().unwrap().prepared, 0);
+            serde_json::from_slice(&fixture.acquired_metadata).unwrap();
+        assert_eq!(metadata["watermark_us"], 105_000);
+        metadata["watermark_us"] = serde_json::json!(103_000);
+        fixture.acquired_metadata = serde_json::to_vec(&metadata).unwrap();
+        fixture.transfer(&mut operator).unwrap();
+        operator.publish_vnode_transition();
+        operator.finish_vnode_transition();
+        let output = operator
+            .process_with_frontiers(
+                &[vec![input_batch(&[
+                    ("a", 1, 104_000),
+                    ("c", 1, 104_000),
+                    ("c", 1, 102_000),
+                ])]],
+                &[InputFrontier {
+                    watermark: Some(104),
+                    idle: false,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(totals(&output), vec![111, 10]);
     }
 
     #[tokio::test]
@@ -2503,7 +2681,6 @@ mod shared_checkpoint {
 #[cfg(feature = "process-remote")]
 pub(crate) mod remote_pipeline {
     use std::path::Path;
-    use std::time::Duration;
 
     use async_trait::async_trait;
     use laminar_connectors::checkpoint::SourceCheckpoint;
@@ -2605,7 +2782,6 @@ pub(crate) mod remote_pipeline {
             python: python.into(),
             manifest: example.join("manifest.json"),
             handler_file: example.join("handler.py"),
-            function: "handle".into(),
             python_paths,
             max_in_flight: 2,
             timeout: Duration::from_secs(5),
@@ -4507,7 +4683,6 @@ def handle(activations):
             python: "python".into(),
             manifest: example.join("manifest.json"),
             handler_file: changed,
-            function: "handle".into(),
             python_paths: Vec::new(),
             max_in_flight: 1,
             timeout: Duration::from_secs(1),
