@@ -15,14 +15,9 @@ pub fn location(path: &Path) -> String {
 }
 
 /// Child role: run `statements` with `delivery` and checkpoints every 200 ms under `storage`,
-/// each bounded by `checkpoint_timeout` when one is given, until the parent kills this process.
-pub async fn run_until_killed(
-    storage: &Path,
-    statements: &[String],
-    delivery: DeliveryGuarantee,
-    checkpoint_timeout: Option<Duration>,
-) {
-    let db = open(storage, delivery, checkpoint_timeout).await;
+/// until the parent kills this process.
+pub async fn run_until_killed(storage: &Path, statements: &[String], delivery: DeliveryGuarantee) {
+    let db = open(storage, delivery).await;
     for statement in statements {
         execute(&db, statement).await;
     }
@@ -33,18 +28,11 @@ pub async fn run_until_killed(
 const LOCK_WAIT: Duration = Duration::from_secs(60);
 
 /// Open a database that checkpoints every 200 ms under `storage`.
-pub async fn open(
-    storage: &Path,
-    delivery: DeliveryGuarantee,
-    checkpoint_timeout: Option<Duration>,
-) -> Arc<LaminarDB> {
-    let timeout_ms = checkpoint_timeout
-        .map(|timeout| u64::try_from(timeout.as_millis()).expect("checkpoint timeout in ms"));
+pub async fn open(storage: &Path, delivery: DeliveryGuarantee) -> Arc<LaminarDB> {
     LaminarDB::builder()
         .storage_dir(storage)
         .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
             interval_ms: Some(200),
-            timeout_ms,
             ..Default::default()
         })
         .delivery_guarantee(delivery)

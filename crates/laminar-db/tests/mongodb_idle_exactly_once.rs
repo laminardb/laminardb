@@ -138,7 +138,6 @@ async fn idle_child_pipeline() {
         &dir.join("storage"),
         &event_time.statements(&database, &dir),
         laminar_db::DeliveryGuarantee::ExactlyOnce,
-        None,
     )
     .await;
 }

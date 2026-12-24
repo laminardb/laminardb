@@ -157,7 +157,7 @@ async fn process_function_child_pipeline() {
     ) else {
         return;
     };
-    let db = open(&dir, DeliveryGuarantee::AtLeastOnce, None).await;
+    let db = open(&dir, DeliveryGuarantee::AtLeastOnce).await;
     let source = format!(
         "CREATE SOURCE events (account VARCHAR NOT NULL, id BIGINT NOT NULL, \
          ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
