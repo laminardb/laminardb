@@ -432,7 +432,9 @@ impl Topics {
 fn write_handler(dir: &Path, handler: &str) -> PathBuf {
     let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
     let descriptor = ProcessFunctionDescriptor {
-        runtime: ProcessRuntime::RemotePython,
+        runtime: ProcessRuntime::RemotePython {
+            handler_function: "handle".into(),
+        },
         function_id: "account_ticks".into(),
         pipeline_state_id: "account_ticks_v1".into(),
         implementation_digest: format!("{:x}", Sha256::digest(handler)),
@@ -486,7 +488,6 @@ FROM KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{input}', 'group.id' =
 """
 manifest = "{manifest}"
 handler_file = "{dir}/account_ticks.py"
-function = "handle"
 python = "{python}"
 python_paths = ["{sdk}"]
 

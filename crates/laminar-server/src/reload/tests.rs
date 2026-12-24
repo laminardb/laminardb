@@ -448,7 +448,6 @@ output = "activity"
 source_sql = "CREATE SOURCE events (id BIGINT)"
 manifest = "manifest.json"
 handler_file = "handler.py"
-function = "handle"
 "#,
     )
     .unwrap()

@@ -125,7 +125,6 @@ output = "activity"
 source_sql = {source_sql}
 manifest = {manifest}
 handler_file = {handler}
-function = "handle"
 python = {python}
 python_paths = [{python_paths}]
 max_in_flight = 2

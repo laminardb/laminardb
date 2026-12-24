@@ -15,7 +15,7 @@ use self::step_output::StepOutput;
 use self::timers::{DueTimer, RegisteredTimer, RowsBehindTimers};
 use super::{
     NativeProcessFunction, ProcessActivation, ProcessCallback, ProcessFunctionDescriptor,
-    ProcessHandler, ValueState,
+    ProcessHandler, ProcessRuntime, ValueState,
 };
 use crate::error::DbError;
 use crate::log_throttle::LogThrottle;
@@ -337,6 +337,12 @@ fn charged_key(key: &[u8], state: &KeyState) -> Result<usize, DbError> {
         .ok_or_else(|| DbError::BackpressureFail("process state byte accounting overflow".into()))
 }
 
+fn is_python_identifier(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 pub(super) fn validate_descriptor(
     descriptor: &ProcessFunctionDescriptor,
 ) -> Result<(PartitionKeyCodecV1, Vec<usize>, usize, usize), DbError> {
@@ -360,6 +366,13 @@ pub(super) fn validate_descriptor(
     {
         return Err(DbError::InvalidOperation(
             "invalid process function identity, state name, or SHA-256 digest".into(),
+        ));
+    }
+    if matches!(&descriptor.runtime, ProcessRuntime::RemotePython { handler_function }
+        if !is_python_identifier(handler_function))
+    {
+        return Err(DbError::InvalidOperation(
+            "the handler function of a Python process function must be an ASCII identifier".into(),
         ));
     }
     let limits = descriptor.limits;

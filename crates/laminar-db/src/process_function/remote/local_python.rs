@@ -27,10 +27,8 @@ pub struct LocalPythonWorkerConfig {
     pub python: PathBuf,
     /// Canonical descriptor manifest consumed by the worker.
     pub manifest: PathBuf,
-    /// Top-level Python module file containing the handler function.
+    /// Top-level Python module file containing the manifest's handler function.
     pub handler_file: PathBuf,
-    /// Function name exported by `handler_file`.
-    pub function: String,
     /// Explicit import roots for the SDK and handler dependencies, at most 15. The child does not
     /// inherit the host's `PYTHONPATH` or Python user site.
     pub python_paths: Vec<PathBuf>,
@@ -59,7 +57,6 @@ pub struct LocalPythonWorker {
 struct VerifiedLaunch {
     manifest: PathBuf,
     handler_file: PathBuf,
-    module: String,
     descriptor: ProcessFunctionDescriptor,
     /// The handler's directory, then the configured roots.
     import_roots: Vec<PathBuf>,
@@ -97,27 +94,21 @@ impl VerifiedLaunch {
             || config.max_in_flight > MAX_IN_FLIGHT
             || config.timeout < Duration::from_millis(1)
             || config.timeout > Duration::from_secs(30)
-            || !is_python_identifier(&config.function)
             || config.python_paths.len() > MAX_PYTHON_PATHS
         {
             return Err(DbError::InvalidOperation(
-                "invalid local process worker limits, import roots or handler function".into(),
+                "invalid local process worker limits or import roots".into(),
             ));
         }
         let manifest = resolve(&config.manifest, "process manifest")?;
         let handler_file = resolve(&config.handler_file, "process handler")?;
-        let module = handler_file
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .filter(|name| is_python_identifier(name))
-            .ok_or_else(|| DbError::InvalidOperation("invalid Python handler filename".into()))?;
         if handler_file.extension().and_then(|ext| ext.to_str()) != Some("py") {
             return Err(DbError::InvalidOperation(
                 "local Python handler must be a .py file".into(),
             ));
         }
         let descriptor = read_manifest(&manifest)?;
-        if descriptor.runtime != ProcessRuntime::RemotePython {
+        if !matches!(descriptor.runtime, ProcessRuntime::RemotePython { .. }) {
             return Err(DbError::Unsupported(
                 "local Python worker requires a Python process descriptor".into(),
             ));
@@ -127,7 +118,6 @@ impl VerifiedLaunch {
                 "Python handler file digest differs from its manifest".into(),
             ));
         }
-        let module = module.to_string();
         let handler_directory = handler_file
             .parent()
             .ok_or_else(|| DbError::InvalidOperation("Python handler has no parent".into()))?;
@@ -138,7 +128,6 @@ impl VerifiedLaunch {
         Ok(Self {
             manifest,
             handler_file,
-            module,
             descriptor,
             import_roots,
         })
@@ -154,11 +143,7 @@ impl VerifiedLaunch {
             .current_dir(&self.import_roots[0])
             .arg("--manifest")
             .arg(&self.manifest)
-            .args([
-                "--handler",
-                &format!("{}:{}", self.module, config.function),
-                "--handler-file",
-            ])
+            .arg("--handler-file")
             .arg(&self.handler_file)
             .args(["--bind", "127.0.0.1:0", "--max-in-flight"])
             .arg(config.max_in_flight.to_string())
@@ -417,10 +402,4 @@ async fn observe_child(child: &mut Child, cancel: &CancellationToken) -> Result<
             stop_child(child).await
         }
     }
-}
-
-fn is_python_identifier(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }

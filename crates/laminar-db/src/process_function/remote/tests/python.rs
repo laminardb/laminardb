@@ -30,7 +30,6 @@ impl PythonWorker {
     async fn start(
         python: &str,
         descriptor: &ProcessFunctionDescriptor,
-        handler: &str,
         max_in_flight: usize,
         marker: Option<&std::path::Path>,
     ) -> Self {
@@ -41,7 +40,7 @@ impl PythonWorker {
             .join("../../python/laminardb_process")
             .canonicalize()
             .unwrap();
-        let mut paths = vec![package.clone(), package.join("tests")];
+        let mut paths = vec![package.clone()];
         if let Some(dependencies) = std::env::var_os("LAMINAR_PROCESS_PYTHON_DEPS") {
             paths.push(PathBuf::from(dependencies));
         }
@@ -53,13 +52,9 @@ impl PythonWorker {
         command
             .args(["-m", "laminardb_process.worker", "--manifest"])
             .arg(&manifest)
-            .args([
-                "--handler",
-                handler,
-                "--bind",
-                "127.0.0.1:0",
-                "--max-in-flight",
-            ])
+            .arg("--handler-file")
+            .arg(package.join("tests/conformance_handlers.py"))
+            .args(["--bind", "127.0.0.1:0", "--max-in-flight"])
             .arg(max_in_flight.to_string())
             .env("PYTHONPATH", python_path)
             .stdout(Stdio::piped())
@@ -92,9 +87,17 @@ impl PythonWorker {
     }
 }
 
-fn python_descriptor() -> ProcessFunctionDescriptor {
+fn python_descriptor(handler_function: &str) -> ProcessFunctionDescriptor {
     let mut descriptor = descriptor();
-    descriptor.runtime = ProcessRuntime::RemotePython;
+    descriptor.runtime = ProcessRuntime::RemotePython {
+        handler_function: handler_function.into(),
+    };
+    descriptor.implementation_digest = format!(
+        "{:x}",
+        Sha256::digest(include_bytes!(
+            "../../../../../../python/laminardb_process/tests/conformance_handlers.py"
+        ))
+    );
     descriptor
 }
 
@@ -104,7 +107,12 @@ fn quickstart_manifest_is_canonical_and_binds_example_handler() {
     let raw = std::fs::read(example.join("manifest.json")).unwrap();
     let canonical = raw.strip_suffix(b"\n").unwrap_or(&raw);
     let descriptor = ProcessFunctionDescriptor::from_manifest_json(canonical).unwrap();
-    assert_eq!(descriptor.runtime, ProcessRuntime::RemotePython);
+    assert_eq!(
+        descriptor.runtime,
+        ProcessRuntime::RemotePython {
+            handler_function: "handle".into()
+        }
+    );
     assert_eq!(descriptor.to_manifest_json().unwrap(), canonical);
     let handler = std::fs::read(example.join("handler.py")).unwrap();
     assert_eq!(
@@ -118,15 +126,8 @@ async fn python_worker_exchanges_state_outputs_and_timer_callbacks() {
     let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
         return;
     };
-    let descriptor = python_descriptor();
-    let worker = PythonWorker::start(
-        &python,
-        &descriptor,
-        "conformance_handlers:accumulate",
-        2,
-        None,
-    )
-    .await;
+    let descriptor = python_descriptor("accumulate");
+    let worker = PythonWorker::start(&python, &descriptor, 2, None).await;
     let client = RemoteProcessClient::connect_loopback(
         &worker.endpoint,
         descriptor,
@@ -180,15 +181,8 @@ async fn python_worker_is_invariant_to_distinct_key_batching_and_order() {
     let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
         return;
     };
-    let descriptor = python_descriptor();
-    let worker = PythonWorker::start(
-        &python,
-        &descriptor,
-        "conformance_handlers:accumulate",
-        2,
-        None,
-    )
-    .await;
+    let descriptor = python_descriptor("accumulate");
+    let worker = PythonWorker::start(&python, &descriptor, 2, None).await;
     let client = RemoteProcessClient::connect_loopback(
         &worker.endpoint,
         descriptor,
@@ -219,15 +213,8 @@ async fn python_worker_distinguishes_absent_null_and_present_state() {
     let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
         return;
     };
-    let descriptor = python_descriptor();
-    let worker = PythonWorker::start(
-        &python,
-        &descriptor,
-        "conformance_handlers:state_variants",
-        2,
-        None,
-    )
-    .await;
+    let descriptor = python_descriptor("state_variants");
+    let worker = PythonWorker::start(&python, &descriptor, 2, None).await;
     let client = RemoteProcessClient::connect_loopback(
         &worker.endpoint,
         descriptor,
@@ -286,17 +273,10 @@ async fn python_worker_round_trips_scalar_types_and_nulls() {
             true,
         ),
     ]));
-    let mut descriptor = python_descriptor();
+    let mut descriptor = python_descriptor("echo_types");
     descriptor.input_schema = schema.clone();
     descriptor.output_schema = schema.clone();
-    let worker = PythonWorker::start(
-        &python,
-        &descriptor,
-        "conformance_handlers:echo_types",
-        2,
-        None,
-    )
-    .await;
+    let worker = PythonWorker::start(&python, &descriptor, 2, None).await;
     let client = RemoteProcessClient::connect_loopback(
         &worker.endpoint,
         descriptor,
@@ -467,15 +447,8 @@ async fn python_worker_rejects_manifest_mismatch_and_truncated_ipc() {
     let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
         return;
     };
-    let descriptor = python_descriptor();
-    let worker = PythonWorker::start(
-        &python,
-        &descriptor,
-        "conformance_handlers:accumulate",
-        2,
-        None,
-    )
-    .await;
+    let descriptor = python_descriptor("accumulate");
+    let worker = PythonWorker::start(&python, &descriptor, 2, None).await;
     let mut wrong = descriptor.clone();
     wrong.implementation_digest = "c".repeat(64);
     let wrong_client =
@@ -551,17 +524,10 @@ async fn python_calls_wait_for_the_handler_of_a_cancelled_call() {
     let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
         return;
     };
-    let descriptor = python_descriptor();
+    let descriptor = python_descriptor("blocking");
     let marker_dir = tempfile::tempdir().unwrap();
     let marker = marker_dir.path().join("started.txt");
-    let worker = PythonWorker::start(
-        &python,
-        &descriptor,
-        "conformance_handlers:blocking",
-        1,
-        Some(&marker),
-    )
-    .await;
+    let worker = PythonWorker::start(&python, &descriptor, 1, Some(&marker)).await;
     let client = RemoteProcessClient::connect_loopback(
         &worker.endpoint,
         descriptor.clone(),
@@ -622,7 +588,7 @@ async fn python_calls_wait_for_the_handler_of_a_cancelled_call() {
 
     let client = RemoteProcessClient::connect_loopback(
         &worker.endpoint,
-        python_descriptor(),
+        python_descriptor("blocking"),
         1,
         Duration::from_secs(5),
     )

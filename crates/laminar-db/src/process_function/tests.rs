@@ -107,12 +107,50 @@ fn manifest_round_trips_supported_arrow_types_and_binds_semantics() {
 }
 
 #[test]
+fn only_a_python_manifest_names_its_handler_function() {
+    let native = descriptor();
+    let python = ProcessFunctionDescriptor {
+        runtime: ProcessRuntime::RemotePython {
+            handler_function: "handle".into(),
+        },
+        ..descriptor()
+    };
+    let bytes = python.to_manifest_json().unwrap();
+    let restored = ProcessFunctionDescriptor::from_manifest_json(&bytes).unwrap();
+    assert_eq!(restored.runtime, python.runtime);
+    let renamed = ProcessFunctionDescriptor {
+        runtime: ProcessRuntime::RemotePython {
+            handler_function: "renamed".into(),
+        },
+        ..descriptor()
+    };
+    assert_ne!(renamed.to_manifest_json().unwrap(), bytes);
+
+    for (descriptor, handler_function) in [
+        (&python, None),
+        (&python, Some("")),
+        (&python, Some("handler:handle")),
+        (&native, Some("handle")),
+    ] {
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&descriptor.to_manifest_json().unwrap()).unwrap();
+        manifest["handler_function"] = handler_function.into();
+        let error =
+            ProcessFunctionDescriptor::from_manifest_json(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap_err();
+        assert!(error.to_string().contains("handler"), "{error}");
+    }
+}
+
+#[test]
 fn state_contract_covers_the_state_and_not_the_handler() {
     let original = descriptor();
     let contract = original.state_contract_sha256().unwrap();
 
     let mut upgraded = original.clone();
-    upgraded.runtime = ProcessRuntime::RemotePython;
+    upgraded.runtime = ProcessRuntime::RemotePython {
+        handler_function: "handle".into(),
+    };
     upgraded.implementation_digest = "b".repeat(64);
     upgraded.timer_names.push("another_timer".into());
     upgraded.limits.max_output_rows -= 1;
@@ -2744,7 +2782,6 @@ pub(crate) mod remote_pipeline {
             python: python.into(),
             manifest: example.join("manifest.json"),
             handler_file: example.join("handler.py"),
-            function: "handle".into(),
             python_paths,
             max_in_flight: 2,
             timeout: Duration::from_secs(5),
@@ -4646,7 +4683,6 @@ def handle(activations):
             python: "python".into(),
             manifest: example.join("manifest.json"),
             handler_file: changed,
-            function: "handle".into(),
             python_paths: Vec::new(),
             max_in_flight: 1,
             timeout: Duration::from_secs(1),

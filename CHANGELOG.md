@@ -43,8 +43,15 @@
 - Process functions: the manifest is now version 2, and a version 1 manifest is refused with a
   message that names both versions. To upgrade a manifest, set `version` to 2, put
   `"record_error_policy":"fail"` in the place of `late_event_policy`, and remove `determinism`,
-  `python_environment`, `input_changelog`, `output_changelog` and `state_codec_version`. In Rust,
-  `ProcessFunctionDescriptor` no longer has `version`.
+  `python_environment`, `input_changelog`, `output_changelog` and `state_codec_version`. For a
+  Python function, put `"handler_function":"handle"`, with the function's own name, directly after
+  `implementation_digest`. In Rust, `ProcessFunctionDescriptor` no longer has `version`.
+- Process functions: `handler_function` in the manifest replaces `function` in `[[process_function]]`,
+  and a configuration that still has `function` is refused. Cluster nodes that name different
+  functions therefore do not run together. In Rust, `LocalPythonWorkerConfig` no longer has
+  `function`, and `ProcessRuntime::RemotePython` holds the name, so `ProcessRuntime` is not `Copy`.
+- Process functions: a worker that you start yourself needs `--handler-file handler.py` instead of
+  `--handler module:callable`. It always checks the digest of the file.
 - Process functions: a checkpoint no longer binds the handler. After a stop (in a cluster, of every
   node) a new handler version continues the state of the previous one, with other limits or timer
   names if needed. The function id, `pipeline_state_id`, schemas, key, event-time columns and state

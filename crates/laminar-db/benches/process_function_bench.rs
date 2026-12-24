@@ -233,7 +233,6 @@ fn python_end_to_end(criterion: &mut Criterion) {
                 python: python.clone().into(),
                 manifest: example.join("manifest.json"),
                 handler_file: example.join("handler.py"),
-                function: "handle".into(),
                 python_paths: vec![repository.join("python/laminardb_process")],
                 max_in_flight: 2,
                 timeout: std::time::Duration::from_secs(5),

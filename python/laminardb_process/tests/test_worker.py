@@ -36,6 +36,7 @@ def manifest_bytes() -> bytes:
         "function_id": "unit_test",
         "pipeline_state_id": "unit_test_pipeline",
         "implementation_digest": "a" * 64,
+        "handler_function": "handle",
         "partitioning_abi": 2,
         "record_error_policy": "fail",
         "value_state_name": "value",
@@ -52,6 +53,17 @@ def manifest_bytes() -> bytes:
     }).encode()
 
 
+def write_handler(directory: str, source: str, digest: str | None = None) -> tuple[Path, Path]:
+    """Write a handler file and a manifest with its digest, or with ``digest``. Return both paths."""
+    handler = Path(directory) / "handler.py"
+    handler.write_text(source, encoding="utf-8")
+    data = json.loads(manifest_bytes())
+    data["implementation_digest"] = digest or sha256(handler.read_bytes()).hexdigest()
+    manifest = Path(directory) / "manifest.json"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    return handler, manifest
+
+
 @contextmanager
 def held_worker():
     """A worker with one call slot, whose handler prints ENTERED and returns after a byte on stdin.
@@ -59,24 +71,19 @@ def held_worker():
     Yields the process, a function that reads its next output line, and one that calls it.
     """
     with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as reader:
-        handler = Path(directory) / "handler.py"
-        handler.write_text(
+        handler, manifest_file = write_handler(
+            directory,
             "import sys\nfrom laminardb_process import ActivationResult\n"
             "def handle(activations):\n"
             "    print('ENTERED', flush=True)\n"
             "    if sys.stdin.buffer.read(1) != b'x':\n"
             "        raise RuntimeError('missing release')\n"
             "    return tuple(ActivationResult(a.id) for a in activations)\n",
-            encoding="utf-8",
         )
-        data = json.loads(manifest_bytes())
-        data["implementation_digest"] = sha256(handler.read_bytes()).hexdigest()
-        manifest_file = Path(directory) / "manifest.json"
-        manifest_file.write_text(json.dumps(data), encoding="utf-8")
         manifest = Manifest.from_bytes(manifest_file.read_bytes())
         process = subprocess.Popen(
             [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest_file),
-             "--handler", "handler:handle", "--handler-file", str(handler), "--max-in-flight", "1"],
+             "--handler-file", str(handler), "--max-in-flight", "1"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
         )
 
@@ -164,15 +171,10 @@ class WorkerBoundaryTests(unittest.TestCase):
 
     def _assert_exits_with_its_host(self, source: str, last_line: bytes) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            handler = Path(directory) / "handler.py"
-            handler.write_text(source, encoding="utf-8")
-            data = json.loads(manifest_bytes())
-            data["implementation_digest"] = sha256(handler.read_bytes()).hexdigest()
-            manifest = Path(directory) / "manifest.json"
-            manifest.write_text(json.dumps(data), encoding="utf-8")
+            handler, manifest = write_handler(directory, source)
             with subprocess.Popen(
                 [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
-                 "--handler", "handler:handle", "--handler-file", str(handler), "--exit-on-stdin-close"],
+                 "--handler-file", str(handler), "--exit-on-stdin-close"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             ) as process:
                 try:
@@ -183,31 +185,20 @@ class WorkerBoundaryTests(unittest.TestCase):
                 finally:
                     process.kill()
 
-    def test_worker_rejects_handler_from_another_file(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            manifest = Path(directory) / "manifest.json"
-            manifest.write_bytes(manifest_bytes())
-            result = subprocess.run(
-                [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
-                 "--handler", "laminardb_process.worker:main", "--handler-file", __file__],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("handler module differs", result.stderr)
-
-    def test_worker_rejects_changed_handler_source(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            manifest = Path(directory) / "manifest.json"
-            manifest.write_bytes(manifest_bytes())
-            handler = Path(directory) / "handler.py"
-            handler.write_text("def handle(_):\n    return ()\n", encoding="utf-8")
-            result = subprocess.run(
-                [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
-                 "--handler", "handler:handle", "--handler-file", str(handler)],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("handler file digest differs", result.stderr)
+    def test_worker_rejects_a_handler_that_its_manifest_does_not_bind(self) -> None:
+        for source, digest, reason in (
+            ("def handle(_):\n    return ()\n", "a" * 64, "handler file digest differs"),
+            ("def other(_):\n    return ()\n", None, "handler module has no function 'handle'"),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                handler, manifest = write_handler(directory, source, digest)
+                result = subprocess.run(
+                    [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
+                     "--handler-file", str(handler)],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
 
     def test_bound_handler_executes_verified_source_even_with_stale_bytecode(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -219,7 +210,7 @@ class WorkerBoundaryTests(unittest.TestCase):
             handler.write_bytes(source)
             os.utime(handler, ns=(timestamp.st_atime_ns, timestamp.st_mtime_ns))
             try:
-                module = _load_bound_module(handler.stem, handler, sha256(source).digest())
+                module = _load_bound_module(handler, sha256(source).digest())
                 self.assertEqual(module.VALUE, 2)
             finally:
                 sys.modules.pop(handler.stem, None)
@@ -238,6 +229,11 @@ class WorkerBoundaryTests(unittest.TestCase):
         invalid["timer_names"] = ["flush", "flush"]
         with self.assertRaises(ValueError):
             Manifest.from_bytes(json.dumps(invalid).encode())
+        for handler_function in (None, "", "handler:handle", "handle\n", "é"):
+            invalid = json.loads(raw)
+            invalid["handler_function"] = handler_function
+            with self.subTest(handler_function=handler_function), self.assertRaises(ValueError):
+                Manifest.from_bytes(json.dumps(invalid).encode())
         invalid = json.loads(raw)
         invalid["unexpected"] = True
         with self.assertRaises(ValueError):

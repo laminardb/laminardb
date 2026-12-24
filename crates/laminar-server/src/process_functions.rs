@@ -103,7 +103,6 @@ async fn install_one(
         python,
         manifest: resolve(config_dir, &entry.manifest),
         handler_file: resolve(config_dir, &entry.handler_file),
-        function: entry.function.clone(),
         python_paths: entry
             .python_paths
             .iter()

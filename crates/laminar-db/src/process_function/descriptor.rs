@@ -32,6 +32,8 @@ struct Manifest {
     function_id: String,
     pipeline_state_id: String,
     implementation_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handler_function: Option<String>,
     input_schema: Vec<CanonicalField>,
     output_schema: Vec<CanonicalField>,
     key_columns: Vec<String>,
@@ -62,18 +64,21 @@ struct StateContract<'a> {
 
 impl Manifest {
     fn from_descriptor(descriptor: &ProcessFunctionDescriptor) -> Result<Self, DbError> {
+        let (runtime, handler_function) = match &descriptor.runtime {
+            ProcessRuntime::NativeRust => ("trusted_native_rust", None),
+            ProcessRuntime::RemoteRust => ("remote_rust", None),
+            ProcessRuntime::RemotePython { handler_function } => {
+                ("remote_python", Some(handler_function.clone()))
+            }
+        };
         Ok(Self {
             version: MANIFEST_VERSION,
             protocol_version: PROTOCOL_VERSION,
-            runtime: match descriptor.runtime {
-                ProcessRuntime::NativeRust => "trusted_native_rust",
-                ProcessRuntime::RemoteRust => "remote_rust",
-                ProcessRuntime::RemotePython => "remote_python",
-            }
-            .into(),
+            runtime: runtime.into(),
             function_id: descriptor.function_id.clone(),
             pipeline_state_id: descriptor.pipeline_state_id.clone(),
             implementation_digest: descriptor.implementation_digest.clone(),
+            handler_function,
             input_schema: canonical_fields(&descriptor.input_schema)?,
             output_schema: canonical_fields(&descriptor.output_schema)?,
             key_columns: descriptor.key_columns.clone(),
@@ -95,10 +100,19 @@ impl Manifest {
                 "unsupported process function manifest contract".into(),
             ));
         }
-        let runtime = match self.runtime.as_str() {
-            "trusted_native_rust" => ProcessRuntime::NativeRust,
-            "remote_rust" => ProcessRuntime::RemoteRust,
-            "remote_python" => ProcessRuntime::RemotePython,
+        let runtime = match (self.runtime.as_str(), self.handler_function) {
+            ("trusted_native_rust", None) => ProcessRuntime::NativeRust,
+            ("remote_rust", None) => ProcessRuntime::RemoteRust,
+            ("remote_python", Some(handler_function)) => {
+                ProcessRuntime::RemotePython { handler_function }
+            }
+            ("trusted_native_rust" | "remote_rust" | "remote_python", _) => {
+                return Err(DbError::InvalidOperation(
+                    "a remote_python process manifest must name its handler_function, and no \
+                     other runtime may"
+                        .into(),
+                ))
+            }
             _ => {
                 return Err(DbError::Unsupported(
                     "unsupported process function runtime".into(),

@@ -49,14 +49,17 @@ pub(crate) use schema::canonical_fields;
 pub(crate) const STATE_CODEC_VERSION: u32 = 3;
 
 /// Execution boundary bound by the function manifest.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProcessRuntime {
     /// Trusted Rust code running on the compute thread.
     NativeRust,
     /// Rust code in a separate worker process over the local reference transport.
     RemoteRust,
     /// Python worker over the local loopback transport.
-    RemotePython,
+    RemotePython {
+        /// Function in the handler file that the worker calls.
+        handler_function: String,
+    },
 }
 
 /// What a record error does. A handler reports one with [`ProcessActivationResult::failed`]; a

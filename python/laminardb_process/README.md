@@ -150,8 +150,9 @@ The HTTP control API uses the
 existing console bearer token policy; configure `server.console_token` before
 binding it beyond loopback.
 
-The manifest fixes schema, key, timer names, resource limits, runtime and an
-implementation digest. The worker checks the canonical manifest digest on every
+The manifest fixes schema, key, timer names, resource limits, runtime, an
+implementation digest and `handler_function`, the function of the handler file
+that the worker calls. The worker checks the canonical manifest digest on every
 invocation; one final file newline is ignored. `LocalPythonWorker` verifies the
 direct handler file before launch. The child checks the same digest and executes
 the verified source bytes, including when a stale Python bytecode cache exists.
@@ -227,10 +228,10 @@ manifest. The new version continues the state and the timers of the last checkpo
 `pipeline_state_id`, schemas, key, event-time columns and state name must stay the same. To change
 one of them, start with a new checkpoint location.
 
-The new version may also change `record_error_policy`, `limits` and `timer_names`. The database
-refuses to start when the stored state is above the new limits, or when a stored timer has a name
-that `timer_names` no longer lists. To retire a periodic timer, first deploy a version that lists it
-but no longer sets it, and remove the name once the last one has fired.
+The new version may also change `handler_function`, `record_error_policy`, `limits` and
+`timer_names`. The database refuses to start when the stored state is above the new limits, or when a
+stored timer has a name that `timer_names` no longer lists. To retire a periodic timer, first deploy a
+version that lists it but no longer sets it, and remove the name once the last one has fired.
 
 Imported modules and installed packages are not part of the digest. Pin them in the image or the
 virtual environment that the worker runs in.

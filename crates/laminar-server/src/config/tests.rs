@@ -2091,7 +2091,6 @@ output = "activity"
 source_sql = "CREATE SOURCE events (key VARCHAR NOT NULL, ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND)"
 manifest = "manifest.json"
 handler_file = "handler.py"
-function = "handle"
 "#,
     )
     .unwrap();

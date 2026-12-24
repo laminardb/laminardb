@@ -420,8 +420,7 @@ A process function turns `[supervision]` off.
 | `output` | required | Output stream name, which a `[[sink]]` may read. |
 | `source_sql` | required | One `CREATE SOURCE` statement for `source`. |
 | `manifest` | required | Process manifest path, relative to the configuration file. |
-| `handler_file` | required | Python handler file. |
-| `function` | required | Handler function name. |
+| `handler_file` | required | Python file with the manifest's `handler_function`. |
 | `python` | `"python"` | Interpreter. |
 | `python_paths` | empty | Extra import paths. |
 | `max_in_flight` | `2` | Requests in flight to the Python worker, 1 to 32. |
