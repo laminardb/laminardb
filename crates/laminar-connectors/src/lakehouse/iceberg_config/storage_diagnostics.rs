@@ -45,15 +45,15 @@ impl IcebergStorageConfig {
                 }
             };
         }
-        StorageLocation::parse(warehouse).map_or_else(
-            |_| match provider {
+        match StorageLocation::parse(warehouse) {
+            Ok(location) => location.endpoint_class(),
+            Err(_) => match provider {
                 StorageProvider::Local => StorageEndpointClass::Local,
                 StorageProvider::AwsS3 | StorageProvider::AzureAdls | StorageProvider::Gcs => {
                     StorageEndpointClass::Native
                 }
             },
-            |location| location.endpoint_class(),
-        )
+        }
     }
 
     pub(crate) fn diagnostic_auth_source(&self, warehouse: &str) -> AuthSource {

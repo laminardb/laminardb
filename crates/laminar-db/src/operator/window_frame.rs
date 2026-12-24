@@ -33,8 +33,8 @@ impl MomentFn {
             MomentFn::Corr => {
                 (n >= 2.0 && cxx > 0.0 && cyy > 0.0).then(|| cxy / (cxx * cyy).sqrt())
             }
-            MomentFn::CovarSamp => (n >= 2.0).then(|| cxy / (n - 1.0)),
-            MomentFn::CovarPop => (n >= 1.0).then(|| cxy / n),
+            MomentFn::CovarSamp => (n >= 2.0).then_some(cxy / (n - 1.0)),
+            MomentFn::CovarPop => (n >= 1.0).then_some(cxy / n),
         }
     }
 }

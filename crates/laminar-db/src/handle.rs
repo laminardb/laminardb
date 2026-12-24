@@ -305,45 +305,6 @@ impl<T: FromBatch> std::fmt::Debug for TypedSubscription<T> {
     }
 }
 
-#[cfg(test)]
-mod typed_subscription_tests {
-    use super::*;
-
-    #[derive(Debug)]
-    struct Row;
-
-    impl FromBatch for Row {
-        fn from_batch(_batch: &RecordBatch, _row: usize) -> Self {
-            Self
-        }
-
-        fn from_batch_all(_batch: &RecordBatch) -> Vec<Self> {
-            Vec::new()
-        }
-    }
-
-    #[test]
-    fn delivery_gap_is_not_converted_to_empty_poll() {
-        let error =
-            convert_typed_frame::<Row>(crate::subscription::PortalFrame::Lagged(7)).unwrap_err();
-        assert_eq!(error, SubscriptionError::Lagged { skipped: 7 });
-    }
-
-    #[test]
-    fn delivery_failure_preserves_detail() {
-        let error = convert_typed_frame::<Row>(crate::subscription::PortalFrame::Error {
-            message: "object dropped".into(),
-        })
-        .unwrap_err();
-        assert_eq!(
-            error,
-            SubscriptionError::Failed {
-                message: "object dropped".into()
-            }
-        );
-    }
-}
-
 /// Typed handle for pushing data into a registered source.
 pub struct SourceHandle<T: Record> {
     entry: Arc<SourceEntry>,
@@ -669,4 +630,43 @@ pub struct QueryInfo {
     pub sql: String,
     /// Active.
     pub active: bool,
+}
+
+#[cfg(test)]
+mod typed_subscription_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Row;
+
+    impl FromBatch for Row {
+        fn from_batch(_batch: &RecordBatch, _row: usize) -> Self {
+            Self
+        }
+
+        fn from_batch_all(_batch: &RecordBatch) -> Vec<Self> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn delivery_gap_is_not_converted_to_empty_poll() {
+        let error =
+            convert_typed_frame::<Row>(crate::subscription::PortalFrame::Lagged(7)).unwrap_err();
+        assert_eq!(error, SubscriptionError::Lagged { skipped: 7 });
+    }
+
+    #[test]
+    fn delivery_failure_preserves_detail() {
+        let error = convert_typed_frame::<Row>(crate::subscription::PortalFrame::Error {
+            message: "object dropped".into(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            SubscriptionError::Failed {
+                message: "object dropped".into()
+            }
+        );
+    }
 }

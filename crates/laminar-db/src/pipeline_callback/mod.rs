@@ -858,8 +858,8 @@ impl FollowerTailState {
             ));
         }
 
-        let advance_committed = if committed {
-            match progress.committed.as_ref() {
+        let advance_committed = committed
+            && match progress.committed.as_ref() {
                 None => true,
                 Some(current) => match current.attempt.relation_to(identity.attempt) {
                     CheckpointAttemptRelation::Older => true,
@@ -871,10 +871,7 @@ impl FollowerTailState {
                     }
                     CheckpointAttemptRelation::Exact | CheckpointAttemptRelation::Newer => false,
                 },
-            }
-        } else {
-            false
-        };
+            };
 
         // Validate the terminal and committed high-watermark before releasing the admission
         // fence. A rejected terminal remains in flight for recovery to resolve.

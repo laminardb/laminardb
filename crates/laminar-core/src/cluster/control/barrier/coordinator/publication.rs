@@ -172,11 +172,8 @@ impl BarrierCoordinator {
             self.require_live_bound_process_lease()?;
             self.require_exact_local_leader_proof(ann)?;
         }
-        let replace_prepare_fanout = if plan.prepare_roster.is_some() {
-            preflight_prepare_fanout(state, ann)?
-        } else {
-            false
-        };
+        let replace_prepare_fanout =
+            plan.prepare_roster.is_some() && preflight_prepare_fanout(state, ann)?;
         if ann.phase == Phase::Aligned && plan.phase_roster.is_some() {
             return self.publish_certified_aligned(ann, plan, publication).await;
         }
