@@ -212,7 +212,8 @@ The worker writes the traceback of an exception to its standard error. A result 
 above, such as one with another schema or an unknown timer name, stops the pipeline for good.
 
 A call can reach the handler again when its worker was lost before it answered. The engine applies
-one answer only, so this matters only to a handler that writes to something else.
+one answer only, so this matters only to a handler that writes to something else. Make such a write
+safe to repeat: the replay after a failure repeats it too, and a restored checkpoint does not undo it.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
