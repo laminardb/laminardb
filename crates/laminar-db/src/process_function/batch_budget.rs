@@ -31,11 +31,6 @@ impl BatchBudget {
         }
     }
 
-    #[cfg(feature = "process-remote")]
-    pub(super) fn rows(&self) -> usize {
-        self.rows
-    }
-
     /// Charge a whole batch, or charge nothing and return `false` when it does not fit.
     pub(super) fn try_charge(&mut self, batch: &RecordBatch) -> bool {
         self.try_add(batch.num_rows(), self.charged_bytes(batch))

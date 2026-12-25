@@ -1,0 +1,122 @@
+//! State and timers of the keys that an operator holds.
+
+use std::sync::Arc;
+
+use arrow::array::{new_null_array, RecordBatch};
+use arrow::row::{RowConverter, RowParser, Rows, SortField};
+use arrow_schema::{ArrowError, SchemaRef};
+
+use super::timers::KeyTimers;
+use crate::error::DbError;
+
+/// Map entries of a key, and its share of the columns that a checkpoint frame holds.
+pub(super) const KEY_CHARGE: usize = 96;
+pub(super) const TIMER_CHARGE: usize = 96;
+
+/// Everything that the engine keeps for one key.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct KeyState {
+    /// The state columns in Arrow's row format, or empty for a key without state.
+    pub(super) value: Vec<u8>,
+    pub(super) timers: KeyTimers,
+}
+
+impl KeyState {
+    pub(super) fn is_empty(&self) -> bool {
+        self.value.is_empty() && self.timers.is_empty()
+    }
+
+    pub(super) fn replace_value(&mut self, value: &[u8]) {
+        if self.value.len() == value.len() {
+            self.value.copy_from_slice(value);
+        } else {
+            // A new allocation, because the state budget counts lengths and not capacities.
+            self.value = value.to_vec();
+        }
+    }
+}
+
+/// Converts between the state columns of a call or a frame and the value kept for each key.
+pub(super) struct StateCodec {
+    schema: SchemaRef,
+    converter: RowConverter,
+    parser: RowParser,
+    null_row: Vec<u8>,
+}
+
+impl StateCodec {
+    pub(super) fn new(schema: SchemaRef) -> Result<Self, DbError> {
+        let unsupported =
+            |error: ArrowError| DbError::Unsupported(format!("process state schema: {error}"));
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| SortField::new(field.data_type().clone()))
+            .collect();
+        let converter = RowConverter::new(fields).map_err(unsupported)?;
+        let nulls = schema
+            .fields()
+            .iter()
+            .map(|field| new_null_array(field.data_type(), 1))
+            .collect::<Vec<_>>();
+        let null_row = converter
+            .convert_columns(&nulls)
+            .map_err(unsupported)?
+            .row(0)
+            .data()
+            .to_vec();
+        Ok(Self {
+            schema,
+            parser: converter.parser(),
+            converter,
+            null_row,
+        })
+    }
+
+    pub(super) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// One row for each key's value; nulls for an empty one.
+    pub(super) fn columns<'a>(
+        &self,
+        values: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<RecordBatch, ArrowError> {
+        let rows = values.map(|value| {
+            self.parser.parse(if value.is_empty() {
+                &self.null_row
+            } else {
+                value
+            })
+        });
+        let columns = self.converter.convert_rows(rows)?;
+        RecordBatch::try_new(Arc::clone(&self.schema), columns)
+    }
+
+    pub(super) fn encode(&self, state: &RecordBatch) -> Result<Rows, ArrowError> {
+        self.converter.convert_columns(state.columns())
+    }
+
+    /// The value to keep for an encoded row: empty when every column is null.
+    pub(super) fn value<'a>(&self, row: &'a [u8]) -> &'a [u8] {
+        if row == self.null_row {
+            &[]
+        } else {
+            row
+        }
+    }
+}
+
+/// What a key counts against the state budget.
+pub(super) fn charged_bytes(key: &[u8], value: &[u8], timers: &KeyTimers) -> usize {
+    if value.is_empty() && timers.is_empty() {
+        return 0;
+    }
+    KEY_CHARGE
+        + key.len()
+        + value.len()
+        + timers
+            .keys()
+            .map(|name| TIMER_CHARGE + name.len())
+            .sum::<usize>()
+}

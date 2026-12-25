@@ -22,7 +22,7 @@ const VNODE_COUNT: u32 = 1_024;
 pub enum NativeProcessBenchmarkMode {
     /// Existing in-process operator execution without cluster authority.
     Local,
-    /// Single-owner routing and result fencing under a cluster assignment.
+    /// Result fencing under a cluster assignment with one owner.
     SingleOwner,
     /// Private input routing across two loopback shuffle endpoints. Admission remains closed.
     TwoOwners,
@@ -115,7 +115,8 @@ impl NativeProcessBenchmark {
     }
 
     /// Process a prepared Arrow batch through production routing, state validation and application.
-    /// Two-owner measurements drain both operators and transport rows assigned to the peer.
+    /// Two-owner measurements drain both operators and transport rows assigned to the peer, so their
+    /// handler must emit one row for each input row.
     ///
     /// # Errors
     /// Returns the ordinary operator errors, including lost fixture authority and resource limits.
@@ -185,10 +186,6 @@ impl NativeProcessBenchmark {
             .peer
             .as_mut()
             .ok_or_else(|| DbError::Config("benchmark peer is missing".into()))?;
-        let before = self
-            .operator
-            .accepted_activations()
-            .saturating_add(peer.operator.accepted_activations());
         let frontier = [InputFrontier::default()];
         let mut output = self
             .operator
@@ -205,12 +202,8 @@ impl NativeProcessBenchmark {
                 }
                 output.extend(self.operator.process_with_frontiers(&[], &frontier).await?);
                 output.extend(peer.operator.process_with_frontiers(&[], &frontier).await?);
-                let processed = self
-                    .operator
-                    .accepted_activations()
-                    .saturating_add(peer.operator.accepted_activations())
-                    .saturating_sub(before);
-                if processed == batch.num_rows() as u64
+                let output_rows = output.iter().map(RecordBatch::num_rows).sum::<usize>();
+                if output_rows == batch.num_rows()
                     && self.operator.wants_input()
                     && peer.operator.wants_input()
                 {

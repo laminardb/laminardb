@@ -3,47 +3,43 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{
-    Array, BinaryArray, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, Int8Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    new_null_array, ArrayRef, AsArray, BinaryArray, BooleanArray, Decimal128Array, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray,
 };
+use arrow::datatypes::Int64Type;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use laminar_core::state::PartitionKeyCodecV1;
 use prost::Message;
-use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use super::codec::{decode_batch, encode_batch};
-use super::wire::{self, host_frame};
-use super::{RemoteInvocationScope, RemoteProcessClient, RustReferenceWorker};
+use super::codec::{decode_batch, encode_batch, encode_call};
+use super::wire::{self, process_worker_client::ProcessWorkerClient};
+use super::{manifest_sha256, max_message_bytes, RemoteProcessClient, RustReferenceWorker};
 use crate::error::DbError;
+use crate::process_function::each_activation::{Activation, EachActivation, Proposal};
 use crate::process_function::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
+    ActivationRows, DueTimers, KeyedRows, NativeProcessFunction, ProcessCall, ProcessChanges,
     ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
-    TimerOperation, ValueMutation, ValueState,
+    TimerChange, TimerOperation,
 };
 
-fn input_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
-        Field::new("key", DataType::Utf8, false),
-        Field::new("amount", DataType::Int64, false),
-        Field::new(
-            "ts",
-            DataType::Timestamp(TimeUnit::Microsecond, None),
-            false,
-        ),
-    ]))
+mod python;
+
+const TIME_US: i64 = 1_000_000;
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn time_field(name: &str, is_nullable: bool) -> Field {
+    let time = DataType::Timestamp(TimeUnit::Microsecond, None);
+    Field::new(name, time, is_nullable)
 }
 
-fn output_schema() -> SchemaRef {
+/// The schema of rows with a key, a number and a time.
+fn numbered(number: &str) -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("key", DataType::Utf8, false),
-        Field::new("total", DataType::Int64, false),
-        Field::new(
-            "ts",
-            DataType::Timestamp(TimeUnit::Microsecond, None),
-            false,
-        ),
+        Field::new(number, DataType::Int64, false),
+        time_field("ts", false),
     ]))
 }
 
@@ -53,187 +49,227 @@ fn descriptor() -> ProcessFunctionDescriptor {
         function_id: "remote_reference".into(),
         pipeline_state_id: "remote_test_pipeline".into(),
         implementation_digest: "b".repeat(64),
-        input_schema: input_schema(),
-        output_schema: output_schema(),
+        input_schema: numbered("amount"),
+        output_schema: numbered("total"),
         key_columns: vec!["key".into()],
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
-        value_state_name: "total".into(),
+        state_schema: Arc::new(Schema::new(vec![Field::new(
+            "total",
+            DataType::Int64,
+            true,
+        )])),
         timer_names: vec!["flush".into()],
         limits: ProcessFunctionLimits::default(),
-        record_error_policy: RecordErrorPolicy::Fail,
+        record_error_policy: RecordErrorPolicy::Skip,
     }
 }
 
-fn activation(id: u64, key: &str, amount: i64, state: ValueState) -> ProcessActivation {
-    let key_codec = PartitionKeyCodecV1::try_new([DataType::Utf8]).unwrap();
-    let encoded = key_codec
-        .encode_columns(&[Arc::new(StringArray::from(vec![key]))])
-        .unwrap();
-    let ts = 1_000_000;
-    let batch = RecordBatch::try_new(
-        input_schema(),
-        vec![
-            Arc::new(StringArray::from(vec![key])),
-            Arc::new(Int64Array::from(vec![amount])),
-            Arc::new(TimestampMicrosecondArray::from(vec![ts])),
-        ],
-    )
-    .unwrap();
-    ProcessActivation {
-        id,
-        key: Arc::from(encoded.row(0).data()),
-        key_text: key.into(),
-        event_time_us: ts,
-        callback: ProcessCallback::Input(batch),
-        state,
-    }
+fn totals(totals: &[Option<i64>]) -> RecordBatch {
+    let totals = Arc::new(Int64Array::from(totals.to_vec())) as ArrayRef;
+    RecordBatch::try_new(descriptor().state_schema, vec![totals]).unwrap()
 }
 
-fn scope() -> RemoteInvocationScope {
-    RemoteInvocationScope {
-        operator_id: "operator_1".into(),
-        vnode: 0,
-        vnode_count: 1,
-        owner_generation: 0,
-        recovery_generation: 0,
-        batch_id: uuid::Uuid::new_v4(),
-        attempt_id: uuid::Uuid::new_v4(),
-    }
-}
-
-struct ReferenceHandler;
-
-impl NativeProcessFunction for ReferenceHandler {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        activations
+/// Rows of `(key, amount)`, with the total of each key.
+fn rows_call(rows: &[(&str, i64)], keys: &[(&str, Option<i64>)]) -> ProcessCall {
+    let key_of = |row: &(&str, i64)| keys.iter().position(|key| key.0 == row.0).unwrap();
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(rows.iter().map(|row| Some(row.0)).collect::<StringArray>()),
+        Arc::new(rows.iter().map(|row| row.1).collect::<Int64Array>()),
+        Arc::new(TimestampMicrosecondArray::from_value(TIME_US, rows.len())),
+    ];
+    ProcessCall::Rows(KeyedRows {
+        rows: RecordBatch::try_new(numbered("amount"), columns).unwrap(),
+        key_indices: rows
             .iter()
-            .map(|activation| {
-                let (value, output, timers) = match &activation.callback {
-                    ProcessCallback::Input(batch) => {
-                        let amount = batch
-                            .column(1)
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .unwrap()
-                            .value(0);
-                        let prior = match activation.state {
-                            ValueState::Value(value) => value,
-                            ValueState::Absent | ValueState::Null => 0,
-                        };
-                        let total = prior + amount;
-                        let output = if amount == 0 {
-                            Vec::new()
-                        } else {
-                            let row = RecordBatch::try_new(
-                                output_schema(),
-                                vec![
-                                    Arc::new(StringArray::from(vec![activation.key_text.as_str()])),
-                                    Arc::new(Int64Array::from(vec![total])),
-                                    Arc::new(TimestampMicrosecondArray::from(vec![
-                                        activation.event_time_us,
-                                    ])),
-                                ],
-                            )
-                            .unwrap();
-                            vec![row.clone(), row]
-                        };
-                        (
-                            ValueMutation::Set(total),
-                            output,
-                            vec![TimerOperation::Set {
-                                name: "flush".into(),
-                                at_us: activation.event_time_us + 100,
-                            }],
-                        )
-                    }
-                    ProcessCallback::Timer { .. } => (
-                        ValueMutation::Clear,
-                        Vec::new(),
-                        vec![TimerOperation::Cancel {
-                            name: "flush".into(),
-                        }],
-                    ),
-                };
-                Ok(ProcessActivationResult {
-                    activation_id: activation.id,
-                    output,
-                    value,
-                    timers,
-                    error: None,
-                })
-            })
-            .collect()
+            .map(|row| u32::try_from(key_of(row)).unwrap())
+            .collect(),
+        state: totals(&keys.iter().map(|key| key.1).collect::<Vec<_>>()),
+    })
+}
+
+fn one_row_call(key: &str) -> ProcessCall {
+    rows_call(&[(key, 1)], &[(key, None)])
+}
+
+/// The handler that `conformance_handlers.accumulate` implements in Python.
+struct Accumulate;
+
+impl EachActivation for Accumulate {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let Some(amount) = activation.amount else {
+            return Ok(Proposal {
+                state: Some(None),
+                timers: vec![("flush", TimerOperation::Cancel)],
+                ..Proposal::default()
+            });
+        };
+        if amount < 0 {
+            return Ok(Proposal {
+                error: Some("negative amount"),
+                ..Proposal::default()
+            });
+        }
+        let total = activation.state.unwrap_or(0) + amount;
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![activation.key.as_str()])),
+            Arc::new(Int64Array::from(vec![total])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                activation.event_time_us,
+            ])),
+        ];
+        let row = RecordBatch::try_new(numbered("total"), columns).unwrap();
+        let at_us = activation.event_time_us + 100;
+        Ok(Proposal {
+            output: vec![row; if amount == 0 { 0 } else { 2 }],
+            state: Some(Some(total)),
+            timers: vec![("flush", TimerOperation::Set { at_us })],
+            error: None,
+        })
+    }
+}
+
+/// The activation and the number of each row.
+fn numbers(rows: Option<&ActivationRows>, column: usize) -> Vec<(usize, Option<i64>)> {
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
+    let numbers = rows.rows.column(column).as_primitive::<Int64Type>();
+    (0..rows.rows.num_rows())
+        .map(|row| rows.activation_of(row))
+        .zip(numbers)
+        .collect()
+}
+
+/// What every worker that runs [`Accumulate`] has to answer.
+async fn assert_accumulates(client: &RemoteProcessClient) {
+    let rows = [("alpha", 3), ("beta", 0), ("beta", -1), ("alpha", 4)];
+    let call = rows_call(&rows, &[("alpha", None), ("beta", Some(10))]);
+    let changes = client.invoke(&call).await.unwrap();
+    let output = [(0, 3), (0, 3), (3, 7), (3, 7)].map(|(row, total)| (row, Some(total)));
+    assert_eq!(numbers(changes.output.as_ref(), 1), output);
+    let state = [(0, 3), (1, 10), (3, 7)].map(|(row, total)| (row, Some(total)));
+    assert_eq!(numbers(changes.state.as_ref(), 0), state);
+    let set = |activation| TimerChange {
+        activation,
+        name: "flush".into(),
+        operation: TimerOperation::Set {
+            at_us: TIME_US + 100,
+        },
+    };
+    assert_eq!(changes.timers, [set(0), set(1), set(3)]);
+    let errors = changes.errors.iter();
+    let errors = errors.map(|error| (error.activation, error.message.as_str()));
+    assert_eq!(errors.collect::<Vec<_>>(), [(2, "negative amount")]);
+
+    let call = ProcessCall::Timers(DueTimers {
+        keys: StringArray::from(vec!["alpha", "beta"]),
+        names: StringArray::from(vec!["flush", "flush"]),
+        times: TimestampMicrosecondArray::from_value(TIME_US + 100, 2),
+        state: totals(&[Some(7), None]),
+    });
+    let changes = client.invoke(&call).await.unwrap();
+    assert!(numbers(changes.output.as_ref(), 1).is_empty());
+    assert_eq!(numbers(changes.state.as_ref(), 0), [(0, None), (1, None)]);
+    let cancel = |activation| TimerChange {
+        activation,
+        name: "flush".into(),
+        operation: TimerOperation::Cancel,
+    };
+    assert_eq!(changes.timers, [cancel(0), cancel(1)]);
+}
+
+/// Every worker refuses another manifest and calls that do not hold what the manifest says.
+async fn assert_refuses_invalid_calls(endpoint: &str, descriptor: &ProcessFunctionDescriptor) {
+    let mut other = descriptor.clone();
+    other.implementation_digest = "c".repeat(64);
+    let client = RemoteProcessClient::connect_loopback(endpoint, other, 1, TIMEOUT)
+        .await
+        .unwrap();
+    let error = client.invoke(&one_row_call("alpha")).await.unwrap_err();
+    assert!(error.to_string().contains("different manifests"), "{error}");
+
+    let mut worker = ProcessWorkerClient::connect(endpoint.to_string())
+        .await
+        .unwrap();
+    let digest = manifest_sha256(descriptor).unwrap();
+    let valid = encode_call(&one_row_call("alpha"), digest).unwrap();
+    let mut truncated = valid.clone();
+    truncated.state_ipc.truncate(valid.state_ipc.len() / 2);
+    let another_schema = wire::Call {
+        state_ipc: encode_batch(&RecordBatch::new_empty(numbered("total"))).unwrap(),
+        ..valid.clone()
+    };
+    let empty = wire::Call {
+        activations: None,
+        ..valid.clone()
+    };
+    for (name, call) in [
+        ("truncated", truncated),
+        ("another schema", another_schema),
+        ("no activations", empty),
+    ] {
+        let mut request = tonic::Request::new(call);
+        request.set_timeout(TIMEOUT);
+        let reply = worker.invoke(request).await;
+        let is_refused = reply.is_err_and(|status| status.code() == tonic::Code::InvalidArgument);
+        assert!(is_refused, "{name}");
+    }
+    assert!(worker.invoke(valid).await.is_ok());
+}
+
+/// A reference worker in this process.
+struct RustWorker {
+    endpoint: String,
+    shutdown: CancellationToken,
+    server: tokio::task::JoinHandle<Result<(), DbError>>,
+}
+
+impl RustWorker {
+    async fn start(handler: Arc<dyn NativeProcessFunction>, max_in_flight: usize) -> Self {
+        let worker = RustReferenceWorker::new(descriptor(), handler, max_in_flight).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(worker.serve_loopback(listener, shutdown.clone()));
+        Self {
+            endpoint,
+            shutdown,
+            server,
+        }
+    }
+
+    async fn connect(&self) -> RemoteProcessClient {
+        RemoteProcessClient::connect_loopback(&self.endpoint, descriptor(), 1, TIMEOUT)
+            .await
+            .unwrap()
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        self.server.await.unwrap().unwrap();
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rust_reference_worker_exchanges_state_outputs_and_timer_callbacks() {
-    let descriptor = descriptor();
-    let worker =
-        RustReferenceWorker::new(descriptor.clone(), Arc::new(ReferenceHandler), 2).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let shutdown = CancellationToken::new();
-    let server = tokio::spawn(worker.serve_loopback(listener, shutdown.clone()));
-    let client = RemoteProcessClient::connect_loopback(
-        &format!("http://{address}"),
-        descriptor.clone(),
-        2,
-        Duration::from_secs(5),
-    )
-    .await
-    .unwrap();
-
-    let results = client
-        .invoke(
-            &scope(),
-            &[
-                activation(7, "alpha", 3, ValueState::Absent),
-                activation(8, "beta", 0, ValueState::Null),
-            ],
-        )
-        .await
-        .unwrap();
-    assert_eq!(results.len(), 2);
-    assert_eq!(results[0].activation_id, 7);
-    assert_eq!(results[0].value, ValueMutation::Set(3));
-    assert_eq!(results[0].output.len(), 2);
-    assert_eq!(
-        results[0].timers,
-        vec![TimerOperation::Set {
-            name: "flush".into(),
-            at_us: 1_000_100
-        }]
-    );
-    assert_eq!(results[1].value, ValueMutation::Set(0));
-    assert!(results[1].output.is_empty());
-
-    let mut timer = activation(9, "alpha", 0, ValueState::Value(3));
-    timer.callback = ProcessCallback::Timer {
-        name: "flush".into(),
-    };
-    timer.event_time_us = 1_000_100;
-    let results = client.invoke(&scope(), &[timer]).await.unwrap();
-    assert_eq!(results[0].value, ValueMutation::Clear);
-    assert!(results[0].output.is_empty());
-    assert_eq!(
-        results[0].timers,
-        vec![TimerOperation::Cancel {
-            name: "flush".into()
-        }]
-    );
-
-    shutdown.cancel();
-    server.await.unwrap().unwrap();
+async fn rust_reference_worker_exchanges_state_outputs_and_timers() {
+    let worker = RustWorker::start(Arc::new(Accumulate), 2).await;
+    assert_accumulates(&worker.connect().await).await;
+    worker.stop().await;
 }
 
-#[test]
-fn arrow_ipc_round_trips_supported_types_and_rejects_truncation() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_reference_worker_refuses_invalid_calls() {
+    let worker = RustWorker::start(Arc::new(Accumulate), 2).await;
+    assert_refuses_invalid_calls(&worker.endpoint, &descriptor()).await;
+    worker.stop().await;
+}
+
+/// Every type that a manifest can name, with a row of values and a row of nulls.
+fn every_type() -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        time_field("ts", false),
         Field::new("bool", DataType::Boolean, true),
         Field::new("i8", DataType::Int8, true),
         Field::new("i16", DataType::Int16, true),
@@ -244,151 +280,84 @@ fn arrow_ipc_round_trips_supported_types_and_rejects_truncation() {
         Field::new("text", DataType::Utf8, true),
         Field::new("bin", DataType::Binary, true),
         Field::new("decimal", DataType::Decimal128(20, 4), true),
-        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+        time_field("other_ts", true),
     ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(BooleanArray::from(vec![Some(true), None])),
-            Arc::new(Int8Array::from(vec![Some(-8), None])),
-            Arc::new(Int16Array::from(vec![Some(-16), None])),
-            Arc::new(Int32Array::from(vec![Some(-32), None])),
-            Arc::new(Int64Array::from(vec![Some(-64), None])),
-            Arc::new(Float32Array::from(vec![Some(f32::NAN), None])),
-            Arc::new(Float64Array::from(vec![Some(f64::INFINITY), None])),
-            Arc::new(StringArray::from(vec![Some("é"), None])),
-            Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), None])),
-            Arc::new(
-                Decimal128Array::from(vec![Some(123_456), None])
-                    .with_precision_and_scale(20, 4)
-                    .unwrap(),
-            ),
-            Arc::new(TimestampMicrosecondArray::from(vec![Some(1_234_567), None])),
-        ],
-    )
-    .unwrap();
-    let ipc = encode_batch(&batch, &schema).unwrap();
-    let decoded = decode_batch(&ipc, &schema, 2).unwrap();
-    assert_eq!(decoded.num_rows(), 2);
-    assert!(decoded
-        .column(5)
-        .as_any()
-        .downcast_ref::<Float32Array>()
-        .unwrap()
-        .value(0)
-        .is_nan());
-    assert_eq!(
-        decoded
-            .column(9)
-            .as_any()
-            .downcast_ref::<Decimal128Array>()
-            .unwrap()
-            .value(0),
-        123_456
-    );
-    assert_eq!(
-        decoded
-            .column(10)
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .unwrap()
-            .value(0),
-        1_234_567
-    );
-    assert!(decoded.columns().iter().all(|column| column.is_null(1)));
-    assert!(decode_batch(&ipc[..ipc.len() / 2], &schema, 2).is_err());
-    assert!(decode_batch(&ipc, &input_schema(), 2).is_err());
+    let decimals = Decimal128Array::from(vec![Some(123_456), None])
+        .with_precision_and_scale(20, 4)
+        .unwrap();
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec!["alpha", "beta"])),
+        Arc::new(TimestampMicrosecondArray::from_value(TIME_US, 2)),
+        Arc::new(BooleanArray::from(vec![Some(true), None])),
+        Arc::new(Int8Array::from(vec![Some(-8), None])),
+        Arc::new(Int16Array::from(vec![Some(-16), None])),
+        Arc::new(Int32Array::from(vec![Some(-32), None])),
+        Arc::new(Int64Array::from(vec![Some(-64), None])),
+        Arc::new(Float32Array::from(vec![Some(f32::NAN), None])),
+        Arc::new(Float64Array::from(vec![Some(f64::INFINITY), None])),
+        Arc::new(StringArray::from(vec![Some("é"), None])),
+        Arc::new(BinaryArray::from(vec![Some(&b"\0\xff"[..]), None])),
+        Arc::new(decimals),
+        Arc::new(TimestampMicrosecondArray::from(vec![Some(-1), None])),
+    ];
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+#[test]
+fn arrow_ipc_round_trips_every_type_and_rejects_truncation() {
+    let batch = every_type();
+    let ipc = encode_batch(&batch).unwrap();
+    assert_eq!(decode_batch(&ipc).unwrap(), batch);
+    for length in 0..ipc.len() {
+        assert!(decode_batch(&ipc[..length]).is_err(), "{length} bytes");
+    }
+}
+
+#[test]
+fn a_message_holds_everything_that_the_limits_allow() {
+    let mut descriptor = descriptor();
+    descriptor.limits = ProcessFunctionLimits {
+        max_input_bytes: 1_000,
+        max_output_bytes: 2_000,
+        max_state_bytes: 30_000,
+        max_batch_rows: 4,
+        ..ProcessFunctionLimits::default()
+    };
+    // Nine bytes for the null of an integer in each of the four rows.
+    assert_eq!(max_message_bytes(&descriptor), 1_084_672 + 36);
+    descriptor.limits.max_state_bytes = usize::MAX;
+    assert_eq!(max_message_bytes(&descriptor), i32::MAX as usize);
+}
+
+#[test]
+fn a_message_holds_the_null_state_of_new_keys() {
+    let price = |index| Field::new(format!("price_{index}"), DataType::Decimal128(38, 9), true);
+    let mut descriptor = descriptor();
+    descriptor.state_schema = Arc::new(Schema::new((0..256).map(price).collect::<Vec<_>>()));
+    descriptor.limits = ProcessFunctionLimits {
+        max_input_bytes: 64 * 1_024,
+        max_output_bytes: 64 * 1_024,
+        max_state_bytes: 64 * 1_024,
+        max_batch_rows: 1_024,
+        ..ProcessFunctionLimits::default()
+    };
+    let ProcessCall::Rows(mut call) = rows_call(&[("alpha", 1); 1_024], &[("alpha", None)]) else {
+        unreachable!("the fixture makes rows");
+    };
+    let columns = descriptor.state_schema.fields().iter();
+    let nulls = columns.map(|column| new_null_array(column.data_type(), 1_024));
+    call.state =
+        RecordBatch::try_new(Arc::clone(&descriptor.state_schema), nulls.collect()).unwrap();
+    call.key_indices = (0..1_024).collect();
+    let message = encode_call(&ProcessCall::Rows(call), [0; 32]).unwrap();
+    assert!(message.encoded_len() <= max_message_bytes(&descriptor));
 }
 
 #[tokio::test]
 async fn remote_client_rejects_nonloopback_plaintext() {
-    let result = RemoteProcessClient::connect_loopback(
-        "http://192.0.2.1:5000",
-        descriptor(),
-        1,
-        Duration::from_secs(1),
-    )
-    .await;
-    assert!(result.is_err());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worker_rejects_manifest_mismatch_and_truncated_ipc() {
-    let descriptor = descriptor();
-    let worker =
-        RustReferenceWorker::new(descriptor.clone(), Arc::new(ReferenceHandler), 1).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let shutdown = CancellationToken::new();
-    let server = tokio::spawn(worker.serve_loopback(listener, shutdown.clone()));
-    let endpoint = format!("http://{address}");
-
-    let mut wrong = descriptor.clone();
-    wrong.implementation_digest = "c".repeat(64);
-    let wrong_client =
-        RemoteProcessClient::connect_loopback(&endpoint, wrong, 1, Duration::from_secs(5))
-            .await
-            .unwrap();
-    assert!(wrong_client
-        .invoke(&scope(), &[activation(1, "alpha", 1, ValueState::Absent)])
-        .await
-        .is_err());
-
-    let channel = tonic::transport::Endpoint::from_shared(endpoint)
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut raw = wire::process_worker_client::ProcessWorkerClient::new(channel);
-    let digest: [u8; 32] = Sha256::digest(descriptor.to_manifest_json().unwrap()).into();
-    let invocation = scope();
-    let deadline_unix_ms = u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap()
-        + 5_000;
-    let open = wire::HostFrame {
-        kind: Some(host_frame::Kind::Open(wire::Open {
-            protocol_version: 1,
-            descriptor_sha256: digest.to_vec(),
-            operator_id: invocation.operator_id,
-            vnode: 0,
-            owner_generation: 0,
-            recovery_generation: 0,
-            batch_id: invocation.batch_id.as_bytes().to_vec(),
-            attempt_id: invocation.attempt_id.as_bytes().to_vec(),
-            deadline_unix_ms,
-            vnode_count: 1,
-        })),
-    };
-    let mut invalid = super::codec::encode_activation(
-        &activation(2, "alpha", 1, ValueState::Absent),
-        &descriptor,
-    )
-    .unwrap();
-    invalid.callback = Some(wire::activation::Callback::InputIpc(vec![1, 2, 3]));
-    let frames = vec![
-        open,
-        wire::HostFrame {
-            kind: Some(host_frame::Kind::Activation(invalid)),
-        },
-        wire::HostFrame {
-            kind: Some(host_frame::Kind::End(wire::End { count: 1 })),
-        },
-    ];
-    assert!(frames
-        .iter()
-        .all(|frame| frame.encoded_len() < super::MAX_FRAME_BYTES));
-    let exchange = raw
-        .exchange(tonic::Request::new(tokio_stream::iter(frames)))
-        .await;
-    assert!(exchange.is_err());
-
-    shutdown.cancel();
-    server.await.unwrap().unwrap();
+    let endpoint = "http://192.0.2.1:5000";
+    let client = RemoteProcessClient::connect_loopback(endpoint, descriptor(), 1, TIMEOUT).await;
+    assert!(client.is_err());
 }
 
 struct BlockingOnceHandler {
@@ -398,17 +367,14 @@ struct BlockingOnceHandler {
 }
 
 impl NativeProcessFunction for BlockingOnceHandler {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
+    fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             if let Some(started) = self.started.lock().unwrap().take() {
                 let _ = started.send(());
             }
             self.release.lock().unwrap().recv().unwrap();
         }
-        ReferenceHandler.invoke(activations)
+        Accumulate.invoke(call)
     }
 }
 
@@ -421,30 +387,18 @@ async fn a_call_waits_for_the_handler_of_a_cancelled_call() {
         release: std::sync::Mutex::new(release_rx),
         calls: AtomicUsize::new(0),
     });
-    let worker = RustReferenceWorker::new(descriptor(), handler.clone(), 1).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let shutdown = CancellationToken::new();
-    let server = tokio::spawn(worker.serve_loopback(listener, shutdown.clone()));
-    let client =
-        RemoteProcessClient::connect_loopback(&endpoint, descriptor(), 1, Duration::from_secs(5))
-            .await
-            .unwrap();
+    let worker = RustWorker::start(handler.clone(), 1).await;
+    let client = worker.connect().await;
     let first = tokio::spawn({
         let client = client.clone();
-        async move {
-            client
-                .invoke(&scope(), &[activation(1, "alpha", 1, ValueState::Absent)])
-                .await
-        }
+        async move { client.invoke(&one_row_call("alpha")).await }
     });
     started_rx.await.unwrap();
     first.abort();
     let _ = first.await;
 
-    let next = [activation(2, "beta", 1, ValueState::Absent)];
-    let next_scope = scope();
-    let mut second = std::pin::pin!(client.invoke(&next_scope, &next));
+    let next = one_row_call("beta");
+    let mut second = std::pin::pin!(client.invoke(&next));
     assert!(
         tokio::time::timeout(Duration::from_millis(200), &mut second)
             .await
@@ -453,17 +407,14 @@ async fn a_call_waits_for_the_handler_of_a_cancelled_call() {
     );
     assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
     release_tx.send(()).unwrap();
-    assert_eq!(second.await.unwrap().len(), 1);
+    assert_eq!(second.await.unwrap().timers.len(), 1);
     assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
-    shutdown.cancel();
-    server.await.unwrap().unwrap();
+    worker.stop().await;
 }
 
 proptest::proptest! {
     #[test]
     fn malformed_ipc_is_rejected_without_panic(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
-        let _ = decode_batch(&bytes, &output_schema(), 2);
+        let _ = decode_batch(&bytes);
     }
 }
-
-mod python;

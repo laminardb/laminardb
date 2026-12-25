@@ -105,6 +105,15 @@ pub struct CheckpointRoutePlan {
     pub remote: Vec<RemoteRoute>,
 }
 
+/// A conserving routing plan that keeps this node's rows together.
+#[derive(Debug, Clone, Default)]
+pub struct OwnerRoutePlan {
+    /// Rows whose vnodes this node owns, in input order.
+    pub local: Option<RecordBatch>,
+    /// Remote chunks, ordered by owner and then input row.
+    pub remote: Vec<RemoteRoute>,
+}
+
 /// A routing failure. No plan is returned, so callers cannot partially send or silently drop rows.
 #[derive(Debug, thiserror::Error)]
 pub enum ShuffleRoutingError {
@@ -262,38 +271,15 @@ pub fn route_checkpointed_batch(
     assignment: &VnodeAssignmentSnapshot,
     self_id: NodeId,
 ) -> Result<CheckpointRoutePlan, ShuffleRoutingError> {
-    if row_vnodes.len() != batch.num_rows() {
-        return Err(ShuffleRoutingError::RowVnodeCardinality {
-            rows: batch.num_rows(),
-            vnodes: row_vnodes.len(),
-        });
-    }
-    if batch.num_rows() > usize::try_from(u32::MAX).unwrap_or(usize::MAX) {
-        return Err(ShuffleRoutingError::TooManyRows {
-            rows: batch.num_rows(),
-        });
-    }
+    check_cardinality(batch, row_vnodes)?;
     if batch.num_rows() == 0 {
         return Ok(CheckpointRoutePlan::default());
     }
 
     let mut local_groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    let mut remote_groups: BTreeMap<NodeId, Vec<(u32, u32)>> = BTreeMap::new();
-    for (row, &vnode) in row_vnodes.iter().enumerate() {
-        let owner = assignment
-            .owners()
-            .get(usize::try_from(vnode).unwrap_or(usize::MAX))
-            .copied()
-            .ok_or(ShuffleRoutingError::VnodeOutOfRange {
-                vnode,
-                vnode_count: assignment.owners().len(),
-            })?;
-        if owner.is_unassigned() {
-            return Err(ShuffleRoutingError::UnassignedVnode { vnode });
-        }
-        let row = u32::try_from(row).map_err(|_| ShuffleRoutingError::TooManyRows {
-            rows: batch.num_rows(),
-        })?;
+    let mut remote_groups = RemoteGroups::new();
+    for (row, &vnode) in (0..).zip(row_vnodes) {
+        let owner = assigned_owner(assignment, vnode)?;
         if owner == self_id {
             local_groups.entry(vnode).or_default().push(row);
         } else {
@@ -311,19 +297,7 @@ pub fn route_checkpointed_batch(
             });
         }
     }
-    for (owner, rows) in remote_groups {
-        let indices: Vec<u32> = rows.iter().map(|(row, _)| *row).collect();
-        for (range, slice) in bounded_slices(batch, &indices, rows[0].1)? {
-            let mut routed_vnodes: Vec<u32> = rows[range].iter().map(|(_, vnode)| *vnode).collect();
-            routed_vnodes.sort_unstable();
-            routed_vnodes.dedup();
-            plan.remote.push(RemoteRoute {
-                owner,
-                routed_vnodes: routed_vnodes.into(),
-                batch: slice,
-            });
-        }
-    }
+    plan.remote = remote_routes(batch, remote_groups)?;
     debug_assert_eq!(
         plan.local
             .iter()
@@ -337,6 +311,96 @@ pub fn route_checkpointed_batch(
         batch.num_rows()
     );
     Ok(plan)
+}
+
+/// Build a plan like [`route_checkpointed_batch`], for a stage whose local rows need no split by
+/// vnode.
+///
+/// # Errors
+/// Fails as [`route_checkpointed_batch`] does. Local rows cross no transport, so their size has no
+/// bound here.
+pub fn route_by_owner(
+    batch: &RecordBatch,
+    row_vnodes: &[u32],
+    assignment: &VnodeAssignmentSnapshot,
+    self_id: NodeId,
+) -> Result<OwnerRoutePlan, ShuffleRoutingError> {
+    check_cardinality(batch, row_vnodes)?;
+    let mut local = Vec::new();
+    let mut remote_groups = RemoteGroups::new();
+    for (row, &vnode) in (0..).zip(row_vnodes) {
+        let owner = assigned_owner(assignment, vnode)?;
+        if owner == self_id {
+            local.push(row);
+        } else {
+            remote_groups.entry(owner).or_default().push((row, vnode));
+        }
+    }
+    let local = if local.is_empty() {
+        None
+    } else {
+        Some(take_rows(batch, &local)?)
+    };
+    Ok(OwnerRoutePlan {
+        local,
+        remote: remote_routes(batch, remote_groups)?,
+    })
+}
+
+/// Row and vnode of each owner's rows, in input order.
+type RemoteGroups = BTreeMap<NodeId, Vec<(u32, u32)>>;
+
+fn check_cardinality(batch: &RecordBatch, row_vnodes: &[u32]) -> Result<(), ShuffleRoutingError> {
+    let rows = batch.num_rows();
+    if row_vnodes.len() != rows {
+        return Err(ShuffleRoutingError::RowVnodeCardinality {
+            rows,
+            vnodes: row_vnodes.len(),
+        });
+    }
+    if u32::try_from(rows).is_err() {
+        return Err(ShuffleRoutingError::TooManyRows { rows });
+    }
+    Ok(())
+}
+
+fn assigned_owner(
+    assignment: &VnodeAssignmentSnapshot,
+    vnode: u32,
+) -> Result<NodeId, ShuffleRoutingError> {
+    let owner = assignment
+        .owners()
+        .get(usize::try_from(vnode).unwrap_or(usize::MAX))
+        .copied()
+        .ok_or(ShuffleRoutingError::VnodeOutOfRange {
+            vnode,
+            vnode_count: assignment.owners().len(),
+        })?;
+    if owner.is_unassigned() {
+        return Err(ShuffleRoutingError::UnassignedVnode { vnode });
+    }
+    Ok(owner)
+}
+
+fn remote_routes(
+    batch: &RecordBatch,
+    groups: RemoteGroups,
+) -> Result<Vec<RemoteRoute>, ShuffleRoutingError> {
+    let mut routes = Vec::new();
+    for (owner, rows) in groups {
+        let indices: Vec<u32> = rows.iter().map(|(row, _)| *row).collect();
+        for (range, slice) in bounded_slices(batch, &indices, rows[0].1)? {
+            let mut routed_vnodes: Vec<u32> = rows[range].iter().map(|(_, vnode)| *vnode).collect();
+            routed_vnodes.sort_unstable();
+            routed_vnodes.dedup();
+            routes.push(RemoteRoute {
+                owner,
+                routed_vnodes: routed_vnodes.into(),
+                batch: slice,
+            });
+        }
+    }
+    Ok(routes)
 }
 
 fn bounded_slices(

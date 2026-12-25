@@ -59,15 +59,15 @@ def _sample_memory():
 if _Path({probe}).exists():
     _threading.Thread(target=_sample_memory, daemon=True).start()
 _original_handle = handle
-def handle(activations):
+def handle(call):
     if _delay.exists():
         _time.sleep(float(_delay.read_text()))
-    if any(a.input is not None and a.input.column(1)[0].as_py() == 50 for a in activations):
+    if isinstance(call, KeyedRows) and 50 in call.rows.column('amount').to_pylist():
         with _entered.open('a') as marker:
-            marker.write(f"{{activations[0].id}}\n")
+            marker.write(f"{{call.state.column('total').to_pylist()}}\n")
         while _hold.exists():
             _time.sleep(0.01)
-    return _original_handle(activations)
+    return _original_handle(call)
 "#
     );
     let handler_path = root.join("host_loss_handler.py");
@@ -306,7 +306,7 @@ fn run_host_loss_cut(cut: HostLossCut) -> Result<()> {
         std::fs::read_to_string(root.join("second-entered"))?
             .lines()
             .collect::<Vec<_>>()
-            == ["1"]
+            == ["[60]"]
     );
     if matches!(cut, HostLossCut::PendingInvocation) {
         std::fs::remove_file(root.join("hold-second"))?;
@@ -334,7 +334,7 @@ fn run_host_loss_cut(cut: HostLossCut) -> Result<()> {
         std::fs::read_to_string(root.join("second-entered"))?
             .lines()
             .collect::<Vec<_>>()
-            == ["1", "1"]
+            == ["[60]", "[60]"]
     );
     Ok(())
 }

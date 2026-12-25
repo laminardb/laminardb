@@ -3,7 +3,7 @@
 //! The parent drives private graph hooks. This does not certify `RecoveryMonitor` intake gates,
 //! independent source-channel merge order, or asynchronous timer rescheduling.
 
-use super::replay::{CallbackIdentity, RecordingActivity};
+use super::replay::{Callback, RecordingActivity};
 use super::store::{capture, checkpoint_store, CheckpointWriter};
 use super::*;
 use laminar_core::checkpoint::{
@@ -71,7 +71,7 @@ enum Response {
     Done,
     Observed {
         rows: Vec<ActivityRow>,
-        callbacks: Vec<CallbackIdentity>,
+        callbacks: Vec<Callback>,
         quiescent: bool,
         watermark_us: Option<i64>,
     },

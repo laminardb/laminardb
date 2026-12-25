@@ -71,6 +71,20 @@ fn assert_array_golden(array: ArrayRef, expected: &[GoldenTriple]) {
 }
 
 #[test]
+fn encoded_keys_decode_into_their_columns() {
+    let codec = PartitionKeyCodecV1::try_new([DataType::Utf8, DataType::Int64]).unwrap();
+    let columns: [ArrayRef; 2] = [
+        Arc::new(StringArray::from(vec![Some(""), None, Some("ключ")])),
+        Arc::new(Int64Array::from(vec![i64::MIN, 0, 1])),
+    ];
+    let keys = codec.encode_columns(&columns).unwrap();
+    let decoded = codec
+        .decode_columns(keys.iter().map(|key| key.data()))
+        .unwrap();
+    assert_eq!(decoded, columns);
+}
+
+#[test]
 fn partitioning_abi_v2_typed_key_bytes_hashes_and_vnodes_are_golden() {
     assert_eq!(PARTITIONING_ABI_VERSION, 2);
 

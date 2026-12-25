@@ -12,7 +12,8 @@ async fn observed(processes: &mut [Process]) -> Result<Transcript> {
         callbacks.extend(observation.callbacks);
         output.extend(observation.activity);
     }
-    callbacks.sort_by_key(|callback| callback.id);
+    // The owners run at the same time, so only the order within a key is fixed.
+    callbacks.sort_by(|left, right| left.key.cmp(&right.key));
     output.sort_by(|left, right| left.0.cmp(&right.0));
     Ok((callbacks, output))
 }
@@ -92,7 +93,6 @@ async fn finish(processes: &mut [Process]) -> Result<Transcript> {
     let transcript = rows(processes, 9).await?;
     assert_eq!(transcript.1, expected());
     assert_eq!(transcript.0.len(), 9);
-    assert!(transcript.0.windows(2).all(|pair| pair[0].id < pair[1].id));
     assert_eq!(
         transcript
             .0

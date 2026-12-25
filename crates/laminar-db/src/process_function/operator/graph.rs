@@ -1,7 +1,8 @@
+use super::open_call::StepRows;
 use super::restoration::MAX_OPERATOR_FRAME_BYTES;
 use super::results::halt_unless_recoverable;
 use super::step_output::StepOutput;
-use super::{vnode_frame, ProcessFunctionOperator};
+use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator::capability::{OperatorCapability, OperatorImplementation};
 use crate::operator_graph::{
@@ -69,19 +70,13 @@ impl GraphOperator for ProcessFunctionOperator {
                 "process startup cannot replace an installed assignment".into(),
             ));
         }
-        if !self.metadata_restored
-            && (self.next_activation_id != 0
-                || self.next_timer_generation != 0
-                || self.watermark_us != i64::MIN
-                || self.key_count != 0
-                || self.timer_count != 0)
-        {
+        if !self.metadata_restored && !self.is_fresh() {
             return Err(DbError::Checkpoint(
                 "process startup assignment requires fresh or restored state".into(),
             ));
         }
         for (slot, state) in self.state.iter().enumerate() {
-            if state.is_empty() && self.activation_sequences.get(slot).copied().unwrap_or(0) == 0 {
+            if state.is_empty() {
                 continue;
             }
             let vnode = u32::try_from(slot)
@@ -217,11 +212,9 @@ impl GraphOperator for ProcessFunctionOperator {
         let mut output =
             input.with_watermark_ceiling(Some(self.applied_watermark_ms().unwrap_or(i64::MIN)));
         output.idle &= self.wants_input();
-        let due_from_us = self.next_due_timer().map(|timer| timer.at_us);
-        let unpublished_from_us = due_from_us.into_iter().chain(self.held_output_from_us());
-        if let Some(from_us) = unpublished_from_us.min() {
+        if let Some(timer) = self.next_due_timer() {
             // Below the row's own time, so that a timer downstream cannot fire ahead of it.
-            output = output.held_at(Some(from_us.saturating_sub(1).div_euclid(1_000)));
+            output = output.held_at(Some(timer.at_us.saturating_sub(1).div_euclid(1_000)));
         }
         output
     }
@@ -326,13 +319,7 @@ impl GraphOperator for ProcessFunctionOperator {
                     .into(),
             ));
         }
-        if self.metadata_restored
-            || self.next_activation_id != 0
-            || self.next_timer_generation != 0
-            || self.live_bytes != 0
-            || self.watermark_us != i64::MIN
-            || self.has_unfinished_step()
-        {
+        if !self.is_fresh() || self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
                 "process metadata restore requires a fresh operator before input admission".into(),
             ));
@@ -349,8 +336,6 @@ impl GraphOperator for ProcessFunctionOperator {
                 "distributed process restore requires cluster execution selection".into(),
             ));
         }
-        self.next_activation_id = frame.next_activation_id;
-        self.next_timer_generation = frame.next_timer_generation;
         self.watermark_us = frame.watermark_us;
         #[cfg(feature = "cluster")]
         if let Some(shuffle) = frame.shuffle {
@@ -380,16 +365,8 @@ impl GraphOperator for ProcessFunctionOperator {
             let state = self.state.get(vnode as usize).ok_or_else(|| {
                 DbError::Checkpoint("process checkpoint requested invalid vnode".into())
             })?;
-            #[cfg(feature = "cluster")]
-            let activation_sequence = self.activation_sequences.get(vnode as usize).copied();
-            #[cfg(not(feature = "cluster"))]
-            let activation_sequence = None;
-            let bytes = vnode_frame::encode(
-                vnode,
-                activation_sequence,
-                state,
-                usize::try_from(remaining).unwrap_or(usize::MAX),
-            )?;
+            let max_bytes = usize::try_from(remaining).unwrap_or(usize::MAX);
+            let bytes = self.frame_codec().encode(vnode, state, max_bytes)?;
             remaining = remaining
                 .checked_sub(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX))
                 .ok_or_else(|| {
@@ -437,34 +414,12 @@ impl GraphOperator for ProcessFunctionOperator {
         let remaining_state_bytes = state_limit.checked_sub(self.live_bytes).ok_or_else(|| {
             DbError::Checkpoint("process restored state exceeds its budget".into())
         })?;
-        let already_restored = !self.state[vnode as usize].is_empty();
-        #[cfg(feature = "cluster")]
-        let already_restored = already_restored
-            || self
-                .activation_sequences
-                .get(vnode as usize)
-                .is_some_and(|sequence| *sequence != 0);
-        if already_restored {
+        if !self.state[vnode as usize].is_empty() {
             return Err(DbError::Checkpoint("process vnode restored twice".into()));
         }
-        let mut restored = self.decode_vnode(
-            vnode,
-            bytes,
-            self.next_timer_generation,
-            remaining_state_bytes,
-        )?;
-        let key_count = self
-            .key_count
-            .checked_add(restored.state.len())
-            .ok_or_else(|| {
-                DbError::Checkpoint("process restored key accounting overflow".into())
-            })?;
-        let timer_count = self
-            .timer_count
-            .checked_add(restored.due.len())
-            .ok_or_else(|| {
-                DbError::Checkpoint("process restored timer accounting overflow".into())
-            })?;
+        let restored = self.decode_vnode(vnode, bytes, remaining_state_bytes)?;
+        let key_count = self.key_count + restored.state.len();
+        let timer_count = self.timer_count + restored.due.len();
         if key_count > self.descriptor.limits.max_keys
             || timer_count > self.descriptor.limits.max_timers
         {
@@ -472,12 +427,8 @@ impl GraphOperator for ProcessFunctionOperator {
                 "process restored state or timer budget exceeded".into(),
             ));
         }
-        self.due.append(&mut restored.due);
+        self.due.extend(restored.due);
         self.state[vnode as usize] = restored.state;
-        #[cfg(feature = "cluster")]
-        if let Some(sequence) = restored.activation_sequence {
-            self.activation_sequences[vnode as usize] = sequence;
-        }
         self.live_bytes += restored.live_bytes;
         self.key_count = key_count;
         self.timer_count = timer_count;
@@ -515,15 +466,6 @@ impl ProcessFunctionOperator {
         (self.watermark_us != i64::MIN).then(|| self.watermark_us.div_euclid(1_000))
     }
 
-    /// The earliest row of the step's output that is not published yet.
-    fn held_output_from_us(&self) -> Option<i64> {
-        #[cfg(feature = "process-remote")]
-        if let Some(remote) = &self.remote {
-            return remote.held_output_from_us();
-        }
-        None
-    }
-
     fn worker_pending(&self) -> bool {
         #[cfg(feature = "process-remote")]
         if let Some(remote) = &self.remote {
@@ -555,7 +497,7 @@ impl ProcessFunctionOperator {
         self.worker_pending() || self.rows_behind_timers.is_some()
     }
 
-    /// Route one step's input to the vnodes this process owns, then apply it.
+    /// Apply one step's input. In a distributed assignment, first send each row to its key's owner.
     pub(super) fn process_step(
         &mut self,
         input: &[RecordBatch],
@@ -569,9 +511,7 @@ impl ProcessFunctionOperator {
             return self.process_shuffled(input, frontier);
         }
         #[cfg(feature = "cluster")]
-        let routed = self.route_owned_input(input)?;
-        #[cfg(feature = "cluster")]
-        let input = routed.as_deref().unwrap_or(input);
+        self.require_execution_current()?;
         self.apply_process_step(input, frontier)
     }
 
@@ -580,24 +520,26 @@ impl ProcessFunctionOperator {
         input: &[RecordBatch],
         frontier: InputFrontier,
     ) -> Result<Vec<RecordBatch>, DbError> {
-        if !self.is_applying() {
-            self.hold_rows_behind_timers(input, frontier)?;
-        }
+        let rows = if self.is_applying() {
+            None
+        } else {
+            let rows = self.on_time_rows(input)?;
+            self.has_applied_rows |= rows.is_some();
+            self.hold_rows_behind_timers(rows, frontier)
+        };
         #[cfg(feature = "process-remote")]
         if matches!(&self.handler, ProcessHandler::Remote(_)) {
-            return self.process_remote(input, frontier);
+            return self.process_remote(rows, frontier);
         }
         let mut output = StepOutput::new(&self.descriptor);
-        self.apply_native_step(input, frontier, &mut output)
-            .map_err(|error| {
-                halt_unless_recoverable(error, "process function rejected an activation")
-            })?;
+        self.apply_native_step(rows, frontier, &mut output)
+            .map_err(|error| halt_unless_recoverable(error, "process function rejected a call"))?;
         output.into_batches()
     }
 
     fn apply_native_step(
         &mut self,
-        input: &[RecordBatch],
+        rows: Option<StepRows>,
         frontier: InputFrontier,
         output: &mut StepOutput,
     ) -> Result<(), DbError> {
@@ -610,12 +552,14 @@ impl ProcessFunctionOperator {
             // The callback limit covers the whole step, so the next one fires what became due.
             return Ok(());
         }
-        self.process_rows(input, output)?;
+        if let Some(rows) = rows {
+            self.process_rows(&rows, output)?;
+        }
         self.advance_watermark(frontier);
         self.fire_due_timers(output)
     }
 
-    fn advance_watermark(&mut self, frontier: InputFrontier) {
+    pub(super) fn advance_watermark(&mut self, frontier: InputFrontier) {
         if let Some(watermark_ms) = frontier.watermark {
             self.watermark_us = self.watermark_us.max(watermark_ms.saturating_mul(1_000));
         }
@@ -634,11 +578,7 @@ mod tests {
             implementation_digest: "f".repeat(64),
             partitioning_abi: u16::MAX,
             vnode_count: u32::MAX,
-            next_activation_id: u64::MAX,
-            next_timer_generation: u64::MAX,
             watermark_us: i64::MIN,
-            #[cfg(feature = "cluster")]
-            activation_id_abi: Some(super::super::sequencing::CLUSTER_ACTIVATION_ID_ABI),
             #[cfg(feature = "cluster")]
             shuffle: None,
         };

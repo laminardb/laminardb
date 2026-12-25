@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use arrow::array::RecordBatch;
 use futures::FutureExt as _;
 use laminar_core::checkpoint::{CommittedCheckpointIndex, CommittedCheckpointRef};
 use laminar_core::cluster::control::{
@@ -15,13 +15,11 @@ use laminar_core::cluster::control::{
 use laminar_core::cluster::discovery::NodeId;
 use laminar_core::state::{NodeId as StateNodeId, VnodeRegistry};
 
-use super::tests::{descriptor, input_batch, AccountActivity, SlowTicks, TICK_US};
+use super::each_activation::{Activation, EachActivation, Proposal};
+use super::tests::{activity_rows, descriptor, input_batch, AccountActivity, SlowTicks, TICK_US};
 #[cfg(feature = "process-remote")]
 use super::ProcessRuntime;
-use super::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, ProcessHandler, ValueState,
-};
+use super::{NativeProcessFunction, ProcessFunctionDescriptor, ProcessHandler};
 use crate::{DbError, LaminarDB};
 
 mod runtime;
@@ -30,51 +28,23 @@ pub(crate) mod source;
 const DEADLINE: Duration = Duration::from_secs(40);
 type ActivityRow = (String, String, i64, bool, i64);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CallbackStamp {
-    id: u64,
-    key: String,
-    timestamp: i64,
-    timer: bool,
-    state: ValueState,
-}
-
 struct ObservedActivity {
-    callbacks: Arc<parking_lot::Mutex<Vec<CallbackStamp>>>,
+    callbacks: Arc<parking_lot::Mutex<Vec<Activation>>>,
     fail: Arc<AtomicBool>,
 }
 
-impl NativeProcessFunction for ObservedActivity {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
+impl EachActivation for ObservedActivity {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
         let mut observed = self.callbacks.lock();
-        assert!(observed.len() + activations.len() <= 64);
-        for activation in activations {
-            observed.push(CallbackStamp {
-                id: activation.id,
-                key: activation.key_text.clone(),
-                timestamp: activation.event_time_us,
-                timer: matches!(activation.callback, ProcessCallback::Timer { .. }),
-                state: activation.state,
-            });
-            if let ProcessCallback::Input(batch) = &activation.callback {
-                let amount = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0);
-                if amount == 1 && self.fail.swap(false, Ordering::AcqRel) {
-                    return Err(DbError::StatefulOperatorPartialApply(
-                        "cluster process qualification fault".into(),
-                    ));
-                }
-            }
-        }
+        assert!(observed.len() < 64);
+        observed.push(activation.clone());
         drop(observed);
-        AccountActivity.invoke(activations)
+        if activation.amount == Some(1) && self.fail.swap(false, Ordering::AcqRel) {
+            return Err(DbError::StatefulOperatorPartialApply(
+                "cluster process qualification fault".into(),
+            ));
+        }
+        AccountActivity.activate(activation)
     }
 }
 
@@ -104,45 +74,6 @@ fn script() -> Arc<[RecordBatch]> {
         input_batch(&[(&later_account, 2, 145_000)]),
         input_batch(&[(&watermark_account, 0, 165_000)]),
     ])
-}
-
-fn activity_rows(batch: &RecordBatch) -> Vec<ActivityRow> {
-    let key = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let kind = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let total = batch
-        .column(2)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    let crossed = batch
-        .column(3)
-        .as_any()
-        .downcast_ref::<BooleanArray>()
-        .unwrap();
-    let time = batch
-        .column(4)
-        .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
-        .unwrap();
-    (0..batch.num_rows())
-        .map(|row| {
-            (
-                key.value(row).into(),
-                kind.value(row).into(),
-                total.value(row),
-                crossed.value(row),
-                time.value(row),
-            )
-        })
-        .collect()
 }
 
 async fn wait_until(mut predicate: impl FnMut() -> bool) {
@@ -382,11 +313,7 @@ impl runtime::Rig {
     }
 }
 
-async fn capture(
-    remote: bool,
-    owners: &[u64],
-    fault: bool,
-) -> (Vec<CallbackStamp>, Vec<ActivityRow>) {
+async fn capture(remote: bool, owners: &[u64], fault: bool) -> (Vec<Activation>, Vec<ActivityRow>) {
     let mut rig = runtime::Rig::new(owners);
     let result = std::panic::AssertUnwindSafe(async {
         rig.setup(remote).await;
@@ -398,9 +325,8 @@ async fn capture(
         }
         let mut callbacks = rig.callbacks.lock().clone();
         let mut output = rig.output.clone();
-        // Callback IDs bind engine order; independent-key RPC arrival and output are concurrent.
-        callbacks.sort_by_key(|callback| callback.id);
-        assert!(callbacks.windows(2).all(|pair| pair[0].id < pair[1].id));
+        // The two owners run at the same time, so only the order within a key is fixed.
+        callbacks.sort_by(|left, right| left.key.cmp(&right.key));
         output.sort_by(|left, right| left.0.cmp(&right.0));
         (callbacks, output)
     })
@@ -454,20 +380,24 @@ async fn qualify(remote: bool, owners: &[u64]) {
     assert_eq!(reference.1, expected);
     assert_eq!(reference.0.len(), 9);
     assert_eq!(
-        reference.0.iter().filter(|callback| callback.timer).count(),
+        reference
+            .0
+            .iter()
+            .filter(|callback| callback.amount.is_none())
+            .count(),
         4
     );
     assert!(reference
         .0
         .iter()
         .any(|callback| callback.key == key_for(0, "a")
-            && callback.timer
-            && callback.timestamp == 118_000
-            && callback.state == ValueState::Value(110)));
+            && callback.amount.is_none()
+            && callback.event_time_us == 118_000
+            && callback.state == Some(110)));
     assert!(!reference
         .0
         .iter()
-        .any(|callback| callback.timer && callback.timestamp == 110_000));
+        .any(|callback| callback.amount.is_none() && callback.event_time_us == 110_000));
     let recovered = capture(remote, owners, true).await;
     assert_eq!(recovered, reference);
 }

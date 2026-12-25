@@ -5,10 +5,7 @@ use arrow::array::RecordBatch;
 use laminar_core::shuffle::ShuffleMessage;
 use tokio::task::JoinSet;
 
-use super::{
-    Application, ApplicationPhase, PendingInput, ProcessExecution, ProcessFunctionOperator,
-    ProcessShuffle,
-};
+use super::{Application, PendingInput, ProcessExecution, ProcessFunctionOperator, ProcessShuffle};
 use crate::error::DbError;
 use crate::operator_graph::InputFrontier;
 
@@ -248,29 +245,27 @@ impl ProcessShuffle {
         let mut local_bytes = 0usize;
         let mut routed_bytes = 0usize;
         for batch in input.iter().filter(|batch| batch.num_rows() != 0) {
-            let keyed = operator.key_input(batch)?;
-            let vnodes = keyed.vnodes(operator.vnode_count).collect::<Vec<_>>();
-            let scratch = keyed
-                .keys
-                .size()
-                .saturating_add(vnodes.capacity().saturating_mul(std::mem::size_of::<u32>()));
+            let row_vnodes = operator.row_vnodes(batch)?;
+            let scratch = row_vnodes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u32>());
             if scratch.saturating_add(routed_bytes) > available {
                 return Err(budget_error());
             }
-            let plan = laminar_core::shuffle::route_checkpointed_batch(
+            let plan = laminar_core::shuffle::route_by_owner(
                 batch,
-                &vnodes,
+                &row_vnodes,
                 &authority.assignment,
                 authority.stage.config.self_id,
             )
             .map_err(|error| {
                 crate::operator::shuffle_routing_error("process input routing", &error)
             })?;
-            for route in plan.local {
-                let bytes = batch_charge(&route.batch);
+            if let Some(rows) = plan.local {
+                let bytes = batch_charge(&rows);
                 local_bytes = local_bytes.saturating_add(bytes);
                 routed_bytes = routed_bytes.saturating_add(bytes);
-                local.push(route.batch);
+                local.push(rows);
             }
             for route in plan.remote {
                 routed_bytes = routed_bytes
@@ -298,7 +293,7 @@ impl ProcessShuffle {
         }
         Ok((
             Application {
-                phase: ApplicationPhase::Ready(local),
+                input: Some(local),
                 retained: None,
                 local_frontier: Some(frontier),
                 bytes: local_bytes,

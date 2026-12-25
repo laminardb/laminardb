@@ -1,217 +1,136 @@
-"""Typed handler values and the manifest's Arrow schema boundary."""
+"""Handler types and the manifest that binds them."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-from typing import Literal, TypeAlias
 
 import pyarrow as pa
 
 
 @dataclass(frozen=True)
-class ValueState:
-    """A managed Int64 value. ``present=True, value=None`` is SQL NULL."""
+class KeyedRows:
+    """Input rows of many keys, and of one key more than once. The rows of a key are in arrival order."""
 
-    present: bool
-    value: int | None = None
-
-
-@dataclass(frozen=True)
-class Mutation:
-    """An explicit proposed transition for the managed value."""
-
-    kind: Literal["unchanged", "clear", "set_null", "set"] = "unchanged"
-    value: int | None = None
-
-    @classmethod
-    def set(cls, value: int) -> Mutation:
-        return cls("set", value)
+    rows: pa.RecordBatch
+    key_indices: pa.UInt32Array
+    """For each input row, the row of its key in ``state``."""
+    state: pa.RecordBatch
+    """The state of each key before the call. All columns are null for a key without state."""
 
 
 @dataclass(frozen=True)
-class TimerSet:
+class DueTimers:
+    """Timers that fired, at most one of each key. Row ``i`` of ``state`` belongs to timer ``i``."""
+
+    keys: pa.StringArray
+    names: pa.StringArray
+    times: pa.TimestampArray
+    state: pa.RecordBatch
+
+
+@dataclass(frozen=True)
+class ActivationRows:
+    """Rows that belong to activations. An activation is one input row or one timer of the call, named
+    by its position."""
+
+    rows: pa.RecordBatch
+    activations: Sequence[int] | pa.Array | None = None
+    """The activation of each row, in ascending order. ``None`` when row ``i`` belongs to activation
+    ``i``."""
+
+
+@dataclass(frozen=True)
+class TimerChange:
+    """Set a timer of the activation's key to ``at_us``, UTC microseconds, or cancel it with ``None``."""
+
+    activation: int
     name: str
-    at_us: int
+    at_us: int | None
 
 
 @dataclass(frozen=True)
-class TimerCancel:
-    name: str
+class RecordError:
+    """An activation that cannot be processed. The manifest's ``record_error_policy`` decides whether
+    the engine skips it or stops the pipeline."""
 
-
-TimerOperation: TypeAlias = TimerSet | TimerCancel
-
-
-@dataclass(frozen=True)
-class Activation:
-    """One host-assigned key and immutable pre-transition state snapshot."""
-
-    id: int
-    key: bytes
-    key_text: str
-    event_time_us: int
-    input: pa.RecordBatch | None
-    timer_name: str | None
-    state: ValueState
+    activation: int
+    message: str
 
 
 @dataclass(frozen=True)
-class ActivationResult:
-    """One proposed result. The host validates a complete invocation before applying it."""
+class Changes:
+    """What a handler proposes for one call. The engine applies all of it, or nothing when any part is
+    invalid. Every list is in ascending order of activations."""
 
-    activation_id: int
-    output: tuple[pa.RecordBatch, ...] = ()
-    mutation: Mutation = Mutation()
-    timers: tuple[TimerOperation, ...] = ()
-    error: str | None = None
+    output: ActivationRows | None = None
+    state: ActivationRows | None = None
+    """The new state of an activation's key, at most one row for each activation. A row of nulls clears
+    it. The handler carries the state from one row of a key to the next itself, so only the last row of
+    a key counts."""
+    timers: Sequence[TimerChange] = ()
+    errors: Sequence[RecordError] = ()
 
-    @classmethod
-    def failed(cls, activation_id: int, error: str) -> ActivationResult:
-        """Report a record that cannot be processed. The manifest's ``record_error_policy`` decides
-        whether the engine skips it or stops the pipeline."""
-        return cls(activation_id, error=error)
+
+_DATA_TYPES = {
+    "boolean": pa.bool_(),
+    "int8": pa.int8(),
+    "int16": pa.int16(),
+    "int32": pa.int32(),
+    "int64": pa.int64(),
+    "float32": pa.float32(),
+    "float64": pa.float64(),
+    "utf8": pa.utf8(),
+    "binary": pa.binary(),
+    "timestamp_microsecond_utc": pa.timestamp("us"),
+}
+
+
+def _data_type(spec: dict) -> pa.DataType:
+    if spec["type"] == "decimal128":
+        return pa.decimal128(spec["precision"], spec["scale"])
+    return _DATA_TYPES[spec["type"]]
 
 
 def _schema(fields: list[dict]) -> pa.Schema:
-    if not isinstance(fields, list) or len(fields) > 256:
-        raise ValueError("invalid process schema field count")
-    result = []
-    names = set()
-    simple_types = {
-        "boolean": pa.bool_(),
-        "int8": pa.int8(),
-        "int16": pa.int16(),
-        "int32": pa.int32(),
-        "int64": pa.int64(),
-        "float32": pa.float32(),
-        "float64": pa.float64(),
-        "utf8": pa.utf8(),
-        "binary": pa.binary(),
-        "timestamp_microsecond_utc": pa.timestamp("us"),
-    }
-    for item in fields:
-        if not isinstance(item, dict) or set(item) != {"name", "nullable", "data_type"}:
-            raise ValueError("invalid process field")
-        name = item["name"]
-        if not isinstance(name, str) or not name or name in names:
-            raise ValueError("invalid or repeated process field name")
-        names.add(name)
-        nullable = item["nullable"]
-        if not isinstance(nullable, bool):
-            raise ValueError("invalid process field nullability")
-        type_spec = item["data_type"]
-        if not isinstance(type_spec, dict) or "type" not in type_spec:
-            raise ValueError("invalid process field type")
-        kind = type_spec["type"]
-        if not isinstance(kind, str):
-            raise ValueError("invalid process field type name")
-        if kind == "decimal128" and set(type_spec) == {"type", "precision", "scale"}:
-            if type(type_spec["precision"]) is not int or type(type_spec["scale"]) is not int:
-                raise ValueError("invalid process decimal parameters")
-            data_type = pa.decimal128(type_spec["precision"], type_spec["scale"])
-        elif set(type_spec) == {"type"} and kind in simple_types:
-            data_type = simple_types[kind]
-        else:
-            raise ValueError(f"unsupported process field type: {kind}")
-        result.append(pa.field(name, data_type, nullable=nullable))
-    return pa.schema(result)
+    return pa.schema([
+        pa.field(field["name"], _data_type(field["data_type"]), nullable=field["nullable"])
+        for field in fields
+    ])
 
 
 @dataclass(frozen=True)
 class Manifest:
-    """Canonical descriptor bytes bind invocations, the handler source and its function."""
+    """What the worker needs of a manifest. The engine validates the whole document, and every call
+    carries the digest that both sides must agree on."""
 
     digest: bytes
     implementation_digest: bytes
     handler_function: str
     input_schema: pa.Schema
     output_schema: pa.Schema
-    key_column: str
-    event_time_column: str
-    output_event_time_column: str
-    timer_names: frozenset[str]
-    limits: dict[str, int]
+    state_schema: pa.Schema
 
     @classmethod
     def from_bytes(cls, raw: bytes) -> Manifest:
-        if not raw or len(raw) > 64 * 1024:
-            raise ValueError("process manifest must be at most 64 KiB")
         # A checked-in manifest may have one platform line ending. The host binds the
         # canonical JSON bytes, which do not include that terminator.
         raw = raw.removesuffix(b"\r\n").removesuffix(b"\n")
         data = json.loads(raw)
-        fields = {
-            "version", "protocol_version", "runtime", "function_id", "pipeline_state_id",
-            "implementation_digest", "handler_function", "input_schema", "output_schema", "key_columns",
-            "partitioning_abi", "event_time_column", "output_event_time_column",
-            "record_error_policy", "value_state_name", "timer_names", "limits",
-        }
         if not isinstance(data, dict):
             raise ValueError("process manifest is not an object")
-        version = data.get("version")
-        if type(version) is not int or version != 2:
-            raise ValueError(f"process manifest version {version} is not supported; this worker reads version 2")
-        if set(data) != fields:
-            raise ValueError("process manifest fields mismatch")
-        if (type(data["protocol_version"]) is not int or data["protocol_version"] != 1
-                or data["runtime"] != "remote_python"):
-            raise ValueError("worker requires the remote_python protocol v1 manifest")
-        if (type(data["partitioning_abi"]) is not int or data["partitioning_abi"] != 2
-                or data["record_error_policy"] not in ("fail", "skip")):
-            raise ValueError("unsupported process partitioning or record-error policy")
-        identity = (data["function_id"], data["pipeline_state_id"], data["value_state_name"])
-        digest = data["implementation_digest"]
-        if (any(not isinstance(value, str) or not value for value in identity)
-                or not isinstance(digest, str) or len(digest) != 64
-                or any(character not in "0123456789abcdefABCDEF" for character in digest)):
-            raise ValueError("invalid process identity or implementation digest")
-        handler_function = data["handler_function"]
-        if (not isinstance(handler_function, str)
-                or not (handler_function.isascii() and handler_function.isidentifier())):
-            raise ValueError("process handler function must be an ASCII identifier")
-        key_columns = data.get("key_columns")
-        if not isinstance(key_columns, list) or len(key_columns) != 1 or not isinstance(key_columns[0], str):
-            raise ValueError("worker requires one key column")
-        input_schema = _schema(data["input_schema"])
-        output_schema = _schema(data["output_schema"])
-        key_column = key_columns[0]
-        time_column = data["event_time_column"]
-        output_time = data["output_event_time_column"]
-        if (key_column not in input_schema.names
-                or input_schema.field(key_column).type != pa.utf8()
-                or input_schema.field(key_column).nullable):
-            raise ValueError("worker requires one non-null UTF-8 key")
-        for schema, name in ((input_schema, time_column), (output_schema, output_time)):
-            if (name not in schema.names or schema.field(name).type != pa.timestamp("us")
-                    or schema.field(name).nullable):
-                raise ValueError("worker requires non-null UTC microsecond event time")
-        timers = data["timer_names"]
-        if not isinstance(timers, list) or any(not isinstance(x, str) or not x for x in timers):
-            raise ValueError("invalid process timer names")
-        if len(timers) != len(set(timers)):
-            raise ValueError("repeated process timer name")
-        limits = data["limits"]
-        limit_fields = {
-            "max_keys", "max_timers", "max_state_bytes", "max_batch_rows", "max_input_rows",
-            "max_input_bytes", "max_output_rows", "max_output_bytes", "max_timer_callbacks_per_step",
-        }
-        if (not isinstance(limits, dict) or set(limits) != limit_fields
-                or any(type(value) is not int or value < 0 for value in limits.values())):
-            raise ValueError("invalid process limits")
-        if any(limits[name] == 0 for name in limit_fields - {"max_timers"}):
-            raise ValueError("process row and byte limits must be positive")
-        needed = ("max_batch_rows", "max_input_bytes", "max_output_rows", "max_output_bytes", "max_timers")
+        if data.get("version") != 2:
+            raise ValueError(
+                f"process manifest version {data.get('version')} is not supported; this worker reads version 2")
+        if data["protocol_version"] != 2 or data["runtime"] != "remote_python":
+            raise ValueError("worker requires a remote_python manifest with protocol version 2")
         return cls(
             digest=sha256(raw).digest(),
-            implementation_digest=bytes.fromhex(digest),
-            handler_function=handler_function,
-            input_schema=input_schema,
-            output_schema=output_schema,
-            key_column=key_column,
-            event_time_column=time_column,
-            output_event_time_column=output_time,
-            timer_names=frozenset(timers),
-            limits={name: limits[name] for name in needed},
+            implementation_digest=bytes.fromhex(data["implementation_digest"]),
+            handler_function=data["handler_function"],
+            input_schema=_schema(data["input_schema"]),
+            output_schema=_schema(data["output_schema"]),
+            state_schema=_schema(data["state_schema"]),
         )

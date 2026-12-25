@@ -1,8 +1,10 @@
 use super::*;
+use arrow::array::AsArray as _;
+use arrow::datatypes::Int64Type;
 use laminar_core::checkpoint::{CheckpointAttempt, CheckpointBarrier};
 
 #[tokio::test]
-async fn drained_restore_rebroadcasts_frontiers_and_retains_timer_and_activation_progress() {
+async fn drained_restore_rebroadcasts_frontiers_and_retains_timer_progress() {
     let pair = Pair::new().await;
     let fixture = &pair.nodes[0];
     let key = key_for(0);
@@ -17,7 +19,6 @@ async fn drained_restore_rebroadcasts_frontiers_and_retains_timer_and_activation
         .unwrap();
     drain_local(&mut original, 100).await;
     let before = state_image(&original);
-    let next_activation = original.next_activation_id;
     let whole = original.checkpoint().unwrap().unwrap();
     let frames = original
         .checkpoint_vnodes(&[0, 2], 4, u64::MAX)
@@ -50,7 +51,6 @@ async fn drained_restore_rebroadcasts_frontiers_and_retains_timer_and_activation
     }
     fixture.bind_operator(&mut restored);
     assert_eq!(state_image(&restored), before);
-    assert_eq!(restored.next_activation_id, next_activation);
     assert!(
         !restored.wants_input(),
         "the restored local frontier must be broadcast first"
@@ -83,7 +83,6 @@ async fn drained_restore_rebroadcasts_frontiers_and_retains_timer_and_activation
         .unwrap();
     let output = drain_local(&mut restored, 100).await;
     assert_eq!(activity_rows(&output)[0].2, 9);
-    assert_eq!(restored.next_activation_id, next_activation + 1);
     restored
         .stage_checkpointed_shuffle_frontier("activity", 8, frontier(120)[0], 7, 4)
         .unwrap();
@@ -113,7 +112,7 @@ async fn restore_rejects_inconsistent_frontiers_and_a_different_assignment() {
         .to_string()
         .contains("requires cluster execution selection"));
     assert!(!local.metadata_restored);
-    assert_eq!(local.next_activation_id, 0);
+    assert_eq!(local.key_count, 0);
     for (field, value) in [
         ("version", serde_json::json!(2)),
         ("peers", serde_json::json!([])),
@@ -146,7 +145,7 @@ async fn restore_rejects_inconsistent_frontiers_and_a_different_assignment() {
                 .is_err(),
             "{field}"
         );
-        assert_eq!(candidate.next_activation_id, 0);
+        assert_eq!(candidate.key_count, 0);
         assert!(!candidate.metadata_restored);
     }
     let mut invalid = metadata;
@@ -241,9 +240,11 @@ async fn graph_barrier_alignment_retains_pre_cut_input_until_the_existing_drain_
     assert_eq!(activity_rows(&output)[0].2, 7);
     let (_, vnodes) = materialize(graph.capture_state(u64::MAX).unwrap());
     let bytes = &vnodes.iter().find(|(_, vnode, _)| *vnode == 0).unwrap().2;
-    let codec = PartitionKeyCodecV1::try_new([arrow_schema::DataType::Utf8]).unwrap();
-    let image = vnode_frame::decode(0, &codec, bytes, usize::MAX).unwrap();
-    let (_, state) = &image.keys[0];
-    assert_eq!(state.value, crate::process_function::ValueState::Value(7));
+    let reader = ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
+    let keys = reader.frame_codec().decode(0, bytes, usize::MAX).unwrap();
+    let (_, state) = &keys[0];
+    let values = [state.value.as_slice()].into_iter();
+    let total = reader.state_codec.columns(values).unwrap();
+    assert_eq!(total.column(0).as_primitive::<Int64Type>().values(), &[7]);
     assert_eq!(state.timers.len(), 1);
 }

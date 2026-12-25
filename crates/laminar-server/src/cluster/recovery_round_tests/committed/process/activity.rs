@@ -1,15 +1,18 @@
 use super::*;
-use arrow_array::{BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int64Type, TimestampMicrosecondType};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
 
 pub(in super::super) type ActivityRow = (String, String, i64, bool, i64);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in super::super) struct Callback {
-    pub id: u64,
     pub key: String,
     pub timestamp: i64,
     pub timer: bool,
-    pub state: ValueState,
+    pub state: Option<i64>,
 }
 
 pub(in super::super) fn descriptor() -> ProcessFunctionDescriptor {
@@ -34,7 +37,11 @@ pub(in super::super) fn descriptor() -> ProcessFunctionDescriptor {
         key_columns: vec!["account".into()],
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
-        value_state_name: "total".into(),
+        state_schema: Arc::new(Schema::new(vec![Field::new(
+            "total",
+            DataType::Int64,
+            true,
+        )])),
         timer_names: vec!["inactive".into()],
         limits: ProcessFunctionLimits {
             max_keys: 8,
@@ -48,84 +55,99 @@ pub(in super::super) fn descriptor() -> ProcessFunctionDescriptor {
 
 pub(in super::super) struct Activity(pub Arc<ReplayProbe>);
 
-impl NativeProcessFunction for Activity {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, laminar_db::DbError> {
+impl Activity {
+    fn record(&self, call: &ProcessCall) {
         let mut callbacks = self.0.callbacks.lock();
-        if callbacks.len() + activations.len() > 64 {
-            return Err(laminar_db::DbError::PipelineTerminal(
-                "fixture callback bound exceeded".into(),
-            ));
+        match call {
+            ProcessCall::Rows(call) => {
+                let mut totals = totals(&call.state);
+                let accounts = call.rows["account"].as_string::<i32>();
+                let amounts = call.rows["amount"].as_primitive::<Int64Type>();
+                let times = call.rows["ts"].as_primitive::<TimestampMicrosecondType>();
+                for (row, &account) in call.key_indices.iter().enumerate() {
+                    let total = &mut totals[account as usize];
+                    callbacks.push(Callback {
+                        key: accounts.value(row).into(),
+                        timestamp: times.value(row),
+                        timer: false,
+                        state: *total,
+                    });
+                    *total = Some(total.unwrap_or(0) + amounts.value(row));
+                }
+            }
+            ProcessCall::Timers(call) => {
+                for (timer, state) in totals(&call.state).into_iter().enumerate() {
+                    callbacks.push(Callback {
+                        key: call.keys.value(timer).into(),
+                        timestamp: call.times.value(timer),
+                        timer: true,
+                        state,
+                    });
+                }
+            }
         }
-        let mut results = Vec::with_capacity(activations.len());
-        for activation in activations {
-            let previous = match activation.state {
-                ValueState::Value(value) => value,
-                ValueState::Absent | ValueState::Null => 0,
-            };
-            let timer = matches!(activation.callback, ProcessCallback::Timer { .. });
-            callbacks.push(Callback {
-                id: activation.id,
-                key: activation.key_text.clone(),
-                timestamp: activation.event_time_us,
-                timer,
-                state: activation.state,
-            });
-            let amount = match &activation.callback {
-                ProcessCallback::Input(batch) => batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .ok_or_else(|| {
-                        laminar_db::DbError::PipelineTerminal("fixture amount type".into())
-                    })?
-                    .value(0),
-                ProcessCallback::Timer { .. } => 0,
-            };
-            let total = previous.checked_add(amount).ok_or_else(|| {
-                laminar_db::DbError::PipelineTerminal("fixture total overflow".into())
-            })?;
-            let output = RecordBatch::try_new(
-                descriptor().output_schema,
-                vec![
-                    Arc::new(StringArray::from(vec![activation.key_text.as_str()])),
-                    Arc::new(StringArray::from(vec![if timer {
-                        "inactive"
-                    } else {
-                        "running"
-                    }])),
-                    Arc::new(Int64Array::from(vec![total])),
-                    Arc::new(BooleanArray::from(vec![
-                        !timer && previous < 100 && total >= 100,
-                    ])),
-                    Arc::new(TimestampMicrosecondArray::from(vec![
-                        activation.event_time_us,
-                    ])),
-                ],
-            )
-            .map_err(|error| laminar_db::DbError::PipelineTerminal(error.to_string()))?;
-            results.push(ProcessActivationResult {
-                activation_id: activation.id,
-                output: vec![output],
-                value: if timer {
-                    ValueMutation::Unchanged
-                } else {
-                    ValueMutation::Set(total)
+        assert!(callbacks.len() <= 64);
+    }
+}
+
+fn totals(state: &RecordBatch) -> Vec<Option<i64>> {
+    state["total"].as_primitive::<Int64Type>().iter().collect()
+}
+
+fn output(columns: Vec<ArrayRef>) -> Option<ActivationRows> {
+    let rows = RecordBatch::try_new(descriptor().output_schema, columns).unwrap();
+    Some(ActivationRows::one_each(rows))
+}
+
+impl NativeProcessFunction for Activity {
+    fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, laminar_db::DbError> {
+        self.record(call);
+        let call = match call {
+            ProcessCall::Rows(call) => call,
+            ProcessCall::Timers(call) => {
+                let timer_count = call.keys.len();
+                return Ok(ProcessChanges {
+                    output: output(vec![
+                        Arc::new(call.keys.clone()),
+                        Arc::new(StringArray::from(vec!["inactive"; timer_count])),
+                        Arc::clone(&call.state["total"]),
+                        Arc::new(BooleanArray::from(vec![false; timer_count])),
+                        Arc::new(call.times.clone()),
+                    ]),
+                    ..ProcessChanges::default()
+                });
+            }
+        };
+        let amounts = call.rows["amount"].as_primitive::<Int64Type>();
+        let times = call.rows["ts"].as_primitive::<TimestampMicrosecondType>();
+        let mut totals = totals(&call.state);
+        let mut changes = ProcessChanges::default();
+        let (mut new_totals, mut crossed) = (Vec::new(), Vec::new());
+        for (row, &account) in (0_u32..).zip(&call.key_indices) {
+            let before = totals[account as usize].unwrap_or(0);
+            let total = before + amounts.value(row as usize);
+            totals[account as usize] = Some(total);
+            new_totals.push(total);
+            crossed.push(before < 100 && total >= 100);
+            changes.timers.push(TimerChange {
+                activation: row,
+                name: "inactive".into(),
+                operation: TimerOperation::Set {
+                    at_us: times.value(row as usize) + 10_000,
                 },
-                timers: if timer {
-                    Vec::new()
-                } else {
-                    vec![TimerOperation::Set {
-                        name: "inactive".into(),
-                        at_us: activation.event_time_us + 10_000,
-                    }]
-                },
-                error: None,
             });
         }
-        Ok(results)
+        let new_totals: ArrayRef = Arc::new(Int64Array::from(new_totals));
+        changes.output = output(vec![
+            Arc::clone(&call.rows["account"]),
+            Arc::new(StringArray::from(vec!["running"; crossed.len()])),
+            Arc::clone(&new_totals),
+            Arc::new(BooleanArray::from(crossed)),
+            Arc::clone(&call.rows["ts"]),
+        ]);
+        let state = RecordBatch::try_new(call.state.schema(), vec![new_totals]).unwrap();
+        changes.state = Some(ActivationRows::one_each(state));
+        Ok(changes)
     }
 }
 

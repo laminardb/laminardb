@@ -61,8 +61,8 @@ impl LaminarDB {
         {
             return Err(DbError::Unsupported(format!(
                 "process function '{output_name}' differs from the catalog of the cluster in its \
-                 source, function id, `pipeline_state_id`, schemas, key, event-time columns, \
-                 state name or state format; such a change needs a new checkpoint location"
+                 source, function id, `pipeline_state_id`, schemas, key, event-time columns \
+                 or state format; such a change needs a new checkpoint location"
             )));
         }
         self.install_process_function(&registration)?;

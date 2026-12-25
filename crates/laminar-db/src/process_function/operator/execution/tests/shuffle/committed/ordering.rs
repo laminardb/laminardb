@@ -1,54 +1,30 @@
-use super::replay::CallbackIdentity;
+use super::replay::Callback;
 use super::*;
-use crate::process_function::{ProcessCallback, TimerOperation, ValueMutation, ValueState};
+use crate::process_function::each_activation::{Activation, EachActivation, Proposal};
+use crate::process_function::TimerOperation;
 
 #[derive(Default)]
-struct ReschedulingActivity(parking_lot::Mutex<Vec<CallbackIdentity>>);
+struct ReschedulingActivity(parking_lot::Mutex<Vec<Callback>>);
 
-impl NativeProcessFunction for ReschedulingActivity {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        let mut results = AccountActivity.invoke(activations)?;
+impl EachActivation for ReschedulingActivity {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
         let mut callbacks = self.0.lock();
-        assert!(callbacks.len() + activations.len() <= 64);
-        for (activation, result) in activations.iter().zip(&mut results) {
-            callbacks.push(CallbackIdentity {
-                key: activation.key_text.clone(),
-                event_time_us: activation.event_time_us,
-                timer: matches!(activation.callback, ProcessCallback::Timer { .. }),
-                id: activation.id,
-            });
-            match &activation.callback {
-                ProcessCallback::Input(batch) => {
-                    let amount = batch
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<arrow::array::Int64Array>()
-                        .unwrap()
-                        .value(0);
-                    if amount == 0 {
-                        result.timers = vec![TimerOperation::Cancel {
-                            name: "inactive".into(),
-                        }];
-                    }
-                }
-                ProcessCallback::Timer { .. } => {
-                    let ValueState::Value(total) = activation.state else {
-                        panic!("fixture timers have a nonnull account total");
-                    };
-                    if total < 1_000 {
-                        result.value = ValueMutation::Set(total + 1_000);
-                        result.timers = vec![TimerOperation::Set {
-                            name: "inactive".into(),
-                            at_us: activation.event_time_us + 20_000,
-                        }];
-                    }
-                }
+        assert!(callbacks.len() < 64);
+        callbacks.push(Callback::of(activation));
+        drop(callbacks);
+        let mut proposal = AccountActivity.activate(activation)?;
+        if activation.amount == Some(0) {
+            proposal.timers = vec![("inactive", TimerOperation::Cancel)];
+        }
+        if activation.amount.is_none() {
+            let total = activation.state.expect("a key with a timer has a total");
+            if total < 1_000 {
+                let at_us = activation.event_time_us + 20_000;
+                proposal.state = Some(Some(total + 1_000));
+                proposal.timers = vec![("inactive", TimerOperation::Set { at_us })];
             }
         }
-        Ok(results)
+        Ok(proposal)
     }
 }
 
@@ -124,35 +100,31 @@ async fn ordered_replay(graphs: &mut [OperatorGraph], width: usize) -> Vec<Recor
     output
 }
 
-fn expected_callbacks() -> Vec<CallbackIdentity> {
+fn expected_callbacks() -> Vec<Callback> {
     let key0 = key_for(0);
     let second = second_key_for(0);
-    let mut expected = vec![
-        (key0.clone(), 106_000, false, 4),
-        (second.clone(), 107_000, false, 8),
-        (key_for(1), 108_000, false, 5),
-        (key_for(2), 109_000, false, 6),
-        (key_for(3), 110_000, false, 7),
-        (key0.clone(), 105_500, false, 12),
-        (key0.clone(), 115_500, true, 16),
-        (second.clone(), 117_000, true, 20),
-        (key_for(2), 119_000, true, 10),
-        (key_for(3), 120_000, true, 11),
-        (key0, 135_500, true, 24),
-        (second, 137_000, true, 28),
-        (key_for(2), 139_000, true, 14),
-        (key_for(3), 140_000, true, 15),
+    let expected = [
+        (key0.clone(), 106_000, false),
+        (second.clone(), 107_000, false),
+        (key_for(1), 108_000, false),
+        (key_for(2), 109_000, false),
+        (key_for(3), 110_000, false),
+        (key0.clone(), 105_500, false),
+        (key0.clone(), 115_500, true),
+        (second.clone(), 117_000, true),
+        (key_for(2), 119_000, true),
+        (key_for(3), 120_000, true),
+        (key0, 135_500, true),
+        (second, 137_000, true),
+        (key_for(2), 139_000, true),
+        (key_for(3), 140_000, true),
     ]
-    .into_iter()
-    .map(|(key, event_time_us, timer, id)| CallbackIdentity {
+    .map(|(key, event_time_us, timer)| Callback {
         key,
         event_time_us,
         timer,
-        id,
-    })
-    .collect::<Vec<_>>();
-    expected.sort();
-    expected
+    });
+    Callback::by_key(expected.into())
 }
 
 fn expected_rows() -> Vec<(String, String, i64, bool, i64)> {
@@ -189,8 +161,7 @@ async fn qualify_ordered_timers(
     let cut = SharedCut::persist(&pair, &mut original).await;
     observed.0.lock().clear();
     let mut reference = activity_rows(&ordered_replay(&mut original, 6).await);
-    let mut callbacks = observed.0.lock().clone();
-    callbacks.sort();
+    let callbacks = Callback::by_key(observed.0.lock().clone());
     assert_eq!(callbacks, expected_callbacks());
     reference.sort();
     assert_eq!(reference, expected_rows());
@@ -213,8 +184,7 @@ async fn qualify_ordered_timers(
     let mut actual = activity_rows(&ordered_replay(&mut graphs, 1).await);
     actual.sort();
     assert_eq!(actual, reference);
-    let mut callbacks = observed.0.lock().clone();
-    callbacks.sort();
+    let callbacks = Callback::by_key(observed.0.lock().clone());
     assert_eq!(callbacks, expected_callbacks());
 }
 
@@ -258,45 +228,4 @@ async fn remote_committed_source_order_preserves_replaced_cancelled_and_reschedu
     if let Err(cleanup) = cleanup {
         std::panic::resume_unwind(cleanup);
     }
-}
-
-#[tokio::test]
-async fn independent_channel_permutation_does_not_certify_vnode_callback_identity() {
-    let fixture = Fixture::new(Uuid::from_u128(7), 7, 3, TTL).await;
-    let observed = Arc::new(ReschedulingActivity::default());
-    let first = key_for(0);
-    let second = second_key_for(0);
-    let mut identities = Vec::new();
-    let mut output = Vec::new();
-    for rows in [
-        [(first.as_str(), 1, 100_000), (second.as_str(), 2, 100_000)],
-        [(second.as_str(), 2, 100_000), (first.as_str(), 1, 100_000)],
-    ] {
-        let mut operator = ProcessFunctionOperator::new(descriptor(), observed.clone(), 4).unwrap();
-        fixture.bind_operator(&mut operator);
-        let mut rows = activity_rows(
-            &operator
-                .process_with_frontiers(&[vec![input_batch(&rows)]], &frontier(100))
-                .await
-                .unwrap(),
-        );
-        rows.sort();
-        output.push(rows);
-        let mut callbacks = std::mem::take(&mut *observed.0.lock());
-        callbacks.sort();
-        identities.push(callbacks);
-    }
-    assert_eq!(output[0], output[1]);
-    assert_ne!(identities[0], identities[1]);
-    assert_eq!(
-        identities[0]
-            .iter()
-            .map(|callback| callback.id)
-            .collect::<Vec<_>>(),
-        identities[1]
-            .iter()
-            .rev()
-            .map(|callback| callback.id)
-            .collect::<Vec<_>>()
-    );
 }

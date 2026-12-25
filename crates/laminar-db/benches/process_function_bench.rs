@@ -1,12 +1,15 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use arrow::array::{Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow::array::{
+    ArrayRef, AsArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
+use arrow::datatypes::Int64Type;
+use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use criterion::{criterion_group, criterion_main, Criterion};
 use laminar_db::process_function::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, RecordErrorPolicy, ValueMutation, ValueState,
+    ActivationRows, KeyedRows, NativeProcessFunction, ProcessCall, ProcessChanges,
+    ProcessFunctionDescriptor, ProcessFunctionLimits, RecordErrorPolicy,
 };
 use laminar_db::subscription::{PortalFrame, SubscribeStart};
 use laminar_db::{DbError, LaminarDB};
@@ -24,51 +27,47 @@ impl RunningTotal {
 }
 
 impl NativeProcessFunction for RunningTotal {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        activations
+    fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
+        let ProcessCall::Rows(call) = call else {
+            return Err(DbError::InvalidOperation("unexpected timer".into()));
+        };
+        let amounts = call.rows.column(1).as_primitive::<Int64Type>().values();
+        let mut totals_by_key = call
+            .state
+            .column(0)
+            .as_primitive::<Int64Type>()
             .iter()
-            .map(|activation| {
-                let ProcessCallback::Input(batch) = &activation.callback else {
-                    return Err(DbError::InvalidOperation(
-                        "unexpected timer callback".into(),
-                    ));
-                };
-                let amount = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .ok_or_else(|| DbError::InvalidOperation("invalid amount array".into()))?
-                    .value(0);
-                let previous = match activation.state {
-                    ValueState::Absent | ValueState::Null => 0,
-                    ValueState::Value(value) => value,
-                };
-                let total = previous
-                    .checked_add(amount)
+            .map(Option::unwrap_or_default)
+            .collect::<Vec<_>>();
+        let totals = call
+            .key_indices
+            .iter()
+            .zip(amounts)
+            .map(|(&key, amount)| {
+                let total = &mut totals_by_key[key as usize];
+                *total = total
+                    .checked_add(*amount)
                     .ok_or_else(|| DbError::InvalidOperation("running total overflow".into()))?;
-                let output = RecordBatch::try_new(
-                    Arc::clone(&self.output_schema),
-                    vec![
-                        Arc::new(StringArray::from(vec![activation.key_text.as_str()])),
-                        Arc::new(Int64Array::from(vec![total])),
-                        Arc::new(TimestampMicrosecondArray::from(vec![
-                            activation.event_time_us,
-                        ])),
-                    ],
-                )
-                .map_err(|error| DbError::InvalidOperation(error.to_string()))?;
-                Ok(ProcessActivationResult {
-                    activation_id: activation.id,
-                    output: vec![output],
-                    value: ValueMutation::Set(total),
-                    timers: Vec::new(),
-                    error: None,
-                })
+                Ok(*total)
             })
-            .collect()
+            .collect::<Result<Vec<_>, DbError>>()?;
+        let totals: ArrayRef = Arc::new(Int64Array::from(totals));
+        let invalid = |error: ArrowError| DbError::InvalidOperation(error.to_string());
+        let output = RecordBatch::try_new(
+            Arc::clone(&self.output_schema),
+            vec![
+                Arc::clone(call.rows.column(0)),
+                Arc::clone(&totals),
+                Arc::clone(call.rows.column(2)),
+            ],
+        )
+        .map_err(invalid)?;
+        let state = RecordBatch::try_new(call.state.schema(), vec![totals]).map_err(invalid)?;
+        Ok(ProcessChanges {
+            output: Some(ActivationRows::one_each(output)),
+            state: Some(ActivationRows::one_each(state)),
+            ..ProcessChanges::default()
+        })
     }
 }
 
@@ -82,6 +81,14 @@ fn output_schema() -> Arc<Schema> {
             false,
         ),
     ]))
+}
+
+fn state_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![Field::new(
+        "total",
+        DataType::Int64,
+        true,
+    )]))
 }
 
 fn input_schema() -> Arc<Schema> {
@@ -107,7 +114,7 @@ fn running_total_descriptor(input_schema: Arc<Schema>) -> ProcessFunctionDescrip
         key_columns: vec!["account".into()],
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
-        value_state_name: "total".into(),
+        state_schema: state_schema(),
         timer_names: Vec::new(),
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,
@@ -227,6 +234,7 @@ fn python_end_to_end(criterion: &mut Criterion) {
         ("python_process_one_row_end_to_end", 1, 1),
         ("python_process_64_distinct_keys", 64, 64),
         ("python_process_64_same_key", 64, 1),
+        ("python_process_4096_rows_256_keys", 4096, 256),
     ] {
         let (db, worker) = runtime.block_on(async {
             let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
@@ -352,19 +360,18 @@ fn native_handler_only(criterion: &mut Criterion) {
         ("native_handler_one_row", 1),
         ("native_handler_64_rows", 64),
     ] {
-        let batch = input_rows(&schema, row_count, row_count);
-        let activations = (0..row_count)
-            .map(|row| ProcessActivation {
-                id: row as u64,
-                key: Arc::from(vec![row as u8]),
-                key_text: format!("account-{row}"),
-                event_time_us: 1_000_000,
-                callback: ProcessCallback::Input(batch.slice(row, 1)),
-                state: ValueState::Value(0),
-            })
-            .collect::<Vec<_>>();
+        let state = RecordBatch::try_new(
+            state_schema(),
+            vec![Arc::new(Int64Array::from(vec![0; row_count]))],
+        )
+        .unwrap();
+        let call = ProcessCall::Rows(KeyedRows {
+            rows: input_rows(&schema, row_count, row_count),
+            key_indices: (0..).take(row_count).collect(),
+            state,
+        });
         criterion.bench_function(name, |bench| {
-            bench.iter(|| black_box(handler.invoke(black_box(&activations)).unwrap()))
+            bench.iter(|| black_box(handler.invoke(black_box(&call)).unwrap()))
         });
     }
 }

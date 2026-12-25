@@ -28,7 +28,6 @@ impl OperatorGraph {
                     client,
                     runtime,
                     wake,
-                    registration.output_name.clone(),
                     u32::from(self.key_group_count),
                 )?
             }

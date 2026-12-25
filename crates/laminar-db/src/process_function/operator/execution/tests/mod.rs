@@ -1,23 +1,23 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use arrow::array::RecordBatch;
 use laminar_core::checkpoint::{CheckpointParticipant, PipelineIdentity};
 use laminar_core::cluster::control::{
     ClusterController, ClusterKv, InMemoryKv, ProcessLeaseAuthority, ProcessLeaseConfig,
     ProcessLeaseManager, ProcessLeaseOutcome,
 };
 use laminar_core::shuffle::{ShuffleReceiver, ShuffleSender};
-use laminar_core::state::{KeyGroupCount, NodeId, PartitionKeyCodecV1, VnodeRegistry};
+use laminar_core::state::{KeyGroupCount, NodeId, VnodeRegistry};
 use uuid::Uuid;
 
 use super::*;
 use crate::operator_graph::{GraphOperator, InputFrontier, OperatorCheckpoint, OperatorGraph};
-use crate::process_function::operator::vnode_frame;
 use crate::process_function::tests::{
     activity_rows, descriptor, input_batch, materialize, totals, AccountActivity,
 };
 use crate::process_function::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessFunctionDescriptor,
+    NativeProcessFunction, ProcessCall, ProcessChanges, ProcessFunctionDescriptor,
     ProcessFunctionRegistration, ProcessHandler,
 };
 use crate::vnode_transition_staging::InstalledVnodeStateBinding;
@@ -246,12 +246,11 @@ fn state_image(operator: &ProcessFunctionOperator) -> String {
         operator
             .due
             .iter()
-            .map(|timer| (timer.at_us, &timer.key, &timer.name, timer.generation))
+            .map(|timer| (timer.at_us, &timer.key, &timer.name))
             .collect::<Vec<_>>(),
         operator.live_bytes,
         operator.key_count,
         operator.timer_count,
-        operator.next_timer_generation,
         operator.watermark_us,
     );
     format!("{image:?}")
@@ -288,8 +287,9 @@ async fn graph_routes_single_owner_input_to_canonical_vnodes_and_preserves_key_o
     let rows = activity_rows(&output["activity"]);
     assert!(rows.iter().any(|row| row.0 == "b" && row.2 == 8));
     let (whole, vnodes) = materialize(graph.capture_state(u64::MAX).unwrap());
-    let codec = PartitionKeyCodecV1::try_new([arrow_schema::DataType::Utf8]).unwrap();
-    let keys = codec
+    let reader = ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
+    let keys = reader
+        .key_codec
         .encode_columns(&[Arc::clone(input.column(0))])
         .unwrap();
     for (key, vnode) in keys.iter().zip(expected) {
@@ -297,8 +297,11 @@ async fn graph_routes_single_owner_input_to_canonical_vnodes_and_preserves_key_o
             .iter()
             .find(|(name, slot, _)| name == "activity" && *slot == vnode)
             .unwrap();
-        let image = vnode_frame::decode(vnode, &codec, &frame.2, usize::MAX).unwrap();
-        assert!(image.keys.iter().any(|(encoded, _)| encoded == key.data()));
+        let state = reader
+            .frame_codec()
+            .decode(vnode, &frame.2, usize::MAX)
+            .unwrap();
+        assert!(state.iter().any(|(encoded, _)| encoded == key.data()));
     }
     let (restored, count) = fixture
         .graph(
@@ -452,13 +455,10 @@ async fn a_waiting_node_follows_assignments_that_give_it_no_vnodes() {
 async fn native_process_rejects_lost_lease_before_input_and_after_handler_without_mutation() {
     struct FencingActivity(Arc<LeaseDeadline>);
     impl NativeProcessFunction for FencingActivity {
-        fn invoke(
-            &self,
-            activations: &[ProcessActivation],
-        ) -> Result<Vec<ProcessActivationResult>, DbError> {
-            let results = AccountActivity.invoke(activations)?;
+        fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
+            let changes = AccountActivity.invoke(call)?;
             self.0.fence();
-            Ok(results)
+            Ok(changes)
         }
     }
     for during_handler in [false, true] {
@@ -478,10 +478,6 @@ async fn native_process_rejects_lost_lease_before_input_and_after_handler_withou
             .unwrap_err();
         assert!(error.requires_pipeline_recovery(), "{error}");
         assert_eq!(state_image(&operator), before);
-        assert!(operator
-            .activation_sequences
-            .iter()
-            .all(|sequence| *sequence == 0));
     }
 }
 
@@ -629,5 +625,4 @@ async fn admitted_multi_owner_graph_still_requires_startup_authority() {
 #[cfg(feature = "process-remote")]
 mod remote;
 
-mod sequencing;
 mod shuffle;

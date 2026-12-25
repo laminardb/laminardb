@@ -1,108 +1,66 @@
 syntax = "proto3";
 
-package laminar.process.v1;
+package laminar.process.v2;
 
-// One Exchange carries one bounded, key-distinct, single-vnode invocation.
-// The connection is reused across invocations. The host alone owns state.
+// One call carries rows or due timers of many keys, with the state of each key. The host alone owns
+// state: the worker proposes changes, and the host applies all of them or none.
 service ProcessWorker {
-  rpc Exchange(stream HostFrame) returns (stream WorkerFrame);
+  rpc Invoke(Call) returns (Reply);
 }
 
-message HostFrame {
-  oneof kind {
-    Open open = 1;
-    Activation activation = 2;
-    End end = 3;
+message Call {
+  bytes manifest_sha256 = 1;
+  oneof activations {
+    KeyedRows rows = 2;
+    // Arrow IPC with the columns key, name and at: at most one timer of each key. Row i of the state
+    // belongs to timer i.
+    bytes timers_ipc = 3;
+  }
+  // Arrow IPC with the state columns, one row per key.
+  bytes state_ipc = 4;
+}
+
+message KeyedRows {
+  bytes input_ipc = 1;
+  // For each input row, the row of its key in the state.
+  repeated uint32 key_indices = 2;
+}
+
+message Reply {
+  oneof outcome {
+    Changes changes = 1;
+    // The handler raised an error.
+    string failure = 2;
   }
 }
 
-message Open {
-  reserved 9;
-  reserved "input_watermark_us";
-  uint32 protocol_version = 1;
-  bytes descriptor_sha256 = 2;
-  string operator_id = 3;
-  uint32 vnode = 4;
-  uint64 owner_generation = 5;
-  uint64 recovery_generation = 6;
-  bytes batch_id = 7;
-  bytes attempt_id = 8;
-  uint64 deadline_unix_ms = 10;
-  uint32 vnode_count = 11;
+// An activation is one input row or one timer of the call, named by its position.
+message Changes {
+  ActivationRows output = 1;
+  ActivationRows state = 2;
+  repeated TimerChange timers = 3;
+  repeated RecordError errors = 4;
 }
 
-message Activation {
-  uint64 id = 1;
-  bytes canonical_key = 2;
-  string key_text = 3;
-  int64 event_time_us = 4;
-  oneof callback {
-    bytes input_ipc = 5;
-    string timer_name = 6;
-  }
-  oneof state {
-    bool absent = 7;
-    bool null_value = 8;
-    int64 value = 9;
-  }
+message ActivationRows {
+  bytes arrow_ipc = 1;
+  // Absent when row i belongs to activation i.
+  Activations activations = 2;
 }
 
-message End {
-  uint32 count = 1;
+// The activation of each row, in ascending order.
+message Activations {
+  repeated uint32 positions = 1;
 }
 
-message WorkerFrame {
-  oneof kind {
-    OpenAck ack = 1;
-    Result result = 2;
-    Output output = 3;
-    Complete complete = 4;
-    Failure failure = 5;
-  }
+message TimerChange {
+  uint32 activation = 1;
+  string name = 2;
+  // UTC microseconds. Absent to cancel the timer.
+  optional int64 at_us = 3;
 }
 
-message OpenAck {
-  uint32 protocol_version = 1;
-  bytes descriptor_sha256 = 2;
-  bytes attempt_id = 3;
-}
-
-message Result {
-  uint64 activation_id = 1;
-  uint32 output_count = 2;
-  oneof mutation {
-    bool unchanged = 3;
-    bool clear = 4;
-    bool set_null = 5;
-    int64 set_value = 6;
-  }
-  repeated TimerOperation timers = 7;
-  // A record error. The result must then propose nothing.
-  optional string error = 8;
-}
-
-message TimerOperation {
-  oneof kind {
-    TimerSet set = 1;
-    string cancel = 2;
-  }
-}
-
-message TimerSet {
-  string name = 1;
-  int64 at_us = 2;
-}
-
-message Output {
-  uint64 activation_id = 1;
-  bytes arrow_ipc = 2;
-}
-
-message Complete {
-  uint32 result_count = 1;
-  uint32 output_count = 2;
-}
-
-message Failure {
-  string message = 1;
+message RecordError {
+  uint32 activation = 1;
+  string message = 2;
 }

@@ -17,11 +17,9 @@ use laminar_connectors::connector::{
 };
 use laminar_connectors::error::ConnectorError;
 
+use super::each_activation::{Activation, EachActivation, Proposal};
 use super::tests::{descriptor, input_batch, wait_for_fault};
-use super::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    TimerOperation, ValueMutation, ValueState,
-};
+use super::TimerOperation;
 use crate::engine_metrics::EngineMetrics;
 use crate::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};
 use crate::{DbError, LaminarDB};
@@ -127,45 +125,29 @@ impl SourceConnector for LogReader {
 /// account's last row, less the delay.
 struct Totals(Arc<TwoChannelLog>);
 
-impl NativeProcessFunction for Totals {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
+impl EachActivation for Totals {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
         let last_amount = self.0.rows.iter().flatten().map(|row| row.1).max();
-        Ok(activations
-            .iter()
-            .map(|activation| {
-                let before = match activation.state {
-                    ValueState::Value(total) => total,
-                    ValueState::Absent | ValueState::Null => 0,
-                };
-                let ProcessCallback::Input(row) = &activation.callback else {
-                    let account = activation.key_text.as_ref();
-                    return ProcessActivationResult {
-                        activation_id: activation.id,
-                        output: vec![input_batch(&[(account, before, activation.event_time_us)])],
-                        value: ValueMutation::Unchanged,
-                        timers: Vec::new(),
-                        error: None,
-                    };
-                };
-                let amount = row.column(1).as_primitive::<Int64Type>().value(0);
-                if Some(amount) == last_amount && self.0.fails_last_row.load(Ordering::Acquire) {
-                    return ProcessActivationResult::failed(activation.id, "not yet");
-                }
-                ProcessActivationResult {
-                    activation_id: activation.id,
-                    output: Vec::new(),
-                    value: ValueMutation::Set(before + amount),
-                    timers: vec![TimerOperation::Set {
-                        name: "publish".into(),
-                        at_us: activation.event_time_us - DELAY_US,
-                    }],
-                    error: None,
-                }
-            })
-            .collect())
+        let before = activation.state.unwrap_or(0);
+        let Some(amount) = activation.amount else {
+            let total = input_batch(&[(&activation.key, before, activation.event_time_us)]);
+            return Ok(Proposal {
+                output: vec![total],
+                ..Proposal::default()
+            });
+        };
+        if Some(amount) == last_amount && self.0.fails_last_row.load(Ordering::Acquire) {
+            return Ok(Proposal {
+                error: Some("not yet"),
+                ..Proposal::default()
+            });
+        }
+        let at_us = activation.event_time_us - DELAY_US;
+        Ok(Proposal {
+            state: Some(Some(before + amount)),
+            timers: vec![("publish", TimerOperation::Set { at_us })],
+            ..Proposal::default()
+        })
     }
 }
 

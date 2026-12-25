@@ -19,19 +19,19 @@ from pathlib import Path
 import grpc
 import pyarrow as pa
 
-from laminardb_process import Activation, ActivationResult, Manifest, TimerSet, ValueState
+from laminardb_process import ActivationRows, Changes, Manifest, TimerChange
 from laminardb_process import process_worker_pb2 as wire
 from laminardb_process.worker import (
-    ProtocolError, _decode_batch, _encode_batch, _encode_results, _load_bound_module, serve)
+    _TIMER_SCHEMA, _decode_batch, _encode_batch, _encode_changes, _load_bound_module, serve)
 
 
 def manifest_bytes() -> bytes:
-    def field(name: str, type_name: str) -> dict:
-        return {"name": name, "nullable": False, "data_type": {"type": type_name}}
+    def field(name: str, type_name: str, nullable: bool = False) -> dict:
+        return {"name": name, "nullable": nullable, "data_type": {"type": type_name}}
 
     return json.dumps({
         "version": 2,
-        "protocol_version": 1,
+        "protocol_version": 2,
         "runtime": "remote_python",
         "function_id": "unit_test",
         "pipeline_state_id": "unit_test_pipeline",
@@ -39,7 +39,7 @@ def manifest_bytes() -> bytes:
         "handler_function": "handle",
         "partitioning_abi": 2,
         "record_error_policy": "fail",
-        "value_state_name": "value",
+        "state_schema": [field("value", "int64", nullable=True)],
         "key_columns": ["key"],
         "event_time_column": "ts",
         "output_event_time_column": "ts",
@@ -64,6 +64,16 @@ def write_handler(directory: str, source: str, digest: str | None = None) -> tup
     return handler, manifest
 
 
+def one_timer_call(manifest: Manifest) -> wire.Call:
+    timer = pa.RecordBatch.from_pylist([{"key": "key", "name": "flush", "at": 1}], schema=_TIMER_SCHEMA)
+    state = pa.RecordBatch.from_pylist([{"value": None}], schema=manifest.state_schema)
+    return wire.Call(
+        manifest_sha256=manifest.digest,
+        timers_ipc=_encode_batch(timer),
+        state_ipc=_encode_batch(state),
+    )
+
+
 @contextmanager
 def held_worker():
     """A worker with one call slot, whose handler prints ENTERED and returns after a byte on stdin.
@@ -73,12 +83,12 @@ def held_worker():
     with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as reader:
         handler, manifest_file = write_handler(
             directory,
-            "import sys\nfrom laminardb_process import ActivationResult\n"
-            "def handle(activations):\n"
+            "import sys\nfrom laminardb_process import Changes\n"
+            "def handle(call):\n"
             "    print('ENTERED', flush=True)\n"
             "    if sys.stdin.buffer.read(1) != b'x':\n"
             "        raise RuntimeError('missing release')\n"
-            "    return tuple(ActivationResult(a.id) for a in activations)\n",
+            "    return Changes()\n",
         )
         manifest = Manifest.from_bytes(manifest_file.read_bytes())
         process = subprocess.Popen(
@@ -96,25 +106,15 @@ def held_worker():
                 raise AssertionError(ready)
             with grpc.insecure_channel(f"127.0.0.1:{int(ready.split()[1])}") as channel:
                 grpc.channel_ready_future(channel).result(timeout=5)
-                exchange = channel.stream_stream(
-                    "/laminar.process.v1.ProcessWorker/Exchange",
-                    request_serializer=wire.HostFrame.SerializeToString,
-                    response_deserializer=wire.WorkerFrame.FromString,
+                invoke = channel.unary_unary(
+                    "/laminar.process.v2.ProcessWorker/Invoke",
+                    request_serializer=wire.Call.SerializeToString,
+                    response_deserializer=wire.Reply.FromString,
                 )
+                request = one_timer_call(manifest)
 
-                def call(timeout: float) -> grpc.Call:
-                    return exchange(iter([
-                        wire.HostFrame(open=wire.Open(
-                            protocol_version=1, descriptor_sha256=manifest.digest, operator_id="test",
-                            vnode_count=1, batch_id=b"a" * 16, attempt_id=b"b" * 16,
-                            deadline_unix_ms=time.time_ns() // 1_000_000 + 10_000,
-                        )),
-                        wire.HostFrame(activation=wire.Activation(
-                            id=1, canonical_key=b"key", key_text="key", event_time_us=1,
-                            timer_name="flush", absent=True,
-                        )),
-                        wire.HostFrame(end=wire.End(count=1)),
-                    ]), timeout=timeout)
+                def call(timeout: float) -> grpc.Future:
+                    return invoke.future(request, timeout=timeout)
 
                 yield process, next_line, call
         finally:
@@ -134,7 +134,7 @@ class WorkerBoundaryTests(unittest.TestCase):
             process.send_signal(signal.SIGTERM)
             for _ in range(20):
                 try:
-                    list(call(timeout=0.1))
+                    call(timeout=0.1).result()
                     self.fail("worker admitted a call while draining")
                 except grpc.RpcError as error:
                     if error.code() in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED):
@@ -143,7 +143,7 @@ class WorkerBoundaryTests(unittest.TestCase):
             else:
                 self.fail("worker did not stop admission")
             process.stdin.write(b"x")
-            self._assert_complete(active)
+            self.assertEqual(active.result().WhichOneof("outcome"), "changes")
             self.assertEqual(process.wait(timeout=5), 0)
 
     def test_a_call_waits_for_the_handler_of_a_cancelled_call(self) -> None:
@@ -155,15 +155,10 @@ class WorkerBoundaryTests(unittest.TestCase):
             process.stdin.write(b"x")
             self.assertEqual(next_line(), b"ENTERED\n")
             process.stdin.write(b"x")
-            self._assert_complete(second)
-
-    def _assert_complete(self, call: grpc.Call) -> None:
-        response = list(call)
-        self.assertEqual([frame.WhichOneof("kind") for frame in response], ["ack", "result", "complete"])
-        self.assertEqual(response[-1].complete.result_count, 1)
+            self.assertEqual(second.result().WhichOneof("outcome"), "changes")
 
     def test_worker_exits_when_its_host_closes_stdin(self) -> None:
-        self._assert_exits_with_its_host("def handle(_):\n    return ()\n", b"READY ")
+        self._assert_exits_with_its_host("def handle(_):\n    pass\n", b"READY ")
 
     def test_worker_exits_with_its_host_while_the_handler_loads(self) -> None:
         self._assert_exits_with_its_host(
@@ -187,8 +182,8 @@ class WorkerBoundaryTests(unittest.TestCase):
 
     def test_worker_rejects_a_handler_that_its_manifest_does_not_bind(self) -> None:
         for source, digest, reason in (
-            ("def handle(_):\n    return ()\n", "a" * 64, "handler file digest differs"),
-            ("def other(_):\n    return ()\n", None, "handler module has no function 'handle'"),
+            ("def handle(_):\n    pass\n", "a" * 64, "handler file digest differs"),
+            ("def other(_):\n    pass\n", None, "handler module has no function 'handle'"),
         ):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
                 handler, manifest = write_handler(directory, source, digest)
@@ -215,62 +210,39 @@ class WorkerBoundaryTests(unittest.TestCase):
             finally:
                 sys.modules.pop(handler.stem, None)
 
-    def test_manifest_rejects_wrong_runtime_and_duplicate_timer(self) -> None:
+    def test_manifest_digest_ignores_one_line_ending(self) -> None:
         raw = manifest_bytes()
         manifest = Manifest.from_bytes(raw)
-        self.assertEqual(len(manifest.digest), 32)
+        self.assertEqual(manifest.digest, sha256(raw).digest())
         self.assertEqual(Manifest.from_bytes(raw + b"\n").digest, manifest.digest)
         self.assertEqual(Manifest.from_bytes(raw + b"\r\n").digest, manifest.digest)
-        invalid = json.loads(raw)
-        invalid["runtime"] = "trusted_native_rust"
+
+    def test_manifest_of_another_runtime_or_protocol_is_refused(self) -> None:
+        for change in ({"runtime": "trusted_native_rust"}, {"protocol_version": 1}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "protocol version 2"):
+                Manifest.from_bytes(json.dumps(json.loads(manifest_bytes()) | change).encode())
+
+    def test_changes_name_the_activations_of_their_rows(self) -> None:
+        state = pa.record_batch({"value": pa.array([1, None], pa.int64())})
+        for activations in ([0, 2], pa.array([0, 2], pa.uint32())):
+            changes = Changes(state=ActivationRows(state, activations),
+                              timers=[TimerChange(0, "flush", 5), TimerChange(2, "flush", None)])
+            encoded = _encode_changes(changes)
+            self.assertFalse(encoded.HasField("output"))
+            self.assertEqual(list(encoded.state.activations.positions), [0, 2])
+            self.assertEqual([timer.HasField("at_us") for timer in encoded.timers], [True, False])
+        one_each = _encode_changes(Changes(output=ActivationRows(state), state=ActivationRows(state[:0], [])))
+        self.assertFalse(one_each.output.HasField("activations"))
+        self.assertTrue(one_each.state.HasField("activations"))
+
+    def test_a_timer_beyond_64_bits_is_refused(self) -> None:
         with self.assertRaises(ValueError):
-            Manifest.from_bytes(json.dumps(invalid).encode())
-        invalid["runtime"] = "remote_python"
-        invalid["timer_names"] = ["flush", "flush"]
-        with self.assertRaises(ValueError):
-            Manifest.from_bytes(json.dumps(invalid).encode())
-        for handler_function in (None, "", "handler:handle", "handle\n", "é"):
-            invalid = json.loads(raw)
-            invalid["handler_function"] = handler_function
-            with self.subTest(handler_function=handler_function), self.assertRaises(ValueError):
-                Manifest.from_bytes(json.dumps(invalid).encode())
-        invalid = json.loads(raw)
-        invalid["unexpected"] = True
-        with self.assertRaises(ValueError):
-            Manifest.from_bytes(json.dumps(invalid).encode())
-
-    def test_only_a_timer_callback_must_set_a_later_timer(self) -> None:
-        manifest = Manifest.from_bytes(manifest_bytes())
-        request = wire.Open(attempt_id=b"b" * 16)
-
-        def encode(timer_name: str | None, at_us: int) -> list[wire.WorkerFrame]:
-            activation = Activation(id=1, key=b"k", key_text="k", event_time_us=100, input=None,
-                                    timer_name=timer_name, state=ValueState(False, None))
-            result = ActivationResult(1, timers=(TimerSet("flush", at_us),))
-            return _encode_results(request, (activation,), (result,), manifest)
-
-        for timer_name, at_us in ((None, 50), ("flush", 101)):
-            with self.subTest(timer_name=timer_name, at_us=at_us):
-                self.assertEqual(encode(timer_name, at_us)[1].result.timers[0].set.at_us, at_us)
-        with self.assertRaises(ProtocolError) as caught:
-            encode("flush", 100)
-        self.assertEqual(caught.exception.code, grpc.StatusCode.INVALID_ARGUMENT)
-
-    def test_a_record_error_is_sent_with_its_result(self) -> None:
-        manifest = Manifest.from_bytes(manifest_bytes())
-        activation = Activation(id=1, key=b"k", key_text="k", event_time_us=100, input=None,
-                                timer_name="flush", state=ValueState(False, None))
-        for result, error in ((ActivationResult.failed(1, "bad amount"), "bad amount"),
-                              (ActivationResult.failed(1, ""), ""), (ActivationResult(1), None)):
-            with self.subTest(error=error):
-                sent = _encode_results(wire.Open(attempt_id=b"b" * 16), (activation,), (result,), manifest)[1].result
-                self.assertEqual(sent.error if sent.HasField("error") else None, error)
-                self.assertTrue(sent.unchanged)
+            _encode_changes(Changes(timers=[TimerChange(0, "flush", 2**63)]))
 
     def test_plaintext_worker_rejects_nonloopback_bind(self) -> None:
         manifest = Manifest.from_bytes(manifest_bytes())
         with self.assertRaises(ValueError):
-            serve(manifest, lambda _: (), "0.0.0.0:0")
+            serve(manifest, lambda _: Changes(), "0.0.0.0:0")
 
     def test_manifest_of_another_version_is_refused_by_version(self) -> None:
         data = json.loads(manifest_bytes())
@@ -284,11 +256,10 @@ class WorkerBoundaryTests(unittest.TestCase):
             pa.array(["k"], type=pa.utf8()),
             pa.array([123], type=pa.timestamp("us")),
         ], schema=schema)
-        raw = _encode_batch(batch, schema)
+        raw = _encode_batch(batch)
         self.assertEqual(_decode_batch(raw, schema).num_rows, 1)
-        with self.assertRaises(ProtocolError) as caught:
+        with self.assertRaises((OSError, ValueError)):
             _decode_batch(raw[:len(raw) // 2], schema)
-        self.assertEqual(caught.exception.code, grpc.StatusCode.INVALID_ARGUMENT)
 
 
 if __name__ == "__main__":

@@ -13,9 +13,9 @@ pub use topology::ShuffleTopologyFence;
 
 pub use message::ShuffleMessage;
 pub use routing::{
-    logical_batch_bytes, route_checkpointed_batch, row_vnodes, CheckpointRoutePlan, LocalRoute,
-    RemoteRoute, ShuffleRoutingError, ROUTE_MAX_BATCH_BYTES, ROUTE_MAX_BATCH_ROWS,
-    ROUTE_TARGET_BATCH_BYTES,
+    logical_batch_bytes, route_by_owner, route_checkpointed_batch, row_vnodes, CheckpointRoutePlan,
+    LocalRoute, OwnerRoutePlan, RemoteRoute, ShuffleRoutingError, ROUTE_MAX_BATCH_BYTES,
+    ROUTE_MAX_BATCH_ROWS, ROUTE_TARGET_BATCH_BYTES,
 };
 pub use transport::{
     is_scope_cancelled, ReceivedBatch, ReceivedFrontierCut, ReceivedShuffle, ShuffleBatchAdmission,

@@ -6,11 +6,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
-use arrow_schema::SchemaRef;
+use arrow::array::{
+    Array, ArrayRef, AsArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
+use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
+use arrow_schema::{ArrowError, SchemaRef};
 use laminar_db::process_function::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, ProcessRuntime, TimerOperation, ValueMutation, ValueState,
+    ActivationRows, DueTimers, KeyedRows, NativeProcessFunction, ProcessCall, ProcessChanges,
+    ProcessFunctionDescriptor, ProcessRuntime, TimerChange, TimerOperation,
 };
 use laminar_db::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};
 use laminar_db::{DbError, LaminarDB};
@@ -59,81 +62,88 @@ struct AccountActivity {
 }
 
 impl NativeProcessFunction for AccountActivity {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        activations
-            .iter()
-            .map(|activation| {
-                let prior = match activation.state {
-                    ValueState::Absent => 0,
-                    ValueState::Value(value) => value,
-                    ValueState::Null => {
-                        return Err(DbError::InvalidOperation("account total is null".into()));
-                    }
-                };
-                let (kind, total, value, timers) = match &activation.callback {
-                    ProcessCallback::Input(batch) => {
-                        let amount = batch
-                            .column_by_name("amount")
-                            .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
-                            .filter(|column| column.len() == 1 && column.null_count() == 0)
-                            .ok_or_else(|| DbError::InvalidOperation("invalid amount row".into()))?
-                            .value(0);
-                        let total = prior.checked_add(amount).ok_or_else(|| {
-                            DbError::InvalidOperation("account total overflow".into())
-                        })?;
-                        let at_us = activation
-                            .event_time_us
-                            .checked_add(INACTIVITY_US)
-                            .ok_or_else(|| {
-                                DbError::InvalidOperation("inactivity timer overflow".into())
-                            })?;
-                        let kind = if prior < THRESHOLD && total >= THRESHOLD {
-                            "threshold"
-                        } else {
-                            "running"
-                        };
-                        (
-                            kind,
-                            total,
-                            ValueMutation::Set(total),
-                            vec![TimerOperation::Set {
-                                name: "inactive".into(),
-                                at_us,
-                            }],
-                        )
-                    }
-                    ProcessCallback::Timer { name } if name == "inactive" => {
-                        ("inactive", prior, ValueMutation::Unchanged, Vec::new())
-                    }
-                    ProcessCallback::Timer { .. } => {
-                        return Err(DbError::InvalidOperation("unknown account timer".into()));
-                    }
-                };
-                let output = RecordBatch::try_new(
-                    Arc::clone(&self.output_schema),
-                    vec![
-                        Arc::new(StringArray::from(vec![activation.key_text.as_str()])),
-                        Arc::new(StringArray::from(vec![kind])),
-                        Arc::new(Int64Array::from(vec![total])),
-                        Arc::new(TimestampMicrosecondArray::from(vec![
-                            activation.event_time_us,
-                        ])),
-                    ],
-                )
-                .map_err(|error| DbError::InvalidOperation(error.to_string()))?;
-                Ok(ProcessActivationResult {
-                    activation_id: activation.id,
-                    output: vec![output],
-                    value,
-                    timers,
-                    error: None,
-                })
-            })
-            .collect()
+    fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
+        match call {
+            ProcessCall::Rows(call) => self.add_amounts(call),
+            ProcessCall::Timers(call) => self.report_inactive(call),
+        }
     }
+}
+
+impl AccountActivity {
+    fn add_amounts(&self, call: &KeyedRows) -> Result<ProcessChanges, DbError> {
+        let overflow = || DbError::InvalidOperation("account activity overflow".into());
+        let amounts = call.rows["amount"].as_primitive::<Int64Type>().values();
+        let times = call.rows["ts"].as_primitive::<TimestampMicrosecondType>();
+        let mut total_by_account = call.state["total"]
+            .as_primitive::<Int64Type>()
+            .iter()
+            .map(Option::unwrap_or_default)
+            .collect::<Vec<_>>();
+
+        let mut kinds = Vec::with_capacity(amounts.len());
+        let mut totals = Vec::with_capacity(amounts.len());
+        let mut timers = Vec::with_capacity(amounts.len());
+        for (row, &account) in call.key_indices.iter().enumerate() {
+            let total = &mut total_by_account[account as usize];
+            let before = *total;
+            *total = before.checked_add(amounts[row]).ok_or_else(overflow)?;
+            kinds.push(if before < THRESHOLD && *total >= THRESHOLD {
+                "threshold"
+            } else {
+                "running"
+            });
+            totals.push(*total);
+            let at_us = times.value(row).checked_add(INACTIVITY_US);
+            timers.push(TimerChange {
+                activation: u32::try_from(row).map_err(|_| overflow())?,
+                name: "inactive".into(),
+                operation: TimerOperation::Set {
+                    at_us: at_us.ok_or_else(overflow)?,
+                },
+            });
+        }
+
+        let totals: ArrayRef = Arc::new(Int64Array::from(totals));
+        let accounts = Arc::clone(&call.rows["account"]);
+        let state = RecordBatch::try_new(call.state.schema(), vec![Arc::clone(&totals)])
+            .map_err(invalid_batch)?;
+        Ok(ProcessChanges {
+            output: Some(self.output(accounts, kinds, totals, times)?),
+            state: Some(ActivationRows::one_each(state)),
+            timers,
+            errors: Vec::new(),
+        })
+    }
+
+    fn report_inactive(&self, call: &DueTimers) -> Result<ProcessChanges, DbError> {
+        let accounts = Arc::new(call.keys.clone());
+        let kinds = vec!["inactive"; call.keys.len()];
+        let totals = Arc::clone(&call.state["total"]);
+        Ok(ProcessChanges {
+            output: Some(self.output(accounts, kinds, totals, &call.times)?),
+            ..ProcessChanges::default()
+        })
+    }
+
+    /// One output row for each activation.
+    fn output(
+        &self,
+        accounts: ArrayRef,
+        kinds: Vec<&str>,
+        totals: ArrayRef,
+        times: &TimestampMicrosecondArray,
+    ) -> Result<ActivationRows, DbError> {
+        let kinds = Arc::new(StringArray::from(kinds));
+        let columns = vec![accounts, kinds, totals, Arc::new(times.clone())];
+        let rows = RecordBatch::try_new(Arc::clone(&self.output_schema), columns)
+            .map_err(invalid_batch)?;
+        Ok(ActivationRows::one_each(rows))
+    }
+}
+
+fn invalid_batch(error: ArrowError) -> DbError {
+    DbError::InvalidOperation(format!("account activity: {error}"))
 }
 
 fn descriptor() -> Result<ProcessFunctionDescriptor, DbError> {
@@ -365,8 +375,14 @@ fn push_events(
     descriptor: &ProcessFunctionDescriptor,
     rows: &[(&str, i64, i64)],
 ) -> Result<(), Box<dyn Error>> {
-    let batch = RecordBatch::try_new(
-        Arc::clone(&descriptor.input_schema),
+    let batch = event_batch(&descriptor.input_schema, rows)?;
+    db.source_untyped("events")?.push_arrow(batch)?;
+    Ok(())
+}
+
+fn event_batch(schema: &SchemaRef, rows: &[(&str, i64, i64)]) -> Result<RecordBatch, ArrowError> {
+    RecordBatch::try_new(
+        Arc::clone(schema),
         vec![
             Arc::new(StringArray::from(
                 rows.iter().map(|row| row.0).collect::<Vec<_>>(),
@@ -378,9 +394,7 @@ fn push_events(
                 rows.iter().map(|row| row.2).collect::<Vec<_>>(),
             )),
         ],
-    )?;
-    db.source_untyped("events")?.push_arrow(batch)?;
-    Ok(())
+    )
 }
 
 fn advance_watermark(
@@ -512,61 +526,44 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn native_rejects_overflow_null_state_and_unknown_timer() {
+    /// Call the native handler for rows of `alice`, whose total before the call is `total`.
+    fn invoke_for_alice(
+        total: Option<i64>,
+        rows: &[(i64, i64)],
+    ) -> Result<ProcessChanges, DbError> {
         let descriptor = descriptor().unwrap();
+        let rows = rows
+            .iter()
+            .map(|&(amount, at_us)| ("alice", amount, at_us))
+            .collect::<Vec<_>>();
+        let total = Arc::new(Int64Array::from(vec![total]));
         let handler = AccountActivity {
             output_schema: descriptor.output_schema,
         };
-        let input = RecordBatch::try_new(
-            descriptor.input_schema,
-            vec![
-                Arc::new(StringArray::from(vec!["alice"])),
-                Arc::new(Int64Array::from(vec![1])),
-                Arc::new(TimestampMicrosecondArray::from(vec![100_000])),
-            ],
-        )
-        .unwrap();
-        let mut activation = ProcessActivation {
-            id: 1,
-            key: Arc::from(&b"host-key"[..]),
-            key_text: "alice".into(),
-            event_time_us: 100_000,
-            callback: ProcessCallback::Input(input),
-            state: ValueState::Value(i64::MAX),
-        };
-        assert!(matches!(
-            handler.invoke(&[activation.clone()]),
-            Err(DbError::InvalidOperation(_))
-        ));
-        activation.state = ValueState::Value(0);
-        activation.event_time_us = i64::MAX - INACTIVITY_US + 1;
-        assert!(matches!(
-            handler.invoke(&[activation.clone()]),
-            Err(DbError::InvalidOperation(_))
-        ));
-        activation.callback = ProcessCallback::Timer {
-            name: "inactive".into(),
-        };
-        activation.state = ValueState::Null;
-        assert!(matches!(
-            handler.invoke(&[activation.clone()]),
-            Err(DbError::InvalidOperation(_))
-        ));
-        activation.state = ValueState::Value(7);
-        activation.callback = ProcessCallback::Timer {
-            name: "other".into(),
-        };
-        assert!(matches!(
-            handler.invoke(&[activation.clone()]),
-            Err(DbError::InvalidOperation(_))
-        ));
-        activation.callback = ProcessCallback::Timer {
-            name: "inactive".into(),
-        };
-        activation.event_time_us = i64::MAX;
-        let result = handler.invoke(&[activation]).unwrap();
-        assert_eq!(result[0].value, ValueMutation::Unchanged);
-        assert!(result[0].timers.is_empty());
+        handler.invoke(&ProcessCall::Rows(KeyedRows {
+            key_indices: vec![0; rows.len()],
+            rows: event_batch(&descriptor.input_schema, &rows).unwrap(),
+            state: RecordBatch::try_new(descriptor.state_schema, vec![total]).unwrap(),
+        }))
+    }
+
+    #[test]
+    fn native_carries_the_total_from_row_to_row() {
+        let changes = invoke_for_alice(Some(60), &[(50, 100_000), (-30, 100_010)]).unwrap();
+        let output = changes.output.unwrap().rows;
+        let kinds = output["kind"].as_string::<i32>().iter().flatten();
+        assert_eq!(kinds.collect::<Vec<_>>(), ["threshold", "running"]);
+        for totals in [&output["total"], &changes.state.unwrap().rows["total"]] {
+            assert_eq!(totals.as_primitive::<Int64Type>().values(), &[110, 80]);
+        }
+        let timers = changes.timers.iter().map(|timer| timer.operation);
+        let set = |at_us| TimerOperation::Set { at_us };
+        assert_eq!(timers.collect::<Vec<_>>(), [set(110_000), set(110_010)]);
+    }
+
+    #[test]
+    fn native_rejects_an_overflow_of_the_total_or_the_timer() {
+        assert!(invoke_for_alice(Some(i64::MAX), &[(1, 100_000)]).is_err());
+        assert!(invoke_for_alice(None, &[(1, i64::MAX)]).is_err());
     }
 }
