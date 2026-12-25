@@ -22,8 +22,15 @@
   exactly-once on a sharded cluster whose mongos run MongoDB 8.0 or later: embedded, single-node and
   in a cluster. The stream opens only on such a mongos, and `loadBalanced=true` is refused. On 6.0
   and 7.0 exactly-once is still refused, and an at-least-once source logs that a resume can skip the
-  unread changes of a removed shard. The initial copy still needs a replica set. A node of an
-  earlier release refuses exactly-once from a sharded cluster, so upgrade every node first.
+  unread changes of a removed shard. A node of an earlier release refuses exactly-once from a
+  sharded cluster, so upgrade every node first.
+- MongoDB CDC: `snapshot.mode=initial`, and with it `output.mode=changelog`, runs on a sharded
+  cluster, at-least-once and, from MongoDB 8.0, exactly-once: embedded, single-node and in a
+  cluster. The change stream there can deliver a transaction that the copy already holds; the source
+  finds those after the copy and skips them, also after a restart. Every `_id` must be unique in the
+  whole collection, exactly-once `history` needs pre-images, and the source reads
+  `config.collections`. Turn balancing off for the collection while it is copied. A node of an
+  earlier release refuses the copy and the new checkpoints, so upgrade every node first.
 - Process functions: at-least-once delivery in embedded and single-node server mode over any
   append-only connector source that can be replayed, such as Kafka or `FILES`. No shipped source
   met the earlier requirement, a source with one channel and fixed replay batches. Which rows are

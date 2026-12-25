@@ -1,15 +1,17 @@
 use arrow_array::{Array, Int64Array, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use mongodb::bson::{doc, oid::ObjectId, Document};
+use mongodb::bson::{doc, oid::ObjectId, Document, RawDocumentBuf};
 
 use super::admission::{await_mongo_reader_ready, source_client_options};
 use super::buffering::{buffered_retained_bytes, ChangeRecord, SnapshotRecord};
 use super::checkpoint::{
     canonical_resume_token, encode_checkpoint, mongodb_stream_identity, parse_deployment_identity,
-    set_emitted_offsets, RESUME_TOKEN_OFFSET, SEQUENCE_OFFSET, SNAPSHOT_AFTER_KEY_OFFSET,
-    SNAPSHOT_AT_OFFSET, START_AFTER_TOKEN_OFFSET, START_AT_OFFSET,
+    set_emitted_offsets, COPIED_TRANSACTIONS_OFFSET, RESUME_TOKEN_OFFSET, SEQUENCE_OFFSET,
+    SNAPSHOT_AFTER_KEY_OFFSET, SNAPSHOT_AT_OFFSET, START_AFTER_TOKEN_OFFSET, START_AT_OFFSET,
 };
+use super::copied_transactions::{CopiedTransactions, TransactionId};
 use super::decoding::{event_operation, event_token};
+use super::document_key::DocumentKeyFields;
 use super::reader::{
     acquire_mongo_byte_permit, bootstrap_change_stream_options, change_stream_options,
     send_event_or_shutdown, verify_mongodb_collection, verify_mongodb_collection_uuid,
@@ -48,12 +50,9 @@ fn test_deployment_identity() -> MongoDeploymentIdentity {
 }
 
 fn anchor() -> EmittedPosition {
-    EmittedPosition {
-        position: MongoCheckpointPosition::Stream(StreamPosition::ResumeAfter(
-            r#"{"_data":"anchor"}"#.into(),
-        )),
-        next_sequence: 0,
-    }
+    EmittedPosition::starting_at(MongoCheckpointPosition::Stream(
+        StreamPosition::ResumeAfter(r#"{"_data":"anchor"}"#.into()),
+    ))
 }
 
 fn admitted_source(config: MongoDbSourceConfig) -> MongoDbCdcSource {
@@ -206,7 +205,12 @@ fn delete(token: &str, id: &str) -> BufferedMongoPayload {
 fn snapshot_row(document: &Document) -> BufferedMongoPayload {
     let raw = RawDocumentBuf::from_document(document).unwrap();
     let key = canonical_extjson(raw.get("_id").unwrap().unwrap()).unwrap();
-    BufferedMongoPayload::Snapshot(SnapshotRecord { raw, key })
+    let document_key = DocumentKeyFields::id_only().key_of(&raw).unwrap();
+    BufferedMongoPayload::Snapshot(SnapshotRecord {
+        raw,
+        key,
+        document_key,
+    })
 }
 
 fn enqueue(source: &mut MongoDbCdcSource, payload: BufferedMongoPayload) {
@@ -679,13 +683,12 @@ fn snapshot_rows_advance_the_durable_cut_then_hand_off_to_the_stream() {
         increment: 4,
     };
     let mut source = document_source();
-    source.emitted = Some(EmittedPosition {
-        position: MongoCheckpointPosition::Snapshot(SnapshotCut {
+    source.emitted = Some(EmittedPosition::starting_at(
+        MongoCheckpointPosition::Snapshot(SnapshotCut {
             at,
             after_key: None,
         }),
-        next_sequence: 0,
-    });
+    ));
     enqueue(&mut source, snapshot_row(&doc! { "_id": "a", "name": "x" }));
     enqueue(&mut source, snapshot_row(&doc! { "_id": "b", "name": "y" }));
 
@@ -709,7 +712,10 @@ fn snapshot_rows_advance_the_durable_cut_then_hand_off_to_the_stream() {
     let restored = parse_mongodb_checkpoint(&source.checkpoint(), &source.config).unwrap();
     assert_eq!(restored.emitted.next_sequence, 1);
 
-    enqueue(&mut source, BufferedMongoPayload::SnapshotComplete);
+    enqueue(
+        &mut source,
+        BufferedMongoPayload::SnapshotComplete { copied: None },
+    );
     enqueue(&mut source, put("t1", "update", "a", "changed"));
     let batch = source.drain_to_batch(10).unwrap().unwrap();
     assert_eq!(batch.num_rows(), 2);
@@ -728,9 +734,13 @@ fn snapshot_rows_advance_the_durable_cut_then_hand_off_to_the_stream() {
             at,
             after_key: Some(r#""b""#.into()),
         }),
+        copied: None,
         next_sequence: 2,
     });
-    enqueue(&mut complete_only, BufferedMongoPayload::SnapshotComplete);
+    enqueue(
+        &mut complete_only,
+        BufferedMongoPayload::SnapshotComplete { copied: None },
+    );
     assert!(complete_only.drain_to_batch(1).unwrap().is_none());
     assert_eq!(
         complete_only.checkpoint().get_offset(START_AT_OFFSET),
@@ -746,13 +756,12 @@ fn history_snapshot_rows_are_provenanced_copies() {
         increment: 4,
     };
     let mut source = history_source();
-    source.emitted = Some(EmittedPosition {
-        position: MongoCheckpointPosition::Snapshot(SnapshotCut {
+    source.emitted = Some(EmittedPosition::starting_at(
+        MongoCheckpointPosition::Snapshot(SnapshotCut {
             at,
             after_key: None,
         }),
-        next_sequence: 0,
-    });
+    ));
     enqueue(&mut source, snapshot_row(&doc! { "_id": 7_i64, "v": 1 }));
     let batch = source.drain_to_batch(1).unwrap().unwrap().records;
     assert_eq!(strings(&batch, "operation").value(0), SNAPSHOT_OPERATION);
@@ -773,13 +782,12 @@ async fn committed_snapshot_cut_opens_the_copy_gate() {
     let mut config = document_config();
     config.snapshot_mode = SnapshotMode::Initial;
     let mut source = admitted_source(config.clone());
-    source.emitted = Some(EmittedPosition {
-        position: MongoCheckpointPosition::Snapshot(SnapshotCut {
+    source.emitted = Some(EmittedPosition::starting_at(
+        MongoCheckpointPosition::Snapshot(SnapshotCut {
             at,
             after_key: None,
         }),
-        next_sequence: 0,
-    });
+    ));
     let (tx, rx) = tokio::sync::watch::channel(false);
     source.snapshot_committed = Some((at, tx));
 
@@ -828,25 +836,45 @@ fn every_emitted_position_round_trips() {
         time: 99,
         increment: 0,
     };
-    for position in [
-        MongoCheckpointPosition::Stream(StreamPosition::ResumeAfter(r#"{"_data":"r"}"#.into())),
-        MongoCheckpointPosition::Stream(StreamPosition::StartAfter(r#"{"_data":"s"}"#.into())),
-        MongoCheckpointPosition::Stream(StreamPosition::StartAt(at)),
-        MongoCheckpointPosition::Snapshot(SnapshotCut {
-            at,
-            after_key: None,
-        }),
-        MongoCheckpointPosition::Snapshot(SnapshotCut {
-            at,
-            after_key: Some(r#"{"$oid":"65a1b2c3d4e5f60718293a4b"}"#.into()),
-        }),
+    let resume_after =
+        MongoCheckpointPosition::Stream(StreamPosition::ResumeAfter(r#"{"_data":"r"}"#.into()));
+    for (position, copied) in [
+        (resume_after.clone(), None),
+        (resume_after, Some(copied_transactions(100, &[2, 1]))),
+        (
+            MongoCheckpointPosition::Stream(StreamPosition::StartAfter(r#"{"_data":"s"}"#.into())),
+            None,
+        ),
+        (
+            MongoCheckpointPosition::Stream(StreamPosition::StartAt(at)),
+            None,
+        ),
+        (
+            MongoCheckpointPosition::Snapshot(SnapshotCut {
+                at,
+                after_key: None,
+            }),
+            None,
+        ),
+        (
+            MongoCheckpointPosition::Snapshot(SnapshotCut {
+                at,
+                after_key: Some(r#"{"$oid":"65a1b2c3d4e5f60718293a4b"}"#.into()),
+            }),
+            None,
+        ),
     ] {
         let emitted = EmittedPosition {
             position,
+            copied,
             next_sequence: 42,
         };
         let mut checkpoint = recovery_checkpoint(&config, &[]);
         set_emitted_offsets(&mut checkpoint, &emitted);
+        assert_eq!(
+            checkpoint.get_offset(COPIED_TRANSACTIONS_OFFSET),
+            emitted.copied.as_ref().map(|_| COPIED_TRANSACTIONS)
+        );
         assert_eq!(
             parse_mongodb_checkpoint(&checkpoint, &config)
                 .unwrap()
@@ -854,6 +882,109 @@ fn every_emitted_position_round_trips() {
             emitted
         );
     }
+}
+
+fn copied_transactions(until: u32, txn_numbers: &[i64]) -> CopiedTransactions {
+    let transactions = txn_numbers
+        .iter()
+        .map(|txn_number| {
+            let raw = RawDocumentBuf::from_document(&doc! {
+                "operationType": "insert",
+                "lsid": { "id": "session" },
+                "txnNumber": txn_number,
+            })
+            .unwrap();
+            let change = decode_change(&raw).unwrap();
+            TransactionId::of(&change).unwrap().unwrap()
+        })
+        .collect();
+    let until = Timestamp {
+        time: until,
+        increment: 7,
+    };
+    CopiedTransactions::new(until, transactions)
+}
+
+/// The encoding of `copied_transactions(100, &[1, 2])`.
+const COPIED_TRANSACTIONS: &str = concat!(
+    r#"{"until":{"$timestamp":{"t":100,"i":7}},"transactions":["#,
+    r#"{"lsid":"{\"id\":\"session\"}","txnNumber":1},"#,
+    r#"{"lsid":"{\"id\":\"session\"}","txnNumber":2}]}"#
+);
+
+#[test]
+fn checkpoint_parser_rejects_unusable_copied_transactions() {
+    let mut config = MongoDbSourceConfig::new("mongodb://localhost:27017", "db", "coll");
+    config.snapshot_mode = SnapshotMode::Initial;
+    let none = r#"{"until":{"$timestamp":{"t":100,"i":7}},"transactions":[]}"#;
+    let spaced = COPIED_TRANSACTIONS.replace(',', ", ");
+    let extended = COPIED_TRANSACTIONS.replace("}]}", r#","until":1}]}"#);
+    for (position, copied, needle) in [
+        (START_AT_OFFSET, none, "canonical"),
+        (START_AT_OFFSET, spaced.as_str(), "canonical"),
+        (START_AT_OFFSET, extended.as_str(), "invalid"),
+        (START_AT_OFFSET, "[]", "invalid"),
+        (SNAPSHOT_AT_OFFSET, COPIED_TRANSACTIONS, "unknown position"),
+    ] {
+        let offsets = [
+            (position, "99.0"),
+            (COPIED_TRANSACTIONS_OFFSET, copied),
+            (SEQUENCE_OFFSET, "1"),
+        ];
+        let checkpoint = recovery_checkpoint(&config, &offsets);
+        let error = parse_mongodb_checkpoint(&checkpoint, &config).unwrap_err();
+        assert!(error.to_string().contains(needle), "{offsets:?}: {error}");
+    }
+}
+
+#[test]
+fn changes_of_copied_transactions_emit_no_row_until_a_later_change() {
+    let mut source = document_source();
+    source.config.snapshot_mode = SnapshotMode::Initial;
+    source.emitted = Some(EmittedPosition::starting_at(
+        MongoCheckpointPosition::Snapshot(SnapshotCut {
+            at: Timestamp {
+                time: 1_600_000_000,
+                increment: 1,
+            },
+            after_key: None,
+        }),
+    ));
+    let made_by = |token, txn_number: i64, increment| {
+        change(
+            token,
+            "delete",
+            doc! {
+                "documentKey": { "_id": "a" },
+                "lsid": { "id": "session" },
+                "txnNumber": txn_number,
+                "clusterTime": Timestamp { time: 1_700_000_000, increment },
+            },
+        )
+    };
+    let complete = BufferedMongoPayload::SnapshotComplete {
+        copied: Some(copied_transactions(1_700_000_000, &[1])),
+    };
+    for (payload, sequence, is_carried) in [
+        (complete, "0", true),
+        (made_by("copied", 1, 7), "0", true),
+        (made_by("not_copied", 2, 7), "1", true),
+        (made_by("later", 1, 8), "2", false),
+    ] {
+        enqueue(&mut source, payload);
+        source.drain_to_batch(1).unwrap();
+        let checkpoint = source.checkpoint();
+        assert_eq!(checkpoint.get_offset(SEQUENCE_OFFSET), Some(sequence));
+        assert_eq!(
+            checkpoint.get_offset(COPIED_TRANSACTIONS_OFFSET).is_some(),
+            is_carried
+        );
+        parse_mongodb_checkpoint(&checkpoint, &source.config).unwrap();
+    }
+    assert_eq!(
+        source.checkpoint().get_offset(RESUME_TOKEN_OFFSET),
+        Some(r#"{"_data":"later"}"#)
+    );
 }
 
 #[test]
@@ -1483,17 +1614,19 @@ fn a_changelog_retracts_pre_images_and_adds_post_images_in_order() {
         &mut source,
         snapshot_row(&doc! { "_id": "s", "name": "copied" }),
     );
-    enqueue(&mut source, BufferedMongoPayload::SnapshotComplete);
-    source.emitted = Some(EmittedPosition {
-        position: MongoCheckpointPosition::Snapshot(SnapshotCut {
+    enqueue(
+        &mut source,
+        BufferedMongoPayload::SnapshotComplete { copied: None },
+    );
+    source.emitted = Some(EmittedPosition::starting_at(
+        MongoCheckpointPosition::Snapshot(SnapshotCut {
             at: mongodb::bson::Timestamp {
                 time: 1,
                 increment: 1,
             },
             after_key: None,
         }),
-        next_sequence: 0,
-    });
+    ));
     enqueue(&mut source, put("t1", "insert", "a", "first"));
     enqueue(&mut source, imaged("t2", "update", "a", "first", "second"));
     enqueue(
@@ -1668,17 +1801,19 @@ fn an_insert_copy_appends_each_copied_document() {
         &mut source,
         snapshot_row(&doc! { "_id": "s", "name": "copied" }),
     );
-    enqueue(&mut source, BufferedMongoPayload::SnapshotComplete);
-    source.emitted = Some(EmittedPosition {
-        position: MongoCheckpointPosition::Snapshot(SnapshotCut {
+    enqueue(
+        &mut source,
+        BufferedMongoPayload::SnapshotComplete { copied: None },
+    );
+    source.emitted = Some(EmittedPosition::starting_at(
+        MongoCheckpointPosition::Snapshot(SnapshotCut {
             at: mongodb::bson::Timestamp {
                 time: 1,
                 increment: 1,
             },
             after_key: None,
         }),
-        next_sequence: 0,
-    });
+    ));
     enqueue(&mut source, put("t1", "insert", "a", "streamed"));
     let batch = source.drain_to_batch(10).unwrap().unwrap();
     assert!(batch.mutations().is_none());

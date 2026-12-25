@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::checkpoint::SourceCheckpoint;
 
 use super::super::config::{FullDocumentMode, SnapshotMode, SourceOutputMode};
+use super::copied_transactions::CopiedTransactions;
 use super::{
     ConnectorError, MongoDbSourceConfig, COLLECTION_UUID_METADATA, DEPLOYMENT_IDENTITY_METADATA,
     MAX_RESUME_TOKEN_BYTES, MONGODB_CHECKPOINT_CONNECTOR, MONGODB_CHECKPOINT_VERSION,
@@ -19,6 +20,7 @@ pub(super) const START_AFTER_TOKEN_OFFSET: &str = "start_after_token";
 pub(super) const START_AT_OFFSET: &str = "start_at_operation_time";
 pub(super) const SNAPSHOT_AT_OFFSET: &str = "snapshot_at";
 pub(super) const SNAPSHOT_AFTER_KEY_OFFSET: &str = "snapshot_after_key";
+pub(super) const COPIED_TRANSACTIONS_OFFSET: &str = "copied_transactions";
 pub(super) const SEQUENCE_OFFSET: &str = "sequence";
 const MAX_SNAPSHOT_KEY_BYTES: usize = 16 * 1024;
 
@@ -50,10 +52,22 @@ pub(super) enum MongoCheckpointPosition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EmittedPosition {
     pub(super) position: MongoCheckpointPosition,
+    /// What the change stream still has to skip after a copy: never empty, and only with a stream
+    /// position.
+    pub(super) copied: Option<CopiedTransactions>,
     pub(super) next_sequence: u64,
 }
 
 impl EmittedPosition {
+    /// A start at `position` with nothing emitted.
+    pub(super) fn starting_at(position: MongoCheckpointPosition) -> Self {
+        Self {
+            position,
+            copied: None,
+            next_sequence: 0,
+        }
+    }
+
     pub(super) fn in_snapshot(&self) -> bool {
         matches!(self.position, MongoCheckpointPosition::Snapshot(_))
     }
@@ -287,6 +301,9 @@ pub(super) fn set_emitted_offsets(checkpoint: &mut SourceCheckpoint, emitted: &E
             }
         }
     }
+    if let Some(copied) = &emitted.copied {
+        checkpoint.set_offset(COPIED_TRANSACTIONS_OFFSET, copied.encode());
+    }
     checkpoint.set_offset(SEQUENCE_OFFSET, emitted.next_sequence.to_string());
 }
 
@@ -406,6 +423,13 @@ pub(super) fn parse_mongodb_checkpoint(
         ));
     }
     let position = parse_position(checkpoint)?;
+    let copied = match &position {
+        MongoCheckpointPosition::Stream(_) => checkpoint
+            .get_offset(COPIED_TRANSACTIONS_OFFSET)
+            .map(CopiedTransactions::parse)
+            .transpose()?,
+        MongoCheckpointPosition::Snapshot(_) => None,
+    };
     let next_sequence = checkpoint
         .get_offset(SEQUENCE_OFFSET)
         .and_then(|encoded| {
@@ -419,12 +443,11 @@ pub(super) fn parse_mongodb_checkpoint(
                 "MongoDB CDC checkpoint is missing its canonical row sequence".into(),
             )
         })?;
-    let expected_offsets = match &position {
-        MongoCheckpointPosition::Snapshot(SnapshotCut {
-            after_key: Some(_), ..
-        }) => 3,
-        _ => 2,
-    };
+    let resumes_after_key = matches!(
+        &position,
+        MongoCheckpointPosition::Snapshot(cut) if cut.after_key.is_some()
+    );
+    let expected_offsets = 2 + usize::from(resumes_after_key) + usize::from(copied.is_some());
     if checkpoint.offsets().len() != expected_offsets {
         return Err(ConnectorError::ConfigurationError(
             "MongoDB CDC checkpoint contains unknown position fields".into(),
@@ -442,6 +465,7 @@ pub(super) fn parse_mongodb_checkpoint(
     Ok(ParsedMongoCheckpoint {
         emitted: EmittedPosition {
             position,
+            copied,
             next_sequence,
         },
         collection_uuid,

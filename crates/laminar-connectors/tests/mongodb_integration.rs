@@ -1100,6 +1100,26 @@ async fn add_spare_shard(client: &mongodb::Client) {
     admin_command(client, doc! { "addShard": "sh3/127.0.0.1:27041" }).await;
 }
 
+/// Run `script` on shard sh1; returns what it printed.
+async fn mongosh_on_sh1(
+    container: &testcontainers::ContainerAsync<GenericImage>,
+    script: &str,
+) -> String {
+    let mut mongosh = container
+        .exec(ExecCommand::new([
+            "mongosh",
+            "--quiet",
+            "mongodb://127.0.0.1:27021,127.0.0.1:27022,127.0.0.1:27023/?replicaSet=sh1",
+            "--eval",
+            script,
+        ]))
+        .await
+        .expect("run mongosh on sh1");
+    let output = String::from_utf8(mongosh.stdout_to_vec().await.unwrap()).unwrap();
+    assert_eq!(mongosh.exit_code().await.unwrap(), Some(0), "{output}");
+    output
+}
+
 /// Make another member of shard sh1 its primary.
 async fn step_down_sh1(container: &testcontainers::ContainerAsync<GenericImage>) {
     const STEP_DOWN: &str = r#"
@@ -1111,23 +1131,7 @@ async fn step_down_sh1(container: &testcontainers::ContainerAsync<GenericImage>)
             sleep(100);
         }
         quit(1);"#;
-    let mut step_down = container
-        .exec(ExecCommand::new([
-            "mongosh",
-            "--quiet",
-            "mongodb://127.0.0.1:27021,127.0.0.1:27022,127.0.0.1:27023/?replicaSet=sh1",
-            "--eval",
-            STEP_DOWN,
-        ]))
-        .await
-        .expect("step down the primary of sh1");
-    let output = step_down.stdout_to_vec().await.unwrap();
-    assert_eq!(
-        step_down.exit_code().await.unwrap(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output)
-    );
+    mongosh_on_sh1(container, STEP_DOWN).await;
 }
 
 /// Every cut between the changes of transactions that span two shards resumes, through the other
@@ -1350,12 +1354,14 @@ async fn a_checkpoint_older_than_a_shard_removal_is_refused() {
     );
 }
 
-/// A copying source of `mode` over `database.collection`, declaring `_id` and `v`.
+/// A copying source of `mode` over `database.collection`, declaring `v` and `key`, which starts
+/// with `_id`.
 fn copying_source_config(
     uri: &str,
     database: &str,
     collection: &str,
     mode: SourceOutputMode,
+    key: &[(&str, DataType)],
 ) -> ConnectorConfig {
     let mut config = ConnectorConfig::new("mongodb-cdc");
     for (key, value) in [
@@ -1367,20 +1373,22 @@ fn copying_source_config(
     ] {
         config.set(key, value);
     }
-    let version = Field::new("v", DataType::Int64, true);
-    let fields = match mode {
-        SourceOutputMode::History => return config,
-        SourceOutputMode::Insert => vec![Field::new("_id", DataType::Utf8, true), version],
-        SourceOutputMode::Document => vec![Field::new("_id", DataType::Utf8, false), version],
-        SourceOutputMode::Changelog => vec![
-            Field::new("_id", DataType::Utf8, false),
-            version,
-            Field::new("__weight", DataType::Int64, false),
-        ],
-    };
-    if mode != SourceOutputMode::Insert {
+    if mode == SourceOutputMode::History {
+        return config;
+    }
+    let is_keyed = mode != SourceOutputMode::Insert;
+    let mut fields: Vec<_> = key
+        .iter()
+        .map(|(name, data_type)| Field::new(*name, data_type.clone(), !is_keyed))
+        .collect();
+    fields.push(Field::new("v", DataType::Int64, true));
+    if mode == SourceOutputMode::Changelog {
+        fields.push(Field::new("__weight", DataType::Int64, false));
+    }
+    if is_keyed {
+        let names: Vec<_> = key.iter().map(|(name, _)| *name).collect();
         config.set("full.document.mode", "required");
-        config.set("_primary_key_columns", "_id");
+        config.set("_primary_key_columns", names.join(","));
     }
     config.set(
         "_arrow_schema",
@@ -1450,10 +1458,20 @@ async fn ids_around_a_write_at_the_snapshot_time(
             .unwrap();
         let written_at = session.operation_time().expect("write time");
 
-        let config = copying_source_config(uri, db.name(), &collection, mode);
-        let parsed = MongoDbSourceConfig::from_config(&config).unwrap();
-        let mut source = MongoDbCdcSource::new(parsed, None);
-        source.start(initial_source_start(&config)).await.unwrap();
+        let config = copying_source_config(
+            uri,
+            db.name(),
+            &collection,
+            mode,
+            &[("_id", DataType::Utf8)],
+        );
+        let mut source = start_copy(
+            &config,
+            DeliveryGuarantee::BestEffort,
+            SourcePosition::Initial,
+        )
+        .await
+        .unwrap();
         let cut = source.checkpoint();
         let written_at = format!("{}.{}", written_at.time, written_at.increment);
         if cut.get_offset("snapshot_at") != Some(written_at.as_str()) {
@@ -1479,18 +1497,453 @@ async fn ids_around_a_write_at_the_snapshot_time(
 async fn a_write_at_the_snapshot_time_arrives_once_in_every_output_mode() {
     let (_container, uri) = start_mongo().await;
     let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
-    for mode in [
-        SourceOutputMode::History,
-        SourceOutputMode::Document,
-        SourceOutputMode::Changelog,
-        SourceOutputMode::Insert,
-    ] {
+    for mode in COPYING_MODES {
         assert_eq!(
             ids_around_a_write_at_the_snapshot_time(&client, &uri, mode).await,
             ["a", "b"],
             "output.mode={mode}"
         );
     }
+}
+
+/// The snapshot time from which on a snapshot holds the transaction of `session`, read from the
+/// oplog of sh1, which took part in it.
+async fn commit_timestamp(
+    container: &testcontainers::ContainerAsync<GenericImage>,
+    session: &mongodb::ClientSession,
+) -> String {
+    let Some(mongodb::bson::Bson::Binary(id)) = session.id().get("id") else {
+        panic!("session id {:?}", session.id());
+    };
+    let id = id.to_uuid().unwrap();
+    let find = format!(
+        r#"const oplog = db.getSiblingDB("local").oplog.rs;
+        for (let i = 0; i < 200; i++) {{
+            const commit = oplog.findOne({{"o.commitTransaction": 1, "lsid.id": UUID("{id}")}});
+            if (commit) {{
+                const at = commit.o.commitTimestamp;
+                print(`${{at.t}}.${{at.i}}`);
+                quit(0);
+            }}
+            sleep(50);
+        }}
+        quit(1);"#
+    );
+    mongosh_on_sh1(container, &find).await.trim().to_string()
+}
+
+const SHARDED_COPY_DATABASE: &str = "test_sharded_copy";
+
+const COPYING_MODES: [SourceOutputMode; 4] = [
+    SourceOutputMode::History,
+    SourceOutputMode::Document,
+    SourceOutputMode::Changelog,
+    SourceOutputMode::Insert,
+];
+
+/// A collection of `database` with pre-images, sharded by `r`: values below 500 are on sh1, the
+/// others on sh2.
+async fn sharded_by_r(
+    client: &mongodb::Client,
+    database: &str,
+    collection: &str,
+) -> mongodb::Collection<mongodb::bson::Document> {
+    let namespace = format!("{database}.{collection}");
+    let db = client.database(database);
+    db.run_command(doc! {
+        "create": collection,
+        "changeStreamPreAndPostImages": { "enabled": true },
+    })
+    .await
+    .unwrap();
+    for command in [
+        doc! { "movePrimary": database, "to": "sh1" },
+        doc! { "shardCollection": &namespace, "key": { "r": 1 } },
+        doc! { "split": &namespace, "middle": { "r": 500 } },
+        doc! { "moveChunk": &namespace, "find": { "r": 500 }, "to": "sh2" },
+    ] {
+        admin_command(client, command).await;
+    }
+    db.collection(collection)
+}
+
+/// What a source emits when it is polled one record at a time.
+#[derive(Default)]
+struct EmittedRows {
+    rows: Vec<String>,
+    /// Every distinct checkpoint, and how many rows were emitted before it.
+    cuts: Vec<(usize, SourceCheckpoint)>,
+}
+
+/// `_id`, `v` and the operation or weight of each row, a history row by its document key.
+fn describe_rows(batch: &laminar_connectors::connector::SourceBatch) -> Vec<String> {
+    let records = &batch.records;
+    if records.column_by_name("document_key").is_some() {
+        let operations = string_column(records, "operation");
+        let keys = string_column(records, "document_key");
+        return (0..records.num_rows())
+            .map(|row| format!("{} {}", operations.value(row), keys.value(row)))
+            .collect();
+    }
+    let integers = |name| {
+        records
+            .column_by_name(name)
+            .map(|column| column.as_any().downcast_ref::<Int64Array>().unwrap())
+    };
+    let ids = string_column(records, "_id");
+    let versions = integers("v").unwrap();
+    let weights = integers("__weight");
+    (0..records.num_rows())
+        .map(|row| {
+            let weight = weights.map_or(1, |weights| weights.value(row));
+            format!("{weight:+} {}={}", ids.value(row), versions.value(row))
+        })
+        .collect()
+}
+
+async fn emit_rows_through(source: &mut MongoDbCdcSource, last: &str) -> EmittedRows {
+    let mut emitted = EmittedRows::default();
+    let polled = timeout(Duration::from_secs(60), async {
+        while emitted.rows.last().is_none_or(|row| row != last) {
+            match source.poll_batch(1).await.unwrap() {
+                Some(batch) => emitted.rows.extend(describe_rows(&batch)),
+                None => sleep(Duration::from_millis(5)).await,
+            }
+            let checkpoint = source.checkpoint();
+            let is_new = emitted
+                .cuts
+                .last()
+                .is_none_or(|(_, last)| *last != checkpoint);
+            if is_new {
+                emitted.cuts.push((emitted.rows.len(), checkpoint));
+            }
+        }
+    })
+    .await;
+    assert!(polled.is_ok(), "no {last} after {:?}", emitted.rows);
+    emitted
+}
+
+async fn start_copy(
+    config: &ConnectorConfig,
+    delivery: DeliveryGuarantee,
+    position: SourcePosition,
+) -> Result<MongoDbCdcSource, ConnectorError> {
+    let parsed = MongoDbSourceConfig::from_config(config)?;
+    let mut source = MongoDbCdcSource::new(parsed, None);
+    source
+        .start(SourceStart::new(config.clone(), position, delivery)?)
+        .await?;
+    Ok(source)
+}
+
+/// The checkpoint of a source that chose its snapshot time and copied nothing yet.
+async fn fresh_cut(config: &ConnectorConfig, delivery: DeliveryGuarantee) -> SourceCheckpoint {
+    let mut source = start_copy(config, delivery, SourcePosition::Initial)
+        .await
+        .unwrap();
+    let cut = source.checkpoint();
+    source.close().await.unwrap();
+    cut
+}
+
+fn history_key(r: i32, id: &str) -> String {
+    format!(r#"{{"r":{{"$numberInt":"{r}"}},"_id":"{id}"}}"#)
+}
+
+/// The rows of [`check_copy_beside_a_transaction`]'s copy, which holds the transaction's result.
+fn copied_rows(mode: SourceOutputMode) -> Vec<String> {
+    [
+        ("added", 601, 1),
+        ("kept", 2, 0),
+        ("moved", 700, 1),
+        ("rekeyed", 4, 0),
+        ("twice", 600, 2),
+    ]
+    .iter()
+    .map(|(id, r, v)| match mode {
+        SourceOutputMode::History => format!("snapshot {}", history_key(*r, id)),
+        _ => format!("+1 {id}={v}"),
+    })
+    .collect()
+}
+
+/// The rows of the changes made after that copy's snapshot time.
+fn streamed_rows(mode: SourceOutputMode) -> Vec<String> {
+    let rows: &[&str] = match mode {
+        SourceOutputMode::History => {
+            return [
+                ("update", 4, "rekeyed"),
+                ("update", 40, "rekeyed"),
+                ("update", 700, "moved"),
+                ("insert", 6, "later"),
+                ("insert", 602, "later2"),
+                ("insert", 7, "z"),
+            ]
+            .map(|(operation, r, id)| format!("{operation} {}", history_key(r, id)))
+            .into();
+        }
+        SourceOutputMode::Document => &["+1 moved=3", "+1 later=3", "+1 later2=3", "+1 z=4"],
+        SourceOutputMode::Changelog => &[
+            "-1 moved=1",
+            "+1 moved=3",
+            "+1 later=3",
+            "+1 later2=3",
+            "+1 z=4",
+        ],
+        SourceOutputMode::Insert => &["+1 later=3", "+1 later2=3", "+1 z=4"],
+    };
+    rows.iter().map(ToString::to_string).collect()
+}
+
+/// Copy a collection at the commit timestamp of a transaction that spans both shards. The change
+/// stream repeats that transaction after the copy, together with changes made while the copy ran.
+async fn check_copy_beside_a_transaction(
+    session: &mut mongodb::ClientSession,
+    container: &testcontainers::ContainerAsync<GenericImage>,
+    uris: &[String; 2],
+    mode: SourceOutputMode,
+    delivery: DeliveryGuarantee,
+) {
+    let database = SHARDED_COPY_DATABASE;
+    let collection = mode.to_string();
+    let coll = session
+        .client()
+        .database(database)
+        .collection::<mongodb::bson::Document>(&collection);
+    coll.insert_many([
+        doc! { "_id": "deleted", "r": 1, "v": 0_i64 },
+        doc! { "_id": "kept", "r": 2, "v": 0_i64 },
+        doc! { "_id": "moved", "r": 3, "v": 0_i64 },
+        doc! { "_id": "rekeyed", "r": 4, "v": 0_i64 },
+        doc! { "_id": "twice", "r": 600, "v": 0_i64 },
+    ])
+    .await
+    .unwrap();
+
+    session.start_transaction().await.unwrap();
+    coll.insert_one(doc! { "_id": "gone", "r": 5, "v": 1_i64 })
+        .session(&mut *session)
+        .await
+        .unwrap();
+    coll.insert_one(doc! { "_id": "added", "r": 601, "v": 1_i64 })
+        .session(&mut *session)
+        .await
+        .unwrap();
+    for id in ["gone", "deleted"] {
+        coll.delete_one(doc! { "_id": id })
+            .session(&mut *session)
+            .await
+            .unwrap();
+    }
+    for (id, r, set) in [
+        ("moved", 3, doc! { "r": 700, "v": 1_i64 }),
+        ("twice", 600, doc! { "v": 1_i64 }),
+        ("twice", 600, doc! { "v": 2_i64 }),
+    ] {
+        coll.update_one(doc! { "_id": id, "r": r }, doc! { "$set": set })
+            .session(&mut *session)
+            .await
+            .unwrap();
+    }
+    session.commit_transaction().await.unwrap();
+    let committed_at = commit_timestamp(container, session).await;
+
+    // The copy at that commit timestamp must not hide these later changes. A changed shard key
+    // stops the projected modes.
+    let is_history = mode == SourceOutputMode::History;
+    if is_history {
+        coll.update_one(
+            doc! { "_id": "rekeyed", "r": 4 },
+            doc! { "$set": { "r": 40 } },
+        )
+        .await
+        .unwrap();
+    }
+    session.start_transaction().await.unwrap();
+    if is_history {
+        coll.update_one(
+            doc! { "_id": "rekeyed", "r": 40 },
+            doc! { "$set": { "v": 3_i64 } },
+        )
+        .session(&mut *session)
+        .await
+        .unwrap();
+    }
+    if mode != SourceOutputMode::Insert {
+        coll.update_one(
+            doc! { "_id": "moved", "r": 700 },
+            doc! { "$set": { "v": 3_i64 } },
+        )
+        .session(&mut *session)
+        .await
+        .unwrap();
+    }
+    coll.insert_one(doc! { "_id": "later", "r": 6, "v": 3_i64 })
+        .session(&mut *session)
+        .await
+        .unwrap();
+    coll.insert_one(doc! { "_id": "later2", "r": 602, "v": 3_i64 })
+        .session(&mut *session)
+        .await
+        .unwrap();
+    session.commit_transaction().await.unwrap();
+
+    let mut config = copying_source_config(
+        &uris[0],
+        database,
+        &collection,
+        mode,
+        &[("_id", DataType::Utf8), ("r", DataType::Int64)],
+    );
+    let mut cut = fresh_cut(&config, delivery).await;
+    cut.set_offset("snapshot_at", committed_at);
+    coll.insert_one(doc! { "_id": "z", "r": 7, "v": 4_i64 })
+        .await
+        .unwrap();
+    let copied = copied_rows(mode);
+    let expected = [copied.clone(), streamed_rows(mode)].concat();
+    let last = expected.last().unwrap().clone();
+
+    let mut source = start_copy(&config, delivery, resume_from(cut))
+        .await
+        .unwrap();
+    let emitted = emit_rows_through(&mut source, &last).await;
+    source.close().await.unwrap();
+    // The shards' parts of one transaction may arrive in either order.
+    let sorted = |rows: &[String]| {
+        let mut rows = rows.to_vec();
+        rows.sort();
+        rows
+    };
+    assert_eq!(emitted.rows[..copied.len()], copied, "{mode}");
+    assert_eq!(sorted(&emitted.rows), sorted(&expected), "{mode}");
+    let carrying = emitted
+        .cuts
+        .iter()
+        .filter(|(_, cut)| cut.get_offset("copied_transactions").is_some());
+    assert!(carrying.count() >= 3, "{mode}");
+
+    config.set("connection.uri", &uris[1]);
+    let config = &config;
+    let rows = &emitted.rows;
+    futures_util::stream::iter(&emitted.cuts[..emitted.cuts.len() - 1])
+        .for_each_concurrent(8, |(count, cut)| {
+            let last = last.clone();
+            async move {
+                let mut source = start_copy(config, delivery, resume_from(cut.clone()))
+                    .await
+                    .unwrap();
+                let resumed = emit_rows_through(&mut source, &last).await;
+                source.close().await.unwrap();
+                assert_eq!(resumed.rows, rows[*count..], "{mode} resumed at {cut:?}");
+            }
+        })
+        .await;
+}
+
+async fn check_sharded_copies(version: &str, delivery: DeliveryGuarantee) {
+    let (container, uris) = start_sharded_mongo(version).await;
+    let client = mongodb::Client::with_uri_str(&uris[0]).await.unwrap();
+    let mut sessions = Vec::new();
+    for mode in COPYING_MODES {
+        sharded_by_r(&client, SHARDED_COPY_DATABASE, &mode.to_string()).await;
+        sessions.push((mode, client.start_session().await.unwrap()));
+    }
+    futures_util::stream::iter(sessions)
+        .for_each_concurrent(None, |(mode, mut session)| {
+            let (container, uris) = (&container, &uris);
+            async move {
+                check_copy_beside_a_transaction(&mut session, container, uris, mode, delivery)
+                    .await;
+            }
+        })
+        .await;
+}
+
+/// The copy of a sharded collection holds a transaction that the change stream delivers after it.
+/// No output mode emits its changes twice, from any cut, and none loses a change made after the
+/// snapshot time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a sharded cluster of eight processes"]
+async fn a_sharded_copy_and_the_change_stream_deliver_a_transaction_once() {
+    check_sharded_copies("8.0", DeliveryGuarantee::ExactlyOnce).await;
+}
+
+/// The oldest supported version, where only at-least-once is admitted.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a sharded cluster of eight processes"]
+async fn a_sharded_copy_and_the_change_stream_deliver_a_transaction_once_on_mongodb_6() {
+    check_sharded_copies("6.0", DeliveryGuarantee::AtLeastOnce).await;
+}
+
+/// A copy that starts from `cut` stops the source for good with an error that says `needle`.
+async fn assert_copy_stops(config: &ConnectorConfig, cut: SourceCheckpoint, needle: &str) {
+    let mut source = start_copy(config, DeliveryGuarantee::ExactlyOnce, resume_from(cut))
+        .await
+        .unwrap();
+    let error = poll_until_stopped(&mut source).await;
+    assert!(error.to_string().contains(needle), "{error}");
+    assert!(!error.is_transient());
+    source.close().await.unwrap();
+}
+
+/// The source refuses to copy a sharded collection whose copy could lose or repeat a document.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a sharded cluster of eight processes"]
+async fn a_sharded_copy_that_cannot_be_exact_stops_the_source() {
+    let (_container, [uri, _]) = start_sharded_mongo("8.0").await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let database = "test_refused_copy";
+    let delivery = DeliveryGuarantee::ExactlyOnce;
+    let config = |collection| {
+        copying_source_config(&uri, database, collection, SourceOutputMode::History, &[])
+    };
+
+    let coll = sharded_by_r(&client, database, "equal_ids").await;
+    coll.insert_many([
+        doc! { "_id": 1, "r": 1 },
+        doc! { "_id": 2, "r": 2 },
+        doc! { "_id": 2.0, "r": 600 },
+    ])
+    .await
+    .unwrap();
+    let equal_ids = config("equal_ids");
+    let cut = fresh_cut(&equal_ids, delivery).await;
+    let mut after_first = cut.clone();
+    after_first.set_offset("snapshot_after_key", r#"{"$numberInt":"2"}"#);
+    for cut in [cut, after_first] {
+        assert_copy_stops(&equal_ids, cut, "two documents with _id").await;
+    }
+
+    let coll = sharded_by_r(&client, database, "refined").await;
+    coll.create_index(IndexModel::builder().keys(doc! { "r": 1, "s": 1 }).build())
+        .await
+        .unwrap();
+    let refined = config("refined");
+    let cut = fresh_cut(&refined, delivery).await;
+    admin_command(
+        &client,
+        doc! {
+            "refineCollectionShardKey": format!("{database}.refined"),
+            "key": { "r": 1, "s": 1 },
+        },
+    )
+    .await;
+    assert_copy_stops(&refined, cut, "shard key changed").await;
+
+    client
+        .database(database)
+        .create_collection("no_images")
+        .await
+        .unwrap();
+    let started = start_copy(&config("no_images"), delivery, SourcePosition::Initial).await;
+    let error = started.err().expect("a copy without pre-images");
+    assert!(
+        error.to_string().contains("changeStreamPreAndPostImages"),
+        "{error}"
+    );
+    assert!(!error.is_transient());
 }
 
 // ── Sink Tests ──

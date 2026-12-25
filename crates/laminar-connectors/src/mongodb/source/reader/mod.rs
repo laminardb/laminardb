@@ -17,6 +17,7 @@ use super::checkpoint::{
     SnapshotCut,
 };
 use super::decoding::{event_operation, event_token};
+use super::document_key::DocumentKeyFields;
 use super::{
     observe_mongodb_admission, BufferedMongoEvent, ChangeStreamTx, ConnectorError,
     MongoAdmissionObservation, MongoCollectionObservation, MongoDbCdcMetrics, MongoDbSourceConfig,
@@ -26,6 +27,7 @@ use super::{
 
 mod failure;
 mod reconnect;
+mod sharded_copy;
 mod snapshot;
 
 use failure::{classify_stream_error, ReadFailure};
@@ -167,7 +169,8 @@ pub(super) fn change_stream_options(
 }
 
 /// The first cluster time after `at`. On a replica set every operation of a transaction shares its
-/// commit time, so starting here skips exactly the writes a snapshot at `at` already holds.
+/// commit time, so starting here skips exactly the writes a snapshot at `at` already holds. On a
+/// sharded cluster it can leave some of them, which `sharded_copy` finds.
 fn next_cluster_time(at: Timestamp) -> Timestamp {
     match at.increment.checked_add(1) {
         Some(increment) => Timestamp {
@@ -675,15 +678,14 @@ async fn bootstrap_snapshot(
     cut: SnapshotCut,
     committed: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Option<MongoResumePosition>, ConnectorError> {
-    if session.admission.deployment_identity.is_sharded() {
-        return Err(
-            control.fail_admission(ConnectorError::ConfigurationError(format!(
-                "MongoDB CDC snapshot.mode=initial supports replica sets only; {} is on a sharded \
-             cluster, where _id need not be unique across shards",
-                session.namespace
-            ))),
-        );
-    }
+    let is_sharded = session.admission.deployment_identity.is_sharded();
+    let key_fields = if is_sharded {
+        sharded_copy::admit(session)
+            .await
+            .map_err(|error| control.fail_admission(error))?
+    } else {
+        DocumentKeyFields::id_only()
+    };
     // The stream must already be able to start just after the snapshot time before any copy.
     let probe = MongoResumePosition::StartAt(cut.at);
     loop {
@@ -720,22 +722,22 @@ async fn bootstrap_snapshot(
         );
     };
     log_progress("started");
-    let output = session.output;
-    if !snapshot::scan(
-        session.db,
-        session.config,
-        &cut,
-        output,
-        &mut control.shutdown_rx,
-    )
-    .await?
-        || !output
-            .send(
-                BufferedMongoPayload::SnapshotComplete,
-                &mut control.shutdown_rx,
-            )
-            .await?
-    {
+    let shutdown_rx = &mut control.shutdown_rx;
+    if !snapshot::scan(session, &cut, &key_fields, shutdown_rx).await? {
+        return Ok(None);
+    }
+    let mut copied = None;
+    if is_sharded {
+        let Some(found) =
+            sharded_copy::find_copied_transactions(session, cut.at, &key_fields, shutdown_rx)
+                .await?
+        else {
+            return Ok(None);
+        };
+        copied = Some(found).filter(|found| !found.is_empty());
+    }
+    let complete = BufferedMongoPayload::SnapshotComplete { copied };
+    if !session.output.send(complete, shutdown_rx).await? {
         return Ok(None);
     }
     log_progress("finished");

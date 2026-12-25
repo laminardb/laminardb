@@ -405,8 +405,8 @@ impl SourceConnector for MongoDbCdcSource {
             ));
         }
         // Any one node may read the source: a cut holds either the copy's time and last document or
-        // the stream's token, which is all the next owner needs to read on, so a handoff cut is as
-        // exact as a restart's.
+        // the stream's token and the transactions still to skip, which is all the next owner needs
+        // to read on, so a handoff cut is as exact as a restart's.
         Ok(contract
             .with_cluster_singleton_placement()
             .with_unhashed_cluster_exact_delivery_certification())

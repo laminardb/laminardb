@@ -251,10 +251,7 @@ impl MongoDbCdcSource {
         let ready = await_mongo_reader_ready(ready_rx, &shutdown_tx, &mut handle).await?;
         let emitted = match (restored, ready.initial_position) {
             (Some(restored), None) => restored,
-            (None, Some(position)) => EmittedPosition {
-                position,
-                next_sequence: 0,
-            },
+            (None, Some(position)) => EmittedPosition::starting_at(position),
             _ => {
                 return Err(ConnectorError::Internal(
                     "MongoDB CDC reader reported an inconsistent starting position".into(),
