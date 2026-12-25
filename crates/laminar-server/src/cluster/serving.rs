@@ -15,6 +15,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
+use futures::FutureExt as _;
 use tracing::info;
 
 use laminar_db::ClusterStartupDisposition;
@@ -41,7 +43,7 @@ async fn start_pipeline_and_recovery_monitor(
     gate: &mut LeaderGate,
     identity: &AcquiredClusterIdentity,
     formed: &mut FormedCluster,
-    launch: &mut ServingLaunch,
+    launch: &mut ServingLaunch<'_>,
 ) -> Result<
     (
         Vec<tokio::task::JoinHandle<()>>,
@@ -173,7 +175,7 @@ async fn certify_startup_authority_and_recover(
     gate: &mut LeaderGate,
     identity: &AcquiredClusterIdentity,
     formed: &mut FormedCluster,
-    launch: &mut ServingLaunch,
+    launch: &mut ServingLaunch<'_>,
     rebalance: &mut RuntimeRebalance,
 ) -> Result<(), ClusterStartupError> {
     let ConstructedClusterRuntime {
@@ -292,7 +294,7 @@ struct RuntimeRebalance {
     shutdown: tokio_util::sync::CancellationToken,
 }
 
-pub(super) struct ServingLaunch {
+pub(super) struct ServingLaunch<'a> {
     pub(super) node_id_str: String,
     pub(super) active: laminar_core::cluster::discovery::NodeInfo,
     pub(super) api_handle: tokio::task::JoinHandle<()>,
@@ -301,19 +303,17 @@ pub(super) struct ServingLaunch {
     pub(super) pgwire: Option<crate::pgwire::Listener>,
     pub(super) leader_authority_timeout: std::time::Duration,
     pub(super) drain_timeout: std::time::Duration,
+    /// Ready with the id of a process function once its worker is given up.
+    pub(super) worker_given_up: BoxFuture<'a, String>,
 }
 
-/// Wait for coordinated startup recovery to release source intake, bounded by
-/// the startup recovery timeout and preempted by lease, rebalance, and HTTP
-/// Wait for coordinated startup recovery to release source intake, bounded by
-/// the startup recovery timeout and preempted by lease, rebalance, and HTTP
-/// task exits.
+/// Wait for coordinated startup recovery to release source intake.
 async fn wait_for_coordinated_recovery_release(
     runtime: &ConstructedClusterRuntime,
     gate: &mut LeaderGate,
     identity: &AcquiredClusterIdentity,
     formed: &mut FormedCluster,
-    launch: &mut ServingLaunch,
+    launch: &mut ServingLaunch<'_>,
     rebalance: &mut RuntimeRebalance,
 ) -> Result<(), ClusterStartupError> {
     let ConstructedClusterRuntime {
@@ -357,6 +357,11 @@ async fn wait_for_coordinated_recovery_release(
                 "HTTP API server exited during coordinated startup recovery".into(),
             ))
         }
+        function = &mut launch.worker_given_up => {
+            Err(ClusterStartupError::EngineConstruction(format!(
+                "gave up on the worker of process function '{function}' during coordinated startup recovery"
+            )))
+        }
         result = tokio::time::timeout(STARTUP_RECOVERY_TIMEOUT, async {
             while db.cluster_intake_fenced() || startup_controller.is_recovering() {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -397,25 +402,18 @@ async fn wait_for_coordinated_recovery_release(
 fn serving_gate_failure(
     api_handle: &tokio::task::JoinHandle<()>,
     process_lease: &ProcessLeaseRuntime,
-    #[cfg(feature = "process-remote")] workers: &[crate::process_functions::ProcessWorker],
+    worker_given_up: BoxFuture<'_, String>,
     pgwire: &Result<Option<tokio::task::JoinHandle<()>>, server::ServerError>,
     app_state: &crate::http::AppState,
 ) -> Option<String> {
-    #[cfg(feature = "process-remote")]
-    let worker_given_up = workers
-        .iter()
-        .any(crate::process_functions::ProcessWorker::is_given_up);
-    #[cfg(not(feature = "process-remote"))]
-    let worker_given_up = false;
     if api_handle.is_finished() {
         Some("HTTP API server exited before serving authority opened".into())
     } else if !process_lease.is_live() {
         Some("stable node identity lease was lost before HTTP serving authority opened".into())
-    } else if worker_given_up {
-        Some(
-            "the worker of a process function did not stay up before HTTP serving authority opened"
-                .into(),
-        )
+    } else if let Some(function) = worker_given_up.now_or_never() {
+        Some(format!(
+            "gave up on the worker of process function '{function}' before HTTP serving authority opened"
+        ))
     } else if let Err(error) = pgwire {
         Some(format!("PostgreSQL wire listener could not start: {error}"))
     } else if !app_state.open_startup_gate() {
@@ -431,8 +429,7 @@ pub(super) async fn open_cluster_serving(
     identity: AcquiredClusterIdentity,
     runtime: ConstructedClusterRuntime,
     mut gate: LeaderGate,
-    mut launch: ServingLaunch,
-    #[cfg(feature = "process-remote")] workers: &[crate::process_functions::ProcessWorker],
+    mut launch: ServingLaunch<'_>,
 ) -> Result<ClusterHandle, ClusterStartupError> {
     let ConstructedClusterRuntime {
         db,
@@ -479,6 +476,7 @@ pub(super) async fn open_cluster_serving(
         pgwire,
         leader_authority_timeout: _,
         drain_timeout,
+        worker_given_up,
     } = launch;
     let FormedCluster { mut discovery, .. } = formed;
     let pgwire = match pgwire {
@@ -491,8 +489,7 @@ pub(super) async fn open_cluster_serving(
     let serving_failure = serving_gate_failure(
         &api_handle,
         process_lease,
-        #[cfg(feature = "process-remote")]
-        workers,
+        worker_given_up,
         &pgwire,
         &app_state,
     );

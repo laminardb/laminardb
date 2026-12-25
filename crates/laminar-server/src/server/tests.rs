@@ -325,6 +325,7 @@ async fn dropping_single_server_handle_fences_and_aborts_owned_tasks() {
 #[cfg(feature = "process-remote")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_python_worker_that_keeps_exiting_stops_the_server() {
+    use futures::FutureExt as _;
     use sha2::{Digest, Sha256};
 
     let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
@@ -395,7 +396,8 @@ def exit_on_signal():
                 panic!("process function test requires single-node server")
             }
         };
-        assert!(!runtime.process_workers[0].is_given_up());
+        let given_up = crate::process_functions::wait_until_given_up(&runtime.process_workers);
+        assert_eq!(given_up.now_or_never(), None);
         let gate = Arc::clone(&runtime.serving_gate);
         let db = Arc::clone(&runtime.db);
         if in_flight {

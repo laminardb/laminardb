@@ -92,8 +92,8 @@ Headless service name for cluster mode discovery.
 {{- end }}
 
 {{/*
-Name of a process function's worker container and of its socket. Both have a length limit and the
-container name cannot end in a dash, so an output that breaks either rule gets a digest.
+Name of a process function's worker container and of its socket's directory. A container name has at
+most 63 characters and cannot end in a dash, so an output that breaks either rule gets a digest.
 */}}
 {{- define "laminardb.processWorkerName" -}}
 {{- $name := printf "worker-%s" (.output | lower | replace "_" "-") }}
@@ -107,7 +107,7 @@ container name cannot end in a dash, so an output that breaks either rule gets a
 Socket of a process function's worker. The server and the worker must agree on it.
 */}}
 {{- define "laminardb.processEndpoint" -}}
-unix:/run/laminardb/{{ include "laminardb.processWorkerName" . }}.sock
+unix:/run/laminardb/{{ include "laminardb.processWorkerName" . }}/worker.sock
 {{- end }}
 
 {{/*
@@ -183,8 +183,10 @@ it alone, and stops it after the server.
     {{- toYaml . | nindent 4 }}
   {{- end }}
   volumeMounts:
+    # Only its own socket: a worker could take the place of another one.
     - name: process-sockets
-      mountPath: /run/laminardb
+      mountPath: /run/laminardb/{{ $worker }}
+      subPath: {{ $worker }}
     # Only its own manifest: the server's configuration may hold credentials.
     - name: config
       mountPath: /etc/laminardb/{{ $manifest }}
@@ -193,5 +195,10 @@ it alone, and stops it after the server.
     - name: tmp
       mountPath: /tmp
       subPath: {{ $worker }}
+    # Kubernetes mounts the pod's API token here in every container that has no mount of its own.
+    - name: tmp
+      mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+      subPath: no-api-token
+      readOnly: true
 {{- end }}
 {{- end }}

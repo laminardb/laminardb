@@ -132,7 +132,9 @@ impl RemoteProcessClient {
     pub(super) async fn connect_worker(&self, endpoint: &str) -> Result<WorkerConnection, DbError> {
         let channel = Endpoint::from_shared(endpoint.to_owned())
             .map_err(|error| DbError::Config(format!("process worker endpoint: {error}")))?
-            .connect_timeout(self.timeout)
+            // Within the deadline of a call, so that a worker that takes no connection counts as lost,
+            // not as slow. Windows can refuse a connection only after a short deadline has passed.
+            .connect_timeout(self.timeout / 2)
             .connect_lazy();
         let max_message_bytes = max_message_bytes(&self.descriptor);
         let worker = ProcessWorkerClient::new(channel)

@@ -381,6 +381,7 @@ sinks:
 
 ```bash
 helm install my-laminardb laminardb/laminardb -f values.yaml \
+  --set laminardb.consoleToken.existingSecret=laminardb-console \
   --set-file 'processFunctions[0].manifest=manifest.json'
 ```
 
@@ -388,10 +389,12 @@ A worker that takes no more calls fails its liveness probe, and Kubernetes resta
 two minutes. Until then the pipeline keeps recovering from its last checkpoint. When a cluster node
 cannot reach its worker for 3 minutes, its server exits and the other nodes take over its keys. It
 joins again once the worker is back. The worker is a separate container for `resources` too, so set
-them in its entry. With `laminardb.configOverride`, write the `[[process_function]]` section in your
-TOML yourself. For the output `activity` it needs `manifest = "activity.manifest.json"` and
-`endpoint = "unix:/run/laminardb/worker-activity.sock"`. The socket has the name of the worker's
-container, which `helm template` shows.
+them in its entry. It sees only its own socket and gets no Kubernetes API token.
+
+With `laminardb.configOverride`, write the `[[process_function]]` section in your TOML yourself. For
+the output `activity` it needs `manifest = "activity.manifest.json"` and
+`endpoint = "unix:/run/laminardb/worker-activity/worker.sock"`. The socket's directory has the name
+of the worker's container, which `helm template` shows.
 
 To deploy another handler, manifest or worker image, stop every server pod first: a server refuses a
 worker with another manifest, and cluster nodes with different functions do not run together. Follow

@@ -11,6 +11,8 @@ use laminar_db::process_function::remote::{
 };
 use laminar_db::{DbError, LaminarDB};
 use laminar_sql::parser::StreamingStatement;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::config::{ProcessFunctionConfig, ProcessWorkerConfig, ServerConfig, ServerMode};
 use crate::server::ServerError;
@@ -23,30 +25,49 @@ pub(crate) enum ProcessWorker {
     /// This server runs it.
     Local(LocalPythonWorker),
     /// Something else runs it.
-    External(Arc<RemoteProcessClient>),
+    External(ExternalWorker),
+}
+
+pub(crate) struct ExternalWorker {
+    client: Arc<RemoteProcessClient>,
+    given_up: CancellationToken,
+    _outage_watch: AbortOnDropHandle<()>,
+}
+
+impl ExternalWorker {
+    /// Watches the worker in a task, because each wait for an outage starts its time again.
+    fn watch(client: RemoteProcessClient, outage_limit: Duration) -> Self {
+        let client = Arc::new(client);
+        let given_up = CancellationToken::new();
+        let outage_watch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let given_up = given_up.clone();
+            async move {
+                client.wait_for_outage(outage_limit).await;
+                given_up.cancel();
+            }
+        });
+        Self {
+            client,
+            given_up,
+            _outage_watch: AbortOnDropHandle::new(outage_watch),
+        }
+    }
 }
 
 impl ProcessWorker {
     fn client(&self) -> Arc<RemoteProcessClient> {
         match self {
             Self::Local(worker) => worker.client(),
-            Self::External(client) => Arc::clone(client),
+            Self::External(worker) => Arc::clone(&worker.client),
         }
-    }
-
-    /// Whether this server runs the worker and gave it up.
-    #[cfg(any(test, feature = "cluster"))]
-    pub(crate) fn is_given_up(&self) -> bool {
-        matches!(self, Self::Local(worker) if !worker.is_alive())
     }
 
     /// Wait until the worker is given up, and return the id of its function.
     async fn wait_until_given_up(&self) -> String {
         match self {
             Self::Local(worker) => worker.wait_for_exit().await,
-            Self::External(client) => {
-                client.wait_for_outage(EXTERNAL_WORKER_OUTAGE_LIMIT).await;
-            }
+            Self::External(worker) => worker.given_up.cancelled().await,
         }
         self.client().descriptor().function_id.clone()
     }
@@ -171,7 +192,10 @@ async fn start_worker(
                 entry.max_in_flight,
                 entry.timeout,
             );
-            Ok(ProcessWorker::External(Arc::new(client.await?)))
+            Ok(ProcessWorker::External(ExternalWorker::watch(
+                client.await?,
+                EXTERNAL_WORKER_OUTAGE_LIMIT,
+            )))
         }
         ProcessWorkerConfig::Local {
             handler_file,
@@ -264,7 +288,13 @@ pub(crate) async fn shutdown(
 #[cfg(test)]
 mod tests {
     use arrow_array::{Array, Int64Array};
+    use futures::FutureExt as _;
     use laminar_core::streaming::checkpoint::StreamCheckpointConfig;
+    use laminar_db::process_function::remote::RustReferenceWorker;
+    use laminar_db::process_function::{
+        NativeProcessFunction, ProcessCall, ProcessChanges, ProcessFunctionDescriptor,
+        ProcessRuntime,
+    };
     use laminar_db::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};
     use laminar_db::DeliveryGuarantee;
 
@@ -309,6 +339,50 @@ mod tests {
         }
         totals.sort_unstable();
         totals
+    }
+
+    struct NoInput;
+
+    impl NativeProcessFunction for NoInput {
+        fn invoke(&self, _: &ProcessCall) -> Result<ProcessChanges, DbError> {
+            Err(DbError::Pipeline("the test sends no input".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_wait_does_not_restart_the_outage_of_an_external_worker() {
+        const OUTAGE_LIMIT: Duration = Duration::from_millis(100);
+        let mut descriptor = ProcessFunctionDescriptor::from_manifest_json(include_bytes!(
+            "../../../examples/process_python/manifest.json"
+        ))
+        .unwrap();
+        descriptor.runtime = ProcessRuntime::RemoteRust;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let served = tokio::spawn(
+            RustReferenceWorker::new(descriptor.clone(), Arc::new(NoInput), 1)
+                .unwrap()
+                .serve_loopback(listener, stop.clone()),
+        );
+        let client = RemoteProcessClient::connect(&endpoint, descriptor, 1, Duration::from_secs(1));
+        let worker = ExternalWorker::watch(client.await.unwrap(), OUTAGE_LIMIT);
+        let workers = [ProcessWorker::External(worker)];
+
+        let given_up = tokio::time::timeout(2 * OUTAGE_LIMIT, wait_until_given_up(&workers));
+        assert!(given_up.await.is_err(), "the worker is there");
+
+        stop.cancel();
+        served.await.unwrap().unwrap();
+        let given_up = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(function) = wait_until_given_up(&workers).now_or_never() {
+                    return function;
+                }
+                tokio::time::sleep(OUTAGE_LIMIT / 10).await;
+            }
+        });
+        assert_eq!(given_up.await.as_deref(), Ok("running_total"));
     }
 
     #[tokio::test]
