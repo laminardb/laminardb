@@ -92,10 +92,22 @@ Headless service name for cluster mode discovery.
 {{- end }}
 
 {{/*
+Name of a process function's worker container and of its socket. Both have a length limit and the
+container name cannot end in a dash, so an output that breaks either rule gets a digest.
+*/}}
+{{- define "laminardb.processWorkerName" -}}
+{{- $name := printf "worker-%s" (.output | lower | replace "_" "-") }}
+{{- if or (gt (len $name) 63) (hasSuffix "-" $name) }}
+{{- $name = printf "%s-%s" ($name | trunc 54 | trimSuffix "-") (.output | sha256sum | trunc 8) }}
+{{- end }}
+{{- $name }}
+{{- end }}
+
+{{/*
 Socket of a process function's worker. The server and the worker must agree on it.
 */}}
 {{- define "laminardb.processEndpoint" -}}
-unix:/run/laminardb/{{ .output }}.sock
+unix:/run/laminardb/{{ include "laminardb.processWorkerName" . }}.sock
 {{- end }}
 
 {{/*
@@ -130,7 +142,7 @@ it alone, and stops it after the server.
 {{- $root := . }}
 {{- range .Values.processFunctions }}
 {{- $manifest := include "laminardb.processManifest" . }}
-{{- $worker := printf "worker-%s" (.output | lower | replace "_" "-") | trunc 63 | trimSuffix "-" }}
+{{- $worker := include "laminardb.processWorkerName" . }}
 {{- $command := list "laminardb-process-worker"
       "--manifest" (printf "/etc/laminardb/%s" $manifest)
       "--handler-file" (.handlerFile | default "handler.py")

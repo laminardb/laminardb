@@ -176,6 +176,13 @@ impl ProcessFunctionOperator {
         self.dropped_input = Some(counters);
     }
 
+    #[cfg(feature = "process-remote")]
+    pub(crate) fn set_call_metrics(&mut self, metrics: super::remote::CallMetrics) {
+        if let Some(remote) = &mut self.remote {
+            remote.call_metrics = Some(Arc::new(metrics));
+        }
+    }
+
     /// Whether nothing was applied or restored yet, so that keyed state is empty too.
     fn is_fresh(&self) -> bool {
         !self.has_applied_rows && !self.metadata_restored && self.watermark_us == i64::MIN

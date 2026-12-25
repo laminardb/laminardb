@@ -3302,6 +3302,48 @@ def handle(call):
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn outputs_that_share_a_worker_have_their_own_series() {
+        let mut binding = descriptor();
+        binding.runtime = ProcessRuntime::RemoteRust;
+        let (client, shutdown, worker) = worker_client(
+            binding.clone(),
+            Arc::new(AccountActivity),
+            Duration::from_secs(3),
+        )
+        .await;
+        let registry = prometheus::Registry::new();
+        let metrics = Arc::new(crate::engine_metrics::EngineMetrics::new(&registry));
+        let mut graph = OperatorGraph::new(laminar_sql::create_session_context());
+        graph.set_runtime_handle(tokio::runtime::Handle::current());
+        graph.set_metrics(Arc::clone(&metrics));
+        for (output, source) in [("activity", "events"), ("other_activity", "other_events")] {
+            graph.register_source_schema(source.into(), input_schema());
+            graph
+                .add_process_function(&ProcessFunctionRegistration {
+                    output_name: output.into(),
+                    source_name: source.into(),
+                    descriptor: binding.clone(),
+                    handler: ProcessHandler::Remote(Arc::clone(&client)),
+                })
+                .unwrap();
+        }
+        let mut graph = graph.initialize_managed_state().await.unwrap();
+        graph
+            .execute_cycle(&source(&[("a", 60, 100_000)]), 95, None)
+            .await
+            .unwrap();
+        drain(&mut graph, 95).await;
+
+        let calls = |output| {
+            let calls = metrics.flow.process_worker.calls(output);
+            calls.duration.get_sample_count()
+        };
+        assert_eq!((calls("activity"), calls("other_activity")), (1, 0));
+        shutdown.cancel();
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn remote_graph_restore_replays_saved_timer_and_state() {
         let mut binding = descriptor();
         binding.runtime = ProcessRuntime::RemoteRust;
@@ -4084,6 +4126,60 @@ def handle(call):
         worker.shutdown().await.unwrap();
     }
 
+    fn one_row_call(client: &RemoteProcessClient) -> ProcessCall {
+        let state_schema = Arc::clone(&client.descriptor().state_schema);
+        let no_total = arrow::array::new_null_array(state_schema.field(0).data_type(), 1);
+        ProcessCall::Rows(KeyedRows {
+            rows: python_input("a", 50, 100_000),
+            key_indices: vec![0],
+            state: RecordBatch::try_new(state_schema, vec![no_total]).unwrap(),
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_python_worker_that_stops_but_does_not_exit_is_replaced_within_the_call() {
+        let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = pending_invocation_python_config(&python, directory.path());
+        config.timeout = Duration::from_secs(10);
+        let worker = LocalPythonWorker::start(config).await.unwrap();
+        let client = worker.client();
+        let call = one_row_call(&client);
+        let stopping = worker.process_id();
+        let entered = directory.path().join("invocation-entered");
+        let calls_entered = |count| {
+            let entered = &entered;
+            async move {
+                while std::fs::read_to_string(entered)
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+                    < count
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        let replaced = tokio::time::timeout(Duration::from_secs(20), async {
+            calls_entered(1).await;
+            let terminated = std::process::Command::new("kill")
+                .args(["-TERM", &stopping.to_string()])
+                .status();
+            assert!(terminated.unwrap().success());
+            calls_entered(2).await;
+            std::fs::write(directory.path().join("release-invocation"), []).unwrap();
+        });
+        let (answer, replaced) = tokio::join!(client.invoke(&call), replaced);
+        answer.unwrap();
+        replaced.unwrap();
+        assert_ne!(worker.process_id(), stopping);
+        worker.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_python_worker_that_leaves_a_call_unanswered_is_replaced() {
         let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
@@ -4095,19 +4191,7 @@ def handle(call):
         config.timeout = Duration::from_secs(3);
         let worker = LocalPythonWorker::start(config).await.unwrap();
         let client = worker.client();
-        let state_schema = Arc::clone(&client.descriptor().state_schema);
-        let call = ProcessCall::Rows(KeyedRows {
-            rows: python_input("a", 50, 100_000),
-            key_indices: vec![0],
-            state: RecordBatch::try_new(
-                Arc::clone(&state_schema),
-                vec![arrow::array::new_null_array(
-                    state_schema.field(0).data_type(),
-                    1,
-                )],
-            )
-            .unwrap(),
-        });
+        let call = one_row_call(&client);
         let stuck = worker.process_id();
         let error = client.invoke(&call).await.unwrap_err();
         assert!(matches!(error, DbError::Pipeline(_)), "{error}");

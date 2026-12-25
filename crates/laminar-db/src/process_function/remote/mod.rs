@@ -20,7 +20,7 @@ mod tests;
 
 pub use client::RemoteProcessClient;
 pub use local_python::{read_manifest, LocalPythonWorker, LocalPythonWorkerConfig};
-pub(crate) use metrics::WorkerMetrics;
+pub(crate) use metrics::CallMetrics;
 pub use worker::RustReferenceWorker;
 
 #[allow(clippy::doc_markdown, clippy::default_trait_access)] // Generated tonic stubs.

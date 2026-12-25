@@ -1,9 +1,9 @@
 //! Calls to the workers of process functions. Label: `operator`.
 
-use prometheus::{HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Registry};
+use prometheus::{HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Registry};
 
 use super::{labelled_counter, labelled_gauge, register};
-use crate::process_function::remote::WorkerMetrics;
+use crate::process_function::remote::CallMetrics;
 
 pub(crate) struct ProcessWorkerFlowMetrics {
     call_seconds: HistogramVec,
@@ -49,12 +49,15 @@ impl ProcessWorkerFlowMetrics {
         }
     }
 
-    pub(crate) fn for_operator(&self, operator: &str) -> WorkerMetrics {
-        WorkerMetrics {
-            call_duration: self.call_seconds.with_label_values(&[operator]),
-            calls_in_flight: self.calls_in_flight.with_label_values(&[operator]),
-            resent_calls: self.resent_calls.with_label_values(&[operator]),
-            restarts: self.restarts.with_label_values(&[operator]),
+    pub(crate) fn calls(&self, operator: &str) -> CallMetrics {
+        CallMetrics {
+            duration: self.call_seconds.with_label_values(&[operator]),
+            in_flight: self.calls_in_flight.with_label_values(&[operator]),
+            resent: self.resent_calls.with_label_values(&[operator]),
         }
+    }
+
+    pub(crate) fn restarts(&self, operator: &str) -> IntCounter {
+        self.restarts.with_label_values(&[operator])
     }
 }

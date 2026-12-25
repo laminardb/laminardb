@@ -6,12 +6,13 @@
 //!
 //! The leader and followers are hard-killed inside a checkpoint, the leader is then frozen until it
 //! is fenced, and one node loses its worker and must go on without a recovery. A sidecar then stays
-//! away until calls time out, and the cluster must go on once it is back. A node leaves on SIGTERM
-//! and rejoins while one input partition is silent past the idle timeout. A node that then starts
-//! with a new handler must be refused beside the running ones, and all nodes must continue with it
-//! after a full stop. At the end each account must have ticked for every second, up to the same
-//! last one, and that tick must hold every produced row once, although rows are replayed after a
-//! fault. A row sent behind the watermark must be counted and added to nothing, and no killed
+//! away until calls time out, and the cluster must go on once it is back. The next time it stays
+//! away until its node gives up, and the others must go on without that node. A node leaves on
+//! SIGTERM and rejoins while one input partition is silent past the idle timeout. A node that then
+//! starts with a new handler must be refused beside the running ones, and all nodes must continue
+//! with it after a full stop. At the end each account must have ticked for every second, up to the
+//! same last one, and that tick must hold every produced row once, although rows are replayed after
+//! a fault. A row sent behind the watermark must be counted and added to nothing, and no killed
 //! server may leave its worker behind.
 //!
 //! ```text
@@ -67,6 +68,8 @@ const CLOSING_GAP_MS: i64 = 30_000;
 const NODE_ID: &str = "@node@";
 /// A container runtime needs some time to notice an exit and start the container again.
 const SIDECAR_RESTART_DELAY: Duration = Duration::from_secs(1);
+/// How long a node waits for its sidecar before it gives up.
+const SIDECAR_OUTAGE_LIMIT: Duration = Duration::from_secs(180);
 /// Its rows only take the watermark past every other row.
 const CLOSING_ACCOUNT: &str = "closing";
 const LATE_ROWS: i64 = 100;
@@ -211,6 +214,7 @@ fn process_function_soak(start_workers: impl FnOnce(&Path) -> Workers) {
     latest = lose_a_worker(&mut nodes, &mut workers, &manifest, &settings, latest);
     if let Workers::Sidecars(sidecars) = &mut workers {
         latest = outlast_a_sidecar_outage(&mut nodes, &mut sidecars[0], &settings, latest);
+        latest = give_up_on_a_sidecar(&mut nodes, &mut sidecars[0], &mut writer, &settings, latest);
     }
     latest = rescale_with_a_silent_partition(&mut nodes, &mut writer, &ticks, &settings, latest);
     write_handler(dir.path(), &format!("{HANDLER}\n# The second version.\n"));
@@ -334,6 +338,56 @@ fn outlast_a_sidecar_outage(
     progressed
 }
 
+/// Keep one node without its sidecar until it gives up. The others must take its keys over and then
+/// go on without another recovery, even while the node fails to start without its sidecar. It must
+/// rejoin once the sidecar is back.
+fn give_up_on_a_sidecar(
+    nodes: &mut [Node],
+    sidecar: &mut Sidecar,
+    writer: &mut AccountWriter,
+    settings: &SoakSettings,
+    latest: DurableCheckpointStatus,
+) -> DurableCheckpointStatus {
+    sidecar.stop();
+    let status = wait_for_exit(
+        &mut nodes[0],
+        SIDECAR_OUTAGE_LIMIT + settings.recovery_ceiling,
+    );
+    assert!(!status.success(), "node 0 left with {status}");
+    let survived = wait_for_converged_durable_checkpoint(
+        nodes,
+        Instant::now() + settings.recovery_ceiling,
+        "survivor progress after a node gave up on its sidecar",
+        Some(latest),
+    );
+
+    let recoveries = per_node(&nodes[1..], RECOVERIES);
+    require_failed_start(&mut nodes[0], settings, "connect process worker at unix:");
+    let survived = wait_for_converged_durable_checkpoint(
+        nodes,
+        Instant::now() + settings.recovery_ceiling,
+        "survivor progress after a node did not start",
+        Some(survived),
+    );
+    assert_eq!(
+        per_node(&nodes[1..], RECOVERIES),
+        recoveries,
+        "a node without its sidecar must not disturb the others"
+    );
+
+    sidecar.start();
+    let rejoined = rejoin(
+        nodes,
+        &mut || writer.assert_running(),
+        0,
+        settings,
+        EVENTS_EMITTED,
+        survived,
+    );
+    eprintln!("soak: the cluster went on without a node that gave up on its sidecar");
+    rejoined
+}
+
 /// Stop one node with SIGTERM, keep a partition silent until it no longer holds the watermark, and
 /// start the node again before the partition resumes.
 fn rescale_with_a_silent_partition(
@@ -391,16 +445,10 @@ fn upgrade_the_handler(
     let upgraded = nodes.len() - 1;
     terminate(&mut nodes[upgraded], settings);
     workers.load_new_handler(upgraded);
-    let permit = nodes[upgraded].verify_executable_for_spawn();
-    let logged = nodes[upgraded].log_len();
-    nodes[upgraded].spawn(permit);
-    let status = wait_for_exit(&mut nodes[upgraded], settings.recovery_ceiling);
-    assert!(!status.success(), "a second handler joined the cluster");
-    assert!(
-        nodes[upgraded]
-            .log_since(logged)
-            .contains("the process function manifests of this node"),
-        "node {upgraded} must name the handler as the reason why it stopped"
+    require_failed_start(
+        &mut nodes[upgraded],
+        settings,
+        "the process function manifests of this node",
     );
     let mut survived = latest;
     for progress in ["when a node with another handler was refused", "after it"] {
@@ -438,6 +486,20 @@ fn upgrade_the_handler(
     }
     eprintln!("soak: every node continued with the second handler after a full stop");
     resumed
+}
+
+/// Start a node that has to stop by itself, and name `reason` in its log.
+fn require_failed_start(node: &mut Node, settings: &SoakSettings, reason: &str) {
+    let permit = node.verify_executable_for_spawn();
+    let logged = node.log_len();
+    node.spawn(permit);
+    let status = wait_for_exit(node, settings.recovery_ceiling);
+    assert!(!status.success(), "node {} left with {status}", node.id);
+    assert!(
+        node.log_since(logged).contains(reason),
+        "node {} must stop because of \"{reason}\"",
+        node.id
+    );
 }
 
 /// Stop a node with SIGTERM and require a clean exit.

@@ -38,7 +38,7 @@ impl SingleServerRuntime {
         let termination = {
             tokio::select! {
                 result = wait_for_termination_signal() => result.map(|()| None),
-                function = crate::process_functions::wait_for_exit(&self.process_workers) => Ok(Some(function)),
+                function = crate::process_functions::wait_until_given_up(&self.process_workers) => Ok(Some(function)),
             }
         };
         #[cfg(not(feature = "process-remote"))]

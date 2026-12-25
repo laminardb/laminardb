@@ -397,20 +397,21 @@ async fn wait_for_coordinated_recovery_release(
 fn serving_gate_failure(
     api_handle: &tokio::task::JoinHandle<()>,
     process_lease: &ProcessLeaseRuntime,
-    #[cfg(feature = "process-remote")]
-    workers: &[laminar_db::process_function::remote::LocalPythonWorker],
+    #[cfg(feature = "process-remote")] workers: &[crate::process_functions::ProcessWorker],
     pgwire: &Result<Option<tokio::task::JoinHandle<()>>, server::ServerError>,
     app_state: &crate::http::AppState,
 ) -> Option<String> {
     #[cfg(feature = "process-remote")]
-    let process_worker_exited = workers.iter().any(|worker| !worker.is_alive());
+    let worker_given_up = workers
+        .iter()
+        .any(crate::process_functions::ProcessWorker::is_given_up);
     #[cfg(not(feature = "process-remote"))]
-    let process_worker_exited = false;
+    let worker_given_up = false;
     if api_handle.is_finished() {
         Some("HTTP API server exited before serving authority opened".into())
     } else if !process_lease.is_live() {
         Some("stable node identity lease was lost before HTTP serving authority opened".into())
-    } else if process_worker_exited {
+    } else if worker_given_up {
         Some(
             "the worker of a process function did not stay up before HTTP serving authority opened"
                 .into(),
@@ -431,8 +432,7 @@ pub(super) async fn open_cluster_serving(
     runtime: ConstructedClusterRuntime,
     mut gate: LeaderGate,
     mut launch: ServingLaunch,
-    #[cfg(feature = "process-remote")]
-    workers: &[laminar_db::process_function::remote::LocalPythonWorker],
+    #[cfg(feature = "process-remote")] workers: &[crate::process_functions::ProcessWorker],
 ) -> Result<ClusterHandle, ClusterStartupError> {
     let ConstructedClusterRuntime {
         db,

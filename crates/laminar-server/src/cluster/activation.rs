@@ -806,8 +806,7 @@ pub(super) async fn activate_cluster_serving(
     identity: AcquiredClusterIdentity,
     runtime: ConstructedClusterRuntime,
     mut gate: LeaderGate,
-    #[cfg(feature = "process-remote")]
-    workers: &[laminar_db::process_function::remote::LocalPythonWorker],
+    #[cfg(feature = "process-remote")] workers: &[crate::process_functions::ProcessWorker],
 ) -> Result<ClusterHandle, ClusterStartupError> {
     let node_id_str = formed.local_node.name.clone();
     let drain_timeout = config

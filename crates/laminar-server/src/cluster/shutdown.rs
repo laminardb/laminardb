@@ -35,7 +35,7 @@ pub(super) enum ClusterShutdownTrigger {
     LeaderLeaseExited,
     HttpApiExited,
     RebalanceTaskExited,
-    ProcessWorkerExited,
+    ProcessWorkerGivenUp,
 }
 
 pub(super) async fn wait_for_cluster_shutdown_trigger(
@@ -43,13 +43,12 @@ pub(super) async fn wait_for_cluster_shutdown_trigger(
     leader_lease: &LeaderLeaseRuntime,
     api_handle: &tokio::task::JoinHandle<()>,
     rebalance_tasks: &[tokio::task::JoinHandle<()>],
-    #[cfg(feature = "process-remote")]
-    workers: &[laminar_db::process_function::remote::LocalPythonWorker],
+    #[cfg(feature = "process-remote")] workers: &[crate::process_functions::ProcessWorker],
 ) -> Result<ClusterShutdownTrigger, ClusterStartupError> {
     #[cfg(feature = "process-remote")]
-    let worker_exit = crate::process_functions::wait_for_exit(workers);
+    let worker_given_up = crate::process_functions::wait_until_given_up(workers);
     #[cfg(not(feature = "process-remote"))]
-    let worker_exit = std::future::pending::<String>();
+    let worker_given_up = std::future::pending::<String>();
     tokio::select! {
         biased;
         () = terminal.cancelled() => Ok(ClusterShutdownTrigger::ProcessLeaseLost),
@@ -62,9 +61,9 @@ pub(super) async fn wait_for_cluster_shutdown_trigger(
         () = wait_for_rebalance_task_exit(rebalance_tasks), if !rebalance_tasks.is_empty() => {
             Ok(ClusterShutdownTrigger::RebalanceTaskExited)
         }
-        function = worker_exit => {
+        function = worker_given_up => {
             tracing::error!(%function, "gave up on the worker of a process function");
-            Ok(ClusterShutdownTrigger::ProcessWorkerExited)
+            Ok(ClusterShutdownTrigger::ProcessWorkerGivenUp)
         }
         signal = crate::server::wait_for_termination_signal() => {
             signal.map_err(|e| {
@@ -260,7 +259,7 @@ impl ClusterHandle {
             ClusterShutdownTrigger::RebalanceTaskExited => {
                 Some("rebalance control task exited unexpectedly")
             }
-            ClusterShutdownTrigger::ProcessWorkerExited => {
+            ClusterShutdownTrigger::ProcessWorkerGivenUp => {
                 Some("the worker of a process function does not stay up")
             }
             ClusterShutdownTrigger::Signal | ClusterShutdownTrigger::ProcessLeaseLost => None,

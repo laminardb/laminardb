@@ -229,17 +229,18 @@ covers the wait for a free call slot, the restart and the second call.
 `[[process_function]]` names the worker in one of two ways:
 
 - With `handler_file` the server starts the worker, as in the example above. It replaces a worker
-  that exits, or that leaves a call unanswered until its timeout. After more than five replacements
-  within a minute it gives up: a single-node server exits with an error, and a cluster node stops
-  taking input. The worker exits when its server does, also after `kill -9`. Native code in the
+  that exits, cannot be reached, or leaves a call unanswered until its timeout. After more than five
+  replacements within a minute the server exits with an error, and in a cluster the other nodes take
+  over its keys. The worker exits when its server does, also after `kill -9`. Native code in the
   handler that holds the GIL delays this until it returns.
 - With `endpoint` you run the worker, for example as a container beside the server's. The server
   connects to its Unix socket when it starts, checks that it has the same manifest, and connects
   again whenever the worker comes back. Restarting a worker that is stuck is up to you. While the
   worker is away, the pipeline restarts after each timeout, in a cluster on every node. A single-node
   server stops trying after `max_restarts` of `[supervision]`, by default five within a minute. With a
-  `timeout` of 10 seconds or more it keeps trying until the worker is back. A cluster has no such
-  limit. If a node's worker cannot come back, stop that node, and the others take over its keys.
+  `timeout` of 10 seconds or more it keeps trying until the worker is back. A cluster node that
+  cannot reach its worker for 3 minutes exits with an error, and the others take over its keys. It
+  does not start without its worker, so let systemd or Kubernetes restart it until the worker is back.
 
 ```toml
 [[process_function]]

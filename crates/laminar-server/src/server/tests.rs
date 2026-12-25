@@ -395,7 +395,7 @@ def exit_on_signal():
                 panic!("process function test requires single-node server")
             }
         };
-        assert!(runtime.process_workers[0].is_alive());
+        assert!(!runtime.process_workers[0].is_given_up());
         let gate = Arc::clone(&runtime.serving_gate);
         let db = Arc::clone(&runtime.db);
         if in_flight {

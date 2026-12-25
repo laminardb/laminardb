@@ -424,7 +424,7 @@ and restart beside it (`endpoint`). It sends the calls of a lost worker to the n
 | `handler_file` | none | Python file with the manifest's `handler_function`, which the server runs in a worker of its own. Set this or `endpoint`. |
 | `python` | `"python"` | Interpreter for `handler_file`. |
 | `python_paths` | empty | Extra import paths for `handler_file`. |
-| `endpoint` | none | `unix:` and the absolute path of the socket of a worker that you run, such as a sidecar container. |
+| `endpoint` | none | `unix:` and the absolute path of the socket of a worker that you run, such as a sidecar container. A cluster node that cannot reach it for 3 minutes exits, and the other nodes take over its keys. |
 | `max_in_flight` | `2` | Requests in flight to the Python worker, 1 to 32. |
 | `timeout` | `"15s"` | Timeout of a call, 1 ms to 30 s. It includes the time to replace a lost worker. |
 

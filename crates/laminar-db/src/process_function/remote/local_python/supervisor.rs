@@ -61,6 +61,10 @@ impl Supervisor {
                 () = process.unresponsive.cancelled() => {
                     Some("left a call unanswered until its deadline".into())
                 }
+                // It may stop taking calls long before it exits, when a handler does not return.
+                () = self.client.wait_for_outage(self.launch.timeout / 2) => {
+                    Some("could not be reached".into())
+                }
             };
             self.connection.send_replace(None);
             stop_child(&mut process.child).await?;

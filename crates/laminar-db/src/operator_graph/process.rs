@@ -38,7 +38,11 @@ impl OperatorGraph {
             #[cfg(feature = "process-remote")]
             if let crate::process_function::ProcessHandler::Remote(client) = &registration.handler {
                 let worker = &prom.flow.process_worker;
-                client.set_metrics(worker.for_operator(&registration.output_name));
+                operator.set_call_metrics(worker.calls(&registration.output_name));
+                client.count_restarts_for(
+                    &registration.output_name,
+                    worker.restarts(&registration.output_name),
+                );
             }
         }
         #[cfg(feature = "cluster")]

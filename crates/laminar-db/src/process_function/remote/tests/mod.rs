@@ -244,7 +244,16 @@ impl RustWorker {
         handler: Arc<dyn NativeProcessFunction>,
         max_in_flight: usize,
     ) -> Self {
-        let worker = RustReferenceWorker::new(descriptor(), handler, max_in_flight).unwrap();
+        Self::serve_manifest(descriptor(), listener, handler, max_in_flight)
+    }
+
+    fn serve_manifest(
+        descriptor: ProcessFunctionDescriptor,
+        listener: TcpListener,
+        handler: Arc<dyn NativeProcessFunction>,
+        max_in_flight: usize,
+    ) -> Self {
+        let worker = RustReferenceWorker::new(descriptor, handler, max_in_flight).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(worker.serve_loopback(listener, shutdown.clone()));
@@ -501,6 +510,45 @@ async fn a_worker_that_got_a_call_just_before_its_deadline_is_not_unresponsive()
     assert!(unresponsive.is_cancelled());
     release_tx.send(()).unwrap();
     worker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outage_lasts_until_a_worker_with_the_same_manifest_can_be_reached() {
+    const LIMIT: Duration = Duration::from_millis(600);
+    let worker = RustWorker::start(Arc::new(Accumulate), 1).await;
+    let address = worker.endpoint.strip_prefix("http://").unwrap().to_owned();
+    let timeout = Duration::from_millis(200);
+    let client = RemoteProcessClient::connect(&worker.endpoint, descriptor(), 1, timeout);
+    let client = client.await.unwrap();
+    let is_reported = |wait| {
+        let outage = tokio::time::timeout(wait, client.wait_for_outage(LIMIT));
+        async { outage.await.is_ok() }
+    };
+
+    worker.stop().await;
+    let stuck = TcpListener::bind(&address).await.unwrap();
+    assert!(!is_reported(2 * LIMIT).await, "a stuck worker is there");
+
+    drop(stuck);
+    let (is_outage, worker) = tokio::join!(is_reported(2 * LIMIT), async {
+        tokio::time::sleep(LIMIT / 2).await;
+        let listener = TcpListener::bind(&address).await.unwrap();
+        RustWorker::serve(listener, Arc::new(Accumulate), 1)
+    });
+    assert!(!is_outage, "the worker came back in time");
+
+    worker.stop().await;
+    assert!(is_reported(TIMEOUT).await, "nothing listens");
+
+    let mut other = descriptor();
+    other.implementation_digest = "c".repeat(64);
+    let listener = TcpListener::bind(&address).await.unwrap();
+    let other = RustWorker::serve_manifest(other, listener, Arc::new(Accumulate), 1);
+    assert!(
+        is_reported(TIMEOUT).await,
+        "the worker has another manifest"
+    );
+    other.stop().await;
 }
 
 proptest::proptest! {

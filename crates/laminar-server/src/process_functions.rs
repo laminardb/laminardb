@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::stream::FuturesUnordered;
 use futures::StreamExt as _;
@@ -14,12 +15,49 @@ use laminar_sql::parser::StreamingStatement;
 use crate::config::{ProcessFunctionConfig, ProcessWorkerConfig, ServerConfig, ServerMode};
 use crate::server::ServerError;
 
-/// Register the configured functions, and return the workers that this server runs itself.
+/// How long a cluster node waits for a worker that it does not run. Every node recovers again and
+/// again meanwhile, but a new worker may start slowly: the Helm chart gives it two minutes.
+const EXTERNAL_WORKER_OUTAGE_LIMIT: Duration = Duration::from_secs(180);
+
+pub(crate) enum ProcessWorker {
+    /// This server runs it.
+    Local(LocalPythonWorker),
+    /// Something else runs it.
+    External(Arc<RemoteProcessClient>),
+}
+
+impl ProcessWorker {
+    fn client(&self) -> Arc<RemoteProcessClient> {
+        match self {
+            Self::Local(worker) => worker.client(),
+            Self::External(client) => Arc::clone(client),
+        }
+    }
+
+    /// Whether this server runs the worker and gave it up.
+    #[cfg(any(test, feature = "cluster"))]
+    pub(crate) fn is_given_up(&self) -> bool {
+        matches!(self, Self::Local(worker) if !worker.is_alive())
+    }
+
+    /// Wait until the worker is given up, and return the id of its function.
+    async fn wait_until_given_up(&self) -> String {
+        match self {
+            Self::Local(worker) => worker.wait_for_exit().await,
+            Self::External(client) => {
+                client.wait_for_outage(EXTERNAL_WORKER_OUTAGE_LIMIT).await;
+            }
+        }
+        self.client().descriptor().function_id.clone()
+    }
+}
+
+/// Register the configured functions, and return the workers whose loss ends this server.
 pub(crate) async fn install(
     db: &LaminarDB,
     config: &ServerConfig,
     config_path: &Path,
-) -> Result<Vec<LocalPythonWorker>, ServerError> {
+) -> Result<Vec<ProcessWorker>, ServerError> {
     if config.process_functions.is_empty() {
         return Ok(Vec::new());
     }
@@ -84,7 +122,7 @@ async fn install_one(
     entry: &ProcessFunctionConfig,
     config_dir: &Path,
     mode: ServerMode,
-) -> Result<Option<LocalPythonWorker>, ServerError> {
+) -> Result<Option<ProcessWorker>, ServerError> {
     let source_sql = validate_source_sql(entry)?;
     if mode == ServerMode::Single {
         db.execute(source_sql)
@@ -97,27 +135,29 @@ async fn install_one(
     }
 
     let failed = |error| ServerError::Build(format!("process output '{}': {error}", entry.output));
-    let (client, worker) = start_worker(entry, config_dir)
+    let worker = start_worker(entry, config_dir)
         .await
         .map_err(|error| failed(error.to_string()))?;
+    let client = worker.client();
     let descriptor = client.descriptor().clone();
     let registration = db
         .register_remote_process_function(&entry.output, &entry.source, descriptor, client)
         .await;
     if let Err(primary) = registration {
-        return match shutdown(worker).await {
+        return match shutdown([worker]).await {
             Ok(()) => Err(failed(primary.to_string())),
             Err(cleanup) => Err(failed(format!("{primary}; worker cleanup: {cleanup}"))),
         };
     }
-    Ok(worker)
+    // Nobody could take over the keys of a single-node server, so it waits for an external worker.
+    let ends_server = mode == ServerMode::Cluster || matches!(worker, ProcessWorker::Local(_));
+    Ok(ends_server.then_some(worker))
 }
 
-/// Connect to the worker of one function. Also returns the worker when this server runs it.
 async fn start_worker(
     entry: &ProcessFunctionConfig,
     config_dir: &Path,
-) -> Result<(Arc<RemoteProcessClient>, Option<LocalPythonWorker>), DbError> {
+) -> Result<ProcessWorker, DbError> {
     let manifest = resolve(config_dir, &entry.manifest);
     match entry
         .worker()
@@ -131,7 +171,7 @@ async fn start_worker(
                 entry.max_in_flight,
                 entry.timeout,
             );
-            Ok((Arc::new(client.await?), None))
+            Ok(ProcessWorker::External(Arc::new(client.await?)))
         }
         ProcessWorkerConfig::Local {
             handler_file,
@@ -154,8 +194,7 @@ async fn start_worker(
                 max_in_flight: entry.max_in_flight,
                 timeout: entry.timeout,
             });
-            let worker = worker.await?;
-            Ok((worker.client(), Some(worker)))
+            Ok(ProcessWorker::Local(worker.await?))
         }
     }
 }
@@ -191,26 +230,26 @@ fn resolve(config_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// Wait until a worker was lost too often, and return the id of its function.
-pub(crate) async fn wait_for_exit(workers: &[LocalPythonWorker]) -> String {
-    let mut exits = workers
+/// Wait until one of the workers is given up, and return the id of its function.
+pub(crate) async fn wait_until_given_up(workers: &[ProcessWorker]) -> String {
+    let mut given_up = workers
         .iter()
-        .map(|worker| async move {
-            worker.wait_for_exit().await;
-            worker.client().descriptor().function_id.clone()
-        })
+        .map(ProcessWorker::wait_until_given_up)
         .collect::<FuturesUnordered<_>>();
-    match exits.next().await {
+    match given_up.next().await {
         Some(function) => function,
         None => std::future::pending().await,
     }
 }
 
 pub(crate) async fn shutdown(
-    workers: impl IntoIterator<Item = LocalPythonWorker>,
+    workers: impl IntoIterator<Item = ProcessWorker>,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     for worker in workers {
+        let ProcessWorker::Local(worker) = worker else {
+            continue;
+        };
         if let Err(error) = worker.shutdown().await {
             errors.push(error.to_string());
         }
@@ -224,8 +263,6 @@ pub(crate) async fn shutdown(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use arrow_array::{Array, Int64Array};
     use laminar_core::streaming::checkpoint::StreamCheckpointConfig;
     use laminar_db::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};

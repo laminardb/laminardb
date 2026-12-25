@@ -43,7 +43,8 @@
   next one. Losing a worker stopped the server.
 - Process functions: `endpoint = "unix:/path/to/socket"` in `[[process_function]]`, in place of
   `handler_file`, uses a worker that you run beside the server, such as a sidecar container. The
-  worker takes `--bind unix:/path/to/socket`, and `--check` tells whether it takes calls.
+  worker takes `--bind unix:/path/to/socket`, and `--check` tells whether it takes calls. A cluster
+  node that cannot reach its worker for 3 minutes exits, and the other nodes take over its keys.
 - Process functions: the image `laminardb/laminardb-process-worker`, a base for images with a Python
   handler, and `processFunctions` in the Helm chart, which runs such an image as a sidecar on
   Kubernetes 1.29 or newer.

@@ -40,9 +40,9 @@ pub struct LocalPythonWorkerConfig {
 
 /// A worker process and the supervisor that owns it.
 ///
-/// The supervisor starts a new process when the worker exits or leaves a call unanswered until its
-/// deadline, and the client sends the open calls to it. After more than five restarts in a minute it
-/// gives up: calls fail from then on, and [`Self::wait_for_exit`] returns.
+/// The supervisor starts a new process when the worker exits, cannot be reached, or leaves a call
+/// unanswered until its deadline, and the client sends the open calls to it. After more than five
+/// restarts in a minute it gives up: calls fail from then on, and [`Self::wait_for_exit`] returns.
 pub struct LocalPythonWorker {
     client: Arc<RemoteProcessClient>,
     /// Dropping it stops the supervisor, which then reaps the process.

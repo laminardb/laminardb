@@ -381,19 +381,22 @@ sinks:
 
 ```bash
 helm install my-laminardb laminardb/laminardb -f values.yaml \
-  --set-file processFunctions[0].manifest=manifest.json
+  --set-file 'processFunctions[0].manifest=manifest.json'
 ```
 
 A worker that takes no more calls fails its liveness probe, and Kubernetes restarts it within about
-two minutes. Until then the pipeline keeps recovering from its last checkpoint. The worker is a
-separate container for `resources` too, so set them in its entry. With `laminardb.configOverride`,
-write the `[[process_function]]` section in your TOML yourself, with
-`endpoint = "unix:/run/laminardb/<output>.sock"` and `manifest = "<output>.manifest.json"`.
+two minutes. Until then the pipeline keeps recovering from its last checkpoint. When a cluster node
+cannot reach its worker for 3 minutes, its server exits and the other nodes take over its keys. It
+joins again once the worker is back. The worker is a separate container for `resources` too, so set
+them in its entry. With `laminardb.configOverride`, write the `[[process_function]]` section in your
+TOML yourself. For the output `activity` it needs `manifest = "activity.manifest.json"` and
+`endpoint = "unix:/run/laminardb/worker-activity.sock"`. The socket has the name of the worker's
+container, which `helm template` shows.
 
 To deploy another handler, manifest or worker image, stop every server pod first: a server refuses a
-worker with another manifest, and cluster nodes with different functions do not run together. Run
-`helm upgrade` with `--set replicaCount=0`, wait until the pods are gone, and run it again with the
-new files and your usual `replicaCount`. The function continues from the last checkpoint. See
+worker with another manifest, and cluster nodes with different functions do not run together. Follow
+the full stop under [upgrading a cluster](#upgrading-a-cluster), and pass the new files in its last
+step. The function continues from the last checkpoint. See
 [changing a handler](../../../python/laminardb_process/README.md#changing-a-handler) for what may
 change, and [running the worker](../../../python/laminardb_process/README.md#running-the-worker) for
 its behaviour and metrics.

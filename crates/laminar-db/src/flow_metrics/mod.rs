@@ -237,7 +237,10 @@ mod tests {
             crate::process_function::KeyedStateSize::default(),
         );
         #[cfg(feature = "process-remote")]
-        let _ = flow.process_worker.for_operator("process");
+        {
+            let _ = flow.process_worker.calls("process");
+            let _ = flow.process_worker.restarts("process");
+        }
         #[cfg(feature = "cluster")]
         flow.aggregate_shuffle_rows_total
             .with_label_values(&["agg", "input"])

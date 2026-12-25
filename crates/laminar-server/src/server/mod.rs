@@ -47,7 +47,7 @@ enum ServerRuntime {
 struct SingleServerRuntime {
     db: Arc<LaminarDB>,
     #[cfg(feature = "process-remote")]
-    process_workers: Vec<laminar_db::process_function::remote::LocalPythonWorker>,
+    process_workers: Vec<crate::process_functions::ProcessWorker>,
     db_shutdown_complete: bool,
     serving_gate: Arc<http::ServingGate>,
     api_handle: tokio::task::JoinHandle<()>,
@@ -123,9 +123,7 @@ fn validate_server_startup(config: &ServerConfig) -> Result<(), ServerError> {
 
 async fn cleanup_failed_single_start(
     db: &LaminarDB,
-    #[cfg(feature = "process-remote")] workers: Vec<
-        laminar_db::process_function::remote::LocalPythonWorker,
-    >,
+    #[cfg(feature = "process-remote")] workers: Vec<crate::process_functions::ProcessWorker>,
     primary: ServerError,
 ) -> ServerError {
     let mut cleanup = Vec::new();

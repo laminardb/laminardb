@@ -1,15 +1,17 @@
+use std::collections::HashMap;
 use std::error::Error as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::Mutex;
+use prometheus::IntCounter;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 
 use super::codec::{decode_changes, encode_call};
-use super::metrics::WorkerMetrics;
+use super::metrics::CallMetrics;
 use super::wire::{self, process_worker_client::ProcessWorkerClient};
 use super::{manifest_sha256, max_message_bytes, MAX_IN_FLIGHT};
 use crate::error::DbError;
@@ -20,6 +22,8 @@ use crate::process_function::{
 
 const FIRST_RESEND_DELAY: Duration = Duration::from_millis(10);
 const MAX_RESEND_DELAY: Duration = Duration::from_millis(500);
+const MIN_PROBE_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A connection to one worker process.
 #[derive(Clone)]
@@ -44,7 +48,8 @@ pub struct RemoteProcessClient {
     manifest_sha256: [u8; 32],
     max_in_flight: usize,
     timeout: Duration,
-    metrics: RwLock<Option<WorkerMetrics>>,
+    /// Restarts of the worker, for each function output that uses it.
+    restarts: Mutex<HashMap<String, IntCounter>>,
 }
 
 /// How far a call has come.
@@ -118,7 +123,7 @@ impl RemoteProcessClient {
             descriptor,
             max_in_flight,
             timeout,
-            metrics: RwLock::default(),
+            restarts: Mutex::default(),
         };
         Ok((client, sender))
     }
@@ -137,10 +142,7 @@ impl RemoteProcessClient {
         let check = async {
             let mut attempt = 0;
             loop {
-                let request = wire::CheckRequest {
-                    manifest_sha256: self.manifest_sha256.to_vec(),
-                };
-                match worker.clone().check(request).await {
+                match worker.clone().check(self.check_request()).await {
                     Ok(_) => return Ok(()),
                     Err(status) if is_lost(&status) => last_failure = describe(&status),
                     Err(status) => return Err(describe(&status)),
@@ -163,14 +165,46 @@ impl RemoteProcessClient {
         })
     }
 
-    /// Report this client's calls and its worker's restarts to `metrics` from now on.
-    pub(crate) fn set_metrics(&self, metrics: WorkerMetrics) {
-        *self.metrics.write() = Some(metrics);
+    fn check_request(&self) -> wire::CheckRequest {
+        wire::CheckRequest {
+            manifest_sha256: self.manifest_sha256.to_vec(),
+        }
+    }
+
+    /// Wait until no worker with this client's manifest could be reached for `limit`. The time starts
+    /// with this call.
+    ///
+    /// A worker that takes the connection but does not answer is not away: it may be busy, or stuck in
+    /// a handler that would block the next worker too.
+    pub async fn wait_for_outage(&self, limit: Duration) {
+        let interval = (limit / 4).clamp(MIN_PROBE_INTERVAL, MAX_PROBE_INTERVAL);
+        let mut reached_at = Instant::now();
+        loop {
+            tokio::time::sleep(interval).await;
+            if !self.is_worker_away().await {
+                reached_at = Instant::now();
+            } else if reached_at.elapsed() >= limit {
+                return;
+            }
+        }
+    }
+
+    async fn is_worker_away(&self) -> bool {
+        let Some(mut connected) = self.connection.borrow().clone() else {
+            return true;
+        };
+        let check = connected.worker.check(self.check_request());
+        matches!(tokio::time::timeout(self.timeout, check).await, Ok(Err(_)))
+    }
+
+    /// Count the worker's restarts from now on in the series of the function output `operator`.
+    pub(crate) fn count_restarts_for(&self, operator: &str, restarts: IntCounter) {
+        self.restarts.lock().insert(operator.into(), restarts);
     }
 
     pub(super) fn count_restart(&self) {
-        if let Some(metrics) = &*self.metrics.read() {
-            metrics.restarts.inc();
+        for restarts in self.restarts.lock().values() {
+            restarts.inc();
         }
     }
 
@@ -185,11 +219,19 @@ impl RemoteProcessClient {
     /// time. It may answer the same call later. Any other error is a message that is malformed or above
     /// its size limit.
     pub async fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
-        let metrics = self.metrics.read().clone();
-        let _measured = metrics.as_ref().map(WorkerMetrics::start_call);
+        self.invoke_measured(call, None).await
+    }
+
+    /// [`Self::invoke`], measured in the series of the function output that makes the call.
+    pub(crate) async fn invoke_measured(
+        &self,
+        call: &ProcessCall,
+        metrics: Option<&CallMetrics>,
+    ) -> Result<ProcessChanges, DbError> {
+        let _measured = metrics.map(CallMetrics::start_call);
         let mut progress = CallProgress::Unsent("it restarts".into());
-        let reply = tokio::time::timeout(self.timeout, self.send(call, &mut progress)).await;
-        match reply {
+        let send = self.send(call, metrics, &mut progress);
+        match tokio::time::timeout(self.timeout, send).await {
             Ok(reply) => decode_reply(reply?),
             Err(_) => Err(DbError::Pipeline(match progress {
                 CallProgress::Unsent(reason) => {
@@ -210,6 +252,7 @@ impl RemoteProcessClient {
     async fn send(
         &self,
         call: &ProcessCall,
+        metrics: Option<&CallMetrics>,
         progress: &mut CallProgress,
     ) -> Result<wire::Reply, DbError> {
         let mut connection = self.connection.clone();
@@ -237,8 +280,8 @@ impl RemoteProcessClient {
                 return Err(DbError::Pipeline(failure));
             }
             if attempt == 0 {
-                if let Some(metrics) = &*self.metrics.read() {
-                    metrics.resent_calls.inc();
+                if let Some(metrics) = metrics {
+                    metrics.resent.inc();
                 }
                 tracing::warn!(
                     function = %self.descriptor.function_id,
