@@ -1,78 +1,53 @@
-use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+//! Calls to a worker, which run beside the compute thread.
+
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{RecordBatch, UInt32Array};
+use arrow::compute::take_record_batch;
+use laminar_core::state::PartitionKeyCodecV1;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
-use uuid::Uuid;
 
+use super::open_call::{OpenCall, StepRows};
 use super::results::halt_unless_recoverable;
 use super::step_output::StepOutput;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator_graph::InputFrontier;
-use crate::process_function::remote::{RemoteInvocationScope, RemoteProcessClient};
-use crate::process_function::{ProcessActivation, ProcessActivationResult, ProcessHandler};
+use crate::process_function::remote::RemoteProcessClient;
+use crate::process_function::{ProcessChanges, ProcessHandler};
 
-/// The assignment and recovery a call was issued under. Its result applies to no other.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct CallGenerations {
-    pub(super) owner: u64,
-    pub(super) recovery: u64,
-}
-
-impl CallGenerations {
-    pub(super) const LOCAL: Self = Self {
-        owner: 0,
-        recovery: 0,
-    };
-}
-
-struct QueuedInput {
-    id: u64,
-    key: Vec<u8>,
-    event_time_us: i64,
-    row: RecordBatch,
+struct RunningCall {
+    open: OpenCall,
+    /// The lane whose rows it covers, or `None` for a timer call.
+    lane: Option<usize>,
 }
 
 struct CompletedCall {
-    activations: Vec<ProcessActivation>,
-    generations: CallGenerations,
-    result: Result<Vec<ProcessActivationResult>, DbError>,
+    call: RunningCall,
+    result: Result<ProcessChanges, DbError>,
 }
 
 struct CompletionGuard {
-    activations: Option<Vec<ProcessActivation>>,
-    generations: CallGenerations,
+    call: Option<RunningCall>,
     sender: mpsc::Sender<CompletedCall>,
     wake: Arc<Notify>,
-    send_failed: Arc<AtomicBool>,
 }
 
 impl CompletionGuard {
-    fn publish(&mut self, result: Result<Vec<ProcessActivationResult>, DbError>) {
-        let Some(activations) = self.activations.take() else {
+    fn publish(&mut self, result: Result<ProcessChanges, DbError>) {
+        let Some(call) = self.call.take() else {
             return;
         };
-        if self
-            .sender
-            .try_send(CompletedCall {
-                activations,
-                generations: self.generations,
-                result,
-            })
-            .is_err()
-        {
-            self.send_failed.store(true, Ordering::Release);
-        }
+        // There is room for every running call, so this fails only once the operator is gone.
+        let _ = self.sender.try_send(CompletedCall { call, result });
         self.wake.notify_one();
     }
 }
 
 impl Drop for CompletionGuard {
     fn drop(&mut self) {
-        if self.activations.is_some() {
+        if self.call.is_some() {
             self.publish(Err(DbError::StatefulOperatorPartialApply(
                 "process worker client task ended before returning a result".into(),
             )));
@@ -80,293 +55,171 @@ impl Drop for CompletionGuard {
     }
 }
 
-/// The output of a step's finished calls. A call covers the keys of one vnode, so its output alone
-/// is too small for a sink that waits for its broker per batch.
-struct HeldOutput {
-    output: StepOutput,
-    /// No later than any row held here, so the published watermark must stay below it.
-    earliest_us: i64,
+/// All rows of some of a step's keys. Its calls run in turn, so each finds the state that the last
+/// one left.
+struct Lane {
+    rows: StepRows,
+    next_row: usize,
+    is_running: bool,
 }
 
-/// One bounded graph-step roster. Only the compute thread mutates authoritative state; tasks
-/// carry immutable snapshots and return proposals through a bounded channel.
+/// The rows of a step, in lanes that run side by side.
+struct RowsPhase {
+    lanes: Vec<Lane>,
+    frontier: InputFrontier,
+}
+
+/// Calls of one operator. Only the compute thread changes state; the tasks carry immutable
+/// snapshots and return proposals through a bounded channel.
 pub(super) struct RemoteExecution {
     runtime: tokio::runtime::Handle,
     wake: Arc<Notify>,
-    operator_id: String,
     max_in_flight: usize,
-    queued: VecDeque<QueuedInput>,
-    busy_keys: BTreeSet<Vec<u8>>,
+    /// Set until every row of the step is applied. No timer fires meanwhile.
+    rows: Option<RowsPhase>,
     completed_tx: mpsc::Sender<CompletedCall>,
     completed_rx: mpsc::Receiver<CompletedCall>,
-    send_failed: Arc<AtomicBool>,
     tasks: JoinSet<()>,
     running: usize,
-    input_pending: bool,
-    target_watermark_us: i64,
-    timer_callbacks: usize,
-    held: Option<HeldOutput>,
 }
 
 impl RemoteExecution {
     pub(super) fn new(
         runtime: tokio::runtime::Handle,
         wake: Arc<Notify>,
-        operator_id: String,
         max_in_flight: usize,
     ) -> Self {
         let (completed_tx, completed_rx) = mpsc::channel(max_in_flight);
         Self {
             runtime,
             wake,
-            operator_id,
             max_in_flight,
-            queued: VecDeque::new(),
-            busy_keys: BTreeSet::new(),
+            rows: None,
             completed_tx,
             completed_rx,
-            send_failed: Arc::new(AtomicBool::new(false)),
             tasks: JoinSet::new(),
             running: 0,
-            input_pending: false,
-            target_watermark_us: i64::MIN,
-            timer_callbacks: 0,
-            held: None,
         }
-    }
-
-    pub(super) fn held_output_from_us(&self) -> Option<i64> {
-        self.held.as_ref().map(|held| held.earliest_us)
-    }
-
-    /// The held output, once the step ends or it fills a batch of `rows`.
-    fn release_output(&mut self, rows: usize) -> Result<Vec<RecordBatch>, DbError> {
-        let step_ended = !self.is_pending();
-        self.held
-            .take_if(|held| step_ended || held.output.fills_batch(rows))
-            .map_or_else(|| Ok(Vec::new()), |held| held.output.into_batches())
     }
 
     pub(super) fn is_pending(&self) -> bool {
-        self.input_pending || self.running != 0 || !self.queued.is_empty()
+        self.rows.is_some() || self.running != 0
     }
 
     pub(super) fn is_runnable(&self) -> bool {
-        self.send_failed.load(Ordering::Acquire)
-            || !self.completed_rx.is_empty()
-            || (self.running == 0 && !self.queued.is_empty())
+        !self.completed_rx.is_empty()
     }
 
-    fn begin_input(
+    fn begin_rows(
         &mut self,
-        operator: &mut ProcessFunctionOperator,
-        input: &[RecordBatch],
+        operator: &ProcessFunctionOperator,
+        rows: Option<StepRows>,
         frontier: InputFrontier,
     ) -> Result<(), DbError> {
-        let mut next_id = operator.next_activation_id;
-        let mut queued = VecDeque::new();
-        for batch in input {
-            let keyed = operator.key_input(batch)?;
-            operator.count_late_rows(&keyed);
-            for row in keyed.on_time_rows(operator.watermark_us) {
-                queued.push_back(QueuedInput {
-                    id: next_id,
-                    key: row.key.data().to_vec(),
-                    event_time_us: row.event_time_us,
-                    row: batch.slice(row.index, 1),
-                });
-                next_id = next_id.checked_add(1).ok_or_else(|| {
-                    DbError::PipelineTerminal("process activation ID exhausted".into())
-                })?;
-            }
-        }
-        #[cfg(feature = "cluster")]
-        Self::reserve_queued_activation_ids(operator, &mut queued)?;
-        operator.next_activation_id = next_id;
-        self.queued = queued;
-        self.input_pending = true;
-        self.target_watermark_us = frontier
-            .watermark
-            .map_or(i64::MIN, |ms| ms.saturating_mul(1_000));
+        let lanes = rows
+            .map(|rows| operator.split_into_lanes(rows, self.max_in_flight))
+            .transpose()?
+            .unwrap_or_default();
+        self.rows = Some(RowsPhase { lanes, frontier });
         Ok(())
     }
 
-    #[cfg(feature = "cluster")]
-    fn reserve_queued_activation_ids(
+    /// Start the next call of each lane, and end the phase after the last one.
+    fn run_rows(
+        &mut self,
         operator: &mut ProcessFunctionOperator,
-        queued: &mut VecDeque<QueuedInput>,
+        client: &Arc<RemoteProcessClient>,
     ) -> Result<(), DbError> {
-        // IDs follow accepted channel order before the key-distinct scheduler changes batches.
-        for (index, row) in queued.iter_mut().enumerate() {
-            match operator.reserve_activation_id(&row.key, row.id) {
-                Ok(id) => row.id = id,
-                Err(error) => {
-                    for row in queued.iter().take(index).rev() {
-                        operator.reclaim_activation_id(row.id);
-                    }
-                    return Err(error);
-                }
+        let Some(mut phase) = self.rows.take() else {
+            return Ok(());
+        };
+        let max_rows = operator.descriptor.limits.max_batch_rows;
+        for (index, lane) in phase.lanes.iter_mut().enumerate() {
+            let row_count = lane.rows.rows.num_rows();
+            if lane.is_running || lane.next_row == row_count {
+                continue;
             }
+            let end = row_count.min(lane.next_row.saturating_add(max_rows));
+            let open = operator.open_rows(&lane.rows, lane.next_row..end)?;
+            self.spawn_call(client, open, Some(index));
+            lane.next_row = end;
+            lane.is_running = true;
+        }
+        if phase.lanes.iter().any(|lane| lane.is_running) {
+            self.rows = Some(phase);
+        } else {
+            operator.advance_watermark(phase.frontier);
         }
         Ok(())
     }
 
-    fn dispatch_input(
+    /// Start a call for the timers that fire next, unless another call still runs.
+    fn run_timers(
         &mut self,
         operator: &ProcessFunctionOperator,
         client: &Arc<RemoteProcessClient>,
     ) -> Result<(), DbError> {
-        while self.running < self.max_in_flight && !self.queued.is_empty() {
-            let Some(vnode) = self
-                .queued
-                .iter()
-                .find(|row| !self.busy_keys.contains(&row.key))
-                .map(|row| operator.vnode_for(&row.key))
-            else {
-                break;
-            };
-            let scan = self.queued.len();
-            let mut activations = Vec::new();
-            for _ in 0..scan {
-                let Some(row) = self.queued.pop_front() else {
-                    break;
-                };
-                if activations.len() == operator.descriptor.limits.max_batch_rows
-                    || operator.vnode_for(&row.key) != vnode
-                    || !self.busy_keys.insert(row.key.clone())
-                {
-                    self.queued.push_back(row);
-                    continue;
-                }
-                activations.push(operator.activation_for_row(
-                    &row.row,
-                    0,
-                    row.key,
-                    row.event_time_us,
-                    row.id,
-                ));
-            }
-            if activations.is_empty() {
-                break;
-            }
-            self.spawn_call(operator, client, vnode, activations)?;
+        if self.is_pending() {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    fn dispatch_timers(
-        &mut self,
-        operator: &mut ProcessFunctionOperator,
-        client: &Arc<RemoteProcessClient>,
-    ) -> Result<(), DbError> {
-        while self.running < self.max_in_flight
-            && self.timer_callbacks < operator.descriptor.limits.max_timer_callbacks_per_step
-        {
-            let Some(timer) = operator.next_timer(|key| self.busy_keys.contains(key)) else {
-                break;
-            };
-            let key = timer.key.clone();
-            let activation = operator.timer_activation(timer)?;
-            let next_id = operator.next_activation_id.checked_add(1).ok_or_else(|| {
-                DbError::PipelineTerminal("process activation ID exhausted".into())
-            })?;
-            #[cfg(feature = "cluster")]
-            let activation = {
-                let mut activation = activation;
-                activation.id = operator.reserve_activation_id(&activation.key, activation.id)?;
-                activation
-            };
-            operator.next_activation_id = next_id;
-            self.busy_keys.insert(key);
-            self.timer_callbacks += 1;
-            let vnode = operator.vnode_for(&activation.key);
-            self.spawn_call(operator, client, vnode, vec![activation])?;
+        let limits = operator.descriptor.limits;
+        let timers = operator.next_timers(
+            limits
+                .max_batch_rows
+                .min(limits.max_timer_callbacks_per_step),
+        );
+        if timers.is_empty() {
+            return Ok(());
         }
+        let open = operator.open_timers(timers)?;
+        self.spawn_call(client, open, None);
         Ok(())
     }
 
     fn spawn_call(
         &mut self,
-        operator: &ProcessFunctionOperator,
         client: &Arc<RemoteProcessClient>,
-        vnode: usize,
-        activations: Vec<ProcessActivation>,
-    ) -> Result<(), DbError> {
-        let vnode = u32::try_from(vnode).map_err(|_| {
-            DbError::PipelineTerminal("process vnode index exceeds protocol domain".into())
-        })?;
-        let batch_id = Uuid::new_v4();
-        let mut attempt_id = Uuid::new_v4();
-        if attempt_id == batch_id {
-            attempt_id = Uuid::from_u128(batch_id.as_u128() ^ 1);
-        }
-        let generations = operator.call_generations()?;
-        let scope = RemoteInvocationScope {
-            operator_id: self.operator_id.clone(),
-            vnode,
-            vnode_count: operator.vnode_count.get(),
-            owner_generation: generations.owner,
-            recovery_generation: generations.recovery,
-            batch_id,
-            attempt_id,
-        };
-        let client = Arc::clone(client);
-        let guard = CompletionGuard {
-            activations: Some(activations),
-            generations,
+        open: OpenCall,
+        lane: Option<usize>,
+    ) {
+        let mut guard = CompletionGuard {
+            call: Some(RunningCall { open, lane }),
             sender: self.completed_tx.clone(),
             wake: Arc::clone(&self.wake),
-            send_failed: Arc::clone(&self.send_failed),
         };
+        let client = Arc::clone(client);
         self.running += 1;
         self.tasks.spawn_on(
             async move {
-                let mut guard = guard;
-                let result = client
-                    .invoke(&scope, guard.activations.as_deref().unwrap_or_default())
-                    .await;
-                guard.publish(result);
+                if let Some(call) = &guard.call {
+                    let result = client.invoke(&call.open.call).await;
+                    guard.publish(result);
+                }
             },
             &self.runtime,
         );
-        Ok(())
     }
 
-    fn drain_completed(&mut self, operator: &mut ProcessFunctionOperator) -> Result<(), DbError> {
-        if self.send_failed.load(Ordering::Acquire) {
-            return Err(DbError::StatefulOperatorPartialApply(
-                "process worker completion channel lost a result".into(),
-            ));
-        }
-        while let Ok(completed) = self.completed_rx.try_recv() {
-            if operator.call_generations()? != completed.generations {
-                return Err(DbError::StatefulOperatorPartialApply(
-                    "process worker response belongs to a stale assignment or recovery generation"
-                        .into(),
-                ));
-            }
-            self.running = self.running.checked_sub(1).ok_or_else(|| {
-                DbError::StatefulOperatorPartialApply(
-                    "process invocation accounting underflow".into(),
-                )
+    fn apply_completed(
+        &mut self,
+        operator: &mut ProcessFunctionOperator,
+        output: &mut StepOutput,
+    ) -> Result<(), DbError> {
+        while let Ok(CompletedCall { call, result }) = self.completed_rx.try_recv() {
+            self.running -= 1;
+            let changes = result.map_err(|error| match error {
+                DbError::Pipeline(failure) => DbError::StatefulOperatorPartialApply(format!(
+                    "process worker invocation failed; recover the current graph: {failure}"
+                )),
+                error => halt_unless_recoverable(error, "process worker invocation failed"),
             })?;
-            let response = completed.result.map_err(|error| {
-                DbError::StatefulOperatorPartialApply(format!(
-                    "process worker invocation failed; recover the current graph: {error}"
-                ))
-            })?;
-            let held = self.held.get_or_insert_with(|| HeldOutput {
-                output: StepOutput::new(&operator.descriptor),
-                earliest_us: i64::MAX,
-            });
             operator
-                .accept_results(&completed.activations, response, &mut held.output)
+                .accept_changes(call.open, changes, output)
                 .map_err(|error| {
                     halt_unless_recoverable(error, "process worker returned an invalid result")
                 })?;
-            for activation in completed.activations {
-                held.earliest_us = held.earliest_us.min(activation.event_time_us);
-                self.busy_keys.remove(activation.key.as_ref());
+            if let (Some(phase), Some(lane)) = (&mut self.rows, call.lane) {
+                phase.lanes[lane].is_running = false;
             }
         }
         while let Some(task) = self.tasks.try_join_next() {
@@ -378,35 +231,51 @@ impl RemoteExecution {
         }
         Ok(())
     }
-
-    fn finish_input(&mut self, operator: &mut ProcessFunctionOperator) {
-        if self.input_pending && self.queued.is_empty() && self.running == 0 {
-            operator.watermark_us = operator.watermark_us.max(self.target_watermark_us);
-            self.input_pending = false;
-        }
-    }
-
-    fn finish_step_if_idle(&mut self) {
-        if !self.is_pending() {
-            self.timer_callbacks = 0;
-        }
-    }
 }
 
 impl ProcessFunctionOperator {
-    #[cfg_attr(not(feature = "cluster"), allow(clippy::unnecessary_wraps))]
-    fn call_generations(&self) -> Result<CallGenerations, DbError> {
-        #[cfg(feature = "cluster")]
-        return self.execution_generations();
-        #[cfg(not(feature = "cluster"))]
-        Ok(CallGenerations::LOCAL)
+    /// Split a step that one call cannot hold, so that calls run side by side. The rows of a key stay
+    /// together and in order.
+    fn split_into_lanes(&self, rows: StepRows, max_lanes: usize) -> Result<Vec<Lane>, DbError> {
+        let call_count = rows
+            .rows
+            .num_rows()
+            .div_ceil(self.descriptor.limits.max_batch_rows);
+        let lane_count = call_count.min(max_lanes);
+        let lane = |rows| Lane {
+            rows,
+            next_row: 0,
+            is_running: false,
+        };
+        if lane_count < 2 {
+            return Ok(vec![lane(rows)]);
+        }
+        let mut row_indices = vec![Vec::new(); lane_count];
+        for (row, key) in (0_u32..).zip(&rows.keys) {
+            // The high bits, because a node owns vnodes by the low ones.
+            let hash = u128::from(PartitionKeyCodecV1::hash_encoded(key.data()));
+            let index = (hash * lane_count as u128) >> 64;
+            row_indices[usize::try_from(index).unwrap_or_default()].push(row);
+        }
+        row_indices
+            .into_iter()
+            .filter(|indices| !indices.is_empty())
+            .map(|indices| {
+                let rows = take_record_batch(&rows.rows, &UInt32Array::from(indices))
+                    .map_err(|error| DbError::Pipeline(format!("split process input: {error}")))?;
+                self.step_rows(rows).map(lane)
+            })
+            .collect()
     }
 
+    /// Begin a step with `rows` and `frontier`, or continue with the calls of the last one.
     pub(super) fn process_remote(
         &mut self,
-        input: &[RecordBatch],
+        rows: Option<StepRows>,
         frontier: InputFrontier,
     ) -> Result<Vec<RecordBatch>, DbError> {
+        #[cfg(feature = "cluster")]
+        self.require_execution_current()?;
         let ProcessHandler::Remote(client) = &self.handler else {
             return Err(DbError::Pipeline(
                 "native process entered remote execution".into(),
@@ -418,23 +287,20 @@ impl ProcessFunctionOperator {
                 "process worker scheduler is missing".into(),
             ));
         };
+        let mut output = StepOutput::new(&self.descriptor);
         let result = (|| {
             if !remote.is_pending() && self.rows_behind_timers.is_none() {
-                remote.begin_input(self, input, frontier)?;
+                remote.begin_rows(self, rows, frontier)?;
             }
-            remote.drain_completed(self)?;
+            remote.apply_completed(self, &mut output)?;
             if let Some(released) = self.release_rows_behind_timers() {
-                remote.begin_input(self, &released.rows, released.frontier)?;
+                remote.begin_rows(self, Some(released.rows), released.frontier)?;
             }
-            remote.dispatch_input(self, &client)?;
-            remote.finish_input(self);
-            if !remote.input_pending {
-                remote.dispatch_timers(self, &client)?;
-            }
-            remote.finish_step_if_idle();
-            remote.release_output(self.descriptor.limits.max_batch_rows)
+            remote.run_rows(self, &client)?;
+            remote.run_timers(self, &client)
         })();
         self.remote = Some(remote);
-        result
+        result?;
+        output.into_batches()
     }
 }

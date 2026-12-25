@@ -8,11 +8,11 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use laminar_connectors::connector::DeliveryGuarantee;
 use rustc_hash::FxHashMap;
 
+use super::each_activation::{Activation, EachActivation, Proposal};
 use super::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessFunctionOperator,
-    ProcessFunctionRegistration, ProcessHandler, ProcessRuntime, RecordErrorPolicy, TimerOperation,
-    ValueMutation, ValueState,
+    NativeProcessFunction, ProcessFunctionDescriptor, ProcessFunctionLimits,
+    ProcessFunctionOperator, ProcessFunctionRegistration, ProcessHandler, ProcessRuntime,
+    RecordErrorPolicy, TimerOperation,
 };
 use crate::error::DbError;
 use crate::operator_graph::{GraphOperator, GraphStateCapture, InputFrontier, OperatorGraph};
@@ -53,6 +53,20 @@ fn output_schema() -> SchemaRef {
     ]))
 }
 
+/// The state schema of every handler that keeps one total.
+pub(crate) fn total_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![Field::new(
+        "running_total",
+        DataType::Int64,
+        true,
+    )]))
+}
+
+pub(crate) fn rename_state(schema: &SchemaRef) -> SchemaRef {
+    let renamed = schema.field(0).clone().with_name("other");
+    Arc::new(Schema::new(vec![renamed]))
+}
+
 pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
     ProcessFunctionDescriptor {
         runtime: ProcessRuntime::NativeRust,
@@ -64,7 +78,7 @@ pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
         key_columns: vec!["account".into()],
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
-        value_state_name: "running_total".into(),
+        state_schema: total_schema(),
         timer_names: vec!["inactive".into()],
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,
@@ -172,7 +186,7 @@ fn state_contract_covers_the_state_and_not_the_handler() {
             ..original.clone()
         },
         ProcessFunctionDescriptor {
-            value_state_name: "other".into(),
+            state_schema: rename_state(&original.state_schema),
             ..original.clone()
         },
         ProcessFunctionDescriptor {
@@ -207,7 +221,7 @@ fn manifest_rejects_unknown_or_incompatible_contracts() {
     let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let mut cases = Vec::new();
     for (field, replacement) in [
-        ("protocol_version", serde_json::json!(2)),
+        ("protocol_version", serde_json::json!(1)),
         ("runtime", serde_json::json!("unsupported_runtime")),
         ("partitioning_abi", serde_json::json!(999)),
         ("record_error_policy", serde_json::json!("ignore")),
@@ -276,7 +290,7 @@ fn checkpoint_rejects_a_changed_state_contract() {
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     let checkpoint = first.checkpoint().unwrap().unwrap();
     let mut changed = descriptor();
-    changed.value_state_name.push('x');
+    changed.state_schema = rename_state(&changed.state_schema);
     let mut replacement =
         ProcessFunctionOperator::new(changed, Arc::new(AccountActivity), 4).unwrap();
     let error = replacement.restore(checkpoint).unwrap_err();
@@ -317,8 +331,6 @@ fn checkpoint_restore_rejects_oversized_metadata_before_decode() {
         ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     let checkpoint = original.checkpoint().unwrap().unwrap();
     let mut frame: serde_json::Value = serde_json::from_slice(&checkpoint.data).unwrap();
-    frame["next_activation_id"] = serde_json::json!(55);
-    frame["next_timer_generation"] = serde_json::json!(77);
     frame["watermark_us"] = serde_json::json!(1_000);
     let mut oversized = serde_json::to_vec(&frame).unwrap();
     oversized.resize(4_096, b' ');
@@ -446,80 +458,38 @@ pub(crate) fn output_row(
 
 pub(crate) struct AccountActivity;
 
-impl NativeProcessFunction for AccountActivity {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        assert!(activations.iter().enumerate().all(|(i, activation)| {
-            activations
-                .iter()
-                .skip(i + 1)
-                .all(|other| activation.key != other.key)
-        }));
-        activations
-            .iter()
-            .map(|activation| {
-                let prior = match activation.state {
-                    ValueState::Absent | ValueState::Null => 0,
-                    ValueState::Value(value) => value,
-                };
-                let (account, kind, total, crossed, value, timers) = match &activation.callback {
-                    ProcessCallback::Input(batch) => {
-                        let account = batch
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<StringArray>()
-                            .unwrap()
-                            .value(0);
-                        let amount = batch
-                            .column(1)
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .unwrap()
-                            .value(0);
-                        let total = prior.checked_add(amount).ok_or_else(|| {
-                            DbError::InvalidOperation("account total overflow".into())
-                        })?;
-                        (
-                            account.to_string(),
-                            "running",
-                            total,
-                            prior < 100 && total >= 100,
-                            ValueMutation::Set(total),
-                            vec![TimerOperation::Set {
-                                name: "inactive".into(),
-                                at_us: activation.event_time_us + 10_000,
-                            }],
-                        )
-                    }
-                    ProcessCallback::Timer { name } => {
-                        assert_eq!(name, "inactive");
-                        (
-                            activation.key_text.clone(),
-                            "inactive",
-                            prior,
-                            false,
-                            ValueMutation::Unchanged,
-                            Vec::new(),
-                        )
-                    }
-                };
-                Ok(ProcessActivationResult {
-                    activation_id: activation.id,
-                    output: vec![output_row(
-                        &account,
-                        kind,
-                        total,
-                        crossed,
-                        activation.event_time_us,
-                    )],
-                    value,
-                    timers,
-                    error: None,
-                })
-            })
-            .collect()
+impl EachActivation for AccountActivity {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let prior = activation.state.unwrap_or(0);
+        let row = |kind, total, crossed| {
+            output_row(
+                &activation.key,
+                kind,
+                total,
+                crossed,
+                activation.event_time_us,
+            )
+        };
+        let Some(amount) = activation.amount else {
+            return Ok(Proposal {
+                output: vec![row("inactive", prior, false)],
+                ..Proposal::default()
+            });
+        };
+        let total = prior
+            .checked_add(amount)
+            .ok_or_else(|| DbError::InvalidOperation("account total overflow".into()))?;
+        Ok(Proposal {
+            output: vec![row("running", total, prior < 100 && total >= 100)],
+            state: Some(Some(total)),
+            timers: vec![(
+                "inactive",
+                TimerOperation::Set {
+                    at_us: activation.event_time_us + 10_000,
+                },
+            )],
+            error: None,
+        })
     }
 }
 
@@ -585,32 +555,20 @@ impl SlowTicks {
     }
 }
 
-impl NativeProcessFunction for SlowTicks {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        Ok(activations
-            .iter()
-            .map(|activation| {
-                if matches!(activation.callback, ProcessCallback::Timer { .. }) {
-                    std::thread::sleep(Duration::from_millis(1));
-                    self.0
-                        .lock()
-                        .push((activation.key_text.clone(), activation.event_time_us));
-                }
-                ProcessActivationResult {
-                    activation_id: activation.id,
-                    value: ValueMutation::Set(0),
-                    timers: vec![TimerOperation::Set {
-                        name: "tick".into(),
-                        at_us: activation.event_time_us + TICK_US,
-                    }],
-                    output: Vec::new(),
-                    error: None,
-                }
-            })
-            .collect())
+impl EachActivation for SlowTicks {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        if activation.amount.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+            self.0
+                .lock()
+                .push((activation.key.clone(), activation.event_time_us));
+        }
+        let at_us = activation.event_time_us + TICK_US;
+        Ok(Proposal {
+            state: Some(Some(0)),
+            timers: vec![("tick", TimerOperation::Set { at_us })],
+            ..Proposal::default()
+        })
     }
 }
 
@@ -764,55 +722,35 @@ async fn batch_splits_and_independent_key_order_preserve_results() {
 
 struct StateEcho;
 
-impl NativeProcessFunction for StateEcho {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        activations
-            .iter()
-            .map(|activation| {
-                let ProcessCallback::Input(batch) = &activation.callback else {
-                    return Err(DbError::InvalidOperation("unexpected timer".into()));
-                };
-                let command = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0);
-                let mutation = match command {
-                    1 => ValueMutation::SetNull,
-                    2 => ValueMutation::Unchanged,
-                    3 => ValueMutation::Set(42),
-                    4 => ValueMutation::Clear,
-                    _ => return Err(DbError::InvalidOperation("unknown test command".into())),
-                };
-                let (kind, value) = match activation.state {
-                    ValueState::Absent => ("absent", 0),
-                    ValueState::Null => ("null", 0),
-                    ValueState::Value(value) => ("value", value),
-                };
-                Ok(ProcessActivationResult {
-                    activation_id: activation.id,
-                    output: vec![output_row(
-                        &activation.key_text,
-                        kind,
-                        value,
-                        false,
-                        activation.event_time_us,
-                    )],
-                    value: mutation,
-                    timers: Vec::new(),
-                    error: None,
-                })
-            })
-            .collect()
+impl EachActivation for StateEcho {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let state = match activation.amount {
+            Some(1) => Some(None),
+            Some(2) => None,
+            Some(3) => Some(Some(42)),
+            _ => return Err(DbError::InvalidOperation("unknown test command".into())),
+        };
+        let (kind, value) = match activation.state {
+            None => ("absent", 0),
+            Some(value) => ("value", value),
+        };
+        let output = output_row(
+            &activation.key,
+            kind,
+            value,
+            false,
+            activation.event_time_us,
+        );
+        Ok(Proposal {
+            output: vec![output],
+            state,
+            ..Proposal::default()
+        })
     }
 }
 
 #[tokio::test]
-async fn absent_null_unchanged_and_clear_survive_restore_without_key_leakage() {
+async fn unchanged_and_cleared_state_survive_restore_without_key_leakage() {
     let mut binding = descriptor();
     binding.timer_names.clear();
     let mut graph = build_graph(binding.clone(), Arc::new(StateEcho))
@@ -843,8 +781,8 @@ async fn absent_null_unchanged_and_clear_survive_restore_without_key_leakage() {
             &source(&[
                 ("a", 2, 101_000),
                 ("b", 2, 101_000),
-                ("a", 4, 102_000),
-                ("b", 4, 102_000),
+                ("a", 3, 102_000),
+                ("b", 1, 102_000),
                 ("a", 2, 103_000),
                 ("b", 2, 103_000),
             ]),
@@ -860,11 +798,11 @@ async fn absent_null_unchanged_and_clear_survive_restore_without_key_leakage() {
     assert_eq!(
         actual,
         vec![
-            ("a".into(), "null".into(), 0),
-            ("b".into(), "value".into(), 42),
-            ("a".into(), "null".into(), 0),
+            ("a".into(), "absent".into(), 0),
             ("b".into(), "value".into(), 42),
             ("a".into(), "absent".into(), 0),
+            ("b".into(), "value".into(), 42),
+            ("a".into(), "value".into(), 42),
             ("b".into(), "absent".into(), 0),
         ]
     );
@@ -1316,35 +1254,28 @@ fn vnode_restore_rejects_oversized_frame_before_decoding() {
     let mut operator = ProcessFunctionOperator::new(binding, Arc::new(AccountActivity), 4).unwrap();
     let whole = operator.checkpoint().unwrap().unwrap();
     operator.restore(whole).unwrap();
-    let error = operator.restore_vnode(0, 4, &[0; 8 * 1024]).unwrap_err();
+    let error = operator
+        .restore_vnode(0, 4, &vec![0; 1024 * 1024])
+        .unwrap_err();
     assert!(error.to_string().contains("frame exceeds state budget"));
     assert_eq!(operator.managed_state_accounting().unwrap().live, 0);
 }
 
 struct InvalidSecondResponse;
 
-impl NativeProcessFunction for InvalidSecondResponse {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        Ok(activations
-            .iter()
-            .enumerate()
-            .map(|(index, activation)| ProcessActivationResult {
-                activation_id: activation.id,
-                output: Vec::new(),
-                value: ValueMutation::Set(99),
-                timers: (index == 1)
-                    .then(|| TimerOperation::Set {
-                        name: "undeclared".into(),
-                        at_us: activation.event_time_us + 10_000,
-                    })
-                    .into_iter()
-                    .collect(),
-                error: None,
-            })
-            .collect())
+impl EachActivation for InvalidSecondResponse {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let at_us = activation.event_time_us + 10_000;
+        let timers = if activation.key == "b" {
+            vec![("undeclared", TimerOperation::Set { at_us })]
+        } else {
+            Vec::new()
+        };
+        Ok(Proposal {
+            state: Some(Some(99)),
+            timers,
+            ..Proposal::default()
+        })
     }
 }
 
@@ -1365,9 +1296,6 @@ async fn invalid_batch_response_applies_no_state_or_timer() {
         .await;
     assert!(result.is_err());
     assert_eq!(operator.managed_state_accounting().unwrap().live, 0);
-    let frame = operator.checkpoint().unwrap().unwrap();
-    let checkpoint: serde_json::Value = serde_json::from_slice(&frame.data).unwrap();
-    assert_eq!(checkpoint["next_activation_id"], 0);
 }
 
 #[tokio::test]
@@ -2150,7 +2078,7 @@ mod vnode_transition {
         let mut operator =
             ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 256).unwrap();
         let before = image(&mut operator);
-        for change in 0..7 {
+        for change in 0..6 {
             let mut invalid = fixture.clone();
             match change {
                 0 => {
@@ -2164,12 +2092,6 @@ mod vnode_transition {
                 3 => invalid.original[0].0 = 256,
                 4 => invalid.owners[vnode("a") as usize] = NodeId(8),
                 5 => invalid.donor_metadata.clear(),
-                6 => {
-                    let mut metadata: serde_json::Value =
-                        serde_json::from_slice(&invalid.donor_metadata).unwrap();
-                    metadata["next_timer_generation"] = serde_json::json!(0);
-                    invalid.donor_metadata = serde_json::to_vec(&metadata).unwrap();
-                }
                 _ => unreachable!(),
             }
             assert!(invalid.bootstrap(&mut operator).is_err(), "case {change}");
@@ -2182,13 +2104,13 @@ mod vnode_transition {
     }
 
     #[tokio::test]
-    async fn bootstrap_merges_donor_counters_and_validates_each_donors_timer_generation() {
+    async fn bootstrap_merges_donors_and_needs_the_metadata_of_each_once() {
         let fixture = Fixture::new(descriptor()).await;
         let mut operator =
             ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 256).unwrap();
         let before = image(&mut operator);
         let target = fence(7, &vec![NodeId(7); 256]);
-        for change in 0..4 {
+        for change in 0..3 {
             let mut frames = fixture.original.clone();
             frames.push((vnode("c"), fixture.acquired.clone()));
             frames.sort_unstable_by_key(|(vnode, _)| *vnode);
@@ -2202,12 +2124,6 @@ mod vnode_transition {
                 }
                 1 => whole.push(whole[0].clone()),
                 2 => whole[1].0 = 9,
-                3 => {
-                    let mut metadata: serde_json::Value =
-                        serde_json::from_slice(&whole[1].1).unwrap();
-                    metadata["next_timer_generation"] = serde_json::json!(0);
-                    whole[1].1 = serde_json::to_vec(&metadata).unwrap();
-                }
                 _ => unreachable!(),
             }
             let restores = frames
@@ -2278,10 +2194,6 @@ mod vnode_transition {
             .unwrap();
         operator.publish_vnode_transition();
         operator.finish_vnode_transition();
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&operator.checkpoint().unwrap().unwrap().data).unwrap();
-        assert_eq!(metadata["next_activation_id"], 3);
-        assert_eq!(metadata["next_timer_generation"], 3);
         let output = operator
             .process_with_frontiers(
                 &[],
@@ -2810,7 +2722,7 @@ pub(crate) mod remote_pipeline {
         let handler = format!(
             r#"import os
 import pyarrow as pa
-from laminardb_process import ActivationResult, Mutation
+from laminardb_process import ActivationRows, Changes
 
 OUTPUT_SCHEMA = pa.schema([
     pa.field("key", pa.utf8(), nullable=False),
@@ -2818,23 +2730,22 @@ OUTPUT_SCHEMA = pa.schema([
     pa.field("ts", pa.timestamp("us"), nullable=False),
 ])
 
-def handle(activations):
-    results = []
-    for activation in activations:
-        amount = activation.input.column(1)[0].as_py()
-        if amount == 50 and os.path.exists({marker_literal}):
-            os.remove({marker_literal})
-            os._exit(47)
-        total = (activation.state.value or 0) + amount
-        output = pa.record_batch([
-            pa.array([activation.key_text], type=pa.utf8()),
-            pa.array([total], type=pa.int64()),
-            pa.array([activation.event_time_us], type=pa.timestamp("us")),
-        ], schema=OUTPUT_SCHEMA)
-        results.append(ActivationResult(
-            activation.id, output=(output,), mutation=Mutation.set(total)
-        ))
-    return tuple(results)
+def handle(call):
+    amounts = call.rows.column("amount").to_pylist()
+    if 50 in amounts and os.path.exists({marker_literal}):
+        os.remove({marker_literal})
+        os._exit(47)
+    totals_by_key = call.state.column("total").to_pylist()
+    totals = []
+    for key, amount in zip(call.key_indices.to_pylist(), amounts):
+        totals_by_key[key] = (totals_by_key[key] or 0) + amount
+        totals.append(totals_by_key[key])
+    totals = pa.array(totals, pa.int64())
+    output = [call.rows.column("key"), totals, call.rows.column("ts")]
+    return Changes(
+        output=ActivationRows(pa.record_batch(output, schema=OUTPUT_SCHEMA)),
+        state=ActivationRows(pa.record_batch([totals], schema=call.state.schema)),
+    )
 "#
         );
         let config = python_test_handler_config(python, directory, &handler);
@@ -2873,22 +2784,21 @@ def handle(activations):
             r#"from pathlib import Path
 import time
 from handler import handle as account_activity
+from laminardb_process import KeyedRows
 
 ENTERED = Path({entered})
 RELEASE = Path({release})
 
-def handle(activations):
-    for activation in activations:
-        if activation.input is None or activation.input.column(1)[0].as_py() != 50:
-            continue
-        with ENTERED.open("a", encoding="utf-8") as ids:
-            ids.write(str(activation.id) + "\n")
+def handle(call):
+    if isinstance(call, KeyedRows) and 50 in call.rows.column("amount").to_pylist():
+        with ENTERED.open("a", encoding="utf-8") as calls:
+            calls.write("entered\n")
         deadline = time.monotonic() + 25
         while not RELEASE.exists():
             if time.monotonic() >= deadline:
                 raise TimeoutError("pending invocation was not released")
             time.sleep(0.01)
-    return account_activity(activations)
+    return account_activity(call)
 "#
         );
         let mut config = python_test_handler_config(python, directory, &handler);
@@ -3184,53 +3094,28 @@ def handle(activations):
     }
 
     #[cfg(feature = "files")]
-    impl NativeProcessFunction for MarkSecondFile {
-        fn invoke(
-            &self,
-            activations: &[ProcessActivation],
-        ) -> Result<Vec<ProcessActivationResult>, DbError> {
-            for activation in activations {
-                let ProcessCallback::Input(batch) = &activation.callback else {
-                    continue;
-                };
-                let amount = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0);
-                if amount == 50 {
-                    std::fs::write(&self.entered, activation.id.to_string()).map_err(|error| {
-                        DbError::Pipeline(format!("mark pending process invocation: {error}"))
-                    })?;
-                    if matches!(self.cut, HostFailureCut::PendingInvocation) {
-                        std::thread::sleep(Duration::from_secs(25));
-                    }
+    impl EachActivation for MarkSecondFile {
+        fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+            if activation.amount == Some(50) {
+                std::fs::write(&self.entered, []).map_err(|error| {
+                    DbError::Pipeline(format!("mark pending process invocation: {error}"))
+                })?;
+                if matches!(self.cut, HostFailureCut::PendingInvocation) {
+                    std::thread::sleep(Duration::from_secs(25));
                 }
             }
-            AccountActivity.invoke(activations)
+            AccountActivity.activate(activation)
         }
     }
 
     #[cfg(feature = "files")]
-    struct CaptureInputIds {
-        ids: Arc<parking_lot::Mutex<Vec<u64>>>,
-    }
+    struct CaptureAmounts(Arc<parking_lot::Mutex<Vec<i64>>>);
 
     #[cfg(feature = "files")]
-    impl NativeProcessFunction for CaptureInputIds {
-        fn invoke(
-            &self,
-            activations: &[ProcessActivation],
-        ) -> Result<Vec<ProcessActivationResult>, DbError> {
-            let mut ids = self.ids.lock();
-            for activation in activations {
-                if matches!(&activation.callback, ProcessCallback::Input(_)) {
-                    ids.push(activation.id);
-                }
-            }
-            drop(ids);
-            AccountActivity.invoke(activations)
+    impl EachActivation for CaptureAmounts {
+        fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+            self.0.lock().extend(activation.amount);
+            AccountActivity.activate(activation)
         }
     }
 
@@ -3463,37 +3348,34 @@ def handle(activations):
         worker.await.unwrap().unwrap();
     }
 
-    struct DelayedActivity {
-        entered: tokio::sync::Notify,
+    /// Holds a row with the amount 999 until the test releases it.
+    pub(crate) struct DelayedActivity {
+        pub(crate) entered: tokio::sync::Notify,
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
-    impl NativeProcessFunction for DelayedActivity {
-        fn invoke(
-            &self,
-            activations: &[ProcessActivation],
-        ) -> Result<Vec<ProcessActivationResult>, DbError> {
-            let delayed = activations.iter().any(|activation| {
-                let ProcessCallback::Input(batch) = &activation.callback else {
-                    return false;
-                };
-                batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0)
-                    == 999
-            });
-            if delayed {
+    impl DelayedActivity {
+        pub(crate) fn new() -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+            let (release, receiver) = std::sync::mpsc::channel();
+            let handler = Self {
+                entered: tokio::sync::Notify::new(),
+                release: std::sync::Mutex::new(receiver),
+            };
+            (Arc::new(handler), release)
+        }
+    }
+
+    impl EachActivation for DelayedActivity {
+        fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+            if activation.amount == Some(999) {
                 self.entered.notify_one();
                 self.release
                     .lock()
                     .unwrap()
-                    .recv_timeout(Duration::from_secs(5))
+                    .recv_timeout(Duration::from_secs(8))
                     .unwrap();
             }
-            AccountActivity.invoke(activations)
+            AccountActivity.activate(activation)
         }
     }
 
@@ -3501,11 +3383,7 @@ def handle(activations):
     async fn remote_restore_rejects_pending_work_without_discarding_its_result() {
         let mut binding = descriptor();
         binding.runtime = ProcessRuntime::RemoteRust;
-        let (release, receiver) = std::sync::mpsc::channel();
-        let handler = Arc::new(DelayedActivity {
-            entered: tokio::sync::Notify::new(),
-            release: std::sync::Mutex::new(receiver),
-        });
+        let (handler, release) = DelayedActivity::new();
         let (client, shutdown, worker) =
             worker_client(binding.clone(), handler.clone(), Duration::from_secs(5)).await;
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -3514,7 +3392,6 @@ def handle(activations):
             &client,
             tokio::runtime::Handle::current(),
             Arc::clone(&wake),
-            "activity".into(),
             4,
         )
         .unwrap();
@@ -3604,11 +3481,7 @@ def handle(activations):
     async fn delayed_old_graph_reply_cannot_mutate_shared_checkpoint_recovery() {
         let mut binding = descriptor();
         binding.runtime = ProcessRuntime::RemoteRust;
-        let (release, receiver) = std::sync::mpsc::channel();
-        let handler = Arc::new(DelayedActivity {
-            entered: tokio::sync::Notify::new(),
-            release: std::sync::Mutex::new(receiver),
-        });
+        let (handler, release) = DelayedActivity::new();
         let (client, shutdown, worker) =
             worker_client(binding.clone(), handler.clone(), Duration::from_secs(5)).await;
         let mut original = remote_graph(
@@ -3688,6 +3561,22 @@ def handle(activations):
         worker.await.unwrap().unwrap();
     }
 
+    /// The error of the cycle that takes up the result of the call in progress.
+    async fn error_of_the_worker_call(graph: &mut OperatorGraph) -> DbError {
+        let wake = graph.work_arrival_wake().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !graph.has_runnable_deferred_work() {
+                wake.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        graph
+            .execute_cycle(&FxHashMap::default(), 95, None)
+            .await
+            .unwrap_err()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn lost_worker_fences_unaccepted_remote_result() {
         let mut binding = descriptor();
@@ -3720,19 +3609,57 @@ def handle(activations):
             .await
             .unwrap();
         assert!(!graph.checkpoint_is_quiescent());
-        let wake = graph.work_arrival_wake().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !graph.has_runnable_deferred_work() {
-                wake.notified().await;
-            }
-        })
-        .await
-        .unwrap();
-        let error = graph
-            .execute_cycle(&FxHashMap::default(), 95, None)
-            .await
-            .unwrap_err();
+        let error = error_of_the_worker_call(&mut graph).await;
         assert!(error.requires_pipeline_recovery(), "{error}");
+    }
+
+    struct LargeOutput;
+
+    impl EachActivation for LargeOutput {
+        fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+            let account = "a".repeat(4 * 1_024 * 1_024);
+            Ok(Proposal {
+                output: vec![output_row(
+                    &account,
+                    "running",
+                    1,
+                    false,
+                    activation.event_time_us,
+                )],
+                ..Proposal::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_reply_above_the_message_bound_halts_the_pipeline() {
+        let mut binding = descriptor();
+        binding.runtime = ProcessRuntime::RemoteRust;
+        binding.limits.max_input_bytes = 64 * 1_024;
+        binding.limits.max_output_bytes = 64 * 1_024;
+        binding.limits.max_state_bytes = 64 * 1_024;
+        let (client, shutdown, worker) = worker_client(
+            binding.clone(),
+            Arc::new(LargeOutput),
+            Duration::from_secs(3),
+        )
+        .await;
+        let mut graph = remote_graph(binding, client, tokio::runtime::Handle::current())
+            .initialize_managed_state()
+            .await
+            .unwrap();
+        graph
+            .execute_cycle(&source(&[("a", 1, 100_000)]), 95, None)
+            .await
+            .unwrap();
+        let error = error_of_the_worker_call(&mut graph).await;
+        assert!(error.requires_pipeline_halt(), "{error}");
+        assert!(
+            error.to_string().contains("message length too large"),
+            "{error}"
+        );
+        shutdown.cancel();
+        worker.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -3750,7 +3677,6 @@ def handle(activations):
             &client,
             tokio::runtime::Handle::current(),
             Arc::new(tokio::sync::Notify::new()),
-            "activity".into(),
             4,
         )
         .unwrap();
@@ -4092,7 +4018,7 @@ def handle(activations):
                 &format!(
                     "import os, time\nfrom pathlib import Path\n\
                      Path({marker_literal}).write_text(str(os.getpid()))\n{action}\n\
-                     def handle(_activations):\n    return ()\n"
+                     def handle(_call):\n    pass\n"
                 ),
             );
             config.timeout = timeout;
@@ -4373,16 +4299,10 @@ def handle(activations):
             HostFailureCut::PublishedOutput => vec![60, 110],
         };
         assert_eq!(published_file_totals(&output_dir), before_replay);
-        let pending_id = std::fs::read_to_string(root.join("invocation-entered"))
-            .unwrap()
-            .parse::<u64>()
-            .unwrap();
-        assert_eq!(pending_id, 1);
 
-        let replayed_ids = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let handler: Arc<dyn NativeProcessFunction> = Arc::new(CaptureInputIds {
-            ids: Arc::clone(&replayed_ids),
-        });
+        let replayed_amounts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let handler: Arc<dyn NativeProcessFunction> =
+            Arc::new(CaptureAmounts(Arc::clone(&replayed_amounts)));
         let worker = match runtime {
             FileHostRuntime::RemoteRust => {
                 let mut binding = descriptor();
@@ -4420,7 +4340,7 @@ def handle(activations):
             HostFailureCut::PublishedOutput => vec![60, 110, 110],
         };
         assert_eq!(published_file_totals(&output_dir), after_replay);
-        assert_eq!(replayed_ids.lock().as_slice(), &[pending_id]);
+        assert_eq!(replayed_amounts.lock().as_slice(), &[50]);
     }
 
     #[cfg(feature = "files")]
@@ -4608,7 +4528,7 @@ def handle(activations):
                     .unwrap()
                     .lines()
                     .collect::<Vec<_>>(),
-                ["1"]
+                ["entered"]
             );
         }
         worker.shutdown().await.unwrap();
@@ -4645,7 +4565,7 @@ def handle(activations):
                     .unwrap()
                     .lines()
                     .collect::<Vec<_>>(),
-                ["1", "1"]
+                ["entered", "entered"]
             );
         }
     }
@@ -4710,7 +4630,7 @@ def handle(activations):
                     "import json\nfrom pathlib import Path\n\
                      observed = json.loads(Path({bootstrap}).read_text())\n\
                      assert observed == ['1', '1', False], observed\n\
-                     def handle(_activations):\n    return ()\n"
+                     def handle(_call):\n    pass\n"
                 ),
             );
             // sitecustomize runs before the SDK imports NumPy through PyArrow.
@@ -4760,11 +4680,8 @@ def handle(activations):
         };
         if let Some(root) = std::env::var_os(CHILD_ROOT) {
             let handler_dir = Path::new(&root).join("handler");
-            let baseline = python_test_handler_config(
-                &python,
-                &handler_dir,
-                "def handle(_activations):\n    return ()\n",
-            );
+            let baseline =
+                python_test_handler_config(&python, &handler_dir, "def handle(_call):\n    pass\n");
             LocalPythonWorker::start(baseline)
                 .await
                 .unwrap()
@@ -4774,7 +4691,7 @@ def handle(activations):
             let imported = python_test_handler_config(
                 &python,
                 &handler_dir,
-                "import laminar_process_ambient_path_fixture\n\ndef handle(_activations):\n    return ()\n",
+                "import laminar_process_ambient_path_fixture\n\ndef handle(_call):\n    pass\n",
             );
             assert!(LocalPythonWorker::start(imported).await.is_err());
             return;

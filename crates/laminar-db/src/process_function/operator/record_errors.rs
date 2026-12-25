@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use prometheus::IntCounter;
 
+use super::open_call::OpenCall;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::process_function::{
-    ProcessActivation, ProcessActivationResult, ProcessCallback, RecordErrorPolicy, ValueMutation,
+    ActivationRows, ProcessCall, ProcessChanges, RecordError, RecordErrorPolicy,
 };
 
 /// A handler may put a whole record into its message.
@@ -22,67 +23,76 @@ pub(crate) struct DroppedInputCounters {
 }
 
 /// Records of one call that the handler could not process and the function skips.
-#[derive(Default)]
 pub(super) struct SkippedRecords {
     count: u64,
-    first_error: Option<String>,
+    first_error: String,
 }
 
 impl ProcessFunctionOperator {
     pub(super) fn apply_record_error_policy(
         &self,
-        activation: &ProcessActivation,
-        result: &ProcessActivationResult,
-        message: &str,
-        skipped: &mut SkippedRecords,
-    ) -> Result<(), DbError> {
-        if result.value != ValueMutation::Unchanged
-            || !result.timers.is_empty()
-            || !result.output.is_empty()
+        open: &OpenCall,
+        changes: &ProcessChanges,
+    ) -> Result<Option<SkippedRecords>, DbError> {
+        let errors = &changes.errors;
+        let Some(first) = errors.first() else {
+            return Ok(None);
+        };
+        let has_failed = |activation: usize| {
+            errors
+                .binary_search_by_key(&activation, |error| error.activation as usize)
+                .is_ok()
+        };
+        let proposes_for_failed = |rows: &Option<ActivationRows>| {
+            rows.as_ref().is_some_and(|rows| {
+                (0..rows.rows.num_rows()).any(|row| has_failed(rows.activation_of(row)))
+            })
+        };
+        if proposes_for_failed(&changes.output)
+            || proposes_for_failed(&changes.state)
+            || changes
+                .timers
+                .iter()
+                .any(|change| has_failed(change.activation as usize))
         {
             return Err(DbError::InvalidOperation(
                 "process function reported a record error together with output, state or a timer"
                     .into(),
             ));
         }
+        let first_error = describe(open, first);
         match self.descriptor.record_error_policy {
-            RecordErrorPolicy::Skip => {
-                skipped.count += 1;
-                skipped
-                    .first_error
-                    .get_or_insert_with(|| describe(activation, message));
-                Ok(())
-            }
+            RecordErrorPolicy::Skip => Ok(Some(SkippedRecords {
+                count: errors.len() as u64,
+                first_error,
+            })),
             RecordErrorPolicy::Fail => Err(DbError::PipelineTerminal(format!(
-                "process function '{}' could not process {}",
-                self.descriptor.function_id,
-                describe(activation, message)
+                "process function '{}' could not process {first_error}",
+                self.descriptor.function_id
             ))),
         }
     }
 
     pub(super) fn count_skipped_records(&self, skipped: &SkippedRecords) {
-        let Some(error) = &skipped.first_error else {
-            return;
-        };
         if let Some(dropped) = &self.dropped_input {
             dropped.skipped_records.inc_by(skipped.count);
         }
         if self.skip_warnings.allow() {
             tracing::warn!(
                 function = %self.descriptor.function_id,
-                error,
+                error = skipped.first_error,
                 "process function skips records that its handler could not process"
             );
         }
     }
 }
 
-fn describe(activation: &ProcessActivation, message: &str) -> String {
-    let record = match &activation.callback {
-        ProcessCallback::Input(_) => "a row".to_string(),
-        ProcessCallback::Timer { name } => format!("timer '{name}'"),
+fn describe(open: &OpenCall, error: &RecordError) -> String {
+    let activation = error.activation as usize;
+    let record = match &open.call {
+        ProcessCall::Rows(_) => "a row".to_string(),
+        ProcessCall::Timers(timers) => format!("timer '{}'", timers.names.value(activation)),
     };
-    let message = &message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)];
-    format!("{record} at {} us: {message}", activation.event_time_us)
+    let message = &error.message[..error.message.floor_char_boundary(MAX_MESSAGE_BYTES)];
+    format!("{record} at {} us: {message}", open.event_times[activation])
 }

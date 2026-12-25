@@ -3,62 +3,20 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
-use arrow::row::{Row, Rows};
+use arrow::array::{Array, AsArray, RecordBatch, TimestampMicrosecondArray};
+use arrow::compute::kernels::cmp::gt_eq;
+use arrow::compute::{concat_batches, filter_record_batch};
+use arrow::row::Rows;
+use arrow_schema::ArrowError;
 #[cfg(feature = "cluster")]
 use laminar_core::state::PartitionKeyCodecV1;
 
+use super::open_call::StepRows;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator_graph::InputFrontier;
 use crate::process_function::batch_budget::BatchBudget;
 use crate::process_function::ProcessFunctionLimits;
-
-/// An input batch that passed validation, with its encoded keys.
-pub(super) struct KeyedInput<'a> {
-    pub(super) keys: Rows,
-    event_times: &'a TimestampMicrosecondArray,
-}
-
-pub(super) struct KeyedRow<'a> {
-    pub(super) index: usize,
-    pub(super) key: Row<'a>,
-    pub(super) event_time_us: i64,
-}
-
-impl KeyedInput<'_> {
-    /// Rows at or after the watermark, in arrival order.
-    pub(super) fn on_time_rows(&self, watermark_us: i64) -> impl Iterator<Item = KeyedRow<'_>> {
-        self.keys
-            .iter()
-            .zip(self.event_times.values())
-            .enumerate()
-            .filter(move |(_, (_, event_time_us))| **event_time_us >= watermark_us)
-            .map(|(index, (key, &event_time_us))| KeyedRow {
-                index,
-                key,
-                event_time_us,
-            })
-    }
-
-    fn late_rows(&self, watermark_us: i64) -> usize {
-        self.event_times
-            .values()
-            .iter()
-            .filter(|event_time_us| **event_time_us < watermark_us)
-            .count()
-    }
-
-    #[cfg(feature = "cluster")]
-    pub(super) fn vnodes(
-        &self,
-        vnode_count: std::num::NonZeroU32,
-    ) -> impl Iterator<Item = u32> + '_ {
-        self.keys
-            .iter()
-            .map(move |key| PartitionKeyCodecV1::vnode_for_encoded(key.data(), vnode_count))
-    }
-}
 
 /// Input the graph handed over that waits for a later step, with the frontier that arrived
 /// behind it.
@@ -103,48 +61,86 @@ impl InputBacklog {
 }
 
 impl ProcessFunctionOperator {
-    /// Validate one batch and encode its keys. Lateness is decided when a row is applied.
-    pub(super) fn key_input<'a>(&self, batch: &'a RecordBatch) -> Result<KeyedInput<'a>, DbError> {
+    /// Check one batch against the descriptor. Lateness is decided when a row is applied.
+    fn check_input(&self, batch: &RecordBatch) -> Result<(), DbError> {
         if batch.schema_ref().as_ref() != self.descriptor.input_schema.as_ref() {
             return Err(DbError::PipelineTerminal(
                 "process function input schema changed after registration".into(),
             ));
         }
-        let event_times = batch
-            .column(self.time_index)
-            .as_any()
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .ok_or_else(|| {
-                DbError::PipelineTerminal("process function has an invalid event-time array".into())
-            })?;
+        let mut required = self.key_indices.iter().chain([&self.time_index]);
+        if required.any(|&index| batch.column(index).null_count() != 0) {
+            return Err(DbError::PipelineTerminal(
+                "process function rejects a null key or a null event time".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn event_times<'a>(&self, rows: &'a RecordBatch) -> &'a TimestampMicrosecondArray {
+        rows.column(self.time_index).as_primitive()
+    }
+
+    fn encode_keys(&self, batch: &RecordBatch) -> Result<Rows, DbError> {
         let key_columns = self
             .key_indices
             .iter()
             .map(|&index| Arc::clone(batch.column(index)))
             .collect::<Vec<_>>();
-        if event_times.null_count() != 0
-            || key_columns.iter().any(|column| column.null_count() != 0)
-        {
-            return Err(DbError::PipelineTerminal(
-                "process function rejects a null key or a null event time".into(),
-            ));
-        }
-        let keys = self
-            .key_codec
+        self.key_codec
             .encode_columns(&key_columns)
             .map_err(|error| {
                 DbError::PipelineTerminal(format!("process function key encoding: {error}"))
-            })?;
-        Ok(KeyedInput { keys, event_times })
+            })
     }
 
-    pub(super) fn count_late_rows(&self, input: &KeyedInput<'_>) {
-        let late = input.late_rows(self.watermark_us);
-        if late > 0 {
-            if let Some(dropped) = &self.dropped_input {
-                dropped.late_rows.inc_by(late as u64);
-            }
+    #[cfg(feature = "cluster")]
+    pub(super) fn row_vnodes(&self, batch: &RecordBatch) -> Result<Vec<u32>, DbError> {
+        self.check_input(batch)?;
+        let keys = self.encode_keys(batch)?;
+        Ok(keys
+            .iter()
+            .map(|key| PartitionKeyCodecV1::vnode_for_encoded(key.data(), self.vnode_count))
+            .collect())
+    }
+
+    /// Merge a step's input and drop its late rows, which are counted.
+    pub(super) fn on_time_rows(&self, input: &[RecordBatch]) -> Result<Option<StepRows>, DbError> {
+        for batch in input {
+            self.check_input(batch)?;
         }
+        let mut rows = match input {
+            [] => return Ok(None),
+            [batch] => batch.clone(),
+            batches => concat_batches(&self.descriptor.input_schema, batches)
+                .map_err(|error| input_error(&error))?,
+        };
+        let event_times = self.event_times(&rows);
+        if event_times
+            .values()
+            .iter()
+            .any(|at| *at < self.watermark_us)
+        {
+            let watermark = TimestampMicrosecondArray::new_scalar(self.watermark_us);
+            let is_on_time = gt_eq(event_times, &watermark).map_err(|error| input_error(&error))?;
+            if let Some(dropped) = &self.dropped_input {
+                dropped.late_rows.inc_by(is_on_time.false_count() as u64);
+            }
+            rows = filter_record_batch(&rows, &is_on_time).map_err(|error| input_error(&error))?;
+        }
+        if rows.num_rows() == 0 {
+            return Ok(None);
+        }
+        self.step_rows(rows).map(Some)
+    }
+
+    /// Rows of a valid batch with the columns that their calls need.
+    pub(super) fn step_rows(&self, rows: RecordBatch) -> Result<StepRows, DbError> {
+        Ok(StepRows {
+            keys: self.encode_keys(&rows)?,
+            event_times: self.event_times(&rows).values().clone(),
+            rows,
+        })
     }
 
     fn fits_one_step(&self, input: &[RecordBatch]) -> bool {
@@ -200,4 +196,8 @@ impl ProcessFunctionOperator {
         }
         InputFrontier::default()
     }
+}
+
+fn input_error(error: &ArrowError) -> DbError {
+    DbError::PipelineTerminal(format!("process function input: {error}"))
 }

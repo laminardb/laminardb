@@ -3,9 +3,8 @@
 use super::connectors::ReplayProbe;
 use super::*;
 use laminar_db::process_function::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, TimerOperation,
-    ValueMutation, ValueState,
+    ActivationRows, NativeProcessFunction, ProcessCall, ProcessChanges, ProcessFunctionDescriptor,
+    ProcessFunctionLimits, ProcessRuntime, TimerChange, TimerOperation,
 };
 
 mod activity;

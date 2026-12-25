@@ -1,34 +1,40 @@
 use super::*;
-use crate::process_function::ProcessCallback;
+use crate::process_function::each_activation::{Activation, EachActivation, Proposal};
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-pub(super) struct CallbackIdentity {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Callback {
     pub(super) key: String,
     pub(super) event_time_us: i64,
     pub(super) timer: bool,
-    pub(super) id: u64,
+}
+
+impl Callback {
+    pub(super) fn of(activation: &Activation) -> Self {
+        Self {
+            key: activation.key.clone(),
+            event_time_us: activation.event_time_us,
+            timer: activation.amount.is_none(),
+        }
+    }
+
+    /// The callbacks by key. Only the order within a key is fixed, because owners run at once.
+    pub(super) fn by_key(mut callbacks: Vec<Self>) -> Vec<Self> {
+        callbacks.sort_by(|left, right| left.key.cmp(&right.key));
+        callbacks
+    }
 }
 
 #[derive(Default)]
 pub(super) struct RecordingActivity {
-    pub(super) callbacks: parking_lot::Mutex<Vec<CallbackIdentity>>,
+    pub(super) callbacks: parking_lot::Mutex<Vec<Callback>>,
 }
 
-impl NativeProcessFunction for RecordingActivity {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        let result = AccountActivity.invoke(activations)?;
+impl EachActivation for RecordingActivity {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
         let mut callbacks = self.callbacks.lock();
-        assert!(callbacks.len() + activations.len() <= 64);
-        callbacks.extend(activations.iter().map(|activation| CallbackIdentity {
-            key: activation.key_text.clone(),
-            event_time_us: activation.event_time_us,
-            timer: matches!(activation.callback, ProcessCallback::Timer { .. }),
-            id: activation.id,
-        }));
-        Ok(result)
+        assert!(callbacks.len() < 64);
+        callbacks.push(Callback::of(activation));
+        AccountActivity.activate(activation)
     }
 }
 
@@ -66,8 +72,7 @@ async fn qualify_committed_replay(
     let cut = SharedCut::persist(&pair, &mut original).await;
     observed.callbacks.lock().clear();
     let reference_output = replay_input(&mut original, 4).await;
-    let mut expected = observed.callbacks.lock().clone();
-    expected.sort();
+    let expected = Callback::by_key(observed.callbacks.lock().clone());
     assert_eq!(expected.len(), 12);
     observed.callbacks.lock().clear();
     for node in &pair.nodes {
@@ -91,13 +96,12 @@ async fn qualify_committed_replay(
     expected_rows.sort();
     recovered_rows.sort();
     assert_eq!(recovered_rows, expected_rows);
-    let mut actual = observed.callbacks.lock().clone();
-    actual.sort();
+    let actual = Callback::by_key(observed.callbacks.lock().clone());
     assert_eq!(actual, expected);
 }
 
 #[tokio::test]
-async fn committed_replay_keeps_callback_ids_after_rescale_and_batch_splitting() {
+async fn committed_replay_keeps_the_callbacks_of_each_key_after_rescale_and_batch_splitting() {
     let observed = Arc::new(RecordingActivity::default());
     qualify_committed_replay(
         descriptor(),
@@ -109,7 +113,8 @@ async fn committed_replay_keeps_callback_ids_after_rescale_and_batch_splitting()
 
 #[cfg(feature = "process-remote")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn remote_committed_replay_keeps_callback_ids_after_rescale_and_batch_splitting() {
+async fn remote_committed_replay_keeps_the_callbacks_of_each_key_after_rescale_and_batch_splitting()
+{
     use super::super::super::remote::Worker;
     use crate::process_function::ProcessRuntime;
 

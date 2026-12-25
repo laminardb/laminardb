@@ -35,7 +35,7 @@ async fn a_pre_admission_send_failure_remains_runnable_and_retries_the_same_cut(
     assert!(operator.deferred_work_is_runnable());
     assert!(!operator.wants_input());
     assert!(operator.checkpoint().is_err());
-    assert_eq!(operator.next_activation_id, 0);
+    assert_eq!(operator.key_count, 0);
     pair.nodes[0]
         .scope
         .sender
@@ -45,7 +45,7 @@ async fn a_pre_admission_send_failure_remains_runnable_and_retries_the_same_cut(
         activity_rows(&output),
         [(local_key, "running".into(), 7, false, 100_000)]
     );
-    assert_eq!(operator.next_activation_id, 1);
+    assert_eq!(operator.key_count, 1);
     let received = tokio::time::timeout(DEADLINE, pair.nodes[1].scope.receiver.recv())
         .await
         .unwrap()
@@ -130,7 +130,7 @@ async fn invalid_peer_scope_and_canonical_routes_never_apply_state() {
         .await
         .unwrap_err()
         .requires_pipeline_halt());
-    assert_eq!(operator.next_activation_id, 0);
+    assert_eq!(operator.key_count, 0);
 }
 
 #[tokio::test]
@@ -178,7 +178,7 @@ async fn peer_frontier_validation_preserves_accepted_order() {
             )
             .is_err());
     }
-    assert_eq!(operator.next_activation_id, 0);
+    assert_eq!(operator.key_count, 0);
     assert_eq!(operator.watermark_us, i64::MIN);
 }
 
@@ -382,7 +382,6 @@ async fn routed_input_obeys_the_state_budget() {
         .await
         .unwrap_err();
     assert!(matches!(error, DbError::BackpressureFail(_)), "{error}");
-    assert_eq!(operator.next_activation_id, 0);
     assert_eq!(operator.key_count, 0);
 }
 

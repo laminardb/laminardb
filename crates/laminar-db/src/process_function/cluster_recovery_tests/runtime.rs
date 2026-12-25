@@ -15,7 +15,7 @@ pub(super) struct Peer {
 
 pub(super) struct Rig {
     pub peers: Vec<Peer>,
-    pub callbacks: Arc<parking_lot::Mutex<Vec<CallbackStamp>>>,
+    pub callbacks: Arc<parking_lot::Mutex<Vec<Activation>>>,
     pub output: Vec<ActivityRow>,
     pub fail: Arc<AtomicBool>,
     pub batches: Arc<[RecordBatch]>,
@@ -207,7 +207,7 @@ impl Rig {
                 match frame {
                     crate::subscription::PortalFrame::Batch { batch, .. } => {
                         assert!(self.output.len() + batch.num_rows() <= 64);
-                        self.output.extend(activity_rows(&batch));
+                        self.output.extend(activity_rows(&[batch]));
                     }
                     crate::subscription::PortalFrame::Barrier { .. } => {}
                     terminal => panic!("unexpected observation frame: {terminal:?}"),

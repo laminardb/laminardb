@@ -1,12 +1,12 @@
 # Account activity process function
 
-This embedded example implements the same monitor in native Rust and vectorised
+This embedded example implements the same monitor in native Rust and
 Python/PyArrow. LaminarDB owns one `Int64` running total and one named `inactive`
 event-time timer per account. Every input emits its total. An upward crossing
 from below 100 emits `kind=threshold`; other input emits `kind=running`. Each
 input replaces that account's timer at `ts + 10,000 µs`. A timer emits
 `kind=inactive` with the current total and keeps the total for later activity.
-Both implementations reject null state and signed integer overflow.
+Both implementations reject signed integer overflow.
 
 ## Run locally
 

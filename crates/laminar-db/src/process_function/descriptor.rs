@@ -15,7 +15,8 @@ use crate::error::DbError;
 /// Version of the canonical manifest that [`ProcessFunctionDescriptor::to_manifest_json`] writes.
 pub const MANIFEST_VERSION: u32 = 2;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-const PROTOCOL_VERSION: u32 = 1;
+/// Version of the worker protocol in `proto/process_worker.proto`.
+const PROTOCOL_VERSION: u32 = 2;
 
 /// Read first, so a manifest of another version is refused for its version, not for its fields.
 #[derive(Deserialize)]
@@ -41,7 +42,7 @@ struct Manifest {
     event_time_column: String,
     output_event_time_column: String,
     record_error_policy: RecordErrorPolicy,
-    value_state_name: String,
+    state_schema: Vec<CanonicalField>,
     timer_names: Vec<String>,
     limits: ProcessFunctionLimits,
 }
@@ -58,7 +59,7 @@ struct StateContract<'a> {
     partitioning_abi: u16,
     event_time_column: &'a str,
     output_event_time_column: &'a str,
-    value_state_name: &'a str,
+    state_schema: Vec<CanonicalField>,
     state_codec_version: u32,
 }
 
@@ -86,7 +87,7 @@ impl Manifest {
             event_time_column: descriptor.event_time_column.clone(),
             output_event_time_column: descriptor.output_event_time_column.clone(),
             record_error_policy: descriptor.record_error_policy,
-            value_state_name: descriptor.value_state_name.clone(),
+            state_schema: canonical_fields(&descriptor.state_schema)?,
             timer_names: descriptor.timer_names.clone(),
             limits: descriptor.limits,
         })
@@ -129,7 +130,7 @@ impl Manifest {
             key_columns: self.key_columns,
             event_time_column: self.event_time_column,
             output_event_time_column: self.output_event_time_column,
-            value_state_name: self.value_state_name,
+            state_schema: schema_from_canonical_fields(self.state_schema)?,
             timer_names: self.timer_names,
             limits: self.limits,
             record_error_policy: self.record_error_policy,
@@ -194,7 +195,7 @@ impl ProcessFunctionDescriptor {
             partitioning_abi: PARTITIONING_ABI_VERSION,
             event_time_column: &self.event_time_column,
             output_event_time_column: &self.output_event_time_column,
-            value_state_name: &self.value_state_name,
+            state_schema: canonical_fields(&self.state_schema)?,
             state_codec_version: STATE_CODEC_VERSION,
         })
         .map_err(|error| {

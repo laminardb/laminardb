@@ -70,7 +70,7 @@ const LATE_ROW_COUNTERS: [&str; 2] = [
 
 const HANDLER: &str = r#"import pyarrow as pa
 
-from laminardb_process import ActivationResult, Mutation, TimerSet
+from laminardb_process import ActivationRows, Changes, DueTimers, TimerChange
 
 ONE_ROW = 1 << 40
 TICK_US = 1_000_000
@@ -82,26 +82,32 @@ OUTPUT = pa.schema([
 ])
 
 
-def handle(activations):
-    return tuple(_apply(activation) for activation in activations)
+def handle(call):
+    if isinstance(call, DueTimers):
+        times = call.times.cast(pa.int64()).to_pylist()
+        return Changes(output=_publish(call.keys, call.state.column("total"), True, call.times),
+                       timers=[_next_tick(timer, at_us) for timer, at_us in enumerate(times)])
+    times = call.rows.column("ts")
+    totals_by_account = call.state.column("total").to_pylist()
+    totals, timers = [], []
+    for row, (account, id, at_us) in enumerate(zip(
+            call.key_indices.to_pylist(), call.rows.column("id").to_pylist(), times.cast(pa.int64()).to_pylist())):
+        if totals_by_account[account] is None:
+            timers.append(_next_tick(row, at_us))
+        totals_by_account[account] = (totals_by_account[account] or 0) + ONE_ROW + id
+        totals.append(totals_by_account[account])
+    totals = pa.array(totals, pa.int64())
+    return Changes(output=_publish(call.rows.column("account"), totals, False, times),
+                   state=ActivationRows(pa.record_batch([totals], schema=call.state.schema)), timers=timers)
 
 
-def _apply(activation):
-    at_us = activation.event_time_us
-    ticked = activation.timer_name is not None
-    total = activation.state.value or 0
-    if not ticked:
-        total += ONE_ROW + activation.input.column(1)[0].as_py()
-    timers = ()
-    if ticked or not activation.state.present:
-        timers = (TimerSet("tick", at_us - at_us % TICK_US + TICK_US),)
-    row = pa.record_batch([
-        pa.array([activation.key_text], type=pa.utf8()),
-        pa.array([total], type=pa.int64()),
-        pa.array([ticked], type=pa.bool_()),
-        pa.array([at_us], type=pa.timestamp("us")),
-    ], schema=OUTPUT)
-    return ActivationResult(activation.id, (row,), Mutation.set(total), timers)
+def _next_tick(activation, at_us):
+    return TimerChange(activation, "tick", at_us - at_us % TICK_US + TICK_US)
+
+
+def _publish(accounts, totals, ticked, times):
+    ticked = pa.array([ticked] * len(times), pa.bool_())
+    return ActivationRows(pa.record_batch([accounts, totals, ticked, times], schema=OUTPUT))
 "#;
 
 #[test]
@@ -452,7 +458,11 @@ fn write_handler(dir: &Path, handler: &str) -> PathBuf {
         key_columns: vec!["account".into()],
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
-        value_state_name: "total".into(),
+        state_schema: Arc::new(Schema::new(vec![Field::new(
+            "total",
+            DataType::Int64,
+            true,
+        )])),
         timer_names: vec!["tick".into()],
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,

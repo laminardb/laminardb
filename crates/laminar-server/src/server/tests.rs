@@ -340,10 +340,10 @@ async fn python_worker_exit_stops_the_server_when_idle_or_in_flight() {
         let started_literal = serde_json::to_string(&started_marker.to_string_lossy()).unwrap();
         let invocation = if in_flight {
             format!(
-                "def handle(activations):\n    open({started_literal}, 'wb').close()\n    exit_on_signal()\n"
+                "def handle(call):\n    open({started_literal}, 'wb').close()\n    exit_on_signal()\n"
             )
         } else {
-            "threading.Thread(target=exit_on_signal, daemon=True).start()\ndef handle(activations):\n    return ()\n"
+            "threading.Thread(target=exit_on_signal, daemon=True).start()\ndef handle(call):\n    raise AssertionError('no input')\n"
                 .to_string()
         };
         let handler = format!(
@@ -518,18 +518,15 @@ def _watch_exit():
     _os._exit(47)
 _threading.Thread(target=_watch_exit, daemon=True).start()
 _original_handle = handle
-def handle(activations):
-    if any(
-        a.input is not None and a.input.column(1)[0].as_py() == 50
-        for a in activations
-    ):
+def handle(call):
+    if isinstance(call, KeyedRows) and 50 in call.rows.column('amount').to_pylist():
         with _entered.open('a') as marker:
-            marker.write(f"{{activations[0].id}}\n")
+            marker.write(f"{{call.state.column('total').to_pylist()}}\n")
         while _hold.exists():
             _time.sleep(0.01)
         if _fail.exists():
             _os._exit(47)
-    return _original_handle(activations)
+    return _original_handle(call)
 "#
     );
     let handler_path = root.join("crash_handler.py");
@@ -784,7 +781,7 @@ async fn assert_configured_process_recovery_after_host_loss(
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
-        ["1"]
+        ["[60]"]
     );
     if matches!(cut, ServerHostLossCut::PendingInvocation) {
         std::fs::remove_file(root.join("hold-invocation")).unwrap();
@@ -833,7 +830,7 @@ async fn assert_configured_process_recovery_after_host_loss(
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
-        ["1", "1"]
+        ["[60]", "[60]"]
     );
 }
 

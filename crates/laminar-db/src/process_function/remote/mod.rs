@@ -1,12 +1,17 @@
-//! Bounded Arrow IPC over a versioned gRPC control stream.
+//! Bounded Arrow IPC over a versioned gRPC service.
 //!
 //! Each cluster owner connects to its own loopback worker. Authenticated nonlocal worker transport
 //! is unsupported.
 
+use sha2::{Digest, Sha256};
+
+use super::schema::null_row_bytes;
+use super::ProcessFunctionDescriptor;
+use crate::error::DbError;
+
 mod client;
 mod codec;
 mod local_python;
-mod response;
 mod worker;
 
 #[cfg(test)]
@@ -18,30 +23,29 @@ pub use worker::RustReferenceWorker;
 
 #[allow(clippy::doc_markdown, clippy::default_trait_access)] // Generated tonic stubs.
 pub(crate) mod wire {
-    tonic::include_proto!("laminar.process.v1");
+    tonic::include_proto!("laminar.process.v2");
 }
 
-const PROTOCOL_VERSION: u32 = 1;
-const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-const MAX_INVOCATION_WIRE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 32;
 
-/// Host-assigned invocation scope. Logical activation IDs remain independent of both UUIDs.
-/// A retry retains activation IDs and batch ID but receives a new attempt ID.
-#[derive(Clone, Debug)]
-pub struct RemoteInvocationScope {
-    /// Stable operator identity within the pipeline.
-    pub operator_id: String,
-    /// The one vnode represented by this call.
-    pub vnode: u32,
-    /// Size of the host vnode domain.
-    pub vnode_count: u32,
-    /// Current ownership fence, assigned by the host.
-    pub owner_generation: u64,
-    /// Current recovery generation, assigned by the host.
-    pub recovery_generation: u64,
-    /// Transport batch identity, stable across attempts of this batch.
-    pub batch_id: uuid::Uuid,
-    /// Unique execution attempt identity.
-    pub attempt_id: uuid::Uuid,
+/// Bound of one gRPC message: all that the limits allow a call to carry, with one row of state for
+/// each key.
+fn max_message_bytes(descriptor: &ProcessFunctionDescriptor) -> usize {
+    /// Arrow metadata and padding of three batches with up to 256 columns.
+    const BATCH_OVERHEAD: usize = 1024 * 1024;
+    /// Positions and timer changes.
+    const ROW_OVERHEAD: usize = 1024;
+    let limits = &descriptor.limits;
+    let row_overhead = ROW_OVERHEAD + null_row_bytes(&descriptor.state_schema);
+    limits
+        .max_input_bytes
+        .max(limits.max_output_bytes)
+        .saturating_add(limits.max_state_bytes)
+        .saturating_add(limits.max_batch_rows.saturating_mul(row_overhead))
+        .saturating_add(BATCH_OVERHEAD)
+        .min(i32::MAX as usize)
+}
+
+fn manifest_sha256(descriptor: &ProcessFunctionDescriptor) -> Result<[u8; 32], DbError> {
+    Ok(Sha256::digest(descriptor.to_manifest_json()?).into())
 }

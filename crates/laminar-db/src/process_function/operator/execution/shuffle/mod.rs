@@ -70,13 +70,9 @@ struct PeerEvent {
     input: PeerInput,
 }
 
-enum ApplicationPhase {
-    Ready(Vec<RecordBatch>),
-    Running,
-}
-
 struct Application {
-    phase: ApplicationPhase,
+    /// Taken when the step starts.
+    input: Option<Vec<RecordBatch>>,
     // Keep transport credits until the existing worker scheduler finishes the application.
     retained: Option<RetainedBatch>,
     local_frontier: Option<InputFrontier>,
@@ -88,7 +84,7 @@ impl Application {
     /// A step that only advances the frontier and fires timers.
     fn without_input() -> Self {
         Self {
-            phase: ApplicationPhase::Ready(Vec::new()),
+            input: Some(Vec::new()),
             retained: None,
             local_frontier: None,
             bytes: 0,
@@ -259,11 +255,11 @@ impl ProcessShuffle {
             channel.queued -= 1;
             return match event.input {
                 PeerInput::Data(batch) => {
-                    let input = vec![batch.batch().clone()];
+                    let input = Some(vec![batch.batch().clone()]);
                     self.apply(
                         operator,
                         Application {
-                            phase: ApplicationPhase::Ready(input),
+                            input,
                             retained: Some(batch),
                             local_frontier: None,
                             bytes: 0,
@@ -296,7 +292,6 @@ impl ProcessShuffle {
                 "process retained input crossed its assignment boundary".into(),
             ));
         }
-        let effective = self.merged_frontier(application.local_frontier.unwrap_or(self.local))?;
         operator.graph_budget = graph_budget
             .checked_sub(self.retained_bytes())
             .and_then(|bytes| bytes.checked_sub(application.bytes))
@@ -305,20 +300,20 @@ impl ProcessShuffle {
                     "process shuffle exhausts its state budget".into(),
                 )
             })?;
-        let phase = std::mem::replace(&mut application.phase, ApplicationPhase::Running);
-        let output = match phase {
-            ApplicationPhase::Ready(input) => operator.apply_process_step(&input, effective)?,
-            ApplicationPhase::Running => operator.apply_process_step(&[], effective)?,
-        };
+        let input = application.input.take();
+        if input.is_some() {
+            // Set before the step ends: a peer that comes back from idle meanwhile starts here.
+            self.effective =
+                self.merged_frontier(application.local_frontier.unwrap_or(self.local))?;
+        }
+        let output =
+            operator.apply_process_step(input.as_deref().unwrap_or_default(), self.effective)?;
         operator.require_execution_current()?;
         if operator.is_applying() {
             self.pending = Some(PendingInput::Apply(application));
-        } else {
-            if let Some(local) = application.local_frontier {
-                self.local = local;
-                self.last_broadcast = local;
-            }
-            self.effective = effective;
+        } else if let Some(local) = application.local_frontier {
+            self.local = local;
+            self.last_broadcast = local;
         }
         Ok(output)
     }

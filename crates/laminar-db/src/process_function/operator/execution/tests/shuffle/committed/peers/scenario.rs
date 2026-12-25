@@ -101,7 +101,7 @@ async fn connect(peers: &mut [Peer], active: &[usize]) {
 #[derive(Default)]
 struct Applied {
     rows: Vec<ActivityRow>,
-    callbacks: Vec<CallbackIdentity>,
+    callbacks: Vec<Callback>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -176,7 +176,7 @@ async fn replay(peers: &mut [Peer], active: &[usize], width: usize) -> Applied {
     applied.rows.extend(timers.rows);
     applied.callbacks.extend(timers.callbacks);
     applied.rows.sort();
-    applied.callbacks.sort();
+    applied.callbacks = Callback::by_key(applied.callbacks);
     applied
 }
 

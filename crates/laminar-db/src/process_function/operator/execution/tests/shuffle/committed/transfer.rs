@@ -197,8 +197,6 @@ async fn live_graph_transfer_publishes_committed_donor_state_and_replaces_execut
             .all(|(_, vnode, _)| owners[*vnode as usize] == pair.nodes[index].scope.self_id.0));
         let metadata: serde_json::Value = serde_json::from_slice(&whole[0].1).unwrap();
         assert_eq!(metadata["shuffle"]["assignment_version"], 8);
-        assert_eq!(metadata["next_activation_id"], 2);
-        assert_eq!(metadata["next_timer_generation"], 2);
     }
     let timers = progress(&mut graphs, 115).await;
     let mut totals = timers

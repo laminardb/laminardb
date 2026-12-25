@@ -18,14 +18,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::array::{
-    ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, StringArray,
-    TimestampMicrosecondArray,
+    ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, TimestampMicrosecondArray,
 };
-use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{
+    DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
+};
 use laminar_db::process_function::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
+    ActivationRows, DueTimers, KeyedRows, NativeProcessFunction, ProcessCall, ProcessChanges,
     ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
-    TimerOperation, ValueMutation, ValueState,
+    TimerChange, TimerOperation,
 };
 use laminar_db::{DbError, DeliveryGuarantee};
 use rdkafka::config::ClientConfig;
@@ -90,7 +91,11 @@ fn descriptor() -> ProcessFunctionDescriptor {
         key_columns: vec!["account".into()],
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
-        value_state_name: "total".into(),
+        state_schema: Arc::new(Schema::new(vec![Field::new(
+            "total",
+            DataType::Int64,
+            true,
+        )])),
         timer_names: vec!["close".into()],
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,
@@ -102,49 +107,63 @@ fn descriptor() -> ProcessFunctionDescriptor {
 struct AccountTotals;
 
 impl NativeProcessFunction for AccountTotals {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        Ok(activations.iter().map(add_to_total).collect())
+    fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
+        Ok(match call {
+            ProcessCall::Rows(call) => add_rows(call),
+            ProcessCall::Timers(call) => close(call),
+        })
     }
 }
 
-fn add_to_total(activation: &ProcessActivation) -> ProcessActivationResult {
-    let before = match activation.state {
-        ValueState::Value(total) => total,
-        ValueState::Absent | ValueState::Null => 0,
-    };
-    let (total, closed) = match &activation.callback {
-        ProcessCallback::Input(row) => {
-            let id = row.column(1).as_primitive::<Int64Type>().value(0);
-            (before + ROW_COUNT + id, false)
-        }
-        ProcessCallback::Timer { .. } => (before, true),
-    };
-    let output: Vec<ArrayRef> = vec![
-        Arc::new(StringArray::from(vec![activation.key_text.to_string()])),
-        Arc::new(Int64Array::from(vec![total])),
-        Arc::new(BooleanArray::from(vec![closed])),
-        Arc::new(TimestampMicrosecondArray::from(vec![
-            activation.event_time_us,
-        ])),
-    ];
-    let timers = if closed {
-        Vec::new()
-    } else {
-        vec![TimerOperation::Set {
-            name: "close".into(),
-            at_us: activation.event_time_us,
-        }]
-    };
-    ProcessActivationResult {
-        activation_id: activation.id,
-        output: vec![RecordBatch::try_new(output_schema(), output).expect("output row")],
-        value: ValueMutation::Set(total),
-        timers,
-        error: None,
+fn add_rows(call: &KeyedRows) -> ProcessChanges {
+    let mut totals = call.state["total"]
+        .as_primitive::<Int64Type>()
+        .iter()
+        .map(Option::unwrap_or_default)
+        .collect::<Vec<_>>();
+    let ids = call.rows["id"].as_primitive::<Int64Type>().values();
+    let new_totals = call.key_indices.iter().zip(ids).map(|(&account, id)| {
+        let total = &mut totals[account as usize];
+        *total += ROW_COUNT + id;
+        *total
+    });
+    let new_totals: ArrayRef = Arc::new(new_totals.collect::<Int64Array>());
+    let times = call.rows["ts"].as_primitive::<TimestampMicrosecondType>();
+    let state = RecordBatch::try_new(call.state.schema(), vec![Arc::clone(&new_totals)]);
+    ProcessChanges {
+        output: publish(Arc::clone(&call.rows["account"]), new_totals, false, times),
+        state: Some(ActivationRows::one_each(state.expect("state rows"))),
+        timers: (0..)
+            .zip(times.values())
+            .map(|(row, &at_us)| TimerChange {
+                activation: row,
+                name: "close".into(),
+                operation: TimerOperation::Set { at_us },
+            })
+            .collect(),
+        errors: Vec::new(),
     }
+}
+
+fn close(call: &DueTimers) -> ProcessChanges {
+    let accounts = Arc::new(call.keys.clone());
+    let totals = Arc::clone(&call.state["total"]);
+    ProcessChanges {
+        output: publish(accounts, totals, true, &call.times),
+        ..ProcessChanges::default()
+    }
+}
+
+fn publish(
+    accounts: ArrayRef,
+    totals: ArrayRef,
+    closed: bool,
+    times: &TimestampMicrosecondArray,
+) -> Option<ActivationRows> {
+    let closed = Arc::new(BooleanArray::from(vec![closed; times.len()]));
+    let columns = vec![accounts, totals, closed, Arc::new(times.clone())];
+    let rows = RecordBatch::try_new(output_schema(), columns).expect("output rows");
+    Some(ActivationRows::one_each(rows))
 }
 
 /// Child role: run the pipeline until the parent kills this process.

@@ -4,16 +4,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{Int64Array, RecordBatch};
+use arrow::compute::concat_batches;
 use prometheus::IntCounter;
 
 use super::{DroppedInputCounters, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator_graph::{GraphExecutionMode, GraphOperator, InputFrontier, OperatorCheckpoint};
+use crate::process_function::each_activation::{Activation, EachActivation, Proposal};
 use crate::process_function::tests::{activity_rows, descriptor, input_batch, output_row, totals};
 use crate::process_function::{
-    NativeProcessFunction, ProcessActivation, ProcessActivationResult, ProcessCallback,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, RecordErrorPolicy, TimerOperation,
-    ValueMutation, ValueState,
+    ActivationRows, NativeProcessFunction, ProcessCall, ProcessChanges, ProcessFunctionDescriptor,
+    ProcessFunctionLimits, RecordError, RecordErrorPolicy, TimerChange, TimerOperation,
 };
 
 const SECOND_US: i64 = 1_000_000;
@@ -24,58 +25,29 @@ struct Ticking {
     period_us: i64,
 }
 
-impl NativeProcessFunction for Ticking {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        Ok(activations
-            .iter()
-            .map(|activation| self.result(activation))
-            .collect())
-    }
-}
-
-impl Ticking {
-    fn result(&self, activation: &ProcessActivation) -> ProcessActivationResult {
-        let seen = match activation.state {
-            ValueState::Value(seen) => seen,
-            ValueState::Absent | ValueState::Null => 0,
-        };
-        let (total, copies, tick_at_us) = match &activation.callback {
-            ProcessCallback::Input(row) => {
-                let first_tick_us = row
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0);
-                (seen + 1, 2, (seen == 0).then_some(first_tick_us))
-            }
-            ProcessCallback::Timer { .. } => {
-                (seen, 1, Some(activation.event_time_us + self.period_us))
-            }
+impl EachActivation for Ticking {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let seen = activation.state.unwrap_or(0);
+        let (total, copies, tick_at_us) = match activation.amount {
+            Some(first_tick_us) => (seen + 1, 2, (seen == 0).then_some(first_tick_us)),
+            None => (seen, 1, Some(activation.event_time_us + self.period_us)),
         };
         let output = output_row(
-            &activation.key_text,
+            &activation.key,
             "running",
             total,
             false,
             activation.event_time_us,
         );
-        ProcessActivationResult {
-            activation_id: activation.id,
+        Ok(Proposal {
             output: vec![output; copies],
-            value: ValueMutation::Set(total),
+            state: Some(Some(total)),
             timers: tick_at_us
-                .map(|at_us| TimerOperation::Set {
-                    name: "tick".into(),
-                    at_us,
-                })
+                .map(|at_us| ("tick", TimerOperation::Set { at_us }))
                 .into_iter()
                 .collect(),
             error: None,
-        }
+        })
     }
 }
 
@@ -156,7 +128,6 @@ impl Subject {
                 &client,
                 tokio::runtime::Handle::current(),
                 Arc::new(tokio::sync::Notify::new()),
-                "activity".into(),
                 4,
             )
             .unwrap(),
@@ -309,7 +280,7 @@ async fn a_step_merges_its_output_up_to_the_limit_of_one_call() {
 
 #[cfg(feature = "process-remote")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_worker_step_ends_with_one_batch_and_holds_the_watermark_until_then() {
+async fn a_worker_holds_the_watermark_until_the_due_timers_have_fired() {
     let binding = ticking_descriptor(ProcessFunctionLimits::default());
     let ticking = Arc::new(Ticking {
         period_us: SECOND_US,
@@ -317,27 +288,30 @@ async fn a_worker_step_ends_with_one_batch_and_holds_the_watermark_until_then() 
     let mut subject = Subject::worker(binding, ticking).await;
     let rows = ["a", "b", "c", "d", "e"].map(|key| (key, SECOND_US, 0));
     let mut input = vec![input_batch(&rows)];
-    let output = tokio::time::timeout(STEP_DEADLINE, async {
-        loop {
+    let mut row_count = 0;
+    let mut published = InputFrontier::default();
+    tokio::time::timeout(STEP_DEADLINE, async {
+        while published != active(3_000) {
             let output = subject
                 .operator
                 .process_with_frontiers(&[std::mem::take(&mut input)], &[active(3_000)])
                 .await
                 .unwrap();
-            let published = subject.operator.output_frontier(active(3_000));
-            if !output.is_empty() {
-                assert_eq!(published, active(3_000));
-                return output;
-            }
-            assert!(published.watermark < Some(0), "{published:?}");
+            row_count += output.iter().map(RecordBatch::num_rows).sum::<usize>();
+            let earliest_us = event_times(&output).into_iter().min();
+            let published_us = published.watermark.map(|watermark| watermark * 1_000);
+            assert!(
+                earliest_us.is_none() || earliest_us >= published_us,
+                "{earliest_us:?} is late behind {published:?}"
+            );
+            published = subject.operator.output_frontier(active(3_000));
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
     // Five rows answered twice and the ticks at 1, 2 and 3 seconds of five keys.
-    let rows_per_batch = output.iter().map(RecordBatch::num_rows).collect::<Vec<_>>();
-    assert_eq!(rows_per_batch, [25]);
+    assert_eq!(row_count, 25);
     assert!(!subject.operator.checkpoint_drain_pending());
 }
 
@@ -621,7 +595,7 @@ async fn a_timer_callback_must_set_a_later_timer() {
         assert!(
             error
                 .to_string()
-                .contains("not later than its own callback"),
+                .contains("is not later than the timer that set it"),
             "{}: {error}",
             subject.runtime
         );
@@ -632,53 +606,30 @@ async fn a_timer_callback_must_set_a_later_timer() {
 /// lowest amount in an invalid way.
 struct Fussy;
 
-impl NativeProcessFunction for Fussy {
-    fn invoke(
-        &self,
-        activations: &[ProcessActivation],
-    ) -> Result<Vec<ProcessActivationResult>, DbError> {
-        Ok(activations
-            .iter()
-            .map(|activation| {
-                let amount = match &activation.callback {
-                    ProcessCallback::Input(row) => row
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .unwrap()
-                        .value(0),
-                    ProcessCallback::Timer { .. } => -1,
-                };
-                if amount < 0 {
-                    let mut failed =
-                        ProcessActivationResult::failed(activation.id, "negative amount");
-                    if amount == i64::MIN {
-                        failed.value = ValueMutation::Clear;
-                    }
-                    return failed;
-                }
-                let total = match activation.state {
-                    ValueState::Value(total) => total + amount,
-                    ValueState::Absent | ValueState::Null => amount,
-                };
-                ProcessActivationResult {
-                    activation_id: activation.id,
-                    output: vec![output_row(
-                        &activation.key_text,
-                        "running",
-                        total,
-                        false,
-                        activation.event_time_us,
-                    )],
-                    value: ValueMutation::Set(total),
-                    timers: vec![TimerOperation::Set {
-                        name: "tick".into(),
-                        at_us: SECOND_US,
-                    }],
-                    error: None,
-                }
-            })
-            .collect())
+impl EachActivation for Fussy {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let amount = activation.amount.unwrap_or(-1);
+        if amount < 0 {
+            return Ok(Proposal {
+                state: (amount == i64::MIN).then_some(None),
+                error: Some("negative amount"),
+                ..Proposal::default()
+            });
+        }
+        let total = activation.state.unwrap_or(0) + amount;
+        let output = output_row(
+            &activation.key,
+            "running",
+            total,
+            false,
+            activation.event_time_us,
+        );
+        Ok(Proposal {
+            output: vec![output],
+            state: Some(Some(total)),
+            timers: vec![("tick", TimerOperation::Set { at_us: SECOND_US })],
+            error: None,
+        })
     }
 }
 
@@ -760,6 +711,109 @@ async fn a_record_error_that_also_changes_state_is_an_invalid_response() {
                 subject.runtime
             );
             assert_eq!(subject.dropped.skipped_records.get(), 0);
+        }
+    }
+}
+
+/// Proposes the same changes for every call.
+struct Proposing(ProcessChanges);
+
+impl NativeProcessFunction for Proposing {
+    fn invoke(&self, _: &ProcessCall) -> Result<ProcessChanges, DbError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Changes that no handler may return for a call of three rows, with the reason to refuse them.
+fn malformed_changes() -> Vec<(&'static str, ProcessChanges)> {
+    let states = |count| {
+        let totals = Arc::new(Int64Array::from(vec![1; count]));
+        RecordBatch::try_new(Arc::clone(&descriptor().state_schema), vec![totals]).unwrap()
+    };
+    let state = |rows, activations| ProcessChanges {
+        state: Some(ActivationRows { rows, activations }),
+        ..ProcessChanges::default()
+    };
+    let output = |at_us, activations: Vec<u32>| {
+        let row = output_row("a", "running", 1, false, at_us);
+        let rows = concat_batches(&row.schema(), &vec![row; activations.len()]).unwrap();
+        ProcessChanges {
+            output: Some(ActivationRows::new(rows, activations)),
+            ..ProcessChanges::default()
+        }
+    };
+    let timers = |names: &[(u32, &str)]| ProcessChanges {
+        timers: names
+            .iter()
+            .map(|&(activation, name)| TimerChange {
+                activation,
+                name: name.into(),
+                operation: TimerOperation::Cancel,
+            })
+            .collect(),
+        ..ProcessChanges::default()
+    };
+    let errors = |activations: &[u32]| ProcessChanges {
+        errors: activations
+            .iter()
+            .map(|&activation| RecordError {
+                activation,
+                message: "failed".into(),
+            })
+            .collect(),
+        ..ProcessChanges::default()
+    };
+    let amounts = input_batch(&[("a", 1, 0)]).project(&[1]).unwrap();
+    vec![
+        ("2 state rows for 3 activations", state(states(2), None)),
+        ("0 state rows for 3 activations", state(states(0), None)),
+        (
+            "2 state rows for 1 activations",
+            state(states(2), Some(vec![0])),
+        ),
+        ("state for activation 0", state(states(2), Some(vec![1, 0]))),
+        ("state for activation 1", state(states(2), Some(vec![1, 1]))),
+        ("state for activation 3", state(states(1), Some(vec![3]))),
+        (
+            "state with column Field { \"amount\": Int64 }",
+            state(amounts, Some(vec![0])),
+        ),
+        ("output for activation 1", output(0, vec![2, 1])),
+        (
+            "output for activation 4294967295",
+            output(0, vec![u32::MAX]),
+        ),
+        ("before the time of its activation", output(-1, vec![0])),
+        ("output budget exceeded", output(0, vec![0; 5])),
+        (
+            "timers for activation 0",
+            timers(&[(1, "tick"), (0, "tick")]),
+        ),
+        ("timers for activation 3", timers(&[(3, "tick")])),
+        ("undeclared", timers(&[(0, "tock")])),
+        ("record errors for activation 1", errors(&[1, 1])),
+        ("record errors for activation 3", errors(&[3])),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_result_stops_the_pipeline_without_applying_any_of_it() {
+    let binding = ticking_descriptor(ProcessFunctionLimits {
+        max_output_rows: 4,
+        ..ProcessFunctionLimits::default()
+    });
+    let rows = [("a", 1, 0), ("b", 1, 0), ("a", 1, 0)];
+    for (reason, changes) in malformed_changes() {
+        let handler = Arc::new(Proposing(changes));
+        for mut subject in Subject::each_with(binding.clone(), handler).await {
+            let error = subject
+                .deliver(vec![input_batch(&rows)], 0)
+                .await
+                .unwrap_err();
+            let runtime = subject.runtime;
+            assert!(error.to_string().contains(reason), "{runtime}: {error}");
+            assert!(error.requires_pipeline_halt(), "{runtime}: {error}");
+            assert_eq!(subject.operator.key_count, 0, "{runtime}: {reason}");
         }
     }
 }

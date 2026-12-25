@@ -1,13 +1,14 @@
 # LaminarDB Python process worker
 
 This package supplies a loopback Python/PyArrow worker for the versioned process
-function transport. A handler accepts immutable `Activation` values and returns
-`ActivationResult` values. LaminarDB supplies state snapshots and owns accepted
-state, timers, checkpoints, and output publication. Handler-local mutable data is
-not managed state.
+function transport. A handler gets the rows or the timers of many keys as Arrow
+columns, with the state of each key, and returns the output, new state and timers
+that it proposes. LaminarDB owns the state, timers, checkpoints and output
+publication. What a handler keeps in its own variables is not managed state. See
+[Writing a handler](#writing-a-handler).
 
 The [account activity example](../../examples/process_account) runs the
-same monitor in native Rust and vectorised Python. It checks running totals,
+same monitor in native Rust and Python. It checks running totals,
 threshold crossings, named inactivity timers and completed-checkpoint recovery
 against a fixed independent reference. Its container targets reuse the Compose
 controls below. The smaller running-total quickstart remains available here.
@@ -40,9 +41,7 @@ complete user function. The Rust example checks the manifest and handler digest,
 starts the Python child, registers its connected client, prints totals `60` and
 `110`, then stops the database and worker. Set `LAMINAR_PROCESS_PYTHON` when the
 Python executable is not named `python`. The worker accepts only an explicit
-loopback IP because plaintext nonlocal transport is not admitted. Each client
-RPC must carry a deadline of at most
-30 seconds so an incomplete request cannot occupy a worker slot indefinitely.
+loopback IP because plaintext nonlocal transport is not admitted.
 Local worker concurrency is capped at 32 calls per process. A call above the
 worker's limit waits for a free slot, and the wait counts towards its deadline.
 The supervised local launcher and container set `OMP_NUM_THREADS=1` and
@@ -150,8 +149,8 @@ The HTTP control API uses the
 existing console bearer token policy; configure `server.console_token` before
 binding it beyond loopback.
 
-The manifest fixes schema, key, timer names, resource limits, runtime, an
-implementation digest and `handler_function`, the function of the handler file
+The manifest fixes the input, output and state schemas, key, timer names, resource
+limits, runtime, an implementation digest and `handler_function`, the function of the handler file
 that the worker calls. The worker checks the canonical manifest digest on every
 invocation; one final file newline is ignored. `LocalPythonWorker` verifies the
 direct handler file before launch. The child checks the same digest and executes
@@ -159,37 +158,69 @@ the verified source bytes, including when a stale Python bytecode cache exists.
 The supervised child uses the handler directory and configured
 `python_paths`; it ignores the host's `PYTHONPATH`, Python user site, implicit
 current-directory imports, and `PYTHONHOME`. Install dependencies into the
-selected virtual environment or provide explicit import roots. One invocation
-contains distinct keys from one vnode. Results may emit
-zero or more Arrow batches and propose state/timer changes, but the host applies
-only a complete validated response.
+selected virtual environment or provide explicit import roots.
+
+## Writing a handler
+
+The engine calls the handler with one of two values, and the handler returns `Changes`:
+
+```python
+def handle(call: KeyedRows | DueTimers) -> Changes:
+```
+
+- `KeyedRows` holds up to `max_batch_rows` input rows of any number of keys. The rows of a key are in
+  the order in which they arrived. `state` has one row for each key of the call, and
+  `key_indices[i]` is the state row of input row `i`.
+- `DueTimers` holds timers that fired, at most one for each key. Row `i` of `keys`, `names`, `times`
+  and `state` belongs to timer `i`.
+
+`state` has the columns of the manifest's `state_schema`, each of them nullable. All columns are null
+for a key that has no state.
+
+`Changes` names an input row or a timer by its position in the call, its *activation*. `output` and
+`state` are an `ActivationRows`: a record batch, and the activation of each of its rows in ascending
+order, or `None` when row `i` belongs to activation `i`. `output` may hold any number of rows for an
+activation, and `state` at most one. The engine applies the changes of a call together, or none of
+them when any part is invalid.
+
+A call holds a key's state once, before its first row. When a call has several rows of a key, the
+handler carries the state from one to the next, and the last state row of the key is the one that is
+kept. A handler may return a state row for every input row, as
+[`handler.py`](../../examples/process_python/handler.py) does, or only the last one of each key.
+Return only the last one when a key's state is large, because a call and its response must fit in
+the larger of `max_input_bytes` and `max_output_bytes`, plus `max_state_bytes`. A state row of nulls
+clears the state, and a key without a state row in the response keeps what it had.
+
+Work on whole columns where you can: a loop in Python over the rows is the slow part of most
+handlers.
 
 A row may set a timer at any time; a time behind the watermark becomes the
 watermark, and the timer fires after the rows of the same engine step. A timer
-callback must set a later timer than its own `event_time_us`, otherwise the
-worker rejects the result. A periodic timer therefore fires once for every
+callback must set a later timer than its own time, otherwise the engine rejects
+the result. A periodic timer therefore fires once for every
 period that the watermark passes. Rows older than the watermark do not reach the
 handler. The engine counts them in `events_dropped_total` when they are late at
 the source, and in `process_late_rows_total` when they are late at the function.
 
-Return `ActivationResult.failed(activation.id, "reason")` for a record that the
-handler cannot process. The manifest's `record_error_policy` decides what follows:
+Put `RecordError(activation, "reason")` in `errors` for a record that the
+handler cannot process, and nothing else for that activation. The manifest's
+`record_error_policy` decides what follows:
 
-- `fail` stops the pipeline and names the record. A restart meets the same record
-  again, so fix the handler first.
+- `fail` stops the pipeline. The error holds the reason and the record's event time. A restart meets
+  the same record again, so fix the handler first.
 - `skip` drops the row, or the timer that fired, and counts it in
   `process_skipped_records_total`. State, other timers and output stay as they were.
 
-An exception, a lost worker or an invalid response stops the pipeline under either
-policy, because the engine cannot tell which record caused it. A single-node server
-then restarts it from the last checkpoint, as often as its `[supervision]` section
-allows, so return `failed` for a record that no retry can process.
+An exception or a lost worker stops the pipeline under either policy, because the engine cannot tell
+which record caused it. A single-node server then restarts it from the last checkpoint, as often as
+its `[supervision]` section allows, so return a `RecordError` for a record that no retry can process.
+The worker writes the traceback of an exception to its standard error. A result that breaks the rules
+above, such as one with another schema or an unknown timer name, stops the pipeline for good.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
-of one handler call, so size them for `max_batch_rows` activations. The output of a
-step leaves the function when the step ends, or earlier once it reaches
-`max_batch_rows` rows or one of the output limits.
+of one handler call, so size them for the output of `max_batch_rows` rows. The output of a call is
+published as soon as the call has finished, together with that of others that finished meanwhile.
 
 ## Delivery guarantees
 
@@ -200,7 +231,7 @@ step leaves the function when the step ends, or earlier once it reaches
 
 After a failure, at-least-once restores state and timers from the last checkpoint and replays the
 input that followed it. Each input row that is not late changes the state once, but output rows can
-be published again. A handler whose results depend on more than the activation and its state, such as
+be published again. A handler whose results depend on more than the rows and their state, such as
 the clock, a random number or an external service, can publish a different row the second time.
 
 A checkpoint is one consistent cut over the source positions, the state and the timers. It does not
@@ -225,8 +256,8 @@ sha256sum handler.py
 Stop the pipeline, deploy the new files and start it again. In a cluster, stop every node before the
 first one starts with the new files: a node does not start beside nodes that run another handler or
 manifest. The new version continues the state and the timers of the last checkpoint. The function id,
-`pipeline_state_id`, schemas, key, event-time columns and state name must stay the same. To change
-one of them, start with a new checkpoint location.
+`pipeline_state_id`, key, event-time columns and the input, output and state schemas must stay the
+same. To change one of them, start with a new checkpoint location.
 
 The new version may also change `handler_function`, `record_error_policy`, `limits` and
 `timer_names`. The database refuses to start when the stored state is above the new limits, or when a
