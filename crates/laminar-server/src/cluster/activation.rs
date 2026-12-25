@@ -15,6 +15,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use tracing::info;
 
 use laminar_core::cluster::discovery::{NodeInfo, NodeState};
@@ -806,8 +807,7 @@ pub(super) async fn activate_cluster_serving(
     identity: AcquiredClusterIdentity,
     runtime: ConstructedClusterRuntime,
     mut gate: LeaderGate,
-    #[cfg(feature = "process-remote")]
-    workers: &[laminar_db::process_function::remote::LocalPythonWorker],
+    worker_given_up: BoxFuture<'_, String>,
 ) -> Result<ClusterHandle, ClusterStartupError> {
     let node_id_str = formed.local_node.name.clone();
     let drain_timeout = config
@@ -855,9 +855,8 @@ pub(super) async fn activate_cluster_serving(
             pgwire,
             leader_authority_timeout,
             drain_timeout,
+            worker_given_up,
         },
-        #[cfg(feature = "process-remote")]
-        workers,
     )
     .await
 }

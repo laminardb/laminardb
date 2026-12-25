@@ -34,6 +34,12 @@ struct OperatorFrame {
     shuffle: Option<execution::shuffle::Checkpoint>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KeyedStateSize {
+    pub(crate) keys: usize,
+    pub(crate) timers: usize,
+}
+
 /// Vnode-partitioned authoritative state for one process function.
 pub(crate) struct ProcessFunctionOperator {
     descriptor: ProcessFunctionDescriptor,
@@ -168,6 +174,13 @@ impl ProcessFunctionOperator {
 
     pub(crate) fn set_dropped_input_counters(&mut self, counters: DroppedInputCounters) {
         self.dropped_input = Some(counters);
+    }
+
+    #[cfg(feature = "process-remote")]
+    pub(crate) fn set_call_metrics(&mut self, metrics: super::remote::CallMetrics) {
+        if let Some(remote) = &mut self.remote {
+            remote.call_metrics = Some(Arc::new(metrics));
+        }
     }
 
     /// Whether nothing was applied or restored yet, so that keyed state is empty too.

@@ -265,7 +265,7 @@ impl Rig {
                 worker.serve_loopback(listener, self.shutdown.clone()),
             ));
             ProcessHandler::Remote(Arc::new(
-                RemoteProcessClient::connect_loopback(
+                RemoteProcessClient::connect(
                     &format!("http://{address}"),
                     binding.clone(),
                     4,

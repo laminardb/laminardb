@@ -1,0 +1,36 @@
+replicaCount: 1
+
+laminardb:
+  mode: single
+  delivery: at_least_once
+  consoleToken:
+    existingSecret: laminardb-console
+
+persistence:
+  checkpoints:
+    enabled: true
+    size: 5Gi
+
+processFunctions:
+  - output: account_activity
+    source: events
+    sourceSql: |
+      CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL,
+        WATERMARK FOR ts AS ts - INTERVAL '5' SECOND)
+      FROM KAFKA ('bootstrap.servers' = 'kafka:9092', 'topic' = 'events', 'group.id' = 'activity')
+      FORMAT JSON
+    manifest: '{"version":2}'
+    image: laminardb/laminardb-process-worker:ci
+    resources:
+      limits:
+        cpu: "1"
+        memory: 512Mi
+
+sinks:
+  - name: activity_out
+    pipeline: account_activity
+    connector: kafka
+    format: json
+    properties:
+      bootstrap.servers: "kafka:9092"
+      topic: activity

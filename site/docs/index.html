@@ -696,7 +696,7 @@ url = "s3://my-bucket/laminardb/prod"</code></pre></div>
 <tr><td class="field-name"><code>cache.ttl</code></td><td><code>"300s"</code></td><td>On-demand cache entry lifetime, in whole seconds.</td></tr>
 </tbody></table></div>
 <h3 id="process-functions">[[process_function]]</h3>
-<p>Binds one source to a Python process function with engine-owned keyed state and timers. At most 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once is refused. In a cluster every node needs the same entry and runs the function for the keys it owns. A process function turns <code>[supervision]</code> off.</p>
+<p>Binds one source to a Python process function with engine-owned keyed state and timers. At most 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once is refused. In a cluster every node needs the same entry and runs the function for the keys it owns. The server runs the Python worker and restarts it (<code>handler_file</code>), or connects to one that you run and restart beside it (<code>endpoint</code>). It sends the calls of a lost worker to the next one.</p>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Key</th>
@@ -707,11 +707,12 @@ url = "s3://my-bucket/laminardb/prod"</code></pre></div>
 <tr><td class="field-name"><code>output</code></td><td>required</td><td>Output stream name, which a <code>[[sink]]</code> may read.</td></tr>
 <tr><td class="field-name"><code>source_sql</code></td><td>required</td><td>One <code>CREATE SOURCE</code> statement for <code>source</code>.</td></tr>
 <tr><td class="field-name"><code>manifest</code></td><td>required</td><td>Process manifest path, relative to the configuration file.</td></tr>
-<tr><td class="field-name"><code>handler_file</code></td><td>required</td><td>Python file with the manifest's <code>handler_function</code>.</td></tr>
-<tr><td class="field-name"><code>python</code></td><td><code>"python"</code></td><td>Interpreter.</td></tr>
-<tr><td class="field-name"><code>python_paths</code></td><td>empty</td><td>Extra import paths.</td></tr>
+<tr><td class="field-name"><code>handler_file</code></td><td>none</td><td>Python file with the manifest's <code>handler_function</code>, which the server runs in a worker of its own. Set this or <code>endpoint</code>.</td></tr>
+<tr><td class="field-name"><code>python</code></td><td><code>"python"</code></td><td>Interpreter for <code>handler_file</code>.</td></tr>
+<tr><td class="field-name"><code>python_paths</code></td><td>empty</td><td>Extra import paths for <code>handler_file</code>.</td></tr>
+<tr><td class="field-name"><code>endpoint</code></td><td>none</td><td><code>unix:</code> and the absolute path of the socket of a worker that you run, such as a sidecar container. A cluster node that cannot reach it for 3 minutes exits, and the other nodes take over its keys.</td></tr>
 <tr><td class="field-name"><code>max_in_flight</code></td><td><code>2</code></td><td>Requests in flight to the Python worker, 1 to 32.</td></tr>
-<tr><td class="field-name"><code>timeout</code></td><td><code>"15s"</code></td><td>Per-call timeout, 1 ms to 30 s.</td></tr>
+<tr><td class="field-name"><code>timeout</code></td><td><code>"15s"</code></td><td>Timeout of a call, 1 ms to 30 s. It includes the time to replace a lost worker.</td></tr>
 </tbody></table></div>
 <h3 id="ai">AI functions: [ai] and [models]</h3>
 <p>SQL can call <code>ai_classify</code>, <code>ai_sentiment</code>, <code>ai_embed</code>, <code>ai_extract</code>, <code>ai_complete</code>, <code>ai_summarize</code>, <code>ai_translate</code> and <code>ai_gen</code>. A single node wires them; a cluster refuses them.</p>

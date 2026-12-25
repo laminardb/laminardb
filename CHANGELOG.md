@@ -38,6 +38,19 @@
   `process_skipped_records_total` (`skip`).
 - Process functions: state has columns. `state_schema` in the manifest names up to 256 nullable
   columns of any type that the input and output may have, in place of one `Int64` value.
+- Process functions: a lost Python worker is replaced while the pipeline runs. The server restarts a
+  worker that exits or leaves a call unanswered, and sends the calls that it did not answer to the
+  next one. Losing a worker stopped the server.
+- Process functions: `endpoint = "unix:/path/to/socket"` in `[[process_function]]`, in place of
+  `handler_file`, uses a worker that you run beside the server, such as a sidecar container. The
+  worker takes `--bind unix:/path/to/socket`, and `--check` tells whether it takes calls. A cluster
+  node that cannot reach its worker for 3 minutes exits, and the other nodes take over its keys.
+- Process functions: the image `laminardb/laminardb-process-worker`, a base for images with a Python
+  handler, and `processFunctions` in the Helm chart, which runs such an image as a sidecar on
+  Kubernetes 1.29 or newer.
+- Process functions: metrics for worker calls (`process_worker_call_seconds`,
+  `process_worker_calls_in_flight`, `process_worker_resent_calls_total`), worker restarts
+  (`process_worker_restarts_total`), and the keys and timers held (`process_keys`, `process_timers`).
 - Process functions: `process_late_rows_total` counts, per function, the rows dropped because they
   were older than its watermark. Rows that are late at their source are dropped before the function
   and counted in `events_dropped_total`.
@@ -94,6 +107,11 @@
   running. The server starts it with a new option, so install the worker package of the same release.
 - Process functions: the timers of one key fire in event-time order. Those of different keys that
   are due together may not.
+- Process functions: a single-node server restarts a pipeline with a process function after a
+  failure, as `[supervision]` says. It stayed stopped.
+- Process functions: `RemoteProcessClient::connect` replaces `connect_loopback`. It takes the endpoint
+  as text, a Unix socket or a loopback port, waits for the worker, and refuses one that runs another
+  manifest. The client is no longer `Clone`, so share it in an `Arc`.
 
 - MongoDB CDC: `reshardCollection`, `unshardCollection` and `moveCollection` stop the source, in
   every output mode and whatever `pipeline` filters. They give the collection a new UUID, which the
@@ -117,6 +135,7 @@
 
 ### Fixed
 
+- Helm chart: `format` of an entry in `sinks` reaches the server. The chart ignored it.
 - Process functions: a burst of input no longer stops the pipeline. More rows or bytes than
   `max_input_rows` or `max_input_bytes` in one engine cycle was an error; the function now applies
   them in several steps and takes no new input until it has finished.

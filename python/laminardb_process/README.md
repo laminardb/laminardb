@@ -1,6 +1,6 @@
 # LaminarDB Python process worker
 
-This package supplies a loopback Python/PyArrow worker for the versioned process
+This package supplies the Python/PyArrow worker for the versioned process
 function transport. A handler gets the rows or the timers of many keys as Arrow
 columns, with the state of each key, and returns the output, new state and timers
 that it proposes. LaminarDB owns the state, timers, checkpoints and output
@@ -40,8 +40,8 @@ updated total, and registers a named event-time timer. See `handler.py` for the
 complete user function. The Rust example checks the manifest and handler digest,
 starts the Python child, registers its connected client, prints totals `60` and
 `110`, then stops the database and worker. Set `LAMINAR_PROCESS_PYTHON` when the
-Python executable is not named `python`. The worker accepts only an explicit
-loopback IP because plaintext nonlocal transport is not admitted.
+Python executable is not named `python`. The worker listens only on a Unix socket
+or a loopback address, because its transport is not encrypted.
 Local worker concurrency is capped at 32 calls per process. A call above the
 worker's limit waits for a free slot, and the wait counts towards its deadline.
 The supervised local launcher and container set `OMP_NUM_THREADS=1` and
@@ -80,8 +80,8 @@ run:
 cargo test -p laminar-db --no-default-features --features process-remote,files --lib process_function::tests::remote_pipeline
 ```
 
-The local Rust API can register a connected loopback Rust or Python worker into
-an embedded pipeline. The example uses the Python supervisor and a running
+The local Rust API can register a connected Rust or Python worker into an
+embedded pipeline. The example uses the Python supervisor and a running
 database. Embedded registration also accepts an append-only connector source.
 When that connector can resume from a committed cursor, a fresh database and
 worker replay the input that was pending when the worker or the host process
@@ -134,15 +134,9 @@ Use a dedicated local `[checkpoint].url` for a restartable deployment. On
 restart, the same config and immutable artefacts must be present so the
 checkpoint binding can be verified. A committed state/timer checkpoint can be
 restored by a new server and worker; the direct source cannot replay input
-that was not committed. Worker loss during a call faults the pipeline; an idle worker loss
-is observed by the server even without another call. The server revokes serving,
-stops the database and exits with an error after either loss. A process manager
-can restart the entire server with the same checkpoint and artefacts. There is
-no in-place worker replacement, and uncommitted direct-source input is lost.
-The worker exits when its server does, also after `kill -9`. Native code in the
-handler that holds the GIL delays this until it returns. Install the worker
-package of the server's own release: an earlier one does not know the option
-that the server starts it with for this.
+that was not committed. Install the worker package of the server's own release.
+[Running the worker](#running-the-worker) describes what happens when a worker is
+lost, and how to run it beside the server instead of under it.
 For replayable server input, set `server.delivery = "at_least_once"` and create a
 replayable connector source in `source_sql`; see [Delivery guarantees](#delivery-guarantees).
 The HTTP control API uses the
@@ -211,16 +205,93 @@ handler cannot process, and nothing else for that activation. The manifest's
 - `skip` drops the row, or the timer that fired, and counts it in
   `process_skipped_records_total`. State, other timers and output stay as they were.
 
-An exception or a lost worker stops the pipeline under either policy, because the engine cannot tell
-which record caused it. A single-node server then restarts it from the last checkpoint, as often as
-its `[supervision]` section allows, so return a `RecordError` for a record that no retry can process.
+An exception stops the pipeline under either policy, because the engine cannot tell which record
+caused it. A single-node server then restarts it from the last checkpoint, as often as its
+`[supervision]` section allows, so return a `RecordError` for a record that no retry can process.
 The worker writes the traceback of an exception to its standard error. A result that breaks the rules
 above, such as one with another schema or an unknown timer name, stops the pipeline for good.
+
+A call can reach the handler again when its worker was lost before it answered. The engine applies
+one answer only, so this matters only to a handler that writes to something else.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
 of one handler call, so size them for the output of `max_batch_rows` rows. The output of a call is
 published as soon as the call has finished, together with that of others that finished meanwhile.
+
+## Running the worker
+
+A worker keeps no state, so the engine can replace it while the pipeline runs. A call that a lost
+worker did not answer is sent to the next one. The pipeline restarts from its last checkpoint only
+when no answer arrives within the function's `timeout` (15 seconds by default, 30 at most), which
+covers the wait for a free call slot, the restart and the second call.
+
+`[[process_function]]` names the worker in one of two ways:
+
+- With `handler_file` the server starts the worker, as in the example above. It replaces a worker
+  that exits, cannot be reached, or leaves a call unanswered until its timeout. After more than five
+  replacements within a minute the server exits with an error, and in a cluster the other nodes take
+  over its keys. The worker exits when its server does, also after `kill -9`. Native code in the
+  handler that holds the GIL delays this until it returns.
+- With `endpoint` you run the worker, for example as a container beside the server's. The server
+  connects to its Unix socket when it starts, checks that it has the same manifest, and connects
+  again whenever the worker comes back. Restarting a worker that is stuck is up to you. While the
+  worker is away, the pipeline restarts after each timeout, in a cluster on every node. A single-node
+  server stops trying after `max_restarts` of `[supervision]`, by default five within a minute. With a
+  `timeout` of 10 seconds or more it keeps trying until the worker is back. A cluster node that
+  cannot reach its worker for 3 minutes exits with an error, and the others take over its keys. It
+  does not start without its worker, so let systemd or Kubernetes restart it until the worker is back.
+
+```toml
+[[process_function]]
+source = "events"
+output = "activity"
+source_sql = "CREATE SOURCE events (...)"
+manifest = "manifest.json"
+endpoint = "unix:/run/laminardb/activity.sock"
+```
+
+```bash
+laminardb-process-worker --manifest manifest.json --handler-file handler.py \
+  --bind unix:/run/laminardb/activity.sock --max-in-flight 2
+```
+
+Give `--max-in-flight` the value of `max_in_flight` in the server's configuration. The worker's user
+and group can connect to the socket, and nobody else. A new worker takes over the path of an earlier
+one, so give every worker its own path. The same command with `--check` asks the worker behind
+`--bind` whether it takes calls, and exits with 1 if it does not. It waits up to 30 seconds for a free
+call slot, so a health check that uses it needs a longer timeout.
+
+The image `laminardb/laminardb-process-worker` holds Python, PyArrow and this package. Add your
+handler and what it imports:
+
+```dockerfile
+FROM laminardb/laminardb-process-worker:latest
+COPY requirements.txt ./
+USER root
+RUN python -m pip install --no-cache-dir -r requirements.txt
+USER 10001:10001
+COPY handler.py ./
+```
+
+The [Helm chart](../../deploy/helm/laminardb/README.md#python-process-functions) runs such an image as
+a sidecar of each server pod.
+
+An embedded application starts a worker with `LocalPythonWorker::start`, or connects to one that
+something else runs with `RemoteProcessClient::connect`.
+
+These metrics have the label `operator`, the name of the function's output. The server puts
+`laminardb_` before each name:
+
+| Metric | Meaning |
+|---|---|
+| `process_worker_call_seconds` | Time of a call, with the wait for a lost worker |
+| `process_worker_calls_in_flight` | Calls that wait for an answer |
+| `process_worker_resent_calls_total` | Calls sent again because the worker was lost |
+| `process_worker_restarts_total` | Workers that the server replaced; 0 with `endpoint` |
+| `process_keys`, `process_timers` | Keys and timers that this node holds |
+
+`managed_state_accounted_bytes` holds the size of the state.
 
 ## Delivery guarantees
 
@@ -334,26 +405,24 @@ See the [Compose service options](https://docs.docker.com/reference/compose-file
 for these deployment controls.
 
 The worker's network namespace has only loopback, and the engine shares it.
-The example publishes no ports and has no external egress. Exposing the
-plaintext worker on a nonlocal interface remains unsupported. The gRPC readiness
-check runs after package loading, and Compose waits for it before launching the
-engine. The fixed image probe targets port 50051; override the healthcheck if
-you change the worker's bind port. Worker logs rotate at 1 MiB with two files.
+The example publishes no ports and has no external egress. The worker answers the
+health check once it has loaded the handler, and Compose waits for that before
+launching the engine. The check of the image asks port 50051; override it if
+you change the worker's bind address. Worker logs rotate at 1 MiB with two files.
 
 SIGTERM stops new calls and gives active calls five seconds to complete before
 gRPC cancellation. Compose allows ten seconds before forcibly stopping the
 container. A blocked handler cannot be interrupted safely inside Python; the
-container deadline is the final bound. Stop intake and checkpoint/drain the
-engine before stopping a worker in a running deployment. The example commands
-finish the engine process before each worker restart.
+container deadline is the final bound. A running engine sends the calls that were
+cut off to the next worker, if one comes up within the function's timeout.
 The drain uses [gRPC's graceful stop](https://grpc.github.io/grpc/python/grpc.html#grpc.Server.stop).
 
 To use an independently deployed worker with the local Rust example, set
-`LAMINAR_PROCESS_ENDPOINT=http://127.0.0.1:50051`. It connects through the existing
-bounded client and uses the example's compiled descriptor. The caller owns the
-worker lifecycle, and must run in the same network namespace with the matching
-example package. Without this variable, the local Python quickstart starts its
-own supervised worker.
+`LAMINAR_PROCESS_ENDPOINT=http://127.0.0.1:50051`, or `unix:` with the path of its
+socket. It connects through the existing bounded client and uses the example's
+compiled descriptor. The caller owns the worker lifecycle, and must run on the
+same machine with the matching example package. Without this variable, the local
+Python quickstart starts its own supervised worker.
 
 The checked-in Protobuf messages are generated from
 `crates/laminar-db/proto/process_worker.proto` with `grpcio-tools==1.84.0`:

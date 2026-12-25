@@ -355,8 +355,8 @@ pub(crate) use output_schema::{
     resolve_stream_output_schemas, ResolvedStreamOutputs,
 };
 mod supervision;
-#[cfg(test)]
-use supervision::{backoff_for_attempt, claim_restart_slot};
+#[cfg(any(test, feature = "process-remote"))]
+pub(crate) use supervision::{backoff_for_attempt, claim_restart_slot};
 #[cfg(feature = "cluster")]
 use supervision::{
     latch_cluster_terminal_data_plane, publish_cluster_compute_fault_state,

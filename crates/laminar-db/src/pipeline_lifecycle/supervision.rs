@@ -2,7 +2,7 @@ use super::{Arc, DbError, DbState, LaminarDB, StartupAttempt};
 
 /// Prune timestamps outside `window`; if under `max_restarts`, record `now` and return
 /// the 0-based attempt index within the window. `None` once the budget is exhausted.
-pub(super) fn claim_restart_slot(
+pub(crate) fn claim_restart_slot(
     history: &mut Vec<std::time::Instant>,
     now: std::time::Instant,
     max_restarts: usize,
@@ -19,7 +19,7 @@ pub(super) fn claim_restart_slot(
 }
 
 /// Exponential backoff `initial * 2^attempt`, saturating and capped at `max`.
-pub(super) fn backoff_for_attempt(
+pub(crate) fn backoff_for_attempt(
     initial: std::time::Duration,
     max: std::time::Duration,
     attempt: usize,

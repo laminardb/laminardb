@@ -28,6 +28,8 @@ on:
 env:
   GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/laminardb-server
   DOCKERHUB_IMAGE: laminardb/laminardb-server
+  GHCR_WORKER_IMAGE: ghcr.io/${{ github.repository_owner }}/laminardb-process-worker
+  DOCKERHUB_WORKER_IMAGE: laminardb/laminardb-process-worker
 
 jobs:
   # --------------------------------------------------------------------------
@@ -227,6 +229,71 @@ jobs:
             docker buildx imagetools create $tag_args \
               $(printf "${image}@sha256:%s " *)
           done
+
+  # --------------------------------------------------------------------------
+  # Process worker: the base image for Python process functions. It only installs wheels, so
+  # emulation is fast enough for arm64.
+  # --------------------------------------------------------------------------
+  process-worker:
+    name: Process worker image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            ${{ env.DOCKERHUB_WORKER_IMAGE }}
+            ${{ env.GHCR_WORKER_IMAGE }}
+          tags: |
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-,format=short
+            type=ref,event=branch
+          flavor: |
+            latest=false
+
+      - name: Set up QEMU
+        if: github.event_name != 'pull_request'
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build, and push outside pull requests
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: python/laminardb_process/Dockerfile
+          target: worker-runtime
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=process-worker
+          cache-to: type=gha,scope=process-worker,mode=max
 
   # --------------------------------------------------------------------------
   # Scan: Trivy vulnerability scanner (fail on CRITICAL)

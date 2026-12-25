@@ -1,23 +1,84 @@
 //! Offline Python process-function bindings and worker lifecycle for server deployments.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use futures::stream::FuturesUnordered;
 use futures::StreamExt as _;
-#[cfg(feature = "cluster")]
-use laminar_db::process_function::remote::read_manifest;
-use laminar_db::process_function::remote::{LocalPythonWorker, LocalPythonWorkerConfig};
-use laminar_db::LaminarDB;
+use laminar_db::process_function::remote::{
+    read_manifest, LocalPythonWorker, LocalPythonWorkerConfig, RemoteProcessClient,
+};
+use laminar_db::{DbError, LaminarDB};
 use laminar_sql::parser::StreamingStatement;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
-use crate::config::{ProcessFunctionConfig, ServerConfig, ServerMode};
+use crate::config::{ProcessFunctionConfig, ProcessWorkerConfig, ServerConfig, ServerMode};
 use crate::server::ServerError;
 
+/// How long a cluster node waits for a worker that it does not run. Every node recovers again and
+/// again meanwhile, but a new worker may start slowly: the Helm chart gives it two minutes.
+const EXTERNAL_WORKER_OUTAGE_LIMIT: Duration = Duration::from_secs(180);
+
+pub(crate) enum ProcessWorker {
+    /// This server runs it.
+    Local(LocalPythonWorker),
+    /// Something else runs it.
+    External(ExternalWorker),
+}
+
+pub(crate) struct ExternalWorker {
+    client: Arc<RemoteProcessClient>,
+    given_up: CancellationToken,
+    _outage_watch: AbortOnDropHandle<()>,
+}
+
+impl ExternalWorker {
+    /// Watches the worker in a task, because each wait for an outage starts its time again.
+    fn watch(client: RemoteProcessClient, outage_limit: Duration) -> Self {
+        let client = Arc::new(client);
+        let given_up = CancellationToken::new();
+        let outage_watch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let given_up = given_up.clone();
+            async move {
+                client.wait_for_outage(outage_limit).await;
+                given_up.cancel();
+            }
+        });
+        Self {
+            client,
+            given_up,
+            _outage_watch: AbortOnDropHandle::new(outage_watch),
+        }
+    }
+}
+
+impl ProcessWorker {
+    fn client(&self) -> Arc<RemoteProcessClient> {
+        match self {
+            Self::Local(worker) => worker.client(),
+            Self::External(worker) => Arc::clone(&worker.client),
+        }
+    }
+
+    /// Wait until the worker is given up, and return the id of its function.
+    async fn wait_until_given_up(&self) -> String {
+        match self {
+            Self::Local(worker) => worker.wait_for_exit().await,
+            Self::External(worker) => worker.given_up.cancelled().await,
+        }
+        self.client().descriptor().function_id.clone()
+    }
+}
+
+/// Register the configured functions, and return the workers whose loss ends this server.
 pub(crate) async fn install(
     db: &LaminarDB,
     config: &ServerConfig,
     config_path: &Path,
-) -> Result<Vec<LocalPythonWorker>, ServerError> {
+) -> Result<Vec<ProcessWorker>, ServerError> {
     if config.process_functions.is_empty() {
         return Ok(Vec::new());
     }
@@ -25,7 +86,7 @@ pub(crate) async fn install(
     let mut workers = Vec::with_capacity(config.process_functions.len());
     for entry in &config.process_functions {
         match install_one(db, entry, &config_dir, config.server.mode).await {
-            Ok(worker) => workers.push(worker),
+            Ok(worker) => workers.extend(worker),
             Err(primary) => {
                 return match shutdown(workers).await {
                     Ok(()) => Err(primary),
@@ -82,7 +143,7 @@ async fn install_one(
     entry: &ProcessFunctionConfig,
     config_dir: &Path,
     mode: ServerMode,
-) -> Result<LocalPythonWorker, ServerError> {
+) -> Result<Option<ProcessWorker>, ServerError> {
     let source_sql = validate_source_sql(entry)?;
     if mode == ServerMode::Single {
         db.execute(source_sql)
@@ -94,43 +155,72 @@ async fn install_one(
             })?;
     }
 
-    let python = if entry.python.components().count() == 1 {
-        entry.python.clone()
-    } else {
-        resolve(config_dir, &entry.python)
-    };
-    let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
-        python,
-        manifest: resolve(config_dir, &entry.manifest),
-        handler_file: resolve(config_dir, &entry.handler_file),
-        python_paths: entry
-            .python_paths
-            .iter()
-            .map(|path| resolve(config_dir, path))
-            .collect(),
-        max_in_flight: entry.max_in_flight,
-        timeout: entry.timeout,
-    })
-    .await
-    .map_err(|error| ServerError::Build(format!("process output '{}': {error}", entry.output)))?;
-    let descriptor = worker.client().descriptor().clone();
+    let failed = |error| ServerError::Build(format!("process output '{}': {error}", entry.output));
+    let worker = start_worker(entry, config_dir)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let client = worker.client();
+    let descriptor = client.descriptor().clone();
     let registration = db
-        .register_remote_process_function(&entry.output, &entry.source, descriptor, worker.client())
+        .register_remote_process_function(&entry.output, &entry.source, descriptor, client)
         .await;
     if let Err(primary) = registration {
-        let cleanup = worker.shutdown().await;
-        return match cleanup {
-            Ok(()) => Err(ServerError::Build(format!(
-                "process output '{}': {primary}",
-                entry.output
-            ))),
-            Err(cleanup) => Err(ServerError::Build(format!(
-                "process output '{}': {primary}; worker cleanup: {cleanup}",
-                entry.output
-            ))),
+        return match shutdown([worker]).await {
+            Ok(()) => Err(failed(primary.to_string())),
+            Err(cleanup) => Err(failed(format!("{primary}; worker cleanup: {cleanup}"))),
         };
     }
-    Ok(worker)
+    // Nobody could take over the keys of a single-node server, so it waits for an external worker.
+    let ends_server = mode == ServerMode::Cluster || matches!(worker, ProcessWorker::Local(_));
+    Ok(ends_server.then_some(worker))
+}
+
+async fn start_worker(
+    entry: &ProcessFunctionConfig,
+    config_dir: &Path,
+) -> Result<ProcessWorker, DbError> {
+    let manifest = resolve(config_dir, &entry.manifest);
+    match entry
+        .worker()
+        .map_err(|error| DbError::Config(error.into()))?
+    {
+        ProcessWorkerConfig::External { endpoint } => {
+            let descriptor = read_manifest(&manifest)?;
+            let client = RemoteProcessClient::connect(
+                endpoint,
+                descriptor,
+                entry.max_in_flight,
+                entry.timeout,
+            );
+            Ok(ProcessWorker::External(ExternalWorker::watch(
+                client.await?,
+                EXTERNAL_WORKER_OUTAGE_LIMIT,
+            )))
+        }
+        ProcessWorkerConfig::Local {
+            handler_file,
+            python,
+            python_paths,
+        } => {
+            let is_program_name = python.components().count() == 1;
+            let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
+                python: if is_program_name {
+                    python.to_path_buf()
+                } else {
+                    resolve(config_dir, python)
+                },
+                manifest,
+                handler_file: resolve(config_dir, handler_file),
+                python_paths: python_paths
+                    .iter()
+                    .map(|path| resolve(config_dir, path))
+                    .collect(),
+                max_in_flight: entry.max_in_flight,
+                timeout: entry.timeout,
+            });
+            Ok(ProcessWorker::Local(worker.await?))
+        }
+    }
 }
 
 fn validate_source_sql(entry: &ProcessFunctionConfig) -> Result<&str, ServerError> {
@@ -164,24 +254,26 @@ fn resolve(config_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
-pub(crate) async fn wait_for_exit(workers: &[LocalPythonWorker]) -> Option<usize> {
-    if workers.is_empty() {
-        return std::future::pending().await;
-    }
-    let mut exits = workers
+/// Wait until one of the workers is given up, and return the id of its function.
+pub(crate) async fn wait_until_given_up(workers: &[ProcessWorker]) -> String {
+    let mut given_up = workers
         .iter()
-        .enumerate()
-        .map(|(index, worker)| async move {
-            worker.wait_for_exit().await;
-            index
-        })
+        .map(ProcessWorker::wait_until_given_up)
         .collect::<FuturesUnordered<_>>();
-    exits.next().await
+    match given_up.next().await {
+        Some(function) => function,
+        None => std::future::pending().await,
+    }
 }
 
-pub(crate) async fn shutdown(workers: Vec<LocalPythonWorker>) -> Result<(), String> {
+pub(crate) async fn shutdown(
+    workers: impl IntoIterator<Item = ProcessWorker>,
+) -> Result<(), String> {
     let mut errors = Vec::new();
     for worker in workers {
+        let ProcessWorker::Local(worker) = worker else {
+            continue;
+        };
         if let Err(error) = worker.shutdown().await {
             errors.push(error.to_string());
         }
@@ -195,10 +287,14 @@ pub(crate) async fn shutdown(workers: Vec<LocalPythonWorker>) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use arrow_array::{Array, Int64Array};
+    use futures::FutureExt as _;
     use laminar_core::streaming::checkpoint::StreamCheckpointConfig;
+    use laminar_db::process_function::remote::RustReferenceWorker;
+    use laminar_db::process_function::{
+        NativeProcessFunction, ProcessCall, ProcessChanges, ProcessFunctionDescriptor,
+        ProcessRuntime,
+    };
     use laminar_db::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal};
     use laminar_db::DeliveryGuarantee;
 
@@ -245,6 +341,50 @@ mod tests {
         totals
     }
 
+    struct NoInput;
+
+    impl NativeProcessFunction for NoInput {
+        fn invoke(&self, _: &ProcessCall) -> Result<ProcessChanges, DbError> {
+            Err(DbError::Pipeline("the test sends no input".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_wait_does_not_restart_the_outage_of_an_external_worker() {
+        const OUTAGE_LIMIT: Duration = Duration::from_millis(100);
+        let mut descriptor = ProcessFunctionDescriptor::from_manifest_json(include_bytes!(
+            "../../../examples/process_python/manifest.json"
+        ))
+        .unwrap();
+        descriptor.runtime = ProcessRuntime::RemoteRust;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let served = tokio::spawn(
+            RustReferenceWorker::new(descriptor.clone(), Arc::new(NoInput), 1)
+                .unwrap()
+                .serve_loopback(listener, stop.clone()),
+        );
+        let client = RemoteProcessClient::connect(&endpoint, descriptor, 1, Duration::from_secs(1));
+        let worker = ExternalWorker::watch(client.await.unwrap(), OUTAGE_LIMIT);
+        let workers = [ProcessWorker::External(worker)];
+
+        let given_up = tokio::time::timeout(2 * OUTAGE_LIMIT, wait_until_given_up(&workers));
+        assert!(given_up.await.is_err(), "the worker is there");
+
+        stop.cancel();
+        served.await.unwrap().unwrap();
+        let given_up = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(function) = wait_until_given_up(&workers).now_or_never() {
+                    return function;
+                }
+                tokio::time::sleep(OUTAGE_LIMIT / 10).await;
+            }
+        });
+        assert_eq!(given_up.await.as_deref(), Ok("running_total"));
+    }
+
     #[tokio::test]
     async fn configured_python_function_accepts_sql_input() {
         let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
@@ -253,7 +393,7 @@ mod tests {
         let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let config_path = repository.join("examples/process_python/server.toml");
         let mut config = crate::config::load_config(&config_path).unwrap();
-        config.process_functions[0].python = python.into();
+        config.process_functions[0].python = Some(python.into());
         if let Some(dependencies) = std::env::var_os("LAMINAR_PROCESS_PYTHON_DEPS") {
             let path = PathBuf::from(dependencies);
             config.process_functions[0]
@@ -305,7 +445,7 @@ mod tests {
         let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let config_path = repository.join("examples/process_python/server.toml");
         let mut config = crate::config::load_config(&config_path).unwrap();
-        config.process_functions[0].python = python.into();
+        config.process_functions[0].python = Some(python.into());
         if let Some(dependencies) = std::env::var_os("LAMINAR_PROCESS_PYTHON_DEPS") {
             let path = PathBuf::from(dependencies);
             config.process_functions[0]

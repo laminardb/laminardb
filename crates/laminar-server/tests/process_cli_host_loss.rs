@@ -260,24 +260,40 @@ fn kill_host(host: &mut Child, root: &Path) -> Result<()> {
     anyhow::bail!("the Python worker outlived its server")
 }
 
+fn free_port() -> Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// Run `scenario` against a server on `port`, and `stop` the server afterwards.
+fn with_server(
+    config: &Path,
+    port: u16,
+    stop: impl FnOnce(&mut Child) -> Result<()>,
+    scenario: impl FnOnce(&mut Child) -> Result<()>,
+) -> Result<()> {
+    let mut server = spawn_server(config)?;
+    let result = wait_until(&mut server, "readiness", || {
+        Ok(http_request(port, "GET", "/ready").is_ok())
+    })
+    .and_then(|()| scenario(&mut server));
+    let stopped = stop(&mut server);
+    result?;
+    stopped
+}
+
 fn run_host_loss_cut(cut: HostLossCut) -> Result<()> {
     let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
         return Ok(());
     };
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
+    let port = free_port()?;
     let config = write_config(root, port, &python.to_string_lossy())?;
     let output = root.join("output");
-    let mut first = spawn_server(&config)?;
-    let initial: Result<()> = (|| {
-        wait_until(&mut first, "readiness", || {
-            Ok(http_request(port, "GET", "/ready").is_ok())
-        })?;
+    let stop = |host: &mut Child| kill_host(host, root);
+    with_server(&config, port, stop, |server| {
         publish_file(root, "first.json", 60, 100_000)?;
-        wait_until(&mut first, "first sink output", || {
+        wait_until(server, "first sink output", || {
             Ok(sink_totals(&output)? == [60])
         })?;
         checkpoint(port)?;
@@ -286,17 +302,14 @@ fn run_host_loss_cut(cut: HostLossCut) -> Result<()> {
         }
         publish_file(root, "second.json", 50, 100_050)?;
         match cut {
-            HostLossCut::PendingInvocation => wait_until(&mut first, "pending invocation", || {
+            HostLossCut::PendingInvocation => wait_until(server, "pending invocation", || {
                 Ok(root.join("second-entered").exists())
             }),
-            HostLossCut::PublishedOutput => wait_until(&mut first, "second sink output", || {
+            HostLossCut::PublishedOutput => wait_until(server, "second sink output", || {
                 Ok(sink_totals(&output)? == [60, 110])
             }),
         }
-    })();
-    let first_stop = kill_host(&mut first, root);
-    initial?;
-    first_stop?;
+    })?;
     let before_replay = match cut {
         HostLossCut::PendingInvocation => vec![60],
         HostLossCut::PublishedOutput => vec![60, 110],
@@ -312,23 +325,16 @@ fn run_host_loss_cut(cut: HostLossCut) -> Result<()> {
         std::fs::remove_file(root.join("hold-second"))?;
     }
 
-    let mut replacement = spawn_server(&config)?;
     let after_replay = match cut {
         HostLossCut::PendingInvocation => vec![60, 110],
         HostLossCut::PublishedOutput => vec![60, 110, 110],
     };
-    let recovered: Result<()> = (|| {
-        wait_until(&mut replacement, "replacement readiness", || {
-            Ok(http_request(port, "GET", "/ready").is_ok())
-        })?;
-        wait_until(&mut replacement, "replayed sink output", || {
+    with_server(&config, port, stop, |server| {
+        wait_until(server, "replayed sink output", || {
             Ok(sink_totals(&output)? == after_replay)
         })?;
         checkpoint(port)
-    })();
-    let replacement_stop = kill_host(&mut replacement, root);
-    recovered?;
-    replacement_stop?;
+    })?;
     anyhow::ensure!(sink_totals(&output)? == after_replay);
     anyhow::ensure!(
         std::fs::read_to_string(root.join("second-entered"))?
@@ -347,6 +353,119 @@ fn standalone_server_replays_pending_python_file_after_host_loss() -> Result<()>
 #[test]
 fn standalone_server_republishes_uncheckpointed_python_file_after_host_loss() -> Result<()> {
     run_host_loss_cut(HostLossCut::PublishedOutput)
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_server_replaces_a_killed_python_worker_during_a_call() -> Result<()> {
+    let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
+        return Ok(());
+    };
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let port = free_port()?;
+    let config = write_config(root, port, &python.to_string_lossy())?;
+    let output = root.join("output");
+    let stop = |host: &mut Child| kill_host(host, root);
+    with_server(&config, port, stop, |server| {
+        publish_file(root, "first.json", 60, 100_000)?;
+        wait_until(server, "first sink output", || {
+            Ok(sink_totals(&output)? == [60])
+        })?;
+        std::fs::write(root.join("hold-second"), [])?;
+        publish_file(root, "second.json", 50, 100_050)?;
+        wait_until(server, "pending invocation", || {
+            Ok(root.join("second-entered").exists())
+        })?;
+        let killed = std::fs::read_to_string(root.join("worker-pid"))?;
+        let kill = Command::new("kill").args(["-KILL", &killed]).status()?;
+        anyhow::ensure!(kill.success());
+        std::fs::remove_file(root.join("hold-second"))?;
+        wait_until(server, "second sink output", || {
+            Ok(sink_totals(&output)? == [60, 110])
+        })?;
+
+        anyhow::ensure!(std::fs::read_to_string(root.join("worker-pid"))? != killed);
+        let calls = std::fs::read_to_string(root.join("second-entered"))?;
+        anyhow::ensure!(calls == "[60]\n[60]\n", "{calls}");
+        let metrics = http_request(port, "GET", "/metrics")?;
+        anyhow::ensure!(maximum_metric(&metrics, "process_worker_restarts_total")? == 1);
+        anyhow::ensure!(maximum_metric(&metrics, "process_worker_resent_calls_total")? >= 1);
+        anyhow::ensure!(maximum_metric(&metrics, "process_worker_calls_in_flight")? == 0);
+        anyhow::ensure!(maximum_metric(&metrics, "pipeline_restarts_total")? == 0);
+        checkpoint(port)
+    })
+}
+
+/// Take the worker out of the server's configuration, and return a command that runs it.
+#[cfg(unix)]
+fn run_worker_beside_the_server(config_path: &Path, root: &Path, python: &str) -> Result<Command> {
+    let mut config: toml::Table = std::fs::read_to_string(config_path)?.parse()?;
+    let endpoint = format!("unix:{}", root.join("worker.sock").display());
+    let function = config["process_function"][0]
+        .as_table_mut()
+        .context("process_function is a table")?;
+    let python_paths = function.remove("python_paths").context("import roots")?;
+    let handler_file = function.remove("handler_file").context("handler file")?;
+    function.remove("python");
+    function.insert("endpoint".into(), endpoint.clone().into());
+    function.insert("timeout".into(), "2s".into());
+    std::fs::write(config_path, toml::to_string(&config)?)?;
+
+    let python_paths = python_paths.as_array().into_iter().flatten();
+    let python_path = std::env::join_paths(python_paths.filter_map(toml::Value::as_str))?;
+    let mut worker = Command::new(python);
+    worker
+        .args(["-m", "laminardb_process.worker", "--bind", &endpoint])
+        .arg("--manifest")
+        .arg(root.join("manifest.json"))
+        .args(["--handler-file", handler_file.as_str().context("a path")?])
+        .env("PYTHONPATH", python_path)
+        .stdout(Stdio::null());
+    Ok(worker)
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_server_recovers_once_its_sidecar_worker_is_back() -> Result<()> {
+    let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
+        return Ok(());
+    };
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let port = free_port()?;
+    let python = python.to_string_lossy();
+    let config = write_config(root, port, &python)?;
+    let mut worker_command = run_worker_beside_the_server(&config, root, &python)?;
+    let output = root.join("output");
+    let mut worker = worker_command.spawn()?;
+    let stop = |host: &mut Child| {
+        host.kill()?;
+        host.wait()?;
+        Ok(())
+    };
+    let result = with_server(&config, port, stop, |server| {
+        publish_file(root, "first.json", 60, 100_000)?;
+        wait_until(server, "first sink output", || {
+            Ok(sink_totals(&output)? == [60])
+        })?;
+        checkpoint(port)?;
+
+        worker.kill()?;
+        worker.wait()?;
+        publish_file(root, "second.json", 50, 100_050)?;
+        wait_until(server, "a pipeline restart", || {
+            let metrics = http_request(port, "GET", "/metrics")?;
+            Ok(maximum_metric(&metrics, "pipeline_restarts_total")? > 0)
+        })?;
+        worker = worker_command.spawn()?;
+        wait_until(server, "second sink output", || {
+            Ok(sink_totals(&output)? == [60, 110])
+        })
+    });
+    worker.kill()?;
+    worker.wait()?;
+    result
 }
 
 const SATURATION_FIFO_BYTES: usize = 128 * 1024;
@@ -548,9 +667,7 @@ fn run_saturation(records: usize, idle_for: Duration) -> Result<()> {
     let resource_directory = std::env::var_os("LAMINAR_PROCESS_RESOURCE_DIR").map(PathBuf::from);
     let root = resource_directory.as_deref().unwrap_or(directory.path());
     std::fs::create_dir_all(root)?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
+    let port = free_port()?;
     let config = prepare_saturation(root, port, &python.to_string_lossy(), records)?;
     std::fs::write(root.join("sample-worker-memory"), [])?;
     let mut host = spawn_server(&config)?;

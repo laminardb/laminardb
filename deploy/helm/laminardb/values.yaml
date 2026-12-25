@@ -157,6 +157,27 @@ lookups: []
 #     connection_string: "postgres://localhost/market_data"
 #     table: instruments
 
+# -- Python process functions (rendered into laminardb.toml [[process_function]] sections). The
+# -- worker of each one runs as a sidecar of the server, which needs Kubernetes 1.29 or newer.
+processFunctions: []
+# Example, installed with `--set-file 'processFunctions[0].manifest=manifest.json'`:
+# - output: activity
+#   source: events
+#   sourceSql: |
+#     CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL,
+#       WATERMARK FOR ts AS ts - INTERVAL '5' SECOND)
+#     FROM KAFKA ('bootstrap.servers' = 'kafka:9092', 'topic' = 'events', 'group.id' = 'activity')
+#     FORMAT JSON
+#   # Your image: FROM laminardb/laminardb-process-worker, with the handler and what it imports.
+#   image: registry.example.com/activity-worker:1
+#   # The handler in that image, relative to its working directory.
+#   handlerFile: handler.py
+#   maxInFlight: 2
+#   timeout: 15s
+#   resources: {}
+#   env: []
+#   envFrom: []
+
 # -- Sink definitions (rendered into laminardb.toml [[sink]] sections)
 sinks: []
 # Example:

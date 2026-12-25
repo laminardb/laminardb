@@ -3,8 +3,7 @@
 //! The engine owns every value and timer. A handler receives the rows or due timers of many keys
 //! with the state of each key, and returns proposed changes; its private memory is never
 //! authoritative. Native handlers execute on the compute thread and must be trusted, bounded, and
-//! nonblocking. The optional remote
-//! transport is restricted to loopback workers on each database host.
+//! nonblocking. The optional remote transport is restricted to workers on each database host.
 //!
 //! At-least-once delivery takes any replayable, append-only connector source, in every runtime
 //! mode with durable checkpoints. A checkpoint holds state, timers, watermarks and source cursors
@@ -50,7 +49,7 @@ pub use call::{
 #[cfg(feature = "cluster")]
 pub use descriptor::manifests_sha256;
 pub use descriptor::MANIFEST_VERSION;
-pub(crate) use operator::{DroppedInputCounters, ProcessFunctionOperator};
+pub(crate) use operator::{DroppedInputCounters, KeyedStateSize, ProcessFunctionOperator};
 pub(crate) use schema::canonical_fields;
 
 pub(crate) const STATE_CODEC_VERSION: u32 = 4;
@@ -62,15 +61,15 @@ pub enum ProcessRuntime {
     NativeRust,
     /// Rust code in a separate worker process over the local reference transport.
     RemoteRust,
-    /// Python worker over the local loopback transport.
+    /// Python code in a separate worker process over the local transport.
     RemotePython {
         /// Function in the handler file that the worker calls.
         handler_function: String,
     },
 }
 
-/// What a record error does. A handler reports one in [`ProcessChanges::errors`]; a failed call,
-/// a lost worker or an invalid response always stops the pipeline.
+/// What a record error does. A handler reports one in [`ProcessChanges::errors`]; a failed call or
+/// an invalid response always stops the pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordErrorPolicy {

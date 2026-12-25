@@ -701,7 +701,10 @@ jobs:
             visibility_slo_mode: certify
             services: seaweedfs
           - label: Cluster ALO Python process function (gossip)
-            test: process_function::three_node_process_function_kill9_soak
+            # The second soak has every node's worker behind a Unix socket, run by the test.
+            test: >-
+              process_function::three_node_process_function_kill9_soak
+              process_function::three_node_sidecar_process_function_kill9_soak
             features: cluster,aws,kafka,process-remote
             candidate: "true"
             delivery: alo
@@ -830,12 +833,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --profile soak -p laminar-server --no-default-features --features "$SOAK_FEATURES" --test cluster_soak "$SOAK_TEST" -- --ignored --exact --nocapture --color never 2>&1 | tee join-soak.log
-          grep -Eq '^test result: ok\. 1 passed; 0 failed;' join-soak.log
+          for test in $SOAK_TESTS; do
+            log="join-soak-${test##*::}.log"
+            cargo test --profile soak -p laminar-server --no-default-features --features "$SOAK_FEATURES" --test cluster_soak "$test" -- --ignored --exact --nocapture --color never 2>&1 | tee "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log"
+          done
         env:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
           SOAK_FEATURES: ${{ matrix.features }}
-          SOAK_TEST: ${{ matrix.test }}
+          SOAK_TESTS: ${{ matrix.test }}
           LAMINAR_SOAK_KILLS: ${{ github.event.inputs.kills || '4' }}
           LAMINAR_SOAK_SINGLE_KILLS: ${{ github.event.inputs.kills || '4' }}
           LAMINAR_SOAK_SECONDS: ${{ github.event.inputs.seconds || '120' }}
@@ -886,7 +892,7 @@ jobs:
         with:
           name: join-${{ matrix.topology }}-${{ matrix.delivery }}-${{ matrix.discovery }}-logs
           path: |
-            join-soak.log
+            join-soak-*.log
             target/tmp/**/soak-*/*.log
           if-no-files-found: warn
           retention-days: 14

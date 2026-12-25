@@ -2157,6 +2157,42 @@ handler_file = "handler.py"
 }
 
 #[test]
+fn a_process_function_names_exactly_one_worker() {
+    use super::process_function::ProcessWorkerConfig;
+
+    let entry = |worker: &str| -> ProcessFunctionConfig {
+        toml::from_str(&format!(
+            "source = 'events'\noutput = 'activity'\nsource_sql = 'CREATE SOURCE events (id BIGINT)'\n\
+             manifest = 'manifest.json'\n{worker}"
+        ))
+        .unwrap()
+    };
+    let local = entry("handler_file = 'handler.py'");
+    let Ok(ProcessWorkerConfig::Local { python, .. }) = local.worker() else {
+        panic!("a handler file needs a local worker");
+    };
+    assert_eq!(python, std::path::Path::new("python"));
+    let external = entry("endpoint = 'unix:/run/worker.sock'");
+    assert!(matches!(
+        external.worker(),
+        Ok(ProcessWorkerConfig::External {
+            endpoint: "unix:/run/worker.sock"
+        })
+    ));
+    for worker in [
+        "",
+        "handler_file = 'handler.py'\nendpoint = 'unix:/run/worker.sock'",
+        "endpoint = 'http://127.0.0.1:50051'",
+        "endpoint = 'unix:worker.sock'",
+        "endpoint = 'unix://run/worker.sock'",
+        "endpoint = 'unix:/run/worker.sock'\npython = 'python3'",
+        "endpoint = 'unix:/run/worker.sock'\npython_paths = ['lib']",
+    ] {
+        assert!(entry(worker).worker().is_err(), "{worker}");
+    }
+}
+
+#[test]
 fn test_lookup_cache_ttl_rejects_fractional_seconds() {
     let toml = r#"
 [[lookup]]

@@ -109,8 +109,8 @@ own admitted paths. Feature flags and checkpoints alone do not give exactly-once
 
 ## Stateful process functions
 
-Embedded databases can register a trusted native Rust handler or a connected loopback Rust or
-Python worker before `start()`. Each function consumes one append-only event-time source and
+Embedded databases can register a trusted native Rust handler, or a Rust or Python worker on the
+same machine, before `start()`. Each function consumes one append-only event-time source and
 uses engine-owned keyed state and timers.
 
 A `NativeProcessFunction` gets a `ProcessCall`: up to `max_batch_rows` rows of any number of keys, or
@@ -143,8 +143,14 @@ above `max_input_bytes`, or a call above an output limit, is an error.
 A handler returns a `RecordError` for a record that it cannot process. By default
 the pipeline stops, and the error holds the reason and the event time of the record. With
 `RecordErrorPolicy::Skip` the function drops the row, or the timer that fired, counts it in
-`process_skipped_records_total{operator}` and goes on. An `Err` from the handler, a lost worker or an
-invalid response stops the pipeline under either policy.
+`process_skipped_records_total{operator}` and goes on. An `Err` from the handler or an invalid response
+stops the pipeline under either policy.
+
+A worker keeps no state, so one that is lost can be replaced while the pipeline runs.
+`LocalPythonWorker` starts a Python worker and restarts it, up to five times within a minute.
+`RemoteProcessClient::connect` reaches a worker that something else runs, on a Unix socket or a
+loopback port, and reconnects to it. A call that a lost worker did not answer is sent to the next
+one. If no answer arrives within the call's timeout, the pipeline stops and asks for a recovery.
 
 A late row is dropped. Its source counts it in `events_dropped_total`, and a function that finds a
 row older than its own watermark counts it in `process_late_rows_total{operator}`.

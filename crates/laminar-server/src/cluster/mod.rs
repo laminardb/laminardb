@@ -104,7 +104,7 @@ pub struct ClusterHandle {
     /// Persistent shutdown signal shared with [`Self::rebalance_tasks`].
     rebalance_shutdown: tokio_util::sync::CancellationToken,
     #[cfg(feature = "process-remote")]
-    process_workers: Vec<laminar_db::process_function::remote::LocalPythonWorker>,
+    process_workers: Vec<crate::process_functions::ProcessWorker>,
 }
 
 /// Stable numeric identity shared by cluster runtime and offline checkpoint validation.

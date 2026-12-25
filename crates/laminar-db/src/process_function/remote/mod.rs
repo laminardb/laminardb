@@ -1,7 +1,7 @@
 //! Bounded Arrow IPC over a versioned gRPC service.
 //!
-//! Each cluster owner connects to its own loopback worker. Authenticated nonlocal worker transport
-//! is unsupported.
+//! Each cluster node has a worker of its own on the same machine: a process that it starts itself, or
+//! one behind a Unix socket. A worker on another machine is not supported.
 
 use sha2::{Digest, Sha256};
 
@@ -12,6 +12,7 @@ use crate::error::DbError;
 mod client;
 mod codec;
 mod local_python;
+mod metrics;
 mod worker;
 
 #[cfg(test)]
@@ -19,6 +20,7 @@ mod tests;
 
 pub use client::RemoteProcessClient;
 pub use local_python::{read_manifest, LocalPythonWorker, LocalPythonWorkerConfig};
+pub(crate) use metrics::CallMetrics;
 pub use worker::RustReferenceWorker;
 
 #[allow(clippy::doc_markdown, clippy::default_trait_access)] // Generated tonic stubs.
