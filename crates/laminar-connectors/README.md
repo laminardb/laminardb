@@ -480,8 +480,9 @@ cluster too. List several mongos in `connection.uri`, so that the source goes on
   resume from an earlier checkpoint: rebuild the targets with fresh pipeline state. Adding a
   shard, moving chunks and an election within a shard are safe.
 - **A rebuild leaves out the existing documents.** A sharded cluster has no initial copy, so targets
-  rebuilt with fresh pipeline state hold only the changes made after the source opens. LaminarDB
-  cannot add the earlier changes, or the documents that do not change again.
+  rebuilt with fresh pipeline state hold only the changes made after the source first opens or, for
+  a source added to a running cluster, after the topology change was sealed. LaminarDB cannot add
+  the earlier changes, or the documents that do not change again.
 - **A quiet shard delays changes.** A mongos returns a change only once every shard has reached its
   time, and a shard without writes reaches it at its next no-op write, every 10 s by default. If
   that is too slow, start the members of every shard and of the config server with a shorter
