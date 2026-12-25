@@ -1,7 +1,8 @@
 # LaminarDB Helm chart
 
 This chart runs the [LaminarDB](https://laminardb.io) streaming SQL server on Kubernetes 1.25 or
-newer, as a single node or as a cluster. It is published as a plain HTTP Helm repository at
+newer, as a single node or as a cluster. [Python process functions](#python-process-functions) need
+Kubernetes 1.29. It is published as a plain HTTP Helm repository at
 `https://laminardb.io/charts`.
 
 The production checklist for the server itself (memory, checkpoints, security, monitoring) is at
@@ -340,6 +341,63 @@ The console token works the same way: the chart writes `console_token = "${LAMIN
 and fills the variable from `laminardb.consoleToken.existingSecret`, so the token never enters the
 ConfigMap. With `laminardb.configOverride`, include that line in your TOML yourself.
 
+## Python process functions
+
+Each entry of `processFunctions` adds a `[[process_function]]` section to the configuration and a
+sidecar container with its Python worker to every server pod. The two containers talk over a Unix
+socket. Kubernetes 1.29 or newer starts the worker before the server, restarts it on its own when it
+fails, and stops it after the server.
+
+Build an image from `laminardb/laminardb-process-worker` that adds your handler, and give the chart the
+function's manifest file:
+
+```yaml
+laminardb:
+  delivery: at_least_once
+
+persistence:
+  checkpoints:
+    enabled: true
+
+processFunctions:
+  - output: activity
+    source: events
+    sourceSql: |
+      CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL,
+        WATERMARK FOR ts AS ts - INTERVAL '5' SECOND)
+      FROM KAFKA ('bootstrap.servers' = 'kafka:9092', 'topic' = 'events', 'group.id' = 'activity')
+      FORMAT JSON
+    image: registry.example.com/activity-worker:1
+
+sinks:
+  - name: activity_out
+    pipeline: activity
+    connector: kafka
+    format: json
+    properties:
+      bootstrap.servers: "kafka:9092"
+      topic: activity
+```
+
+```bash
+helm install my-laminardb laminardb/laminardb -f values.yaml \
+  --set-file processFunctions[0].manifest=manifest.json
+```
+
+A worker that takes no more calls fails its liveness probe, and Kubernetes restarts it within about
+two minutes. Until then the pipeline keeps recovering from its last checkpoint. The worker is a
+separate container for `resources` too, so set them in its entry. With `laminardb.configOverride`,
+write the `[[process_function]]` section in your TOML yourself, with
+`endpoint = "unix:/run/laminardb/<output>.sock"` and `manifest = "<output>.manifest.json"`.
+
+To deploy another handler, manifest or worker image, stop every server pod first: a server refuses a
+worker with another manifest, and cluster nodes with different functions do not run together. Run
+`helm upgrade` with `--set replicaCount=0`, wait until the pods are gone, and run it again with the
+new files and your usual `replicaCount`. The function continues from the last checkpoint. See
+[changing a handler](../../../python/laminardb_process/README.md#changing-a-handler) for what may
+change, and [running the worker](../../../python/laminardb_process/README.md#running-the-worker) for
+its behaviour and metrics.
+
 ## Logs
 
 The server writes plain-text logs to standard output with ANSI colour codes. Add `NO_COLOR=1`
@@ -442,6 +500,7 @@ Every value is in [`values.yaml`](values.yaml). The main ones:
 | `laminardb.cluster.discovery.seeds` | `[]` | Empty generates one seed per replica from the headless Service. |
 | `laminardb.cluster.discovery.advertiseHost` | `""` | Empty uses the pod's headless-Service DNS name. Leave it empty. |
 | `sources`, `lookups`, `pipelines`, `sinks` | `[]` | Rendered into `[[source]]`, `[[lookup]]`, `[[pipeline]]` and `[[sink]]` sections. A lookup `strategy` is `replicated` or `on-demand`. The chart does not render `[[lookup.schema]]`, which the server requires, so a lookup given in `lookups` cannot start: define lookups in `laminardb.configOverride` or with `CREATE LOOKUP TABLE` through the SQL API. A pipeline has only `name` and `sql`; `parallelism` is ignored. |
+| `processFunctions` | `[]` | Python process functions, each with `output`, `source`, `sourceSql`, `manifest` and `image`, and optionally `handlerFile` (`handler.py`), `maxInFlight` (2), `timeout` (`15s`), `resources`, `env` and `envFrom` (see [Python process functions](#python-process-functions)). |
 | `service.type` | `ClusterIP` | |
 | `service.httpPort` | `8080` | Service port for HTTP. |
 | `service.pgPort` | `5432` | Service port for pgwire. |
@@ -467,14 +526,15 @@ Every value is in [`values.yaml`](values.yaml). The main ones:
 | `extraVolumes`, `extraVolumeMounts` | `[]` | Extra volumes. |
 
 Some server settings have no chart value: object-store settings in `[checkpoint.storage]`, memory
-and queue limits, idle and stall timeouts, cluster TLS, failure domains, `[supervision]`, process
-functions, AI providers and raw `sql`. Set them through `laminardb.configOverride`.
+and queue limits, idle and stall timeouts, cluster TLS, failure domains, `[supervision]`, AI
+providers and raw `sql`. Set them through `laminardb.configOverride`.
 
 The chart stops at render time when:
 
 - cluster mode uses `best_effort` delivery;
 - cluster mode has `terminationGracePeriodSeconds` below `drainTimeoutSeconds + 60`;
 - cluster mode combines autoscaling with static discovery;
-- `at_least_once` or `exactly_once` uses a `file://` checkpoint URL without the checkpoint volume.
+- `at_least_once` or `exactly_once` uses a `file://` checkpoint URL without the checkpoint volume;
+- `processFunctions` is set on Kubernetes older than 1.29.
 
 The `ci/` values files are render tests for the chart's CI, not deployment examples.

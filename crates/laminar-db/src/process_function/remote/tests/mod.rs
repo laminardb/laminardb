@@ -12,6 +12,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use prost::Message;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tonic::Code;
 
 use super::codec::{decode_batch, encode_batch, encode_call};
 use super::wire::{self, process_worker_client::ProcessWorkerClient};
@@ -183,10 +184,8 @@ async fn assert_accumulates(client: &RemoteProcessClient) {
 async fn assert_refuses_invalid_calls(endpoint: &str, descriptor: &ProcessFunctionDescriptor) {
     let mut other = descriptor.clone();
     other.implementation_digest = "c".repeat(64);
-    let client = RemoteProcessClient::connect_loopback(endpoint, other, 1, TIMEOUT)
-        .await
-        .unwrap();
-    let error = client.invoke(&one_row_call("alpha")).await.unwrap_err();
+    let client = RemoteProcessClient::connect(endpoint, other.clone(), 1, TIMEOUT).await;
+    let error = client.err().unwrap();
     assert!(error.to_string().contains("different manifests"), "{error}");
 
     let mut worker = ProcessWorkerClient::connect(endpoint.to_string())
@@ -204,15 +203,24 @@ async fn assert_refuses_invalid_calls(endpoint: &str, descriptor: &ProcessFuncti
         activations: None,
         ..valid.clone()
     };
-    for (name, call) in [
-        ("truncated", truncated),
-        ("another schema", another_schema),
-        ("no activations", empty),
+    let another_manifest = wire::Call {
+        manifest_sha256: manifest_sha256(&other).unwrap().to_vec(),
+        ..valid.clone()
+    };
+    for (name, call, refusal) in [
+        ("truncated", truncated, Code::InvalidArgument),
+        ("another schema", another_schema, Code::InvalidArgument),
+        ("no activations", empty, Code::InvalidArgument),
+        (
+            "another manifest",
+            another_manifest,
+            Code::FailedPrecondition,
+        ),
     ] {
         let mut request = tonic::Request::new(call);
         request.set_timeout(TIMEOUT);
         let reply = worker.invoke(request).await;
-        let is_refused = reply.is_err_and(|status| status.code() == tonic::Code::InvalidArgument);
+        let is_refused = reply.is_err_and(|status| status.code() == refusal);
         assert!(is_refused, "{name}");
     }
     assert!(worker.invoke(valid).await.is_ok());
@@ -227,8 +235,16 @@ struct RustWorker {
 
 impl RustWorker {
     async fn start(handler: Arc<dyn NativeProcessFunction>, max_in_flight: usize) -> Self {
-        let worker = RustReferenceWorker::new(descriptor(), handler, max_in_flight).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::serve(listener, handler, max_in_flight)
+    }
+
+    fn serve(
+        listener: TcpListener,
+        handler: Arc<dyn NativeProcessFunction>,
+        max_in_flight: usize,
+    ) -> Self {
+        let worker = RustReferenceWorker::new(descriptor(), handler, max_in_flight).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let shutdown = CancellationToken::new();
         let server = tokio::spawn(worker.serve_loopback(listener, shutdown.clone()));
@@ -240,7 +256,7 @@ impl RustWorker {
     }
 
     async fn connect(&self) -> RemoteProcessClient {
-        RemoteProcessClient::connect_loopback(&self.endpoint, descriptor(), 1, TIMEOUT)
+        RemoteProcessClient::connect(&self.endpoint, descriptor(), 1, TIMEOUT)
             .await
             .unwrap()
     }
@@ -354,10 +370,23 @@ fn a_message_holds_the_null_state_of_new_keys() {
 }
 
 #[tokio::test]
-async fn remote_client_rejects_nonloopback_plaintext() {
-    let endpoint = "http://192.0.2.1:5000";
-    let client = RemoteProcessClient::connect_loopback(endpoint, descriptor(), 1, TIMEOUT).await;
-    assert!(client.is_err());
+async fn a_client_connects_only_on_its_own_machine() {
+    for endpoint in [
+        "http://192.0.2.1:5000",
+        "http://localhost:5000",
+        "http://127.0.0.1:5000/path",
+        "https://127.0.0.1:5000",
+        "unix:worker.sock",
+        "unix://run/worker.sock",
+        "/run/worker.sock",
+    ] {
+        let client = RemoteProcessClient::connect(endpoint, descriptor(), 1, TIMEOUT).await;
+        let error = client.err().unwrap();
+        assert!(
+            matches!(error, DbError::Unsupported(_)),
+            "{endpoint}: {error}"
+        );
+    }
 }
 
 struct BlockingOnceHandler {
@@ -388,9 +417,9 @@ async fn a_call_waits_for_the_handler_of_a_cancelled_call() {
         calls: AtomicUsize::new(0),
     });
     let worker = RustWorker::start(handler.clone(), 1).await;
-    let client = worker.connect().await;
+    let client = Arc::new(worker.connect().await);
     let first = tokio::spawn({
-        let client = client.clone();
+        let client = Arc::clone(&client);
         async move { client.invoke(&one_row_call("alpha")).await }
     });
     started_rx.await.unwrap();
@@ -409,6 +438,68 @@ async fn a_call_waits_for_the_handler_of_a_cancelled_call() {
     release_tx.send(()).unwrap();
     assert_eq!(second.await.unwrap().timers.len(), 1);
     assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
+    worker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_a_lost_worker_did_not_answer_is_sent_to_the_next_one() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let handler = Arc::new(BlockingOnceHandler {
+        started: std::sync::Mutex::new(Some(started_tx)),
+        release: std::sync::Mutex::new(release_rx),
+        calls: AtomicUsize::new(0),
+    });
+    // Shutting its runtime down breaks the worker's connections, as the end of its process does.
+    let process = tokio::runtime::Runtime::new().unwrap();
+    let start = RustWorker::start(handler.clone(), 1);
+    let lost = process.spawn(start).await.unwrap();
+    let client = lost.connect().await;
+    let address = lost.endpoint.strip_prefix("http://").unwrap();
+
+    let call = one_row_call("alpha");
+    let (answer, next) = tokio::join!(client.invoke(&call), async {
+        started_rx.await.unwrap();
+        process.shutdown_background();
+        let listener = loop {
+            match TcpListener::bind(address).await {
+                Ok(listener) => break listener,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        RustWorker::serve(listener, handler.clone(), 1)
+    });
+    assert_eq!(answer.unwrap().timers.len(), 1);
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
+    release_tx.send(()).unwrap();
+    next.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_got_a_call_just_before_its_deadline_is_not_unresponsive() {
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let handler = Arc::new(BlockingOnceHandler {
+        started: std::sync::Mutex::new(None),
+        release: std::sync::Mutex::new(release_rx),
+        calls: AtomicUsize::new(0),
+    });
+    let worker = RustWorker::start(handler, 1).await;
+    let timeout = Duration::from_secs(2);
+    let (client, connection) = RemoteProcessClient::disconnected(descriptor(), 1, timeout).unwrap();
+    let restarted = client.connect_worker(&worker.endpoint).await.unwrap();
+    let unresponsive = restarted.unresponsive.clone();
+    let call = one_row_call("alpha");
+
+    let (late, _) = tokio::join!(client.invoke(&call), async {
+        tokio::time::sleep(timeout * 3 / 4).await;
+        connection.send_replace(Some(restarted))
+    });
+    assert!(late.is_err());
+    assert!(!unresponsive.is_cancelled());
+
+    assert!(client.invoke(&call).await.is_err());
+    assert!(unresponsive.is_cancelled());
+    release_tx.send(()).unwrap();
     worker.stop().await;
 }
 

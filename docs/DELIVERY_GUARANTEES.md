@@ -222,12 +222,14 @@ and counted; [stateful process functions](../crates/laminar-db/README.md#statefu
 rows can become late on a replay.
 
 `three_node_process_function_kill9_soak` runs a Python function between two Kafka topics on three
-nodes, each with its own worker. The leader and each follower are hard-killed inside a checkpoint, the
-leader is frozen until it is fenced, one node loses its worker, and a node leaves on SIGTERM and
-rejoins while one partition is silent for longer than the idle timeout. A node with a new handler is
-then refused beside the running ones, and all three continue the state with it after a full stop.
-Every account must have ticked for each second of event time, and its last tick must hold every
-produced row once.
+nodes, each with its own worker. `three_node_sidecar_process_function_kill9_soak` runs the same with
+workers that the servers did not start, each behind a Unix socket. The leader and each follower are
+hard-killed inside a checkpoint, the leader is frozen until it is fenced, and one node loses its
+worker, which must be replaced without a recovery. In the second soak a worker also stays away until
+its calls time out, and the cluster must go on once it is back. A node leaves on SIGTERM and rejoins while one
+partition is silent for longer than the idle timeout. A node with a new handler is then refused
+beside the running ones, and all three continue the state with it after a full stop. Every account
+must have ticked for each second of event time, and its last tick must hold every produced row once.
 
 ## Evidence for cluster at-least-once sinks
 

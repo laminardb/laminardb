@@ -411,7 +411,10 @@ fn serving_gate_failure(
     } else if !process_lease.is_live() {
         Some("stable node identity lease was lost before HTTP serving authority opened".into())
     } else if process_worker_exited {
-        Some("process worker exited before HTTP serving authority opened".into())
+        Some(
+            "the worker of a process function did not stay up before HTTP serving authority opened"
+                .into(),
+        )
     } else if let Err(error) = pgwire {
         Some(format!("PostgreSQL wire listener could not start: {error}"))
     } else if !app_state.open_startup_gate() {

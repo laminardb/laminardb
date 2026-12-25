@@ -1,19 +1,24 @@
-//! Three-node at-least-once soak of a Python process function between two Kafka topics. Every node
-//! supervises its own worker and runs the function for the accounts it owns. The handler adds each
-//! row to its account's total and ticks once for every second of event time that passes.
+//! Three-node at-least-once soaks of a Python process function between two Kafka topics. Every node
+//! has its own worker and runs the function for the accounts it owns. In one soak the servers run the
+//! workers, in the other they are separate processes behind Unix sockets, as sidecars are. The
+//! handler adds each row to its account's total and ticks once for every second of event time that
+//! passes.
 //!
 //! The leader and followers are hard-killed inside a checkpoint, the leader is then frozen until it
-//! is fenced, one node loses its worker, and a node leaves on SIGTERM and rejoins while one input
-//! partition is silent past the idle timeout. A node that then starts with a new handler must be
-//! refused beside the running ones, and all nodes must continue with it after a full stop. At the
-//! end each account must have ticked for every second, up to the same last one, and that tick must
-//! hold every produced row once, although rows are replayed after a fault. A row sent behind the
-//! watermark must be counted and added to nothing, and no killed server may leave its worker behind.
+//! is fenced, and one node loses its worker and must go on without a recovery. A sidecar then stays
+//! away until calls time out, and the cluster must go on once it is back. A node leaves on SIGTERM
+//! and rejoins while one input partition is silent past the idle timeout. A node that then starts
+//! with a new handler must be refused beside the running ones, and all nodes must continue with it
+//! after a full stop. At the end each account must have ticked for every second, up to the same
+//! last one, and that tick must hold every produced row once, although rows are replayed after a
+//! fault. A row sent behind the watermark must be counted and added to nothing, and no killed
+//! server may leave its worker behind.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
 //!   --features cluster,aws,kafka,process-remote --test cluster_soak \
 //!   process_function::three_node_process_function_kill9_soak -- --ignored --exact --nocapture
+//! # or process_function::three_node_sidecar_process_function_kill9_soak
 //! ```
 //!
 //! `LAMINAR_PROCESS_PYTHON` names a Python that has `python/laminardb_process/requirements.lock`
@@ -21,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -58,11 +63,16 @@ const TICK_MS: i64 = 1_000;
 const WATERMARK_DELAY_MS: i64 = 60_000;
 /// How far the closing rows take the watermark past the last row.
 const CLOSING_GAP_MS: i64 = 30_000;
+/// Stands for the id of each node in the configuration that all nodes share.
+const NODE_ID: &str = "@node@";
+/// A container runtime needs some time to notice an exit and start the container again.
+const SIDECAR_RESTART_DELAY: Duration = Duration::from_secs(1);
 /// Its rows only take the watermark past every other row.
 const CLOSING_ACCOUNT: &str = "closing";
 const LATE_ROWS: i64 = 100;
 /// Grows on every node whose function publishes.
 const EVENTS_EMITTED: &str = "laminardb_events_emitted_total";
+const RECOVERIES: &str = "laminardb_coordinated_recoveries_total";
 const LATE_ROW_COUNTERS: [&str; 2] = [
     "laminardb_events_dropped_total",
     "laminardb_process_late_rows_total",
@@ -113,6 +123,16 @@ def _publish(accounts, totals, ticked, times):
 #[test]
 #[ignore = "spawns 3 real laminardb processes and their Python workers with Kafka and S3"]
 fn three_node_process_function_kill9_soak() {
+    process_function_soak(|_| Workers::Supervised);
+}
+
+#[test]
+#[ignore = "spawns 3 real laminardb processes and their Python sidecars with Kafka and S3"]
+fn three_node_sidecar_process_function_kill9_soak() {
+    process_function_soak(Workers::sidecars);
+}
+
+fn process_function_soak(start_workers: impl FnOnce(&Path) -> Workers) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
             .unwrap_or_else(|error| panic!("invalid soak server executable: {error}")),
@@ -140,6 +160,7 @@ fn three_node_process_function_kill9_soak() {
     std::fs::create_dir(&log_dir).expect("create exclusive soak log directory");
     eprintln!("soak: process function node logs in {}", log_dir.display());
     let manifest = write_handler(dir.path(), HANDLER);
+    let mut workers = start_workers(&manifest);
     let mut nodes = cluster_nodes(
         &executable,
         dir.path(),
@@ -147,8 +168,13 @@ fn three_node_process_function_kill9_soak() {
         &settings,
         &scoped_soak_storage_url("LAMINAR_SOAK_CHECKPOINT_URL", &run_id, "checkpoints"),
         "",
-        &workload(&topics, dir.path(), &manifest),
+        &workload(&topics, &manifest, &workers.settings(dir.path())),
     );
+    for node in &nodes {
+        let config = std::fs::read_to_string(&node.config_path).expect("read the node config");
+        let config = config.replace(NODE_ID, &node.id.to_string());
+        std::fs::write(&node.config_path, config).expect("write the node config");
+    }
     let mut writer = AccountWriter::spawn(&topics, settings.rps);
     let ticks = TickReader::spawn(&topics);
 
@@ -182,10 +208,13 @@ fn three_node_process_function_kill9_soak() {
             latest,
         );
     }
-    latest = lose_a_worker(&mut nodes, &mut writer, &manifest, &settings, latest);
+    latest = lose_a_worker(&mut nodes, &mut workers, &manifest, &settings, latest);
+    if let Workers::Sidecars(sidecars) = &mut workers {
+        latest = outlast_a_sidecar_outage(&mut nodes, &mut sidecars[0], &settings, latest);
+    }
     latest = rescale_with_a_silent_partition(&mut nodes, &mut writer, &ticks, &settings, latest);
     write_handler(dir.path(), &format!("{HANDLER}\n# The second version.\n"));
-    latest = upgrade_the_handler(&mut nodes, &mut writer, &settings, latest);
+    latest = upgrade_the_handler(&mut nodes, &mut workers, &mut writer, &settings, latest);
     require_one_worker_per_node(&manifest);
 
     drop_late_rows(&nodes, &writer);
@@ -226,36 +255,83 @@ fn three_node_process_function_kill9_soak() {
     );
 }
 
-/// Kill one node's worker, require its server to stop itself with an error, and start it again.
+/// Kill one node's worker under load. The node must go on with the next one, without a recovery.
 fn lose_a_worker(
     nodes: &mut [Node],
-    writer: &mut AccountWriter,
+    workers: &mut Workers,
     manifest: &Path,
     settings: &SoakSettings,
     latest: DurableCheckpointStatus,
 ) -> DurableCheckpointStatus {
+    let recoveries = per_node(nodes, RECOVERIES);
     let server = nodes[0].child.as_ref().expect("the server runs").id();
-    let workers = processes(&["-P", &server.to_string(), "-f"], manifest);
-    let [worker] = workers[..] else {
-        panic!("node 0 must supervise one worker, not {workers:?}");
+    let restarted = match workers {
+        Workers::Supervised => {
+            let children = || processes(&["-P", &server.to_string(), "-f"], manifest);
+            let [worker] = children()[..] else {
+                panic!("node 0 must run one worker, not {:?}", children());
+            };
+            signal(worker, "KILL");
+            wait_for(
+                "node 0 to restart its worker",
+                Duration::from_secs(10),
+                || matches!(children()[..], [restarted] if restarted != worker),
+            );
+            1.0
+        }
+        Workers::Sidecars(sidecars) => {
+            sidecars[0].stop();
+            std::thread::sleep(SIDECAR_RESTART_DELAY);
+            sidecars[0].start();
+            0.0
+        }
     };
-    signal(worker, "KILL");
-    let status = wait_for_exit(&mut nodes[0], settings.recovery_ceiling);
-    assert!(!status.success(), "a server without its worker must fail");
-    let survived = wait_for_converged_durable_checkpoint(
+    let progressed = wait_for_converged_durable_checkpoint(
         nodes,
         Instant::now() + settings.recovery_ceiling,
-        "survivor progress after a node lost its worker",
+        "progress after a node lost its worker",
         Some(latest),
     );
-    rejoin(
+    assert_eq!(
+        nodes[0].metric("laminardb_process_worker_restarts_total"),
+        Some(restarted)
+    );
+    assert_eq!(
+        per_node(nodes, RECOVERIES),
+        recoveries,
+        "a lost worker must not start a recovery"
+    );
+    eprintln!("soak: node 0 went on after it lost its worker");
+    progressed
+}
+
+/// Keep one node without its sidecar until calls have timed out and the cluster has recovered without
+/// it. The cluster must go on once the sidecar is back.
+fn outlast_a_sidecar_outage(
+    nodes: &mut [Node],
+    sidecar: &mut Sidecar,
+    settings: &SoakSettings,
+    latest: DurableCheckpointStatus,
+) -> DurableCheckpointStatus {
+    let recoveries = per_node(nodes, RECOVERIES);
+    sidecar.stop();
+    wait_for(
+        "a recovery while node 0 has no worker",
+        2 * settings.recovery_ceiling,
+        || {
+            assert_running_nodes(nodes);
+            per_node(nodes, RECOVERIES) != recoveries
+        },
+    );
+    sidecar.start();
+    let progressed = wait_for_converged_durable_checkpoint(
         nodes,
-        &mut || writer.assert_running(),
-        0,
-        settings,
-        EVENTS_EMITTED,
-        survived,
-    )
+        Instant::now() + settings.recovery_ceiling,
+        "progress after a sidecar outage",
+        Some(latest),
+    );
+    eprintln!("soak: the cluster went on after a sidecar outage");
+    progressed
 }
 
 /// Stop one node with SIGTERM, keep a partition silent until it no longer holds the watermark, and
@@ -307,12 +383,14 @@ fn rescale_with_a_silent_partition(
 /// every node and require all of them to continue the state with it.
 fn upgrade_the_handler(
     nodes: &mut [Node],
+    workers: &mut Workers,
     writer: &mut AccountWriter,
     settings: &SoakSettings,
     latest: DurableCheckpointStatus,
 ) -> DurableCheckpointStatus {
     let upgraded = nodes.len() - 1;
     terminate(&mut nodes[upgraded], settings);
+    workers.load_new_handler(upgraded);
     let permit = nodes[upgraded].verify_executable_for_spawn();
     let logged = nodes[upgraded].log_len();
     nodes[upgraded].spawn(permit);
@@ -340,6 +418,7 @@ fn upgrade_the_handler(
     // The last nodes report an error, because nobody is left to take their keys.
     for node in &mut nodes[..upgraded] {
         wait_for_exit(node, settings.recovery_ceiling);
+        workers.load_new_handler(node.id);
     }
     let logged = nodes.iter().map(Node::log_len).collect::<Vec<_>>();
     let resumed = boot(
@@ -419,6 +498,90 @@ fn processes(options: &[&str], manifest: &Path) -> Vec<u32> {
         .collect()
 }
 
+enum Workers {
+    /// Each server runs its own.
+    Supervised,
+    /// They run beside the servers, one for each node.
+    Sidecars(Vec<Sidecar>),
+}
+
+impl Workers {
+    fn sidecars(manifest: &Path) -> Self {
+        let dir = manifest.parent().expect("the directory of this run");
+        let sidecar = |node: usize| {
+            let mut command = Command::new(python());
+            let socket = sidecar_socket(dir, &node.to_string());
+            command
+                .args(["-m", "laminardb_process.worker", "--bind", &socket])
+                .arg("--manifest")
+                .arg(manifest)
+                .arg("--handler-file")
+                .arg(dir.join("account_ticks.py"))
+                .env("PYTHONPATH", python_sdk())
+                .stdout(Stdio::null());
+            let child = command.spawn().expect("start a sidecar");
+            Sidecar { command, child }
+        };
+        Self::Sidecars((0..NODES).map(sidecar).collect())
+    }
+
+    /// The worker's part of the process function's configuration. `NODE_ID` stands for the node.
+    fn settings(&self, dir: &Path) -> String {
+        match self {
+            Self::Supervised => format!(
+                "handler_file = \"{}/account_ticks.py\"\npython = \"{}\"\npython_paths = [\"{}\"]",
+                dir.display(),
+                python(),
+                python_sdk().display()
+            ),
+            Self::Sidecars(_) => format!("endpoint = \"{}\"", sidecar_socket(dir, NODE_ID)),
+        }
+    }
+
+    /// A server loads the handler when it starts, but a sidecar has to restart.
+    fn load_new_handler(&mut self, node: usize) {
+        if let Self::Sidecars(sidecars) = self {
+            sidecars[node].stop();
+            sidecars[node].start();
+        }
+    }
+}
+
+struct Sidecar {
+    command: Command,
+    child: Child,
+}
+
+impl Sidecar {
+    fn stop(&mut self) {
+        self.child.kill().expect("kill a sidecar");
+        self.child.wait().expect("reap a sidecar");
+    }
+
+    fn start(&mut self) {
+        self.child = self.command.spawn().expect("start a sidecar");
+    }
+}
+
+impl Drop for Sidecar {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn sidecar_socket(dir: &Path, node: &str) -> String {
+    format!("unix:{}/worker-{node}.sock", dir.display())
+}
+
+fn python() -> String {
+    std::env::var("LAMINAR_PROCESS_PYTHON").unwrap_or_else(|_| "python3".into())
+}
+
+fn python_sdk() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python/laminardb_process")
+}
+
 #[derive(Clone)]
 struct Topics {
     brokers: String,
@@ -476,9 +639,7 @@ fn write_handler(dir: &Path, handler: &str) -> PathBuf {
         .expect("the manifest path as its worker shows it")
 }
 
-fn workload(topics: &Topics, dir: &Path, manifest: &Path) -> String {
-    let python = std::env::var("LAMINAR_PROCESS_PYTHON").unwrap_or_else(|_| "python3".into());
-    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python/laminardb_process");
+fn workload(topics: &Topics, manifest: &Path, worker: &str) -> String {
     let Topics {
         brokers,
         input,
@@ -497,9 +658,7 @@ FROM KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{input}', 'group.id' =
   'startup.mode' = 'earliest') FORMAT JSON
 """
 manifest = "{manifest}"
-handler_file = "{dir}/account_ticks.py"
-python = "{python}"
-python_paths = ["{sdk}"]
+{worker}
 
 [[sink]]
 name = "ticks_out"
@@ -512,8 +671,6 @@ topic = "{output}"
 "#,
         delay = WATERMARK_DELAY_MS / 1_000,
         manifest = manifest.display(),
-        dir = dir.display(),
-        sdk = sdk.display(),
     )
 }
 

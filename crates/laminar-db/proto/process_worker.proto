@@ -5,8 +5,18 @@ package laminar.process.v2;
 // One call carries rows or due timers of many keys, with the state of each key. The host alone owns
 // state: the worker proposes changes, and the host applies all of them or none.
 service ProcessWorker {
+  // The host asks when it connects whether the worker runs the same manifest. It also waits this way
+  // for a worker that still starts.
+  rpc Check(CheckRequest) returns (CheckReply);
+  // The host sends a call again when the worker is lost before it answers.
   rpc Invoke(Call) returns (Reply);
 }
+
+message CheckRequest {
+  bytes manifest_sha256 = 1;
+}
+
+message CheckReply {}
 
 message Call {
   bytes manifest_sha256 = 1;

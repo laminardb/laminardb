@@ -50,3 +50,6 @@ jobs:
 
       - name: Template with full values
         run: helm template laminardb deploy/helm/laminardb -f deploy/helm/laminardb/ci/full-values.yaml
+
+      - name: Template with process function values
+        run: helm template laminardb deploy/helm/laminardb -f deploy/helm/laminardb/ci/process-function-values.yaml

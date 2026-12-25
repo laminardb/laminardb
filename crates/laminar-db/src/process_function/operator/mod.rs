@@ -34,6 +34,12 @@ struct OperatorFrame {
     shuffle: Option<execution::shuffle::Checkpoint>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KeyedStateSize {
+    pub(crate) keys: usize,
+    pub(crate) timers: usize,
+}
+
 /// Vnode-partitioned authoritative state for one process function.
 pub(crate) struct ProcessFunctionOperator {
     descriptor: ProcessFunctionDescriptor,

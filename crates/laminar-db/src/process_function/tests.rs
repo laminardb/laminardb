@@ -2611,6 +2611,7 @@ pub(crate) mod remote_pipeline {
     use crate::process_function::remote::{
         LocalPythonWorker, LocalPythonWorkerConfig, RemoteProcessClient, RustReferenceWorker,
     };
+    use crate::process_function::{KeyedRows, ProcessCall};
 
     pub(crate) async fn worker_client(
         descriptor: ProcessFunctionDescriptor,
@@ -2626,14 +2627,10 @@ pub(crate) mod remote_pipeline {
         let worker = RustReferenceWorker::new(descriptor.clone(), handler, 4).unwrap();
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(worker.serve_loopback(listener, shutdown.clone()));
-        let client = RemoteProcessClient::connect_loopback(
-            &format!("http://{address}"),
-            descriptor,
-            4,
-            timeout,
-        )
-        .await
-        .unwrap();
+        let client =
+            RemoteProcessClient::connect(&format!("http://{address}"), descriptor, 4, timeout)
+                .await
+                .unwrap();
         (Arc::new(client), shutdown, task)
     }
 
@@ -2712,17 +2709,23 @@ pub(crate) mod remote_pipeline {
         .unwrap()
     }
 
+    /// A worker that exits at the second input as often as `crashes` says. Also returns the file with
+    /// the count of crashes that are left.
     fn crash_on_second_python_config(
         python: &str,
         directory: &Path,
+        crashes: usize,
     ) -> (LocalPythonWorkerConfig, std::path::PathBuf) {
-        let crash_marker = directory.join("crash-on-second-input");
-        std::fs::write(&crash_marker, []).unwrap();
-        let marker_literal = serde_json::to_string(&crash_marker.to_string_lossy()).unwrap();
+        let crashes_left = directory.join("crashes-left");
+        std::fs::write(&crashes_left, crashes.to_string()).unwrap();
+        let crashes_literal = serde_json::to_string(&crashes_left.to_string_lossy()).unwrap();
         let handler = format!(
             r#"import os
+from pathlib import Path
 import pyarrow as pa
 from laminardb_process import ActivationRows, Changes
+
+CRASHES_LEFT = Path({crashes_literal})
 
 OUTPUT_SCHEMA = pa.schema([
     pa.field("key", pa.utf8(), nullable=False),
@@ -2732,8 +2735,9 @@ OUTPUT_SCHEMA = pa.schema([
 
 def handle(call):
     amounts = call.rows.column("amount").to_pylist()
-    if 50 in amounts and os.path.exists({marker_literal}):
-        os.remove({marker_literal})
+    crashes_left = int(CRASHES_LEFT.read_text())
+    if 50 in amounts and crashes_left > 0:
+        CRASHES_LEFT.write_text(str(crashes_left - 1))
         os._exit(47)
     totals_by_key = call.state.column("total").to_pylist()
     totals = []
@@ -2749,7 +2753,7 @@ def handle(call):
 "#
         );
         let config = python_test_handler_config(python, directory, &handler);
-        (config, crash_marker)
+        (config, crashes_left)
     }
 
     fn python_test_handler_config(
@@ -2774,7 +2778,6 @@ def handle(call):
         config
     }
 
-    #[cfg(feature = "files")]
     fn pending_invocation_python_config(python: &str, directory: &Path) -> LocalPythonWorkerConfig {
         let entered =
             serde_json::to_string(&directory.join("invocation-entered").to_string_lossy()).unwrap();
@@ -4052,64 +4055,79 @@ def handle(call):
 
     #[cfg(any(unix, windows))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn crashed_python_worker_restores_database_checkpoint() {
+    async fn a_killed_python_worker_is_replaced_under_a_running_database() {
         let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
             return;
         };
         let directory = tempfile::tempdir().unwrap();
-        let worker = LocalPythonWorker::start(python_config(python.clone()))
+        let worker = LocalPythonWorker::start(python_config(python))
             .await
             .unwrap();
-        let first = checkpointed_python_database(directory.path(), &worker).await;
-        let mut portal = first
+        let db = checkpointed_python_database(directory.path(), &worker).await;
+        let mut portal = db
             .open_subscription("activity", None, SubscribeStart::Tail)
             .await
             .unwrap();
-        first
-            .source_untyped("events")
-            .unwrap()
-            .push_arrow(python_input("a", 60, 100_000))
-            .unwrap();
+        let events = db.source_untyped("events").unwrap();
+        events.push_arrow(python_input("a", 60, 100_000)).unwrap();
         assert_eq!(next_process_total(&mut portal).await, 60);
-        first.checkpoint().await.unwrap();
 
-        kill_python_worker(worker.process_id());
-        tokio::time::timeout(Duration::from_secs(5), worker.wait_for_exit())
-            .await
-            .unwrap();
-        assert!(!worker.is_alive());
-        let error = worker.shutdown().await.err().unwrap();
-        assert!(error.to_string().contains("exited unexpectedly"), "{error}");
-        first.shutdown().await.unwrap();
-        drop(portal);
-        drop(first);
+        let killed = worker.process_id();
+        kill_python_worker(killed);
+        events.push_arrow(python_input("a", 50, 100_050)).unwrap();
+        assert_eq!(next_process_total(&mut portal).await, 110);
+        assert_ne!(worker.process_id(), killed);
+        assert!(worker.is_alive());
+        assert!(db.checkpoint().await.unwrap().success);
+        assert!(db.last_fault().is_none());
+        db.shutdown().await.unwrap();
+        worker.shutdown().await.unwrap();
+    }
 
-        let replacement = LocalPythonWorker::start(python_config(python))
-            .await
-            .unwrap();
-        let restored = checkpointed_python_database(directory.path(), &replacement).await;
-        let mut restored_portal = restored
-            .open_subscription("activity", None, SubscribeStart::Tail)
-            .await
-            .unwrap();
-        restored
-            .source_untyped("events")
-            .unwrap()
-            .push_arrow(python_input("a", 50, 100_050))
-            .unwrap();
-        assert_eq!(next_process_total(&mut restored_portal).await, 110);
-        restored.shutdown().await.unwrap();
-        replacement.shutdown().await.unwrap();
+    #[tokio::test]
+    async fn a_python_worker_that_leaves_a_call_unanswered_is_replaced() {
+        let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = pending_invocation_python_config(&python, directory.path());
+        config.max_in_flight = 1;
+        config.timeout = Duration::from_secs(3);
+        let worker = LocalPythonWorker::start(config).await.unwrap();
+        let client = worker.client();
+        let state_schema = Arc::clone(&client.descriptor().state_schema);
+        let call = ProcessCall::Rows(KeyedRows {
+            rows: python_input("a", 50, 100_000),
+            key_indices: vec![0],
+            state: RecordBatch::try_new(
+                Arc::clone(&state_schema),
+                vec![arrow::array::new_null_array(
+                    state_schema.field(0).data_type(),
+                    1,
+                )],
+            )
+            .unwrap(),
+        });
+        let stuck = worker.process_id();
+        let error = client.invoke(&call).await.unwrap_err();
+        assert!(matches!(error, DbError::Pipeline(_)), "{error}");
+        assert!(error.to_string().contains("timed out"), "{error}");
+
+        std::fs::write(directory.path().join("release-invocation"), []).unwrap();
+        client.invoke(&call).await.unwrap();
+        assert_ne!(worker.process_id(), stuck);
+        worker.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn replayable_source_replays_pending_input_after_python_worker_exit() {
+    async fn replayable_source_replays_pending_input_once_the_python_worker_was_given_up() {
         let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
             return;
         };
         let directory = tempfile::tempdir().unwrap();
-        let (worker_config, crash_marker) =
-            crash_on_second_python_config(&python, directory.path());
+        // One for the first process and one for each restart that the supervisor allows.
+        let (worker_config, crashes_left) =
+            crash_on_second_python_config(&python, directory.path(), 6);
 
         let source = ReplaySourceControl::new();
         let worker = LocalPythonWorker::start(worker_config.clone())
@@ -4126,22 +4144,18 @@ def handle(call):
         assert!(checkpoint.success, "{checkpoint:?}");
 
         source.release();
-        tokio::time::timeout(Duration::from_secs(10), worker.wait_for_exit())
+        tokio::time::timeout(Duration::from_secs(15), worker.wait_for_exit())
             .await
-            .expect("Python worker did not exit during the uncheckpointed invocation");
-        assert!(!crash_marker.exists());
-        assert!(worker.shutdown().await.is_err());
+            .expect("the supervisor did not give up on the Python worker");
+        assert_eq!(std::fs::read_to_string(crashes_left).unwrap(), "0");
+        let error = worker.shutdown().await.unwrap_err();
+        assert!(error.to_string().contains("after 5 restarts"), "{error}");
         let fault = super::wait_for_fault(&first).await;
+        assert!(fault.contains("process worker is stopped"), "{fault}");
+        let error = first.shutdown().await.unwrap_err();
         assert!(
-            fault.contains("process worker invocation failed"),
-            "{fault}"
-        );
-        let shutdown_error = first.shutdown().await.unwrap_err();
-        assert!(
-            shutdown_error
-                .to_string()
-                .contains("process worker invocation failed"),
-            "{shutdown_error}"
+            error.to_string().contains("process worker is stopped"),
+            "{error}"
         );
         drop(portal);
         drop(first);
@@ -4162,7 +4176,7 @@ def handle(call):
 
     #[cfg(feature = "files")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn file_source_and_sink_replay_pending_python_input_after_worker_exit() {
+    async fn a_call_that_loses_its_python_worker_is_answered_by_the_next_one() {
         let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
             return;
         };
@@ -4172,13 +4186,10 @@ def handle(call):
         let checkpoint_dir = directory.path().join("checkpoint");
         std::fs::create_dir(&input_dir).unwrap();
         std::fs::create_dir(&output_dir).unwrap();
-        let (worker_config, crash_marker) =
-            crash_on_second_python_config(&python, directory.path());
+        let (config, crashes_left) = crash_on_second_python_config(&python, directory.path(), 1);
 
-        let worker = LocalPythonWorker::start(worker_config.clone())
-            .await
-            .unwrap();
-        let first = file_remote_process_database(
+        let worker = LocalPythonWorker::start(config).await.unwrap();
+        let db = file_remote_process_database(
             &checkpoint_dir,
             &input_dir,
             &output_dir,
@@ -4186,11 +4197,11 @@ def handle(call):
             worker.client(),
         )
         .await;
-        let mut portal = first
+        let mut portal = db
             .open_subscription("activity", None, SubscribeStart::Tail)
             .await
             .unwrap();
-        first.start().await.unwrap();
+        db.start().await.unwrap();
         publish_file_input(
             directory.path(),
             &input_dir,
@@ -4198,7 +4209,7 @@ def handle(call):
             serde_json::json!({"key": "a", "amount": 60, "ts": 100_000}),
         );
         assert_eq!(next_process_total(&mut portal).await, 60);
-        let checkpoint = first.checkpoint().await.unwrap();
+        let checkpoint = db.checkpoint().await.unwrap();
         assert!(checkpoint.success, "{checkpoint:?}");
         assert_eq!(published_file_totals(&output_dir), vec![60]);
 
@@ -4208,36 +4219,14 @@ def handle(call):
             "second.json",
             serde_json::json!({"key": "a", "amount": 50, "ts": 100_050}),
         );
-        tokio::time::timeout(Duration::from_secs(10), worker.wait_for_exit())
-            .await
-            .expect("Python worker did not exit during the pending file input");
-        assert!(!crash_marker.exists());
-        assert!(worker.shutdown().await.is_err());
-        super::wait_for_fault(&first).await;
-        assert!(first.shutdown().await.is_err());
-        drop(portal);
-        drop(first);
-
-        let replacement = LocalPythonWorker::start(worker_config).await.unwrap();
-        let restored = file_remote_process_database(
-            &checkpoint_dir,
-            &input_dir,
-            &output_dir,
-            "key",
-            replacement.client(),
-        )
-        .await;
-        let mut restored_portal = restored
-            .open_subscription("activity", None, SubscribeStart::Tail)
-            .await
-            .unwrap();
-        restored.start().await.unwrap();
-        assert_eq!(next_process_total(&mut restored_portal).await, 110);
-        let checkpoint = restored.checkpoint().await.unwrap();
+        assert_eq!(next_process_total(&mut portal).await, 110);
+        assert_eq!(std::fs::read_to_string(crashes_left).unwrap(), "0");
+        let checkpoint = db.checkpoint().await.unwrap();
         assert!(checkpoint.success, "{checkpoint:?}");
-        restored.shutdown().await.unwrap();
-        replacement.shutdown().await.unwrap();
+        assert!(db.last_fault().is_none());
         assert_eq!(published_file_totals(&output_dir), vec![60, 110]);
+        db.shutdown().await.unwrap();
+        worker.shutdown().await.unwrap();
     }
 
     #[cfg(feature = "files")]
@@ -4397,10 +4386,9 @@ def handle(call):
         let descriptor =
             ProcessFunctionDescriptor::from_manifest_json(&std::fs::read(manifest).unwrap())
                 .unwrap();
-        let client =
-            RemoteProcessClient::connect_loopback(endpoint, descriptor, 2, Duration::from_secs(15))
-                .await
-                .unwrap();
+        let client = RemoteProcessClient::connect(endpoint, descriptor, 2, Duration::from_secs(15))
+            .await
+            .unwrap();
         let input_dir = root.join("input");
         let output_dir = root.join("output");
         let checkpoint_dir = root.join("checkpoint");

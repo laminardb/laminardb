@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "laminardb-process"
 version = "0.1.0"
-description = "Loopback Python worker for LaminarDB stateful process functions"
+description = "Python worker for LaminarDB stateful process functions"
 license = "Apache-2.0"
 requires-python = ">=3.13,<3.14"
 dependencies = [

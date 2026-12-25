@@ -276,9 +276,10 @@ helm install laminardb deploy/helm/laminardb \
 For an air-gapped cluster, run `helm pull laminardb/laminardb` on a connected machine. The
 packaged chart already names the matching image. Copy the chart file and the
 `laminardb/laminardb-server` image to your environment, and set `image.repository` if you mirror
-the image. The chart repository is a plain HTTP Helm repository, not an OCI registry. A new
-release can reach it later than the image; `helm search repo laminardb --versions` lists what it
-has.
+the image. Images for [Python process functions](helm/laminardb/README.md#python-process-functions)
+start from `laminardb/laminardb-process-worker`. The chart repository is a plain HTTP Helm
+repository, not an OCI registry. A new release can reach it later than the image;
+`helm search repo laminardb --versions` lists what it has.
 
 ### Connect after install
 
@@ -375,7 +376,7 @@ The main GitHub Actions workflows that test, build and publish the artefacts abo
 |---|---|---|---|
 | CI | `ci.yml` | push, pull request | Format, clippy, tests, MSRV, feature matrix |
 | Release | `release.yml` | `v*` tags | CI and fault soak, six release archives, `SHA256SUMS`, GitHub release, crates.io publication, `compatibility.json` pull request |
-| Docker | `docker.yml` | push to `main`, `v*` tags, pull request, manual | Multi-arch images to Docker Hub and GHCR, SBOM, Trivy scan |
+| Docker | `docker.yml` | push to `main`, `v*` tags, pull request, manual | Multi-arch images of the server (SBOM, Trivy scan) and the Python process worker to Docker Hub and GHCR |
 | Helm lint | `helm-lint.yml` | push or pull request touching `deploy/helm/**` | Lint and render the chart with each `ci/*.yaml` file |
 | Documentation | `docs.yml` | push to `main` (docs, code, site, examples, chart), release published, Docker workflow finished for a tag, manual | Site, API documentation and the Helm repository at `/charts` on GitHub Pages |
 | Benchmarks | `bench.yml` | push to `main` | Track performance |

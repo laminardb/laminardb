@@ -62,9 +62,9 @@ impl LaminarDB {
         .await
     }
 
-    /// Register a connected loopback Rust or Python worker, under the same source and delivery
-    /// rules as [`Self::register_native_process_function`]. The caller owns the worker process and
-    /// must keep it available until shutdown.
+    /// Register a connected Rust or Python worker on this machine, under the same source and
+    /// delivery rules as [`Self::register_native_process_function`]. The caller owns the worker
+    /// process and must keep it available until shutdown.
     ///
     /// # Errors
     /// Rejects mismatched descriptors, unsupported modes, schemas, or resource limits.

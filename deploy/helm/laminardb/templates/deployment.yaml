@@ -35,9 +35,9 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      {{- with .Values.initContainers }}
+      {{- with include "laminardb.initContainers" . | trim }}
       initContainers:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}
       containers:
         - name: {{ .Chart.Name }}
@@ -138,6 +138,10 @@ spec:
               mountPath: /etc/laminardb/pgwire-tls
               readOnly: true
             {{- end }}
+            {{- if .Values.processFunctions }}
+            - name: process-sockets
+              mountPath: /run/laminardb
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -154,6 +158,10 @@ spec:
         - name: pgwire-tls
           secret:
             secretName: {{ .Values.laminardb.pgwire.tls.existingSecret }}
+        {{- end }}
+        {{- if .Values.processFunctions }}
+        - name: process-sockets
+          emptyDir: {}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

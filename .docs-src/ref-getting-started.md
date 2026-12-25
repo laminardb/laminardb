@@ -412,7 +412,8 @@ Each structured table becomes one SQL statement, so anything here can also be wr
 Binds one source to a Python process function with engine-owned keyed state and timers. At most
 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once
 is refused. In a cluster every node needs the same entry and runs the function for the keys it owns.
-A process function turns `[supervision]` off.
+The server runs the Python worker and restarts it (`handler_file`), or connects to one that you run
+and restart beside it (`endpoint`). It sends the calls of a lost worker to the next one.
 
 | Key | Default | Description |
 |---|---|---|
@@ -420,11 +421,12 @@ A process function turns `[supervision]` off.
 | `output` | required | Output stream name, which a `[[sink]]` may read. |
 | `source_sql` | required | One `CREATE SOURCE` statement for `source`. |
 | `manifest` | required | Process manifest path, relative to the configuration file. |
-| `handler_file` | required | Python file with the manifest's `handler_function`. |
-| `python` | `"python"` | Interpreter. |
-| `python_paths` | empty | Extra import paths. |
+| `handler_file` | none | Python file with the manifest's `handler_function`, which the server runs in a worker of its own. Set this or `endpoint`. |
+| `python` | `"python"` | Interpreter for `handler_file`. |
+| `python_paths` | empty | Extra import paths for `handler_file`. |
+| `endpoint` | none | `unix:` and the absolute path of the socket of a worker that you run, such as a sidecar container. |
 | `max_in_flight` | `2` | Requests in flight to the Python worker, 1 to 32. |
-| `timeout` | `"15s"` | Per-call timeout, 1 ms to 30 s. |
+| `timeout` | `"15s"` | Timeout of a call, 1 ms to 30 s. It includes the time to replace a lost worker. |
 
 ### AI functions: [ai] and [models] {#ai}
 

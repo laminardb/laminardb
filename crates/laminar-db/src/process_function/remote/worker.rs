@@ -47,6 +47,16 @@ impl RustReferenceWorker {
         })
     }
 
+    #[allow(clippy::result_large_err)] // The error of the generated service.
+    fn require_manifest(&self, manifest_sha256: &[u8]) -> Result<(), Status> {
+        if manifest_sha256 == self.manifest_sha256 {
+            return Ok(());
+        }
+        Err(Status::failed_precondition(
+            "the host and the worker have different manifests",
+        ))
+    }
+
     /// Serve an already bound loopback listener until shutdown. TLS and authentication are
     /// required before a nonlocal endpoint is admitted.
     ///
@@ -80,13 +90,17 @@ impl RustReferenceWorker {
 
 #[tonic::async_trait]
 impl wire::process_worker_server::ProcessWorker for RustReferenceWorker {
+    async fn check(
+        &self,
+        request: Request<wire::CheckRequest>,
+    ) -> Result<Response<wire::CheckReply>, Status> {
+        self.require_manifest(&request.get_ref().manifest_sha256)?;
+        Ok(Response::new(wire::CheckReply {}))
+    }
+
     async fn invoke(&self, request: Request<wire::Call>) -> Result<Response<wire::Reply>, Status> {
         let call = request.into_inner();
-        if call.manifest_sha256 != self.manifest_sha256 {
-            return Err(Status::failed_precondition(
-                "the host and the worker have different manifests",
-            ));
-        }
+        self.require_manifest(&call.manifest_sha256)?;
         let call = decode_call(call, &self.descriptor)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let permit = Arc::clone(&self.credits)

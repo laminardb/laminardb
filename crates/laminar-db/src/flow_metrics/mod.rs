@@ -4,6 +4,9 @@
 //! Labels are bounded by the catalog (source, sink, operator) or by fixed literals; no series is
 //! labelled by vnode or key.
 
+mod process;
+#[cfg(feature = "process-remote")]
+mod process_worker;
 #[cfg(feature = "cluster")]
 mod shuffle;
 
@@ -26,12 +29,9 @@ pub(crate) struct FlowMetrics {
     pub(crate) managed_state_budget_ratio: Gauge,
     /// Each per-node byte budget of the database the metrics are attached to. Label: `area`.
     memory_budget_bytes: IntGaugeVec,
-    /// Rows a process function dropped because they were older than its watermark. Label:
-    /// `operator`.
-    pub(crate) process_late_rows_total: IntCounterVec,
-    /// Rows and timers a process function skipped because its handler reported an error. Label:
-    /// `operator`.
-    pub(crate) process_skipped_records_total: IntCounterVec,
+    pub(crate) process: process::ProcessFlowMetrics,
+    #[cfg(feature = "process-remote")]
+    pub(crate) process_worker: process_worker::ProcessWorkerFlowMetrics,
     /// Rows of an aggregate's input owned by another node (`input`) and the rows it put on the
     /// wire for them (`sent`). Labels: `operator`, `form`.
     #[cfg(feature = "cluster")]
@@ -72,6 +72,13 @@ impl SinkFlowMetrics {
 fn register<M: prometheus::core::Collector + Clone + 'static>(registry: &Registry, metric: M) -> M {
     registry.register(Box::new(metric.clone())).unwrap();
     metric
+}
+
+fn labelled_counter(registry: &Registry, name: &str, help: &str, label: &str) -> IntCounterVec {
+    register(
+        registry,
+        IntCounterVec::new(Opts::new(name, help), &[label]).unwrap(),
+    )
 }
 
 fn labelled_gauge(registry: &Registry, name: &str, help: &str, label: &str) -> IntGaugeVec {
@@ -158,28 +165,9 @@ impl FlowMetrics {
                 "Per-node byte budgets by area; per-view, per-table and per-source limits are not included",
                 "area",
             ),
-            process_late_rows_total: register(
-                registry,
-                IntCounterVec::new(
-                    Opts::new(
-                        "process_late_rows_total",
-                        "Rows a process function dropped because they were older than its watermark",
-                    ),
-                    &["operator"],
-                )
-                .unwrap(),
-            ),
-            process_skipped_records_total: register(
-                registry,
-                IntCounterVec::new(
-                    Opts::new(
-                        "process_skipped_records_total",
-                        "Rows and timers a process function skipped because its handler reported an error",
-                    ),
-                    &["operator"],
-                )
-                .unwrap(),
-            ),
+            process: process::ProcessFlowMetrics::new(registry),
+            #[cfg(feature = "process-remote")]
+            process_worker: process_worker::ProcessWorkerFlowMetrics::new(registry),
             #[cfg(feature = "cluster")]
             aggregate_shuffle_rows_total: register(
                 registry,
@@ -243,12 +231,13 @@ mod tests {
         ] {
             gauge.with_label_values(&["agg"]).set(0);
         }
-        for counter in [
-            &flow.process_late_rows_total,
-            &flow.process_skipped_records_total,
-        ] {
-            counter.with_label_values(&["process"]).inc();
-        }
+        let _ = flow.process.dropped_input("process");
+        flow.process.observe_state(
+            "process",
+            crate::process_function::KeyedStateSize::default(),
+        );
+        #[cfg(feature = "process-remote")]
+        let _ = flow.process_worker.for_operator("process");
         #[cfg(feature = "cluster")]
         flow.aggregate_shuffle_rows_total
             .with_label_values(&["agg", "input"])
@@ -269,6 +258,16 @@ mod tests {
             "subscription_log_bytes",
             "process_late_rows_total",
             "process_skipped_records_total",
+            "process_keys",
+            "process_timers",
+            #[cfg(feature = "process-remote")]
+            "process_worker_call_seconds",
+            #[cfg(feature = "process-remote")]
+            "process_worker_calls_in_flight",
+            #[cfg(feature = "process-remote")]
+            "process_worker_resent_calls_total",
+            #[cfg(feature = "process-remote")]
+            "process_worker_restarts_total",
             #[cfg(feature = "cluster")]
             "aggregate_shuffle_rows_total",
             "vnode_state_bytes_max",

@@ -22,7 +22,7 @@ import pyarrow as pa
 from laminardb_process import ActivationRows, Changes, Manifest, TimerChange
 from laminardb_process import process_worker_pb2 as wire
 from laminardb_process.worker import (
-    _TIMER_SCHEMA, _decode_batch, _encode_batch, _encode_changes, _load_bound_module, serve)
+    _TIMER_SCHEMA, _check, _decode_batch, _encode_batch, _encode_changes, _load_bound_module, serve)
 
 
 def manifest_bytes() -> bytes:
@@ -239,10 +239,32 @@ class WorkerBoundaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _encode_changes(Changes(timers=[TimerChange(0, "flush", 2**63)]))
 
-    def test_plaintext_worker_rejects_nonloopback_bind(self) -> None:
+    def test_worker_binds_only_on_its_own_machine(self) -> None:
         manifest = Manifest.from_bytes(manifest_bytes())
-        with self.assertRaises(ValueError):
-            serve(manifest, lambda _: Changes(), "0.0.0.0:0")
+        for bind in ("0.0.0.0:0", "127.0.0.1", "127.0.0.1:65536", "unix:worker.sock"):
+            with self.subTest(bind=bind), self.assertRaises(ValueError):
+                serve(manifest, lambda _: Changes(), bind)
+
+    @unittest.skipUnless(os.name == "posix", "requires Unix sockets")
+    def test_a_socket_admits_only_its_owner_and_group_and_replaces_a_stale_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            handler, manifest = write_handler(directory, "def handle(_):\n    pass\n")
+            path = Path(directory) / "worker.sock"
+            command = [sys.executable, "-m", "laminardb_process.worker", "--manifest", str(manifest),
+                       "--handler-file", str(handler), "--bind", f"unix:{path}"]
+            for _ in range(2):
+                with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+                    try:
+                        self.assertTrue(process.stdout.readline().startswith(b"READY"))
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o660)
+                        self.assertEqual(subprocess.run([*command, "--check"], check=False).returncode, 0)
+                        with self.assertRaises(grpc.RpcError) as refused:
+                            _check(Manifest.from_bytes(manifest_bytes()), f"unix:{path}")
+                        self.assertEqual(refused.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                    finally:
+                        process.kill()
+                self.assertTrue(path.exists())
+                self.assertEqual(subprocess.run([*command, "--check"], check=False).returncode, 1)
 
     def test_manifest_of_another_version_is_refused_by_version(self) -> None:
         data = json.loads(manifest_bytes())

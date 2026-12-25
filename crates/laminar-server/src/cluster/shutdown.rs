@@ -49,7 +49,7 @@ pub(super) async fn wait_for_cluster_shutdown_trigger(
     #[cfg(feature = "process-remote")]
     let worker_exit = crate::process_functions::wait_for_exit(workers);
     #[cfg(not(feature = "process-remote"))]
-    let worker_exit = std::future::pending::<Option<usize>>();
+    let worker_exit = std::future::pending::<String>();
     tokio::select! {
         biased;
         () = terminal.cancelled() => Ok(ClusterShutdownTrigger::ProcessLeaseLost),
@@ -62,7 +62,8 @@ pub(super) async fn wait_for_cluster_shutdown_trigger(
         () = wait_for_rebalance_task_exit(rebalance_tasks), if !rebalance_tasks.is_empty() => {
             Ok(ClusterShutdownTrigger::RebalanceTaskExited)
         }
-        _ = worker_exit => {
+        function = worker_exit => {
+            tracing::error!(%function, "gave up on the worker of a process function");
             Ok(ClusterShutdownTrigger::ProcessWorkerExited)
         }
         signal = crate::server::wait_for_termination_signal() => {
@@ -260,7 +261,7 @@ impl ClusterHandle {
                 Some("rebalance control task exited unexpectedly")
             }
             ClusterShutdownTrigger::ProcessWorkerExited => {
-                Some("process worker exited unexpectedly")
+                Some("the worker of a process function does not stay up")
             }
             ClusterShutdownTrigger::Signal | ClusterShutdownTrigger::ProcessLeaseLost => None,
         };

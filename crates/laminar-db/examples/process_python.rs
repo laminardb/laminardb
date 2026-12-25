@@ -45,8 +45,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "../../../examples/process_python/manifest.json"
         ))?;
         let client = Arc::new(
-            RemoteProcessClient::connect_loopback(endpoint, descriptor, 2, Duration::from_secs(5))
-                .await?,
+            RemoteProcessClient::connect(endpoint, descriptor, 2, Duration::from_secs(5)).await?,
         );
         return run_database(&client, &mode).await;
     }

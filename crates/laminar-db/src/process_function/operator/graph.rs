@@ -2,7 +2,7 @@ use super::open_call::StepRows;
 use super::restoration::MAX_OPERATOR_FRAME_BYTES;
 use super::results::halt_unless_recoverable;
 use super::step_output::StepOutput;
-use super::ProcessFunctionOperator;
+use super::{KeyedStateSize, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator::capability::{OperatorCapability, OperatorImplementation};
 use crate::operator_graph::{
@@ -35,6 +35,13 @@ impl GraphOperator for ProcessFunctionOperator {
             live,
             prepared,
             retired,
+        })
+    }
+
+    fn process_state_size(&self) -> Option<KeyedStateSize> {
+        Some(KeyedStateSize {
+            keys: self.key_count,
+            timers: self.timer_count,
         })
     }
 

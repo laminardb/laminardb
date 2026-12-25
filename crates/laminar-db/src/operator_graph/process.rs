@@ -33,17 +33,13 @@ impl OperatorGraph {
             }
         };
         if let Some(prom) = &self.prom {
-            let function = [registration.output_name.as_str()];
-            operator.set_dropped_input_counters(crate::process_function::DroppedInputCounters {
-                late_rows: prom
-                    .flow
-                    .process_late_rows_total
-                    .with_label_values(&function),
-                skipped_records: prom
-                    .flow
-                    .process_skipped_records_total
-                    .with_label_values(&function),
-            });
+            let dropped_input = prom.flow.process.dropped_input(&registration.output_name);
+            operator.set_dropped_input_counters(dropped_input);
+            #[cfg(feature = "process-remote")]
+            if let crate::process_function::ProcessHandler::Remote(client) = &registration.handler {
+                let worker = &prom.flow.process_worker;
+                client.set_metrics(worker.for_operator(&registration.output_name));
+            }
         }
         #[cfg(feature = "cluster")]
         if let Some(scope) = &self.cluster_shuffle {

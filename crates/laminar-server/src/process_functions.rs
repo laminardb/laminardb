@@ -1,18 +1,20 @@
 //! Offline Python process-function bindings and worker lifecycle for server deployments.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures::stream::FuturesUnordered;
 use futures::StreamExt as _;
-#[cfg(feature = "cluster")]
-use laminar_db::process_function::remote::read_manifest;
-use laminar_db::process_function::remote::{LocalPythonWorker, LocalPythonWorkerConfig};
-use laminar_db::LaminarDB;
+use laminar_db::process_function::remote::{
+    read_manifest, LocalPythonWorker, LocalPythonWorkerConfig, RemoteProcessClient,
+};
+use laminar_db::{DbError, LaminarDB};
 use laminar_sql::parser::StreamingStatement;
 
-use crate::config::{ProcessFunctionConfig, ServerConfig, ServerMode};
+use crate::config::{ProcessFunctionConfig, ProcessWorkerConfig, ServerConfig, ServerMode};
 use crate::server::ServerError;
 
+/// Register the configured functions, and return the workers that this server runs itself.
 pub(crate) async fn install(
     db: &LaminarDB,
     config: &ServerConfig,
@@ -25,7 +27,7 @@ pub(crate) async fn install(
     let mut workers = Vec::with_capacity(config.process_functions.len());
     for entry in &config.process_functions {
         match install_one(db, entry, &config_dir, config.server.mode).await {
-            Ok(worker) => workers.push(worker),
+            Ok(worker) => workers.extend(worker),
             Err(primary) => {
                 return match shutdown(workers).await {
                     Ok(()) => Err(primary),
@@ -82,7 +84,7 @@ async fn install_one(
     entry: &ProcessFunctionConfig,
     config_dir: &Path,
     mode: ServerMode,
-) -> Result<LocalPythonWorker, ServerError> {
+) -> Result<Option<LocalPythonWorker>, ServerError> {
     let source_sql = validate_source_sql(entry)?;
     if mode == ServerMode::Single {
         db.execute(source_sql)
@@ -94,43 +96,68 @@ async fn install_one(
             })?;
     }
 
-    let python = if entry.python.components().count() == 1 {
-        entry.python.clone()
-    } else {
-        resolve(config_dir, &entry.python)
-    };
-    let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
-        python,
-        manifest: resolve(config_dir, &entry.manifest),
-        handler_file: resolve(config_dir, &entry.handler_file),
-        python_paths: entry
-            .python_paths
-            .iter()
-            .map(|path| resolve(config_dir, path))
-            .collect(),
-        max_in_flight: entry.max_in_flight,
-        timeout: entry.timeout,
-    })
-    .await
-    .map_err(|error| ServerError::Build(format!("process output '{}': {error}", entry.output)))?;
-    let descriptor = worker.client().descriptor().clone();
+    let failed = |error| ServerError::Build(format!("process output '{}': {error}", entry.output));
+    let (client, worker) = start_worker(entry, config_dir)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    let descriptor = client.descriptor().clone();
     let registration = db
-        .register_remote_process_function(&entry.output, &entry.source, descriptor, worker.client())
+        .register_remote_process_function(&entry.output, &entry.source, descriptor, client)
         .await;
     if let Err(primary) = registration {
-        let cleanup = worker.shutdown().await;
-        return match cleanup {
-            Ok(()) => Err(ServerError::Build(format!(
-                "process output '{}': {primary}",
-                entry.output
-            ))),
-            Err(cleanup) => Err(ServerError::Build(format!(
-                "process output '{}': {primary}; worker cleanup: {cleanup}",
-                entry.output
-            ))),
+        return match shutdown(worker).await {
+            Ok(()) => Err(failed(primary.to_string())),
+            Err(cleanup) => Err(failed(format!("{primary}; worker cleanup: {cleanup}"))),
         };
     }
     Ok(worker)
+}
+
+/// Connect to the worker of one function. Also returns the worker when this server runs it.
+async fn start_worker(
+    entry: &ProcessFunctionConfig,
+    config_dir: &Path,
+) -> Result<(Arc<RemoteProcessClient>, Option<LocalPythonWorker>), DbError> {
+    let manifest = resolve(config_dir, &entry.manifest);
+    match entry
+        .worker()
+        .map_err(|error| DbError::Config(error.into()))?
+    {
+        ProcessWorkerConfig::External { endpoint } => {
+            let descriptor = read_manifest(&manifest)?;
+            let client = RemoteProcessClient::connect(
+                endpoint,
+                descriptor,
+                entry.max_in_flight,
+                entry.timeout,
+            );
+            Ok((Arc::new(client.await?), None))
+        }
+        ProcessWorkerConfig::Local {
+            handler_file,
+            python,
+            python_paths,
+        } => {
+            let is_program_name = python.components().count() == 1;
+            let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
+                python: if is_program_name {
+                    python.to_path_buf()
+                } else {
+                    resolve(config_dir, python)
+                },
+                manifest,
+                handler_file: resolve(config_dir, handler_file),
+                python_paths: python_paths
+                    .iter()
+                    .map(|path| resolve(config_dir, path))
+                    .collect(),
+                max_in_flight: entry.max_in_flight,
+                timeout: entry.timeout,
+            });
+            let worker = worker.await?;
+            Ok((worker.client(), Some(worker)))
+        }
+    }
 }
 
 fn validate_source_sql(entry: &ProcessFunctionConfig) -> Result<&str, ServerError> {
@@ -164,22 +191,24 @@ fn resolve(config_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
-pub(crate) async fn wait_for_exit(workers: &[LocalPythonWorker]) -> Option<usize> {
-    if workers.is_empty() {
-        return std::future::pending().await;
-    }
+/// Wait until a worker was lost too often, and return the id of its function.
+pub(crate) async fn wait_for_exit(workers: &[LocalPythonWorker]) -> String {
     let mut exits = workers
         .iter()
-        .enumerate()
-        .map(|(index, worker)| async move {
+        .map(|worker| async move {
             worker.wait_for_exit().await;
-            index
+            worker.client().descriptor().function_id.clone()
         })
         .collect::<FuturesUnordered<_>>();
-    exits.next().await
+    match exits.next().await {
+        Some(function) => function,
+        None => std::future::pending().await,
+    }
 }
 
-pub(crate) async fn shutdown(workers: Vec<LocalPythonWorker>) -> Result<(), String> {
+pub(crate) async fn shutdown(
+    workers: impl IntoIterator<Item = LocalPythonWorker>,
+) -> Result<(), String> {
     let mut errors = Vec::new();
     for worker in workers {
         if let Err(error) = worker.shutdown().await {
@@ -253,7 +282,7 @@ mod tests {
         let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let config_path = repository.join("examples/process_python/server.toml");
         let mut config = crate::config::load_config(&config_path).unwrap();
-        config.process_functions[0].python = python.into();
+        config.process_functions[0].python = Some(python.into());
         if let Some(dependencies) = std::env::var_os("LAMINAR_PROCESS_PYTHON_DEPS") {
             let path = PathBuf::from(dependencies);
             config.process_functions[0]
@@ -305,7 +334,7 @@ mod tests {
         let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let config_path = repository.join("examples/process_python/server.toml");
         let mut config = crate::config::load_config(&config_path).unwrap();
-        config.process_functions[0].python = python.into();
+        config.process_functions[0].python = Some(python.into());
         if let Some(dependencies) = std::env::var_os("LAMINAR_PROCESS_PYTHON_DEPS") {
             let path = PathBuf::from(dependencies);
             config.process_functions[0]
