@@ -1,5 +1,5 @@
 use super::*;
-use crate::connector::SourceConnector;
+use crate::connector::{DeliveryGuarantee, SourceConnector};
 
 fn config(mode: StartupMode) -> KafkaSourceConfig {
     KafkaSourceConfig {
@@ -69,7 +69,7 @@ async fn topology_restore_kafka_rejects_malformed_or_owned_cursors_before_native
     for checkpoint in checkpoints {
         assert!(validate_sealed_position(&checkpoint, "added_source", &["events".into()]).is_err());
         assert!(source
-            .validate_initial_position(&request, &checkpoint)
+            .validate_initial_position(&request, DeliveryGuarantee::AtLeastOnce, &checkpoint)
             .await
             .is_err());
         assert_eq!(source.state(), ConnectorState::Created);
@@ -109,7 +109,10 @@ async fn topology_initialization_rejects_uncertified_configurations_before_nativ
             None,
         );
         assert!(source
-            .resolve_initial_position(&ConnectorConfig::new("kafka"))
+            .resolve_initial_position(
+                &ConnectorConfig::new("kafka"),
+                DeliveryGuarantee::AtLeastOnce
+            )
             .await
             .is_err());
         assert_eq!(source.state(), ConnectorState::Created);
@@ -131,7 +134,10 @@ async fn topology_initialization_rejects_uncertified_configurations_before_nativ
         None,
     );
     assert!(source
-        .resolve_initial_position(&ConnectorConfig::new("kafka"))
+        .resolve_initial_position(
+            &ConnectorConfig::new("kafka"),
+            DeliveryGuarantee::AtLeastOnce
+        )
         .await
         .is_err());
     assert!(source.blocking_tasks.is_idle().await);
@@ -261,7 +267,10 @@ async fn topology_initialization_real_broker_reads_complete_cursors_without_cons
         None,
     );
     let started = Instant::now();
-    let latest = source.resolve_initial_position(&request).await.unwrap();
+    let latest = source
+        .resolve_initial_position(&request, DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap();
     let elapsed = started.elapsed();
     let latest_baselines = super::super::checkpoint::decode_partition_baselines(&latest).unwrap();
     assert_eq!(
@@ -284,7 +293,7 @@ async fn topology_initialization_real_broker_reads_complete_cursors_without_cons
     assert!(source.consumer.is_none());
     assert!(source.reader_handle.is_none());
     source
-        .validate_initial_position(&request, &latest)
+        .validate_initial_position(&request, DeliveryGuarantee::AtLeastOnce, &latest)
         .await
         .unwrap();
     // The log advances after sealing. Validation preserves the old vector instead of resolving
@@ -300,7 +309,7 @@ async fn topology_initialization_real_broker_reads_complete_cursors_without_cons
         .await
         .unwrap();
     source
-        .validate_initial_position(&request, &latest)
+        .validate_initial_position(&request, DeliveryGuarantee::AtLeastOnce, &latest)
         .await
         .unwrap();
     assert_eq!(
@@ -308,7 +317,10 @@ async fn topology_initialization_real_broker_reads_complete_cursors_without_cons
         latest_baselines
     );
     request.set("startup.mode", "earliest");
-    let earliest = source.resolve_initial_position(&request).await.unwrap();
+    let earliest = source
+        .resolve_initial_position(&request, DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap();
     assert!(
         super::super::checkpoint::decode_partition_baselines(&earliest)
             .unwrap()
@@ -342,7 +354,10 @@ async fn topology_initialization_real_broker_reads_complete_cursors_without_cons
         .unwrap();
     assert!(results.into_iter().all(|r| r.is_ok()));
     request.set("topic", &compacted);
-    let refused = source.resolve_initial_position(&request).await.unwrap_err();
+    let refused = source
+        .resolve_initial_position(&request, DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap_err();
     assert!(refused.to_string().contains("is compacted"), "{refused}");
     println!("topology source cursor: latest_lookup_ms={:.3}, channels=3, next=[2,3,0], validated_after_append=true, reader_started=false, acknowledged=false", elapsed.as_secs_f64() * 1000.0);
     let results = admin
@@ -371,7 +386,9 @@ async fn topology_initialization_client_slot_wait_has_a_bounded_deadline_without
         request.set(key, value);
     }
     assert!(matches!(
-        source.resolve_initial_position(&request).await,
+        source
+            .resolve_initial_position(&request, DeliveryGuarantee::AtLeastOnce)
+            .await,
         Err(ConnectorError::Timeout(10_000))
     ));
     assert!(source.blocking_tasks.is_idle().await);

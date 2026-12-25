@@ -9,6 +9,10 @@
 //! One more round freezes the reading node with `SIGSTOP` until a survivor reads the stream;
 //! resumed, the frozen node must exit fenced.
 //!
+//! The sharded leg reads the same stream through two mongos. Its collection is sharded by hashed
+//! `_id`, so consecutive ids come from different shards, and a quarter of it moves to the other
+//! shard after every kill.
+//!
 //! A new change stream starts at the latest change, so the writer starts only once the owner has
 //! read a warm-up update and two checkpoints have committed its position.
 //!
@@ -23,14 +27,19 @@
 //! cargo test --profile soak -p laminar-server --no-default-features \
 //!   --features cluster,aws,kafka,mongodb-cdc,delta-lake-s3 --test cluster_soak \
 //!   mongodb_source::three_node_mongodb_source_delta_eo_kill9_soak -- --ignored --exact --nocapture
+//! cargo test --profile soak -p laminar-server --no-default-features \
+//!   --features cluster,aws,kafka,mongodb-cdc,delta-lake-s3 --test cluster_soak \
+//!   mongodb_source::three_node_sharded_mongodb_source_delta_eo_kill9_soak -- --ignored --exact \
+//!   --nocapture
 //! ```
 //!
 //! It reads the shared `LAMINAR_SOAK_CHECKPOINT_URL`, `LAMINAR_SOAK_S3_*`,
 //! `LAMINAR_SOAK_KEY_GROUPS`, `LAMINAR_SOAK_INTERVAL_MS`, `LAMINAR_SOAK_MAX_RECOVERY_MS` and
 //! `LAMINAR_SOAK_DISCOVERY` knobs, plus `LAMINAR_SOAK_KILLS` (default 4), `LAMINAR_SOAK_SECONDS`
 //! (steady phase after the kills, default 30), `LAMINAR_SOAK_RPS` (default 400), the replica set
-//! in `LAMINAR_SOAK_MONGODB_SOURCE_URI`, and the output database of the MongoDB sink soak. The
-//! exactly-once leg also reads `LAMINAR_SOAK_DELTA_BUCKET`.
+//! in `LAMINAR_SOAK_MONGODB_SOURCE_URI`, or for the sharded leg the cluster in
+//! `LAMINAR_SOAK_MONGODB_SHARDED_URI`, and the output database of the MongoDB sink soak. The
+//! exactly-once legs also read `LAMINAR_SOAK_DELTA_BUCKET`.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -59,6 +68,7 @@ use super::{
 
 /// Passed to the nodes as a reference, because a connection URI can carry credentials.
 pub(super) const SOURCE_URI: &str = "LAMINAR_SOAK_MONGODB_SOURCE_URI";
+const SHARDED_URI: &str = "LAMINAR_SOAK_MONGODB_SHARDED_URI";
 pub(super) const SOURCE_DATABASE: &str = "laminar_soak_source";
 /// The id of the document warm-up updates change, above any id the writer reaches. The input
 /// holds it before any node starts, and the output keeps inserts only.
@@ -72,30 +82,56 @@ const READ_WINDOW: Duration = Duration::from_secs(2);
 #[test]
 #[ignore = "spawns 3 real laminardb processes with S3 and MongoDB"]
 fn three_node_mongodb_source_kill9_soak() {
-    soak(JoinDelivery::AtLeastOnce);
+    soak(JoinDelivery::AtLeastOnce, Deployment::ReplicaSet);
 }
 
 #[cfg(feature = "delta-lake-s3")]
 #[test]
 #[ignore = "spawns 3 real laminardb processes with S3, MongoDB and a Delta sink"]
 fn three_node_mongodb_source_delta_eo_kill9_soak() {
-    soak(JoinDelivery::ExactlyOnce);
+    soak(JoinDelivery::ExactlyOnce, Deployment::ReplicaSet);
 }
 
-fn soak(delivery: JoinDelivery) {
+#[cfg(feature = "delta-lake-s3")]
+#[test]
+#[ignore = "spawns 3 real laminardb processes with S3, sharded MongoDB and a Delta sink"]
+fn three_node_sharded_mongodb_source_delta_eo_kill9_soak() {
+    soak(JoinDelivery::ExactlyOnce, Deployment::ShardedCluster);
+}
+
+/// The MongoDB deployment the source reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Deployment {
+    ReplicaSet,
+    #[cfg_attr(not(feature = "delta-lake-s3"), allow(dead_code))]
+    ShardedCluster,
+}
+
+impl Deployment {
+    /// The variable that holds its connection URI, for this test and for the nodes.
+    fn uri_variable(self) -> &'static str {
+        match self {
+            Self::ReplicaSet => SOURCE_URI,
+            Self::ShardedCluster => SHARDED_URI,
+        }
+    }
+}
+
+fn soak(delivery: JoinDelivery, deployment: Deployment) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
             .unwrap_or_else(|error| panic!("invalid soak server executable: {error}")),
     );
     executable.describe();
     let settings = SoakSettings::from_environment(delivery);
-    let source_uri = std::env::var(SOURCE_URI)
-        .unwrap_or_else(|_| panic!("the MongoDB source soak requires {SOURCE_URI}"));
+    let uri_variable = deployment.uri_variable();
+    let source_uri = std::env::var(uri_variable)
+        .unwrap_or_else(|_| panic!("the MongoDB source soak requires {uri_variable}"));
     let run_id = soak_run_id();
     let checkpoint_url =
         scoped_soak_storage_url("LAMINAR_SOAK_CHECKPOINT_URL", &run_id, "checkpoints");
     let input = format!("source_{}", run_id.replace('-', "_"));
-    block_on(create_input(&source_uri, &input));
+    block_on(create_input(&source_uri, &input, deployment));
     let (output, sink) = ForwardedOutput::create(
         delivery,
         MongoDb::from_environment,
@@ -118,7 +154,7 @@ fn soak(delivery: JoinDelivery) {
         &settings,
         &checkpoint_url,
         "",
-        &workload(&input, &sink),
+        &workload(uri_variable, &input, &sink),
     );
 
     let mut consumers = BTreeSet::new();
@@ -159,6 +195,10 @@ fn soak(delivery: JoinDelivery) {
         output
             .borrow()
             .assert_round(round, || acknowledged.load(Ordering::Acquire) + 1);
+        if deployment == Deployment::ShardedCluster {
+            let shard = if round % 2 == 0 { "sh1" } else { "sh2" };
+            block_on(move_chunk(&source_uri, &input, shard));
+        }
     }
     latest = paused_reader_round(
         &mut nodes,
@@ -192,7 +232,8 @@ fn soak(delivery: JoinDelivery) {
         "only node {consumers:?} ever read the stream: the source never moved"
     );
     eprintln!(
-        "soak: MongoDB source ({delivery:?}) across {NODES} nodes: written={written} lost=0 \
+        "soak: MongoDB source ({deployment:?}, {delivery:?}) across {NODES} nodes: \
+         written={written} lost=0 \
          duplicates={duplicates} consumers={consumers:?} kills={} (followers \
          {killed_followers:?})",
         settings.kills
@@ -204,14 +245,14 @@ fn soak(delivery: JoinDelivery) {
     });
 }
 
-fn workload(input: &str, sink: &str) -> String {
+fn workload(uri_variable: &str, input: &str, sink: &str) -> String {
     format!(
         r#"
 [[source]]
 name = "history_input"
 connector = "mongodb-cdc"
 [source.properties]
-"connection.uri" = "$${{{SOURCE_URI}}}"
+"connection.uri" = "$${{{uri_variable}}}"
 database = "{SOURCE_DATABASE}"
 collection = "{input}"
 
@@ -226,12 +267,25 @@ sql = "SELECT CAST(regexp_replace(document_key, '[^0-9]', '', 'g') AS BIGINT) AS
 
 /// Create the input collection and its warm-up document before any node starts: the source binds
 /// the collection's UUID.
-async fn create_input(uri: &str, name: &str) {
-    connect_database(uri)
-        .await
+async fn create_input(uri: &str, name: &str, deployment: Deployment) {
+    let database = connect_database(uri).await;
+    database
         .create_collection(name)
         .await
         .expect("create the input collection");
+    if deployment == Deployment::ShardedCluster {
+        let sharded = doc! {
+            "shardCollection": format!("{SOURCE_DATABASE}.{name}"),
+            "key": { "_id": "hashed" },
+        };
+        let admin = database.client().database("admin");
+        admin
+            .run_command(sharded)
+            .await
+            .expect("shard the input collection");
+        // The first round moves this range to the other shard.
+        move_chunk(uri, name, "sh2").await;
+    }
     connect(uri, name)
         .await
         .insert_one(doc! { "_id": WARM_UP, "updates": 0 })
@@ -239,12 +293,28 @@ async fn create_input(uri: &str, name: &str) {
         .expect("insert the warm-up document");
 }
 
+/// Move a quarter of the sharded input to `shard`.
+async fn move_chunk(uri: &str, name: &str, shard: &str) {
+    let moved = connect_database(uri)
+        .await
+        .client()
+        .database("admin")
+        .run_command(doc! {
+            "moveRange": format!("{SOURCE_DATABASE}.{name}"),
+            "min": { "_id": 0_i64 },
+            "max": { "_id": i64::MAX / 2 },
+            "toShard": shard,
+        })
+        .await;
+    moved.unwrap_or_else(|error| panic!("move a chunk of {name} to {shard}: {error}"));
+}
+
 /// The input database, through a client owned by the calling runtime: the driver monitors the
 /// server from tasks on that runtime.
 async fn connect_database(uri: &str) -> mongodb::Database {
     Client::with_uri_str(uri)
         .await
-        .expect("connect to the MongoDB replica set")
+        .expect("connect to MongoDB")
         .database(SOURCE_DATABASE)
 }
 

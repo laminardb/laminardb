@@ -3,19 +3,22 @@
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
+use mongodb::options::SelectionCriteria;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::connector::DeliveryGuarantee;
+use crate::mongodb::sink::conversion::clamp_client_timeout;
+use crate::mongodb::MONGODB_8_WIRE_VERSION;
 
 use super::document::DocumentProjection;
 use super::reader::ReaderOutput;
 use super::{
     run_change_stream_reader, BufferedMongoEvent, ConnectorError, ConnectorState, EmittedPosition,
     MongoAdmissionObservation, MongoCheckpointPosition, MongoCollectionObservation,
-    MongoDbCdcSource, MongoDbSourceConfig, MongoDeploymentIdentity, MongoReaderAdmissionGuard,
-    MongoReaderFailure, MongoReaderReady, ReaderStart, READER_SHUTDOWN_TIMEOUT,
-    READER_STARTUP_TIMEOUT,
+    MongoDbCdcSource, MongoDbSourceConfig, MongoDeploymentIdentity, MongoDeploymentObservation,
+    MongoReaderAdmissionGuard, MongoReaderFailure, MongoReaderReady, ReaderStart,
+    READER_SHUTDOWN_TIMEOUT, READER_STARTUP_TIMEOUT,
 };
 
 /// Everything a reader generation needs before it starts.
@@ -36,46 +39,62 @@ pub(super) struct AdmissionRequirements {
     pub(super) delivery: DeliveryGuarantee,
 }
 
-/// Exactly-once is certified on replica sets only: no test covers the order a sharded cluster's
-/// change stream merges its shards in.
+/// Whether a resume can skip, without an error, the unread changes of a shard removed since the
+/// checkpoint. The mongos decides, whatever version the shards run, and `MongoDB` 8.0 is the first
+/// whose mongos refuses such a resume.
+pub(super) fn may_skip_removed_shard(deployment: &MongoDeploymentObservation) -> bool {
+    deployment.identity.is_sharded() && deployment.max_wire_version < MONGODB_8_WIRE_VERSION
+}
+
+/// Exactly-once needs every resume to read all later changes or fail.
 pub(super) fn admit_deployment_for_delivery(
     delivery: DeliveryGuarantee,
-    deployment: &MongoDeploymentIdentity,
+    deployment: &MongoDeploymentObservation,
 ) -> Result<(), ConnectorError> {
-    if delivery == DeliveryGuarantee::ExactlyOnce
-        && matches!(deployment, MongoDeploymentIdentity::ShardedCluster(_))
-    {
+    if delivery == DeliveryGuarantee::ExactlyOnce && may_skip_removed_shard(deployment) {
         return Err(ConnectorError::ConfigurationError(
-            "MongoDB CDC exactly-once delivery supports replica sets only; this collection is on \
-             a sharded cluster, so use at-least-once delivery"
+            "MongoDB CDC exactly-once delivery from a sharded cluster needs MongoDB 8.0 or later \
+             on every mongos: an older one resumes after a shard was removed without reporting \
+             the changes lost with it. Upgrade the cluster or use at-least-once delivery"
                 .into(),
         ));
     }
     Ok(())
 }
 
-// ── Feature-gated I/O (real MongoDB driver) ──
-
-pub(super) fn clamp_source_startup_timeout(
-    configured: Option<std::time::Duration>,
-) -> std::time::Duration {
-    configured
-        .filter(|timeout| !timeout.is_zero())
-        .map_or(READER_STARTUP_TIMEOUT, |timeout| {
-            timeout.min(READER_STARTUP_TIMEOUT)
-        })
+/// The mongos an exactly-once stream from a sharded cluster may open on; `None` leaves the choice
+/// to the URI. The driver picks one for every open, so the one that answered `hello` does not vouch
+/// for it while the cluster is being upgraded.
+pub(super) fn stream_servers(
+    delivery: DeliveryGuarantee,
+    deployment: &MongoDeploymentIdentity,
+) -> Option<SelectionCriteria> {
+    (delivery == DeliveryGuarantee::ExactlyOnce && deployment.is_sharded()).then(|| {
+        SelectionCriteria::Predicate(Arc::new(|mongos| {
+            mongos.max_wire_version() >= Some(MONGODB_8_WIRE_VERSION)
+        }))
+    })
 }
 
+// ── Feature-gated I/O (real MongoDB driver) ──
+
+/// The options in `connection_uri`, waiting at most `connection_limit` to connect and to select a
+/// server.
 pub(super) async fn source_client_options(
     connection_uri: &str,
+    connection_limit: std::time::Duration,
 ) -> Result<mongodb::options::ClientOptions, ConnectorError> {
     let mut options = mongodb::options::ClientOptions::parse(connection_uri)
         .await
         .map_err(|error| ConnectorError::ConfigurationError(format!("parse URI: {error}")))?;
     super::super::sink::harden_mongodb_tls(&mut options)?;
-    options.connect_timeout = Some(clamp_source_startup_timeout(options.connect_timeout));
-    options.server_selection_timeout = Some(clamp_source_startup_timeout(
+    options.connect_timeout = Some(clamp_client_timeout(
+        options.connect_timeout,
+        connection_limit,
+    ));
+    options.server_selection_timeout = Some(clamp_client_timeout(
         options.server_selection_timeout,
+        connection_limit,
     ));
 
     if let Some(pool) = options.max_pool_size {
@@ -90,13 +109,21 @@ pub(super) async fn source_client_options(
 }
 
 pub(super) async fn source_database(
-    connection_uri: &str,
-    database: &str,
+    config: &MongoDbSourceConfig,
+    delivery: DeliveryGuarantee,
+    connection_limit: std::time::Duration,
 ) -> Result<mongodb::Database, ConnectorError> {
-    let options = source_client_options(connection_uri).await?;
+    let options = source_client_options(&config.connection_uri, connection_limit).await?;
+    if options.load_balanced == Some(true) && delivery == DeliveryGuarantee::ExactlyOnce {
+        return Err(ConnectorError::ConfigurationError(
+            "MongoDB CDC exactly-once delivery cannot use loadBalanced=true, which hides the \
+             version of the mongos behind the load balancer. List the mongos in connection.uri"
+                .into(),
+        ));
+    }
     let client = mongodb::Client::with_options(options)
         .map_err(|error| ConnectorError::ConfigurationError(format!("create client: {error}")))?;
-    Ok(client.database(database))
+    Ok(client.database(&config.database))
 }
 
 pub(super) async fn await_mongo_reader_ready(
@@ -191,17 +218,15 @@ impl MongoDbCdcSource {
         let mut handle = tokio::spawn(async move {
             let _reader_guard = reader_guard;
             let result = async {
-                let db =
-                    match source_database(&reader_config.connection_uri, &reader_config.database)
-                        .await
-                    {
-                        Ok(database) => database,
-                        Err(error) => {
-                            let admission_error = MongoReaderFailure::from_connector(&error);
-                            let _ = ready_tx.send(Err(admission_error));
-                            return Err(error);
-                        }
-                    };
+                let delivery = requirements.delivery;
+                let db = source_database(&reader_config, delivery, READER_STARTUP_TIMEOUT).await;
+                let db = match db {
+                    Ok(database) => database,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(MongoReaderFailure::from_connector(&error)));
+                        return Err(error);
+                    }
+                };
                 run_change_stream_reader(
                     db,
                     reader_config,
@@ -341,7 +366,7 @@ fn connection_failure(action: &str, error: &mongodb::error::Error) -> ConnectorE
 
 pub(super) async fn observe_mongodb_deployment(
     db: &mongodb::Database,
-) -> Result<MongoDeploymentIdentity, ConnectorError> {
+) -> Result<MongoDeploymentObservation, ConnectorError> {
     let hello = db
         .run_command(mongodb::bson::doc! { "hello": 1 })
         .await
@@ -355,6 +380,12 @@ pub(super) async fn observe_mongodb_deployment(
             connection_failure("inspect MongoDB deployment topology with hello", &error)
         })?;
 
+    // A server that reports no wire version counts as the oldest.
+    let max_wire_version = hello.get_i32("maxWireVersion").unwrap_or(0);
+    let observed = |identity| MongoDeploymentObservation {
+        identity,
+        max_wire_version,
+    };
     if hello.get_str("msg").ok() == Some("isdbgrid") {
         let version = db
             .client()
@@ -387,7 +418,9 @@ pub(super) async fn observe_mongodb_deployment(
                 "MongoDB config.version.clusterId is missing or not an ObjectId: {error}"
             ))
         })?;
-        return Ok(MongoDeploymentIdentity::ShardedCluster(cluster_id.to_hex()));
+        return Ok(observed(MongoDeploymentIdentity::ShardedCluster(
+            cluster_id.to_hex(),
+        )));
     }
 
     if hello.get_str("setName").is_ok() {
@@ -418,7 +451,9 @@ pub(super) async fn observe_mongodb_deployment(
                     "MongoDB replSetGetConfig omitted settings.replicaSetId: {error}"
                 ))
             })?;
-        return Ok(MongoDeploymentIdentity::ReplicaSet(replica_set_id.to_hex()));
+        return Ok(observed(MongoDeploymentIdentity::ReplicaSet(
+            replica_set_id.to_hex(),
+        )));
     }
 
     Err(ConnectorError::ConfigurationError(
@@ -432,12 +467,12 @@ pub(super) async fn observe_mongodb_admission(
     database: &str,
     collection: &str,
 ) -> Result<MongoAdmissionObservation, ConnectorError> {
-    let (deployment_identity, collection) = tokio::try_join!(
+    let (deployment, collection) = tokio::try_join!(
         observe_mongodb_deployment(db),
         observe_mongodb_collection(db, database, collection),
     )?;
     Ok(MongoAdmissionObservation {
-        deployment_identity,
+        deployment,
         collection,
     })
 }

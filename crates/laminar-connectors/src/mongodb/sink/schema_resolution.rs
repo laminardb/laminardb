@@ -33,7 +33,8 @@ impl MongoDbSink {
                         "MongoDB target preparation needs metadata authorization".into(),
                     )
                 })?;
-            if hello.get_i32("maxWireVersion").unwrap_or(0) < super::MONGODB_8_WIRE_VERSION {
+            if hello.get_i32("maxWireVersion").unwrap_or(0) < crate::mongodb::MONGODB_8_WIRE_VERSION
+            {
                 return Err(ConnectorError::FeatureUnsupported(
                     "MongoDB sink preparation requires MongoDB 8.0+".into(),
                 ));

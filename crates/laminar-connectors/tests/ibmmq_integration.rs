@@ -928,7 +928,10 @@ async fn one_source_reopens_its_queue_after_a_handoff() {
         SourceStart::new(config.clone(), position, DeliveryGuarantee::AtLeastOnce).unwrap()
     };
     let mut source = IbmMqSource::new(ids_schema(), Some(&registry));
-    let sealed = source.resolve_initial_position(&config).await.unwrap();
+    let sealed = source
+        .resolve_initial_position(&config, DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap();
     source
         .start(start(SourcePosition::Initialized { checkpoint: sealed }))
         .await

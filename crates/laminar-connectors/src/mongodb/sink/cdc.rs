@@ -90,7 +90,7 @@ fn prepare_cdc_write(
         ChangeOperation::Replace => prepare_replacement(value, false, converted_limit, bytes),
         ChangeOperation::Update => prepare_update(value, converted_limit, bytes),
         ChangeOperation::Delete => prepare_delete(value, converted_limit, bytes),
-        ChangeOperation::Metadata => Ok(CdcWrite::Noop),
+        ChangeOperation::Metadata | ChangeOperation::Reshard => Ok(CdcWrite::Noop),
         ChangeOperation::Drop
         | ChangeOperation::Rename
         | ChangeOperation::DropDatabase

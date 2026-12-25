@@ -16,10 +16,10 @@ use tokio::sync::Notify;
 use laminar_connectors::checkpoint::SourceCheckpoint;
 use laminar_connectors::config::ConnectorConfig;
 use laminar_connectors::connector::{
-    ConnectorCancellationPolicy, ConnectorTaskTracker, ReplayRequirement, SourceBatch,
-    SourceBatchCursor, SourceCheckpointUnavailablePolicy, SourceConnector, SourceContract,
-    SourceDrainOutcome, SourceDrainRequest, SourceDrainSettlement, SourcePosition, SourceRecency,
-    SourceStart,
+    ConnectorCancellationPolicy, ConnectorTaskTracker, DeliveryGuarantee, ReplayRequirement,
+    SourceBatch, SourceBatchCursor, SourceCheckpointUnavailablePolicy, SourceConnector,
+    SourceContract, SourceDrainOutcome, SourceDrainRequest, SourceDrainSettlement, SourcePosition,
+    SourceRecency, SourceStart,
 };
 use laminar_connectors::error::ConnectorError;
 use laminar_core::checkpoint::{AssignmentDrainId, CheckpointAttempt};
@@ -426,8 +426,12 @@ impl SourceConnector for SingletonPlacement {
     async fn resolve_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        delivery: DeliveryGuarantee,
     ) -> Result<SourceCheckpoint, ConnectorError> {
-        let mut checkpoint = self.inner.resolve_initial_position(config).await?;
+        let mut checkpoint = self
+            .inner
+            .resolve_initial_position(config, delivery)
+            .await?;
         checkpoint
             .set_input_channels(vec![self.channel.clone()])
             .expect("the channel identity was validated at placement");
@@ -437,10 +441,11 @@ impl SourceConnector for SingletonPlacement {
     async fn validate_initial_position(
         &mut self,
         config: &ConnectorConfig,
+        delivery: DeliveryGuarantee,
         checkpoint: &SourceCheckpoint,
     ) -> Result<(), ConnectorError> {
         self.inner
-            .validate_initial_position(config, checkpoint)
+            .validate_initial_position(config, delivery, checkpoint)
             .await
     }
 
@@ -617,8 +622,8 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use laminar_connectors::connector::{
-        DeliveryGuarantee, EventTimeFloor, ProcessLeaseCheck, SourceConsistency, SourceInputMode,
-        SourceMutation, SourceRowPositions, SourceTopology,
+        EventTimeFloor, ProcessLeaseCheck, SourceConsistency, SourceInputMode, SourceMutation,
+        SourceRowPositions, SourceTopology,
     };
     use parking_lot::Mutex;
 
@@ -733,6 +738,7 @@ mod tests {
         async fn resolve_initial_position(
             &mut self,
             _config: &ConnectorConfig,
+            _delivery: DeliveryGuarantee,
         ) -> Result<SourceCheckpoint, ConnectorError> {
             Ok(delivered(0))
         }
@@ -1028,7 +1034,10 @@ mod tests {
         let mut node = Node::new(1).await;
         let cursor = node
             .source
-            .resolve_initial_position(&ConnectorConfig::new("recorder"))
+            .resolve_initial_position(
+                &ConnectorConfig::new("recorder"),
+                DeliveryGuarantee::AtLeastOnce,
+            )
             .await
             .unwrap();
         assert_eq!(

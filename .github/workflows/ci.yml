@@ -241,7 +241,7 @@ jobs:
           docker compose -f tests/docker/iceberg-compose.yml up -d --wait
           docker compose -p laminardb-kafka-ci -f tests/docker/compose.yml up -d --wait redpanda
       - name: Connector change-stream, replay, and admission tests
-        run: cargo test -p laminar-connectors --no-default-features --features mongodb-cdc --test mongodb_integration --test cdc_admission -- --test-threads=2
+        run: cargo test -p laminar-connectors --no-default-features --features mongodb-cdc --test mongodb_integration --test cdc_admission -- --include-ignored --test-threads=2
       - name: MongoDB schema contracts
         run: cargo test -p laminar-connectors --no-default-features --features mongodb-cdc --test schema_mongodb_integration -- --ignored --test-threads=1
         env:

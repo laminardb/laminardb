@@ -4,9 +4,10 @@
 //! start just after `T`, durably commit `T` before copying anything, copy the collection with
 //! `readConcern: snapshot` at `T` in `_id` order, then stream every change after `T`.
 //! A snapshot at `T` contains every write committed at or before `T`, and the stream starts at
-//! the first cluster time after `T`, so every write arrives once. Every operation of a
-//! transaction shares its commit time, so no transaction is split between the copy and the
-//! stream. Resume tokens are never decoded.
+//! the first cluster time after `T`, so every write arrives once. On a replica set every operation
+//! of a transaction shares its commit time, so no transaction is split between the copy and the
+//! stream; on a sharded cluster one can be, and the copy is refused there. Resume tokens are never
+//! decoded.
 
 use futures_util::StreamExt;
 use mongodb::bson::{doc, Bson, RawDocumentBuf, Timestamp};

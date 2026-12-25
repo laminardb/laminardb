@@ -10,6 +10,11 @@
 //! the output, by the copy or by the stream, and every acknowledged insert and delete must be in
 //! it. This is process-kill evidence only; it does not model power loss.
 //!
+//! On a sharded cluster, where the source refuses a copy, the pipeline follows the change stream
+//! only: the parent replaces every document until the first generation has committed a change of
+//! each, and starts writing once that generation is dead. Chunks move between the shards and
+//! transactions span both while later generations are killed.
+//!
 //! Needs `docker compose -f tests/docker/mongodb-cdc-compose.yml up -d --wait`; the Iceberg test
 //! also needs `tests/docker/iceberg-compose.yml`, and the Kafka test the `redpanda` service of
 //! `tests/docker/compose.yml`. A test skips when its fixture is unreachable, unless
@@ -42,10 +47,13 @@ mod iceberg_table;
 mod killed_pipeline;
 #[path = "common/mongodb.rs"]
 mod mongodb_fixture;
+#[path = "common/sharded_mongodb.rs"]
+mod sharded_mongodb;
 
 use delta_table::query_table;
 use killed_pipeline::{kill_after_progress, location, run_until_killed, ChildPipeline};
 use mongodb_fixture::{collection_with_images, mongo, unique, MONGO_RS3_URI, MONGO_URI};
+use sharded_mongodb::{shard_by_hashed_id, MONGO_SHARDED_URI};
 
 const CHILD_DIR: &str = "LAMINAR_MONGODB_EXACT_DIR";
 /// The child pipeline's SQL statements, as a JSON array.
@@ -56,6 +64,15 @@ const CHILD_S3_SECRET: &str = "LAMINAR_MONGODB_EXACT_S3_SECRET";
 const KILLS: u64 = 4;
 /// Documents in the collection before the first generation starts: a copy of several commits.
 const SEED: i64 = 100_000;
+/// Kills of the pipeline that reads the sharded collection, the first once the stream is open:
+/// more than over a copy, because without one a generation commits changes sooner.
+const SHARDED_KILLS: u64 = 10;
+/// Documents in the sharded collection before the first generation starts.
+const SHARDED_SEED: i64 = 200;
+/// The one mongos the writer uses, whose count of two-phase commits is then the writer's.
+const WRITER_MONGOS_URI: &str = "mongodb://127.0.0.1:27401/?tls=false";
+/// Between chunk moves.
+const MOVE_INTERVAL: Duration = Duration::from_millis(500);
 const WRITE_INTERVAL: Duration = Duration::from_millis(2);
 const CATCH_UP: Duration = Duration::from_secs(180);
 /// What the history stream forwards of each row.
@@ -78,10 +95,10 @@ impl OutputMode {
         }
     }
 
-    fn statements(self, uri: &str, database: &str, sink: &str) -> Vec<String> {
+    fn statements(self, uri: &str, database: &str, snapshot_mode: &str, sink: &str) -> Vec<String> {
         let options = format!(
             "'connection.uri' = '{uri}', 'database' = '{database}', 'collection' = 'docs', \
-             'full.document.mode' = 'required', 'snapshot.mode' = 'initial'"
+             'full.document.mode' = 'required', 'snapshot.mode' = '{snapshot_mode}'"
         );
         let (source, columns) = match self {
             Self::Changelog => (
@@ -187,30 +204,37 @@ async fn exact_child_pipeline() {
     .await;
 }
 
-/// A new collection `docs` with pre- and post-images, seeded with `SEED` documents at version 0.
-async fn seeded_collection(client: &Client, database: &str) -> Collection<Document> {
+/// A new collection `docs` with pre- and post-images.
+async fn new_collection(client: &Client, database: &str) -> Collection<Document> {
     let db = client.database(database);
     collection_with_images(&db, "docs").await;
-    let docs = db.collection::<Document>("docs");
-    for start in (0..SEED).step_by(10_000) {
+    db.collection("docs")
+}
+
+/// Ids whose insert or delete the server acknowledged, with the version an acknowledged delete
+/// removed.
+type Acknowledged = BTreeMap<i64, Option<i64>>;
+
+/// Insert the documents `0..count` at version 0.
+async fn seed(docs: &Collection<Document>, count: i64) {
+    for start in (0..count).step_by(10_000) {
         docs.insert_many(
-            (start..SEED.min(start + 10_000)).map(|id| doc! { "_id": id, "v": 0_i64 }),
+            (start..count.min(start + 10_000)).map(|id| doc! { "_id": id, "v": 0_i64 }),
         )
         .await
         .expect("seed");
     }
-    docs
 }
 
 /// Two `$inc`s of one document, an insert and an update of a new document, and a delete, if
-/// `deleted` is given, in one transaction; returns whether the delete removed a document.
+/// `deleted` is given, in one transaction; returns the version of the document it deleted.
 async fn transaction(
     client: &Client,
     docs: &Collection<Document>,
     updated: i64,
     inserted: i64,
     deleted: Option<i64>,
-) -> mongodb::error::Result<bool> {
+) -> mongodb::error::Result<Option<i64>> {
     let mut session = client.start_session().await?;
     session.start_transaction().await?;
     let increment = doc! { "$inc": { "v": 1_i64 } };
@@ -227,38 +251,37 @@ async fn transaction(
         .await?;
     let removed = match deleted {
         Some(id) => {
-            docs.delete_one(doc! { "_id": id })
+            docs.find_one_and_delete(doc! { "_id": id })
                 .session(&mut session)
                 .await?
-                .deleted_count
-                == 1
         }
-        None => false,
+        None => None,
     };
     session.commit_transaction().await?;
-    Ok(removed)
+    Ok(removed.as_ref().map(version))
 }
 
-/// Cycle an insert of a new id, an update of any id written so far, a delete of an id the writer
-/// inserted, and a transaction, until `stop`; deletes wait for `deleting`, so no document lives and
-/// dies before the copy's snapshot time. Returns the rounds written and the ids the server
-/// acknowledged inserting, or deleting a document of. A
-/// write may fail across a primary election, and the oracle reads the collection for it; a new id
-/// is never tried twice, since a failed insert may still have been applied.
+/// Cycle an insert of a new id from `seeded` up, an update of any id written so far, a delete of an
+/// id the writer inserted, and a transaction, until `stop`; deletes wait for `deleting`, so no
+/// document lives and dies before the copy's snapshot time. Returns the rounds written and the
+/// acknowledged ids. A write may fail across a primary election or a chunk move, and the oracle
+/// reads the collection for it; a new id is never tried twice, since a failed insert may still have
+/// been applied.
 async fn write(
     client: Client,
     docs: Collection<Document>,
+    seeded: i64,
     deleting: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-) -> (u64, BTreeSet<i64>) {
-    let mut next_id = SEED;
+) -> (u64, Acknowledged) {
+    let mut next_id = seeded;
     let (mut round, mut failed) = (0_u64, 0_u64);
-    let mut acknowledged = BTreeSet::new();
+    let mut acknowledged = Acknowledged::new();
     while !stop.load(Ordering::Acquire) {
         tokio::time::sleep(WRITE_INTERVAL).await;
         let step = i64::try_from(round).expect("round");
         let any = step * 7919 % next_id;
-        let inserted_before = SEED + step * 31 % (next_id - SEED + 1);
+        let inserted_before = seeded + step * 31 % (next_id - seeded + 1);
         let deleted = deleting.load(Ordering::Acquire).then_some(inserted_before);
         let written = match (round % 4, deleted) {
             (0, _) => {
@@ -267,18 +290,21 @@ async fn write(
                 docs.insert_one(doc! { "_id": id, "v": 0_i64 })
                     .await
                     .map(|_| {
-                        acknowledged.insert(id);
+                        acknowledged.insert(id, None);
                     })
             }
             (1, _) => docs
                 .update_one(doc! { "_id": any }, doc! { "$inc": { "v": 1_i64 } })
                 .await
                 .map(drop),
-            (2, Some(id)) => docs.delete_one(doc! { "_id": id }).await.map(|result| {
-                if result.deleted_count == 1 {
-                    acknowledged.insert(id);
-                }
-            }),
+            (2, Some(id)) => docs
+                .find_one_and_delete(doc! { "_id": id })
+                .await
+                .map(|removed| {
+                    if let Some(document) = removed {
+                        acknowledged.insert(id, Some(version(&document)));
+                    }
+                }),
             (2, None) => Ok(()),
             _ => {
                 let id = next_id;
@@ -286,9 +312,9 @@ async fn write(
                 transaction(&client, &docs, any, id, deleted)
                     .await
                     .map(|removed| {
-                        acknowledged.insert(id);
-                        if removed {
-                            acknowledged.extend(deleted);
+                        acknowledged.insert(id, None);
+                        if let (Some(id), Some(version)) = (deleted, removed) {
+                            acknowledged.insert(id, Some(version));
                         }
                     })
             }
@@ -306,6 +332,10 @@ async fn write(
     (round, acknowledged)
 }
 
+fn version(document: &Document) -> i64 {
+    document.get_i64("v").expect("v")
+}
+
 /// The version `v` of every document in the collection.
 async fn collection_versions(docs: &Collection<Document>) -> BTreeMap<i64, i64> {
     docs.find(doc! {})
@@ -315,12 +345,7 @@ async fn collection_versions(docs: &Collection<Document>) -> BTreeMap<i64, i64> 
         .await
         .expect("read the collection")
         .into_iter()
-        .map(|document| {
-            (
-                document.get_i64("_id").expect("_id"),
-                document.get_i64("v").expect("v"),
-            )
-        })
+        .map(|document| (document.get_i64("_id").expect("_id"), version(&document)))
         .collect()
 }
 
@@ -342,13 +367,13 @@ fn extjson_i64(document: &str, field: &str) -> i64 {
 }
 
 /// What the output committed: how often each document version was added and retracted
-/// (changelog) or appeared (history), how often each id was deleted (history), and the ids the
-/// copy emitted (history).
+/// (changelog) or appeared (history), how often each id was deleted (history), and the ids whose
+/// history begins with a row of the copy or with a replacement that opened the stream.
 #[derive(Default)]
 struct Committed {
     versions: BTreeMap<(i64, i64, i64), u32>,
     deletes: BTreeMap<i64, u32>,
-    copied: BTreeSet<i64>,
+    opened: BTreeSet<i64>,
 }
 
 impl Committed {
@@ -433,9 +458,21 @@ impl Committed {
             .versions
             .entry((id, extjson_i64(image, "v"), 1))
             .or_default() += 1;
-        if operation == "snapshot" {
-            self.copied.insert(id);
+        if matches!(operation, "snapshot" | "replace") {
+            self.opened.insert(id);
         }
+    }
+
+    /// `kill_once_the_stream_is_open` replaces the documents in order of id, round after round, so
+    /// from the change that opened the stream on, the output holds an unbroken run of those writes.
+    fn holds_an_unbroken_run(&self, documents: i64) -> bool {
+        let mut writes: Vec<i64> = self
+            .versions
+            .keys()
+            .map(|(id, version, _)| version * documents + id)
+            .collect();
+        writes.sort_unstable();
+        writes.windows(2).all(|pair| pair[1] == pair[0] + 1)
     }
 
     fn rows(&self) -> u64 {
@@ -446,8 +483,8 @@ impl Committed {
             .sum()
     }
 
-    /// How many rows only the change stream can have emitted: retractions, or history rows of
-    /// changes.
+    /// How many rows the writer's changes made: retractions, or history rows after the first of
+    /// each document that was there before.
     fn streamed_rows(&self, mode: OutputMode) -> u64 {
         match mode {
             OutputMode::Changelog => self
@@ -457,7 +494,7 @@ impl Committed {
                 .map(|(_, count)| u64::from(*count))
                 .sum(),
             OutputMode::History => {
-                self.rows() - u64::try_from(self.copied.len()).expect("copied documents")
+                self.rows() - u64::try_from(self.opened.len()).expect("opened documents")
             }
         }
     }
@@ -483,13 +520,13 @@ impl Committed {
     /// Whether the committed changes are exactly the collection's: every acknowledged id has a
     /// version, so the checks that follow also demand its delete; under a changelog, each
     /// version's weights net to 1 if the collection holds it and to 0 otherwise; under history,
-    /// each document's versions run without a gap from its copy or its insert at 0 to its version
-    /// in the collection, or to its delete.
+    /// each document's versions run without a gap from its first row or its insert at 0 to its
+    /// version in the collection, or to the one its acknowledged delete removed.
     fn matches(
         &self,
         mode: OutputMode,
         collection: &BTreeMap<i64, i64>,
-        acknowledged: &BTreeSet<i64>,
+        acknowledged: &Acknowledged,
     ) -> bool {
         let versioned = |id: &i64| {
             self.versions
@@ -497,7 +534,7 @@ impl Committed {
                 .next()
                 .is_some()
         };
-        if !acknowledged.iter().all(versioned) {
+        if !acknowledged.keys().all(versioned) {
             return false;
         }
         match mode {
@@ -518,7 +555,7 @@ impl Committed {
                 }
                 let gapless = documents.iter().all(|(id, versions)| {
                     let first = versions[0];
-                    (first == 0 || self.copied.contains(id))
+                    (first == 0 || self.opened.contains(id))
                         && versions
                             .iter()
                             .zip(first..)
@@ -529,7 +566,11 @@ impl Committed {
                     .filter(|(id, _)| !self.deletes.contains_key(id))
                     .filter_map(|(id, versions)| Some((*id, *versions.last()?)))
                     .collect();
+                let complete_at_delete = acknowledged.iter().all(|(id, deleted_at)| {
+                    deleted_at.is_none_or(|version| documents[id].last() == Some(&version))
+                });
                 gapless
+                    && complete_at_delete
                     && self.deletes.keys().all(|id| documents.contains_key(id))
                     && &live == collection
             }
@@ -603,17 +644,19 @@ async fn process_kills_commit_every_change_once(uri: &str, output: Output, step_
     };
     let mode = output.mode();
     let database = unique(&format!("exact_{}", mode.name()));
-    let docs = seeded_collection(&client, &database).await;
+    let docs = new_collection(&client, &database).await;
+    seed(&docs, SEED).await;
     let dir = tempfile::tempdir().expect("dir");
     let deleting = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let writer = tokio::spawn(write(
         client.clone(),
         docs.clone(),
+        SEED,
         Arc::clone(&deleting),
         Arc::clone(&stop),
     ));
-    let statements = mode.statements(uri, &database, &output.sink());
+    let statements = mode.statements(uri, &database, "initial", &output.sink());
     let spawn = || spawn_child(dir.path(), &statements);
 
     kill_inside_the_copy(spawn(), &output).await;
@@ -621,48 +664,140 @@ async fn process_kills_commit_every_change_once(uri: &str, output: Output, step_
     let election = step_down.then(|| tokio::spawn(step_down_later(client.clone())));
     // Each later generation finishes the copy, if it is not done, and commits changes of its own
     // before it is killed.
-    let mut child = kill_after_progress(
-        KILLS - 1,
-        spawn,
-        async || {
-            let committed = Committed::read(&output).await;
-            committed.assert_committed_once();
-            committed.streamed_rows(mode)
-        },
-        async || {},
-    )
-    .await;
+    let child = kill_later_generations(KILLS - 1, spawn, &output).await;
     if let Some(election) = election {
         election.await.expect("step-down");
     }
     stop.store(true, Ordering::Release);
     let (rounds, acknowledged) = writer.await.expect("writer");
+    let rows = committed_every_change_once(child, &output, &docs, &acknowledged).await;
+    let _ = client.database(&database).drop().await;
+    eprintln!(
+        "exactly-once MongoDB {} run: {KILLS} kills, {rounds} write rounds, {rows} rows \
+         committed once",
+        mode.name()
+    );
+}
 
-    let collection = collection_versions(&docs).await;
+/// Kill `kills` generations after the first, each once it has committed changes of its own; returns
+/// the one started after the last kill.
+async fn kill_later_generations(
+    kills: u64,
+    spawn: impl Fn() -> ChildPipeline,
+    output: &Output,
+) -> ChildPipeline {
+    kill_after_progress(
+        kills,
+        spawn,
+        async || {
+            let committed = Committed::read(output).await;
+            committed.assert_committed_once();
+            committed.streamed_rows(output.mode())
+        },
+        async || {},
+    )
+    .await
+}
+
+/// Wait until `output` holds every change of the collection, which nothing writes to any more,
+/// once; returns its rows.
+async fn committed_every_change_once(
+    mut child: ChildPipeline,
+    output: &Output,
+    docs: &Collection<Document>,
+    acknowledged: &Acknowledged,
+) -> u64 {
+    let collection = collection_versions(docs).await;
     let deadline = Instant::now() + CATCH_UP;
-    let committed = loop {
+    loop {
         child.assert_running();
-        let committed = Committed::read(&output).await;
+        let committed = Committed::read(output).await;
         committed.assert_committed_once();
-        if committed.matches(mode, &collection, &acknowledged) {
-            break committed;
+        if committed.matches(output.mode(), &collection, acknowledged) {
+            return committed.rows();
         }
         assert!(
             Instant::now() < deadline,
-            "after {KILLS} kills, {} committed rows do not match the {} documents",
+            "after the kills, {} committed rows do not match the {} documents",
             committed.rows(),
             collection.len()
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
-    };
-    drop(child);
-    let _ = client.database(&database).drop().await;
-    eprintln!(
-        "exactly-once MongoDB {} run: {KILLS} kills, {rounds} write rounds, {} rows committed \
-         once",
-        mode.name(),
-        committed.rows()
-    );
+    }
+}
+
+/// Replace every document until the output holds a change of each, then kill the generation. The
+/// stream begins at the latest change when it first opens, so what precedes that is not in it; from
+/// the first commit on, nothing may be missing.
+async fn kill_once_the_stream_is_open(
+    mut child: ChildPipeline,
+    docs: &Collection<Document>,
+    output: &Output,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let seeded = usize::try_from(SHARDED_SEED).expect("seed");
+    for version in 1_i64.. {
+        for id in 0..SHARDED_SEED {
+            docs.replace_one(doc! { "_id": id }, doc! { "_id": id, "v": version })
+                .await
+                .expect("replace");
+        }
+        let committed = Committed::read(output).await;
+        if committed.opened.len() == seeded {
+            assert!(
+                committed.holds_an_unbroken_run(SHARDED_SEED),
+                "a replacement is missing after the stream opened: {:?}",
+                committed.versions
+            );
+            break;
+        }
+        child.assert_running();
+        assert!(
+            Instant::now() < deadline,
+            "the stream committed no change of some document"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    child.kill();
+}
+
+/// Move a quarter of the sharded collection from shard to shard until `stop`; returns the moves.
+async fn move_chunks(client: Client, namespace: String, stop: Arc<AtomicBool>) -> u32 {
+    let admin = client.database("admin");
+    let mut moves = 0;
+    for shard in ["sh1", "sh2"].into_iter().cycle() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let moved = admin
+            .run_command(doc! {
+                "moveRange": &namespace,
+                "min": { "_id": 0_i64 },
+                "max": { "_id": i64::MAX / 2 },
+                "toShard": shard,
+            })
+            .await;
+        match moved {
+            Ok(_) => moves += 1,
+            Err(error) => eprintln!("move to {shard} failed: {error}"),
+        }
+        tokio::time::sleep(MOVE_INTERVAL).await;
+    }
+    moves
+}
+
+/// The transactions this client's mongos committed on more than one shard.
+async fn two_phase_commits(client: &Client) -> i64 {
+    client
+        .database("admin")
+        .run_command(doc! { "serverStatus": 1 })
+        .await
+        .expect("serverStatus")
+        .get_document("transactions")
+        .and_then(|transactions| transactions.get_document("commitTypes"))
+        .and_then(|types| types.get_document("twoPhaseCommit"))
+        .and_then(|commits| commits.get_i64("successful"))
+        .expect("two-phase commits")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -699,11 +834,76 @@ async fn process_kills_commit_every_history_change_to_kafka_once() {
     process_kills_commit_every_change_once(MONGO_URI, output, false).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_commit_every_change_of_a_sharded_collection_once() {
+    let Some(client) = mongo(WRITER_MONGOS_URI).await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let output = Output::DeltaHistory(dir.path().join("output"));
+    let database = unique("exact_sharded");
+    let docs = new_collection(&client, &database).await;
+    shard_by_hashed_id(&client, &database, "docs").await;
+    seed(&docs, SHARDED_SEED).await;
+    let statements =
+        output
+            .mode()
+            .statements(MONGO_SHARDED_URI, &database, "never", &output.sink());
+    let spawn = || spawn_child(dir.path(), &statements);
+    kill_once_the_stream_is_open(spawn(), &docs, &output).await;
+
+    let commits_before = two_phase_commits(&client).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mover = tokio::spawn(move_chunks(
+        client.clone(),
+        format!("{database}.docs"),
+        Arc::clone(&stop),
+    ));
+    let writer = tokio::spawn(write(
+        client.clone(),
+        docs.clone(),
+        SHARDED_SEED,
+        Arc::new(AtomicBool::new(true)),
+        Arc::clone(&stop),
+    ));
+    let child = kill_later_generations(SHARDED_KILLS - 1, spawn, &output).await;
+    stop.store(true, Ordering::Release);
+    let (rounds, acknowledged) = writer.await.expect("writer");
+    let moves = mover.await.expect("mover");
+    let rows = committed_every_change_once(child, &output, &docs, &acknowledged).await;
+    let across_shards = two_phase_commits(&client).await - commits_before;
+    let _ = client.database(&database).drop().await;
+    assert!(moves >= 3, "only {moves} chunk moves");
+    assert!(
+        across_shards >= 3,
+        "only {across_shards} transactions spanned both shards"
+    );
+    eprintln!(
+        "exactly-once sharded MongoDB run: {SHARDED_KILLS} kills, {moves} chunk moves, {rounds} write \
+         rounds, {across_shards} transactions across shards, {rows} rows committed once"
+    );
+}
+
+#[test]
+fn a_replacement_lost_after_the_stream_opens_breaks_the_run() {
+    let unbroken = |rows: &[(i64, i64)]| {
+        let committed = Committed {
+            versions: rows.iter().map(|(id, v)| ((*id, *v, 1), 1)).collect(),
+            ..Committed::default()
+        };
+        committed.holds_an_unbroken_run(3)
+    };
+    let mut rows = vec![(1, 4), (2, 4), (0, 5), (1, 5), (2, 5), (0, 6)];
+    assert!(unbroken(&rows));
+    rows.retain(|row| *row != (0, 5));
+    assert!(!unbroken(&rows));
+}
+
 /// A document inserted and deleted after the copy whose every change is missing leaves the
 /// collection as it is, so only the acknowledged writes reveal the loss.
 #[test]
 fn a_lost_inserted_and_deleted_document_does_not_match() {
-    let acknowledged = BTreeSet::from([7]);
+    let acknowledged = Acknowledged::from([(7, Some(0))]);
     let collection = BTreeMap::new();
     for mode in [OutputMode::Changelog, OutputMode::History] {
         assert!(!Committed::default().matches(mode, &collection, &acknowledged));
@@ -727,4 +927,6 @@ fn a_lost_inserted_and_deleted_document_does_not_match() {
         ..Committed::default()
     };
     assert!(history.matches(OutputMode::History, &collection, &acknowledged));
+    let updated_before_the_delete = Acknowledged::from([(7, Some(1))]);
+    assert!(!history.matches(OutputMode::History, &collection, &updated_before_the_delete));
 }

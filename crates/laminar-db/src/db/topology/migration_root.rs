@@ -136,7 +136,7 @@ impl LaminarDB {
         let mut connector = crate::pipeline_lifecycle::place_singleton(name, connector, &config)
             .map_err(|e| TopologyError::Unsupported(format!("source '{name}': {e}")))?;
         let checkpoint = connector
-            .resolve_initial_position(&config)
+            .resolve_initial_position(&config, self.config.delivery_guarantee)
             .await
             .map_err(|e| {
                 TopologyError::Unsupported(format!("source '{name}' initialization: {e}"))

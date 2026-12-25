@@ -101,6 +101,7 @@ impl MongoDbCdcMetrics {
             | ChangeOperation::Drop
             | ChangeOperation::Rename
             | ChangeOperation::DropDatabase
+            | ChangeOperation::Reshard
             | ChangeOperation::Metadata
             | ChangeOperation::Unknown => self.lifecycle_events.inc(),
         }

@@ -138,6 +138,25 @@ services:
       timeout: 5s
       retries: 30
 
+  # A sharded cluster in one container: two shards and two mongos, which the MongoDB CDC source
+  # reads through.
+  mongodb-sharded:
+    image: mongo:8.0
+    container_name: laminardb-mongodb-sharded
+    environment:
+      GLIBC_TUNABLES: glibc.pthread.rseq=1
+    entrypoint: ["bash", "/start.sh", "27501"]
+    volumes:
+      - ./mongodb-sharded.sh:/start.sh:ro
+    ports:
+      - "127.0.0.1:27501:27501"
+      - "127.0.0.1:27502:27502"
+    healthcheck:
+      test: ["CMD", "test", "-f", "/data/ready"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
   # A three-server JetStream cluster: the NATS sink requires a file-backed stream with three
   # replicas. Clients reach it through `nats` only; `--no_advertise` keeps the other servers'
   # container addresses away from clients outside the network. `-D` makes the metadata leader log

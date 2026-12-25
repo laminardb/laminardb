@@ -5,8 +5,9 @@ use super::{
     encoded_document_size, ensure_working_set, harden_mongodb_tls, info, is_namespace_exists,
     validate_existing_timeseries_spec, CollectionKind, ConnectorError, ConnectorTaskOwner, Future,
     MongoBulkFailure, MongoDbSink, WriteMode, MAX_SINK_WORKING_SET_BYTES,
-    MAX_STANDARD_DOCUMENT_BYTES, MONGODB_8_WIRE_VERSION,
+    MAX_STANDARD_DOCUMENT_BYTES,
 };
+use crate::mongodb::MONGODB_8_WIRE_VERSION;
 
 #[derive(Debug)]
 pub(super) enum CdcWrite {

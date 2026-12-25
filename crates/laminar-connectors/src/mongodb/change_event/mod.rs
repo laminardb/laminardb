@@ -27,6 +27,8 @@ pub enum ChangeOperation {
     Rename,
     /// The database containing the collection was dropped.
     DropDatabase,
+    /// The collection was resharded, unsharded or moved, and has a new UUID.
+    Reshard,
     /// Expanded collection metadata event that leaves documents unchanged.
     Metadata,
     /// An operation this connector does not recognize.
@@ -51,8 +53,8 @@ impl ChangeOperation {
             | "dropIndexes"
             | "modify"
             | "shardCollection"
-            | "refineCollectionShardKey"
-            | "reshardCollection" => Self::Metadata,
+            | "refineCollectionShardKey" => Self::Metadata,
+            "reshardCollection" => Self::Reshard,
             _ => Self::Unknown,
         }
     }

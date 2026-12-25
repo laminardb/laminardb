@@ -72,6 +72,10 @@ impl MongoDeploymentIdentity {
             Self::ShardedCluster(id) => format!("sharded-cluster:{id}"),
         }
     }
+
+    pub(super) fn is_sharded(&self) -> bool {
+        matches!(self, Self::ShardedCluster(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

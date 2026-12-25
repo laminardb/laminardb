@@ -193,8 +193,15 @@ struct MongoCollectionObservation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct MongoDeploymentObservation {
+    identity: MongoDeploymentIdentity,
+    /// The newest wire version of the server that answered: on a sharded cluster, of one mongos.
+    max_wire_version: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MongoAdmissionObservation {
-    deployment_identity: MongoDeploymentIdentity,
+    deployment: MongoDeploymentObservation,
     collection: MongoCollectionObservation,
 }
 
@@ -319,6 +326,7 @@ impl MongoDbCdcSource {
         let mode = self.config.output_mode;
         let operation = record.operation;
         match (mode, operation) {
+            (_, ChangeOperation::Reshard) => Err(self.reshard_stop()),
             (SourceOutputMode::Changelog, ChangeOperation::Update | ChangeOperation::Replace) => {
                 Ok(2)
             }
@@ -617,6 +625,18 @@ impl MongoDbCdcSource {
             changed_at_ms,
         });
         Ok(())
+    }
+
+    /// Why every output mode stops when the collection is resharded, unsharded or moved.
+    fn reshard_stop(&self) -> ConnectorError {
+        ConnectorError::ConfigurationError(format!(
+            "MongoDB CDC source of {}.{} stopped at a reshardCollection event; no rows were \
+             emitted for it. Resharding, unsharding or moving a collection gives it a new UUID, \
+             which this source's checkpoints cannot follow: rebuild the targets with fresh \
+             pipeline state. A sharded cluster has no initial copy, so the new start reads only \
+             later changes",
+            self.config.database, self.config.collection
+        ))
     }
 
     /// Why an insert stream stops at a change to a document it emitted.

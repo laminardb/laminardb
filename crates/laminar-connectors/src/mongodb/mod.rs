@@ -22,6 +22,9 @@ pub use source::{
 pub use timeseries::{CollectionKind, TimeSeriesConfig, TimeSeriesGranularity};
 pub use write_model::WriteMode;
 
+/// The `maxWireVersion` that `MongoDB` 8.0 reports.
+const MONGODB_8_WIRE_VERSION: i32 = 25;
+
 const MONGODB_LOOKUP_PROPERTIES: &[&str] = &[
     "connection.uri",
     "database",

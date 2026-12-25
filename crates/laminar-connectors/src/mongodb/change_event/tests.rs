@@ -18,7 +18,7 @@ fn operation_classes_cover_every_documented_change_event() {
         ("modify", ChangeOperation::Metadata),
         ("shardCollection", ChangeOperation::Metadata),
         ("refineCollectionShardKey", ChangeOperation::Metadata),
-        ("reshardCollection", ChangeOperation::Metadata),
+        ("reshardCollection", ChangeOperation::Reshard),
         ("futureOperation", ChangeOperation::Unknown),
         ("I", ChangeOperation::Unknown),
     ] {

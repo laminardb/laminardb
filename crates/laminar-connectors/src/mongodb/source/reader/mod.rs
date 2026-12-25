@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use mongodb::bson::{RawDocumentBuf, Timestamp};
+use mongodb::bson::{doc, RawDocumentBuf, Timestamp};
 use mongodb::change_stream::event::ResumeToken;
+use mongodb::options::SelectionCriteria;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -165,8 +166,8 @@ pub(super) fn change_stream_options(
     options
 }
 
-/// The first cluster time after `at`. Every operation of a transaction shares its commit time,
-/// so starting here skips exactly the writes a snapshot at `at` already holds.
+/// The first cluster time after `at`. On a replica set every operation of a transaction shares its
+/// commit time, so starting here skips exactly the writes a snapshot at `at` already holds.
 fn next_cluster_time(at: Timestamp) -> Timestamp {
     match at.increment.checked_add(1) {
         Some(increment) => Timestamp {
@@ -201,6 +202,7 @@ pub(super) async fn forward_change_stream(
     consecutive_failures: &mut u32,
     namespace: &str,
 ) -> Result<ChangeStreamRead, ConnectorError> {
+    let mut last_token = None;
     loop {
         if reader_stopping(shutdown_rx) {
             tracing::info!("change stream reader shutting down");
@@ -230,6 +232,10 @@ pub(super) async fn forward_change_stream(
                     .record_bytes(u64::try_from(wire_bytes).unwrap_or(u64::MAX));
                 let operation = event_operation(&raw)?;
                 let token = canonical_resume_token(&event_token(&raw)?)?;
+                if repeats_last_event(last_token.as_deref(), &token, operation, namespace)? {
+                    continue;
+                }
+                last_token = Some(token.clone());
                 let invalidated = operation == ChangeOperation::Invalidate;
                 let event_resume_token = decode_resume_token(&token)?;
                 let record = ChangeRecord {
@@ -305,6 +311,28 @@ pub(super) async fn forward_change_stream(
     }
 }
 
+/// Whether the event at `token` is another shard's copy of the last one. A mongos reports an index
+/// change once per shard, at each shard's own time; where two of those times are equal, the copies
+/// share a token, and a resume after either skips the other. No document change repeats a token;
+/// one that did would be lost here, so it stops the source.
+pub(super) fn repeats_last_event(
+    last_token: Option<&str>,
+    token: &str,
+    operation: ChangeOperation,
+    namespace: &str,
+) -> Result<bool, ConnectorError> {
+    if last_token != Some(token) {
+        return Ok(false);
+    }
+    if operation == ChangeOperation::Metadata {
+        return Ok(true);
+    }
+    Err(ConnectorError::ConfigurationError(format!(
+        "MongoDB CDC read a {operation:?} event of {namespace} with the resume token of the event \
+         before it, so no checkpoint can fall between them"
+    )))
+}
+
 fn canonical_post_batch_token(token: &ResumeToken) -> Result<String, ConnectorError> {
     canonical_resume_token(&encode_resume_token(token)?).map_err(|error| {
         ConnectorError::ReadError(format!("invalid MongoDB post-batch resume token: {error}"))
@@ -371,6 +399,8 @@ pub(super) async fn retry_interrupted(
     }
 }
 
+/// The `$match` stages to open the stream with. Each also lets a reshard through, so that a filter
+/// does not hide it from the source, which has to stop there.
 pub(super) fn parse_change_stream_pipeline(
     pipeline: &[serde_json::Value],
 ) -> Result<Vec<mongodb::bson::Document>, ConnectorError> {
@@ -378,11 +408,13 @@ pub(super) fn parse_change_stream_pipeline(
         .iter()
         .enumerate()
         .map(|(index, value)| {
-            mongodb::bson::to_document(value).map_err(|error| {
+            let filter = mongodb::bson::to_document(&value["$match"]).map_err(|error| {
                 ConnectorError::ConfigurationError(format!(
                     "pipeline stage {index} cannot be represented as BSON: {error}"
                 ))
-            })
+            })?;
+            let reshard = doc! { "operationType": "reshardCollection" };
+            Ok(doc! { "$match": { "$or": [reshard, filter] } })
         })
         .collect()
 }
@@ -446,7 +478,7 @@ pub(super) fn verify_mongodb_admission(
     expected_uuid: Uuid,
     observation: &MongoAdmissionObservation,
 ) -> Result<(), ConnectorError> {
-    verify_mongodb_deployment_identity(expected_deployment, &observation.deployment_identity)?;
+    verify_mongodb_deployment_identity(expected_deployment, &observation.deployment.identity)?;
     verify_mongodb_collection(config, expected_uuid, &observation.collection)
 }
 
@@ -465,16 +497,20 @@ pub(super) fn fresh_stream_anchor(
     Ok((token, encoded))
 }
 
-/// Open an empty change stream once, at `position` or at the current end of the stream.
+/// Open an empty change stream once on one of `servers`, at `position` or at the current end of the
+/// stream.
 pub(super) async fn open_bootstrap_cursor(
     db: &mongodb::Database,
     config: &MongoDbSourceConfig,
     position: Option<&MongoResumePosition>,
+    servers: Option<SelectionCriteria>,
 ) -> Result<MongoChangeStream, ConnectorError> {
+    let mut options = bootstrap_change_stream_options(config, position);
+    options.selection_criteria = servers;
     db.collection::<mongodb::bson::Document>(&config.collection)
         .watch()
         .pipeline(parse_change_stream_pipeline(&config.pipeline)?)
-        .with_options(bootstrap_change_stream_options(config, position))
+        .with_options(options)
         .await
         .map(mongodb::change_stream::ChangeStream::with_type::<RawDocumentBuf>)
         .map_err(
@@ -639,10 +675,7 @@ async fn bootstrap_snapshot(
     cut: SnapshotCut,
     committed: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Option<MongoResumePosition>, ConnectorError> {
-    if matches!(
-        session.admission.deployment_identity,
-        MongoDeploymentIdentity::ShardedCluster(_)
-    ) {
+    if session.admission.deployment_identity.is_sharded() {
         return Err(
             control.fail_admission(ConnectorError::ConfigurationError(format!(
                 "MongoDB CDC snapshot.mode=initial supports replica sets only; {} is on a sharded \

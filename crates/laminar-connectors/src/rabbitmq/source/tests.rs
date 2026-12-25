@@ -166,10 +166,13 @@ async fn a_sealed_start_records_only_that_the_queue_keeps_its_position() {
     config.set("format", "json");
     let mut source = RabbitMqSource::new(ids(), None);
     assert!(source.supports_initialized_start());
-    let cursor = source.resolve_initial_position(&config).await.unwrap();
+    let cursor = source
+        .resolve_initial_position(&config, DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap();
     assert_eq!(cursor.get_metadata("connector"), Some("rabbitmq"));
     source
-        .validate_initial_position(&config, &cursor)
+        .validate_initial_position(&config, DeliveryGuarantee::AtLeastOnce, &cursor)
         .await
         .unwrap();
 
@@ -177,7 +180,7 @@ async fn a_sealed_start_records_only_that_the_queue_keeps_its_position() {
     running.set_offset(GENERATION, "00000000000000ff");
     running.set_offset(DELIVERY_TAG, "4");
     assert!(source
-        .validate_initial_position(&config, &running)
+        .validate_initial_position(&config, DeliveryGuarantee::AtLeastOnce, &running)
         .await
         .is_err());
     assert!(

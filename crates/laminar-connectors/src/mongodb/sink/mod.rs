@@ -44,7 +44,6 @@ const MAX_DOCUMENTS_PER_FLUSH: usize = 1_000;
 const MATERIALIZED_BYTE_CHARGE: usize = 3;
 const WRITE_MODEL_OVERHEAD_BYTES: usize = 256;
 const CDC_ROW_OVERHEAD_BYTES: usize = 512;
-const MONGODB_8_WIRE_VERSION: i32 = 25;
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_DRIVER_TIMEOUT_HEADROOM: Duration = Duration::from_secs(1);

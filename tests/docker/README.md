@@ -64,10 +64,11 @@ The first oracle call downloads the Delta jars from Maven. Without the variable 
 ## MongoDB CDC
 
 `mongodb-cdc-compose.yml` starts a single-member replica set (`127.0.0.1:27117`), a
-three-member set for election tests (`127.0.0.1:27201-27203`), and PostgreSQL
-(`127.0.0.1:15433`, `laminar` / `laminar-test-secret`, database `mirror`). Every member
-advertises the host-published address, so the driver discovers the same topology from the
-host.
+three-member set for election tests (`127.0.0.1:27201-27203`), a sharded cluster behind two mongos
+(`127.0.0.1:27401-27402`), and PostgreSQL (`127.0.0.1:15433`, `laminar` / `laminar-test-secret`,
+database `mirror`). Every replica-set member advertises the host-published address, so the driver
+discovers the same topology from the host. `mongodb-sharded.sh` starts the sharded cluster, here,
+in `compose.yml` and in the connector tests.
 
 The Iceberg cases also need `iceberg-compose.yml` (SeaweedFS S3 on 9000, REST catalog on 8181), and
 the Kafka cases the `redpanda` service of `compose.yml` (19092).
@@ -77,7 +78,8 @@ docker compose -f tests/docker/mongodb-cdc-compose.yml up -d --wait
 docker compose -f tests/docker/iceberg-compose.yml up -d --wait
 docker compose -p laminardb-kafka -f tests/docker/compose.yml up -d --wait redpanda
 cargo test -p laminar-db --features mongodb-cdc,postgres-sink,delta-lake,files,iceberg,kafka \
-  --test mongodb_cdc_e2e --test mongodb_exactly_once -- --test-threads=1
+  --test mongodb_cdc_e2e --test mongodb_exactly_once --test mongodb_idle_exactly_once \
+  -- --test-threads=1
 LAMINAR_SCHEMA_TEST_MONGO="mongodb://127.0.0.1:27117/?directConnection=true&tls=false" \
   cargo test -p laminar-connectors --features mongodb-cdc --test schema_mongodb_integration \
   -- --ignored --test-threads=1

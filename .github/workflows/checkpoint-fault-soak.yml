@@ -325,6 +325,22 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs mongodb-rs
+          - label: Cluster EO sharded MongoDB source to Delta (gossip)
+            test: mongodb_source::three_node_sharded_mongodb_source_delta_eo_kill9_soak
+            features: cluster,aws,kafka,mongodb-cdc,delta-lake-s3
+            delivery: eo
+            topology: cluster-mongodb-sharded-source-eo
+            candidate: "true"
+            discovery: gossip
+            emulator: "1"
+            # The same rounds and oracle over a sharded collection read through two mongos; a chunk
+            # moves between the shards after every kill.
+            checkpoint_ms: "2000"
+            rps: "250"
+            visibility_ms: "120000"
+            slo_mode: observe
+            visibility_slo_mode: observe
+            services: seaweedfs mongodb-sharded
           - label: Cluster ALO MongoDB changelog copy (gossip)
             test: mongodb_copy_source::three_node_mongodb_changelog_copy_kill9_soak
             features: cluster,aws,kafka,mongodb-cdc,delta-lake-s3,postgres-cdc,postgres-sink
@@ -861,6 +877,7 @@ jobs:
           LAMINAR_SOAK_POSTGRES_PASSWORD: laminar-test-secret
           LAMINAR_SOAK_MONGODB_URI: mongodb://127.0.0.1:27217/?directConnection=true&tls=false
           LAMINAR_SOAK_MONGODB_SOURCE_URI: mongodb://127.0.0.1:27317/?directConnection=true&tls=false
+          LAMINAR_SOAK_MONGODB_SHARDED_URI: mongodb://127.0.0.1:27501,127.0.0.1:27502/?tls=false
           LAMINAR_PROCESS_PYTHON: python3
 
       - name: Upload join soak logs

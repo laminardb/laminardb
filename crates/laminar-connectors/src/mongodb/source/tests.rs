@@ -611,6 +611,33 @@ fn document_mode_stops_before_destructive_lifecycle_events() {
 }
 
 #[test]
+fn every_output_mode_stops_at_a_reshard() {
+    for mut source in [
+        history_source(),
+        document_source(),
+        changelog_source(),
+        insert_source(insert_config()),
+    ] {
+        enqueue(
+            &mut source,
+            change("t1", "reshardCollection", Document::new()),
+        );
+        let error = source.drain_to_batch(1).unwrap_err();
+        assert!(
+            error.to_string().contains("reshardCollection"),
+            "{}: {error}",
+            source.config.output_mode
+        );
+        assert!(!error.is_transient());
+        assert_eq!(
+            source.checkpoint().get_offset(RESUME_TOKEN_OFFSET),
+            Some(r#"{"_data":"anchor"}"#),
+            "the checkpoint stays before the reshard"
+        );
+    }
+}
+
+#[test]
 fn document_mode_rejects_key_shape_and_in_place_key_changes() {
     let mut source = document_source();
     enqueue(
@@ -1190,23 +1217,48 @@ fn exactly_once_certification_leaves_the_hashed_contract_as_released() {
 }
 
 #[test]
-fn exactly_once_refuses_a_sharded_cluster() {
+fn exactly_once_needs_a_mongos_that_refuses_a_removed_shard() {
     use super::admission::admit_deployment_for_delivery;
     use crate::connector::DeliveryGuarantee;
+    use crate::mongodb::MONGODB_8_WIRE_VERSION;
 
+    let deployment = |identity, max_wire_version| MongoDeploymentObservation {
+        identity,
+        max_wire_version,
+    };
+    let (before, since) = (MONGODB_8_WIRE_VERSION - 1, MONGODB_8_WIRE_VERSION);
     let sharded = MongoDeploymentIdentity::ShardedCluster("cluster".into());
-    let error =
-        admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &sharded).unwrap_err();
-    assert!(error.to_string().contains("replica sets only"), "{error}");
+    let old = deployment(sharded.clone(), before);
+    let error = admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &old).unwrap_err();
+    assert!(error.to_string().contains("MongoDB 8.0"), "{error}");
     assert!(!error.is_transient());
     for delivery in [
         DeliveryGuarantee::AtLeastOnce,
         DeliveryGuarantee::BestEffort,
     ] {
-        assert!(admit_deployment_for_delivery(delivery, &sharded).is_ok());
+        assert!(admit_deployment_for_delivery(delivery, &old).is_ok());
     }
-    let replica_set = MongoDeploymentIdentity::ReplicaSet("rs0".into());
-    assert!(admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &replica_set).is_ok());
+    for admitted in [
+        deployment(sharded, since),
+        deployment(MongoDeploymentIdentity::ReplicaSet("rs0".into()), before),
+    ] {
+        assert!(admit_deployment_for_delivery(DeliveryGuarantee::ExactlyOnce, &admitted).is_ok());
+    }
+}
+
+#[test]
+fn only_an_index_change_repeats_a_resume_token() {
+    use super::reader::repeats_last_event;
+
+    let repeats = |last, operation| repeats_last_event(last, "2", operation, "app.users");
+    for last in [None, Some("1")] {
+        assert!(!repeats(last, ChangeOperation::Metadata).unwrap());
+        assert!(!repeats(last, ChangeOperation::Update).unwrap());
+    }
+    assert!(repeats(Some("2"), ChangeOperation::Metadata).unwrap());
+    let error = repeats(Some("2"), ChangeOperation::Update).unwrap_err();
+    assert!(error.to_string().contains("no checkpoint"), "{error}");
+    assert!(!error.is_transient());
 }
 
 #[tokio::test]
@@ -1216,7 +1268,10 @@ async fn a_copy_cannot_start_sealed() {
 
     let mut copied = valid_connector_config();
     copied.set("snapshot.mode", "initial");
-    let error = source.resolve_initial_position(&copied).await.unwrap_err();
+    let error = source
+        .resolve_initial_position(&copied, crate::connector::DeliveryGuarantee::AtLeastOnce)
+        .await
+        .unwrap_err();
     assert!(
         error.to_string().contains("needs snapshot.mode=never"),
         "{error}"
@@ -1290,20 +1345,57 @@ fn recovery_identity_ignores_endpoint_and_memory_but_fences_shape() {
     }
 }
 
+/// On a replica set the choice would replace the read preference and admit a secondary.
+#[test]
+fn only_an_exactly_once_stream_from_a_sharded_cluster_chooses_its_servers() {
+    use super::admission::stream_servers;
+    use crate::connector::DeliveryGuarantee::{AtLeastOnce, ExactlyOnce};
+
+    let sharded = MongoDeploymentIdentity::ShardedCluster("cluster".into());
+    let replica_set = MongoDeploymentIdentity::ReplicaSet("rs0".into());
+    assert!(stream_servers(ExactlyOnce, &sharded).is_some());
+    assert!(stream_servers(AtLeastOnce, &sharded).is_none());
+    assert!(stream_servers(ExactlyOnce, &replica_set).is_none());
+}
+
+#[tokio::test]
+async fn exactly_once_refuses_a_load_balancer() {
+    use super::admission::source_database;
+    use crate::connector::DeliveryGuarantee::{AtLeastOnce, ExactlyOnce};
+
+    let uri = "mongodb://localhost:27017/?loadBalanced=true&tls=false";
+    let config = MongoDbSourceConfig::new(uri, "app", "docs");
+    let limit = READER_STARTUP_TIMEOUT;
+    for error in [
+        source_database(&config, ExactlyOnce, limit)
+            .await
+            .unwrap_err(),
+        sealed_start::inspect(&config, ExactlyOnce, None)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("loadBalanced=true"), "{error}");
+        assert!(!error.is_transient());
+    }
+    assert!(source_database(&config, AtLeastOnce, limit).await.is_ok());
+}
+
 #[tokio::test]
 async fn every_source_client_creation_uses_the_verified_tls_policy() {
     use mongodb::options::Tls;
 
-    let defaults = source_client_options("mongodb://localhost:27017")
+    let limit = READER_STARTUP_TIMEOUT;
+    let defaults = source_client_options("mongodb://localhost:27017", limit)
         .await
         .unwrap();
     assert!(matches!(defaults.tls, Some(Tls::Enabled(_))));
-    let explicit_plaintext = source_client_options("mongodb://localhost:27017/?tls=false")
+    let explicit_plaintext = source_client_options("mongodb://localhost:27017/?tls=false", limit)
         .await
         .unwrap();
     assert_eq!(explicit_plaintext.tls, Some(Tls::Disabled));
     let error = source_client_options(
         "mongodb://localhost:27017/?tls=true&tlsAllowInvalidCertificates=true",
+        limit,
     )
     .await
     .unwrap_err();
@@ -1311,14 +1403,12 @@ async fn every_source_client_creation_uses_the_verified_tls_policy() {
 
     let capped = source_client_options(
         "mongodb://localhost:27017/?connectTimeoutMS=600000&serverSelectionTimeoutMS=600000",
+        limit,
     )
     .await
     .unwrap();
-    assert_eq!(capped.connect_timeout, Some(READER_STARTUP_TIMEOUT));
-    assert_eq!(
-        capped.server_selection_timeout,
-        Some(READER_STARTUP_TIMEOUT)
-    );
+    assert_eq!(capped.connect_timeout, Some(limit));
+    assert_eq!(capped.server_selection_timeout, Some(limit));
 }
 
 #[test]
