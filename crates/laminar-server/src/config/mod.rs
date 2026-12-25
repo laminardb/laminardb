@@ -15,8 +15,12 @@ use laminar_db::DeliveryGuarantee;
 use regex::Regex;
 use serde::Deserialize;
 
+mod process_function;
 mod validation;
 
+pub use process_function::ProcessFunctionConfig;
+#[cfg(feature = "process-remote")]
+pub use process_function::ProcessWorkerConfig;
 use validation::validate_config;
 pub(crate) use validation::validate_http_auth;
 pub(crate) use validation::validate_process_functions;
@@ -871,26 +875,6 @@ pub struct SinkConfig {
     pub properties: toml::Table,
 }
 
-/// `[[process_function]]` binds one SQL source to a Python process manifest.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProcessFunctionConfig {
-    pub source: String,
-    pub output: String,
-    /// One `CREATE SOURCE` statement, installed before its process invocation DDL.
-    pub source_sql: String,
-    pub manifest: std::path::PathBuf,
-    pub handler_file: std::path::PathBuf,
-    #[serde(default = "default_process_python")]
-    pub python: std::path::PathBuf,
-    #[serde(default)]
-    pub python_paths: Vec<std::path::PathBuf>,
-    #[serde(default = "default_process_max_in_flight")]
-    pub max_in_flight: usize,
-    #[serde(default = "default_process_timeout", with = "humantime_serde")]
-    pub timeout: Duration,
-}
-
 /// `[discovery]` section: cluster node discovery.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -980,15 +964,6 @@ fn default_delivery() -> DeliveryGuarantee {
 }
 fn default_gossip_port() -> u16 {
     7946
-}
-fn default_process_python() -> std::path::PathBuf {
-    "python".into()
-}
-fn default_process_max_in_flight() -> usize {
-    2
-}
-fn default_process_timeout() -> Duration {
-    Duration::from_secs(15)
 }
 // ---------------------------------------------------------------------------
 // Tests

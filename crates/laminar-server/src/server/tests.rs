@@ -324,7 +324,8 @@ async fn dropping_single_server_handle_fences_and_aborts_owned_tasks() {
 
 #[cfg(feature = "process-remote")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn python_worker_exit_stops_the_server_when_idle_or_in_flight() {
+async fn a_python_worker_that_keeps_exiting_stops_the_server() {
+    use futures::FutureExt as _;
     use sha2::{Digest, Sha256};
 
     let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
@@ -371,8 +372,8 @@ def exit_on_signal():
 
         let mut config = crate::config::load_config(&config_path).unwrap();
         config.server.bind = "127.0.0.1:0".into();
-        config.process_functions[0].python = python.clone().into();
-        config.process_functions[0].handler_file = handler_path;
+        config.process_functions[0].python = Some(python.clone().into());
+        config.process_functions[0].handler_file = Some(handler_path);
         config.process_functions[0].manifest = manifest_path;
         if let Some(dependencies) = std::env::var_os("LAMINAR_PROCESS_PYTHON_DEPS") {
             config.process_functions[0]
@@ -395,7 +396,8 @@ def exit_on_signal():
                 panic!("process function test requires single-node server")
             }
         };
-        assert!(runtime.process_workers[0].is_alive());
+        let given_up = crate::process_functions::wait_until_given_up(&runtime.process_workers);
+        assert_eq!(given_up.now_or_never(), None);
         let gate = Arc::clone(&runtime.serving_gate);
         let db = Arc::clone(&runtime.db);
         if in_flight {
@@ -414,13 +416,10 @@ def exit_on_signal():
         std::fs::write(&exit_marker, []).unwrap();
         let error = tokio::time::timeout(std::time::Duration::from_secs(10), shutdown)
             .await
-            .expect("server did not stop after Python worker exit")
+            .expect("server did not stop after it gave up on its worker")
             .unwrap()
             .unwrap_err();
-        assert!(
-            error.to_string().contains("process worker 0 exited"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("does not stay up"), "{error}");
         assert!(db.is_closed());
         assert_eq!(
             gate.rejection_message(),
@@ -557,8 +556,8 @@ fn file_process_server_config(
         crate::config::load_config(&repository.join("examples/process_python/server.toml"))
             .unwrap();
     config.server.bind = "127.0.0.1:0".into();
-    config.process_functions[0].python = python;
-    config.process_functions[0].handler_file = handler_path;
+    config.process_functions[0].python = Some(python);
+    config.process_functions[0].handler_file = Some(handler_path);
     config.process_functions[0].manifest = manifest_path;
     if let Some(dependencies) = std::env::var_os("LAMINAR_PROCESS_PYTHON_DEPS") {
         let path = PathBuf::from(dependencies);
@@ -604,7 +603,7 @@ fn file_process_server_config(
 
 #[cfg(all(feature = "process-remote", feature = "files"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn configured_file_process_recovers_after_in_flight_worker_exit() {
+async fn configured_file_process_recovers_after_its_worker_was_given_up() {
     let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
         return;
     };
@@ -614,7 +613,6 @@ async fn configured_file_process_recovers_after_in_flight_worker_exit() {
     let root = directory.path();
     let output_dir = root.join("output");
     let fail = root.join("fail-second");
-    let exit = root.join("exit-worker");
     let entered = root.join("second-entered");
     let config = file_process_server_config(root, &repository, python.into());
 
@@ -634,10 +632,10 @@ async fn configured_file_process_recovers_after_in_flight_worker_exit() {
     publish_process_file(root, "second.json", 50, 100_050).unwrap();
     let error = tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
         .await
-        .expect("server did not stop after in-flight worker loss")
+        .expect("server did not stop after it gave up on its worker")
         .unwrap()
         .unwrap_err();
-    assert!(error.to_string().contains("process worker 0 exited"));
+    assert!(error.to_string().contains("does not stay up"));
     assert!(entered.exists());
     assert!(db.is_closed());
     assert_eq!(process_sink_totals(&output_dir), vec![60]);
@@ -651,14 +649,7 @@ async fn configured_file_process_recovers_after_in_flight_worker_exit() {
     };
     wait_for_process_sink(&output_dir, &[60, 110]).await;
     assert!(restored.checkpoint().await.unwrap().success);
-    let stopped = tokio::spawn(second.wait_for_shutdown());
-    std::fs::write(&exit, []).unwrap();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(10), stopped)
-        .await
-        .expect("server did not stop after idle worker exit")
-        .unwrap()
-        .unwrap_err();
-    assert!(error.to_string().contains("process worker 0 exited"));
+    drop(second);
     assert!(restored.is_closed());
     assert_eq!(process_sink_totals(&output_dir), vec![60, 110]);
 }
@@ -811,18 +802,13 @@ async fn assert_configured_process_recovery_after_host_loss(
     } else {
         None
     };
-    let stopped = tokio::spawn(replacement.wait_for_shutdown());
-    let stop_signal = std::fs::write(root.join("exit-worker"), []);
-    let stop_result = tokio::time::timeout(Duration::from_secs(10), stopped).await;
+    drop(replacement);
     assert!(
         replay.is_ok(),
         "configured process sink did not publish {after_replay:?}; observed {:?}",
         process_sink_totals(&output_dir)
     );
     assert!(checkpoint.unwrap().unwrap().success);
-    stop_signal.unwrap();
-    let error = stop_result.unwrap().unwrap().unwrap_err();
-    assert!(error.to_string().contains("process worker 0 exited"));
     assert!(restored_db.is_closed());
     assert_eq!(process_sink_totals(&output_dir), after_replay);
     assert_eq!(
@@ -973,7 +959,7 @@ async fn configured_python_process_limits_worker_slots_and_input_bytes() {
         32
     );
     let error = result.unwrap_err();
-    assert!(error.to_string().contains("process worker 0 exited"));
+    assert!(error.to_string().contains("does not stay up"));
     assert!(db.is_closed());
 }
 

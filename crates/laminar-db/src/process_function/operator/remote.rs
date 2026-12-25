@@ -14,7 +14,7 @@ use super::step_output::StepOutput;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator_graph::InputFrontier;
-use crate::process_function::remote::RemoteProcessClient;
+use crate::process_function::remote::{CallMetrics, RemoteProcessClient};
 use crate::process_function::{ProcessChanges, ProcessHandler};
 
 struct RunningCall {
@@ -81,6 +81,7 @@ pub(super) struct RemoteExecution {
     completed_rx: mpsc::Receiver<CompletedCall>,
     tasks: JoinSet<()>,
     running: usize,
+    pub(super) call_metrics: Option<Arc<CallMetrics>>,
 }
 
 impl RemoteExecution {
@@ -99,6 +100,7 @@ impl RemoteExecution {
             completed_rx,
             tasks: JoinSet::new(),
             running: 0,
+            call_metrics: None,
         }
     }
 
@@ -188,11 +190,13 @@ impl RemoteExecution {
             wake: Arc::clone(&self.wake),
         };
         let client = Arc::clone(client);
+        let metrics = self.call_metrics.clone();
         self.running += 1;
         self.tasks.spawn_on(
             async move {
                 if let Some(call) = &guard.call {
-                    let result = client.invoke(&call.open.call).await;
+                    let call = &call.open.call;
+                    let result = client.invoke_measured(call, metrics.as_deref()).await;
                     guard.publish(result);
                 }
             },

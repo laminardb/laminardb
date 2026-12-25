@@ -353,6 +353,12 @@ pub(crate) trait GraphOperator: Send {
         None
     }
 
+    /// The keys and timers of a process function, under the same rule as
+    /// [`Self::managed_state_accounting`]. `None` for any other operator.
+    fn process_state_size(&self) -> Option<crate::process_function::KeyedStateSize> {
+        None
+    }
+
     /// Drop reconstructible retained state before the graph rejects the global managed-state cap.
     ///
     /// Implementations must leave required/checkpointed state unchanged and return the bytes that

@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use tracing::info;
 
 use laminar_core::checkpoint::object_store_builder::CheckpointStorageScope;
@@ -661,6 +662,10 @@ pub async fn start_cluster(
             return Err(ClusterStartupError::EngineConstruction(message));
         }
     };
+    #[cfg(feature = "process-remote")]
+    let worker_given_up = crate::process_functions::wait_until_given_up(&workers).boxed();
+    #[cfg(not(feature = "process-remote"))]
+    let worker_given_up = std::future::pending().boxed();
     let started = async {
         let gate = install_leader_lease_and_bootstrap_catalog(
             &config,
@@ -677,8 +682,7 @@ pub async fn start_cluster(
             identity,
             runtime,
             gate,
-            #[cfg(feature = "process-remote")]
-            &workers,
+            worker_given_up,
         )
         .await
     }

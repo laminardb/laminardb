@@ -59,12 +59,14 @@ curl http://localhost:8080/health
 The [configuration reference](https://laminardb.io/docs/) describes every field. The example below
 shows the common ones.
 
-`[[process_function]]` configures a supervised Python worker and its source. Best-effort delivery,
-on a single node only, accepts any append-only source; at-least-once needs a replayable connector
-source and durable checkpoints. In a cluster every node runs its own worker for the keys it owns and
-needs the same section, manifest and handler file. See the
-[Python worker package](../../python/laminardb_process/README.md#delivery-guarantees) for source and
-worker-loss requirements.
+`[[process_function]]` configures a Python function and its source. With `handler_file` the server
+runs the function's worker and restarts it; with `endpoint` it uses one that you run beside it, on a
+Unix socket. Best-effort delivery, on a single node only, accepts any append-only source;
+at-least-once needs a replayable connector source and durable checkpoints. In a cluster every node
+runs its own worker for the keys it owns and needs the same section, manifest and handler file. See
+the Python worker package for
+[running the worker](../../python/laminardb_process/README.md#running-the-worker) and
+[delivery guarantees](../../python/laminardb_process/README.md#delivery-guarantees).
 
 Set `LAMINAR_CONSOLE_TOKEN` before starting with this configuration. An HTTP bind on any address
 other than loopback requires a console token; local development on loopback can omit it. Send it

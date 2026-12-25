@@ -170,6 +170,9 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
                 entry.output
             ));
         }
+        if let Err(error) = entry.worker() {
+            errors.push(format!("process output '{}': {error}", entry.output));
+        }
         if entry.max_in_flight == 0 || entry.max_in_flight > 32 {
             errors.push(format!(
                 "process output '{}': max_in_flight must be 1..=32",

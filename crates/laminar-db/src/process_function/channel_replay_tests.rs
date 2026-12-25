@@ -248,10 +248,10 @@ impl Pipeline {
 
     /// Rows dropped as late at the source, and at the function.
     fn late_rows(&self) -> (u64, u64) {
-        let at_function = &self.metrics.flow.process_late_rows_total;
+        let at_function = self.metrics.flow.process.dropped_input("activity");
         (
             self.metrics.events_dropped.get(),
-            at_function.with_label_values(&["activity"]).get(),
+            at_function.late_rows.get(),
         )
     }
 }

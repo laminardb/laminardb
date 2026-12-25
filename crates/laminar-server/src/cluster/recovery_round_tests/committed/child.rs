@@ -60,7 +60,7 @@ impl DatabasePeer {
                 self.worker = Some(tokio::spawn(
                     worker.serve_loopback(listener, self.peer.shutdown.clone()),
                 ));
-                let client = RemoteProcessClient::connect_loopback(
+                let client = RemoteProcessClient::connect(
                     &format!("http://{address}"),
                     binding.clone(),
                     4,

@@ -23,7 +23,8 @@ FROM example-runtime AS example
 COPY --from=example-builder /build/target/debug/examples/process_python /usr/local/bin/process_python
 ENTRYPOINT ["process_python"]
 
-FROM python:3.13.1-slim AS worker-runtime
+# Published as laminardb-process-worker. An image that adds a handler starts from it.
+FROM python:3.13-slim AS worker-runtime
 
 WORKDIR /opt/laminardb-process
 COPY python/laminardb_process/requirements.lock ./requirements.lock
@@ -31,11 +32,13 @@ RUN python -m pip install --no-cache-dir -r requirements.lock
 
 COPY python/laminardb_process/pyproject.toml ./pyproject.toml
 COPY python/laminardb_process/laminardb_process ./laminardb_process
-RUN python -m pip install --no-cache-dir --no-build-isolation --no-deps .
+# The import caches the standard library's bytecode, which the worker's user cannot write.
+RUN python -m pip install --no-cache-dir --no-build-isolation --no-deps . \
+    && python -I -c "import laminardb_process.worker"
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
-    CMD python -c "import grpc; c = grpc.insecure_channel('127.0.0.1:50051'); grpc.channel_ready_future(c).result(timeout=1); c.close()"
+HEALTHCHECK --interval=10s --timeout=35s --start-period=15s --retries=3 \
+    CMD ["laminardb-process-worker", "--manifest", "manifest.json", "--handler-file", "handler.py", "--bind", "127.0.0.1:50051", "--check"]
 USER 10001:10001
 ENTRYPOINT ["laminardb-process-worker"]
 CMD ["--manifest", "manifest.json", "--handler-file", "handler.py", "--bind", "127.0.0.1:50051"]

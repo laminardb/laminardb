@@ -38,11 +38,11 @@ impl SingleServerRuntime {
         let termination = {
             tokio::select! {
                 result = wait_for_termination_signal() => result.map(|()| None),
-                index = crate::process_functions::wait_for_exit(&self.process_workers) => Ok(index),
+                function = crate::process_functions::wait_until_given_up(&self.process_workers) => Ok(Some(function)),
             }
         };
         #[cfg(not(feature = "process-remote"))]
-        let termination: Result<Option<usize>, ServerError> =
+        let termination: Result<Option<String>, ServerError> =
             wait_for_termination_signal().await.map(|()| None);
 
         let primary = match termination {
@@ -50,8 +50,9 @@ impl SingleServerRuntime {
                 info!("Received shutdown signal, shutting down...");
                 None
             }
-            Ok(Some(index)) => Some(format!(
-                "process worker {index} exited; restart the server to restore committed state"
+            Ok(Some(function)) => Some(format!(
+                "the worker of process function '{function}' does not stay up; restart the server to \
+                 restore committed state"
             )),
             Err(ServerError::Shutdown(message)) => Some(message),
             Err(error) => Some(error.to_string()),

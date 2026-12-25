@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,17 @@ impl PythonWorker {
         python: &str,
         descriptor: &ProcessFunctionDescriptor,
         max_in_flight: usize,
-        marker: Option<&std::path::Path>,
+        marker: Option<&Path>,
+    ) -> Self {
+        Self::start_at("127.0.0.1:0", python, descriptor, max_in_flight, marker).await
+    }
+
+    async fn start_at(
+        bind: &str,
+        python: &str,
+        descriptor: &ProcessFunctionDescriptor,
+        max_in_flight: usize,
+        marker: Option<&Path>,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let manifest = directory.path().join("manifest.json");
@@ -50,7 +60,7 @@ impl PythonWorker {
             .arg(&manifest)
             .arg("--handler-file")
             .arg(package.join("tests/conformance_handlers.py"))
-            .args(["--bind", "127.0.0.1:0", "--max-in-flight"])
+            .args(["--bind", bind, "--max-in-flight"])
             .arg(max_in_flight.to_string())
             .env("PYTHONPATH", python_path)
             .stdout(Stdio::piped())
@@ -78,11 +88,12 @@ impl PythonWorker {
     }
 
     async fn connect(&self, descriptor: &ProcessFunctionDescriptor) -> RemoteProcessClient {
-        RemoteProcessClient::connect_loopback(&self.endpoint, descriptor.clone(), 1, TIMEOUT)
+        RemoteProcessClient::connect(&self.endpoint, descriptor.clone(), 1, TIMEOUT)
             .await
             .unwrap()
     }
 
+    /// Kill the worker, which leaves its socket behind.
     async fn stop(mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
@@ -212,6 +223,16 @@ async fn a_python_result_that_arrow_refuses_is_malformed() {
     worker.stop().await;
 }
 
+/// Wait until the `blocking` handler has noted its first call.
+async fn first_call(marker: &Path) {
+    while std::fs::read_to_string(marker)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn python_calls_wait_for_the_handler_of_a_cancelled_call() {
     let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
@@ -225,21 +246,48 @@ async fn python_calls_wait_for_the_handler_of_a_cancelled_call() {
         let client = worker.connect(&descriptor);
         async move { client.await.invoke(&one_row_call(key)).await }
     };
-    let started = || std::fs::read_to_string(&marker).unwrap_or_default();
-    let has_started = async {
-        while started().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
 
     tokio::select! {
         _ = call("alpha") => panic!("the handler takes a second"),
-        () = has_started => {}
+        () = first_call(&marker) => {}
     }
     // The first handler still runs, and no reader waits for the second call when it ends.
     let second = tokio::time::timeout(Duration::from_millis(200), call("beta")).await;
     assert!(second.is_err());
     call("gamma").await.unwrap();
-    assert_eq!(started(), "alpha\ngamma\n");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "alpha\ngamma\n");
     worker.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_behind_a_socket_can_start_late_and_be_replaced_during_a_call() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
+        return;
+    };
+    let descriptor = python_descriptor("blocking");
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("calls.txt");
+    let socket = directory.path().join("worker.sock");
+    let endpoint = format!("unix:{}", socket.display());
+    let start = || PythonWorker::start_at(&endpoint, &python, &descriptor, 1, Some(&marker));
+
+    let connect = RemoteProcessClient::connect(&endpoint, descriptor.clone(), 1, 3 * TIMEOUT);
+    let (client, first) = tokio::join!(connect, async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        start().await
+    });
+    let client = client.unwrap();
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o660);
+
+    let call = tokio::spawn(async move { client.invoke(&one_row_call("alpha")).await });
+    first_call(&marker).await;
+    first.stop().await;
+    let second = start().await;
+    call.await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "alpha\nalpha\n");
+    second.stop().await;
 }

@@ -91,6 +91,7 @@ impl OperatorGraph {
                 ] {
                     let _ = gauge.remove_label_values(&[name]);
                 }
+                flow.process.remove_state(name);
                 self.managed_state_accounting_peaks[id] = ManagedStateAccountingSnapshot::default();
                 continue;
             }
@@ -110,6 +111,9 @@ impl OperatorGraph {
                     .set(i64::from(load.hottest_vnode));
                 #[cfg(feature = "cluster")]
                 vnode_sample.push((std::sync::Arc::clone(&node.name), vnodes));
+            }
+            if let Some(size) = node.operator.process_state_size() {
+                flow.process.observe_state(name, size);
             }
             let Some(mut accounting) = node.operator.managed_state_accounting() else {
                 continue;

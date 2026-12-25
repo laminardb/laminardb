@@ -61,10 +61,6 @@ pub(super) async fn build(config: &ServerConfig) -> Result<Arc<LaminarDB>, Serve
         .build()
         .await
         .map_err(|error| ServerError::Build(error.to_string()))?;
-    // A failed local worker has no in-place replacement. A generic graph restart would reuse
-    // the dead client and could reopen source intake.
-    if config.process_functions.is_empty() {
-        db.enable_supervision();
-    }
+    db.enable_supervision();
     Ok(db)
 }

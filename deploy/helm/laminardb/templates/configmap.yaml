@@ -14,6 +14,9 @@
 {{- if and (ne .Values.laminardb.delivery "best_effort") (hasPrefix "file://" $checkpointUrl) (not .Values.persistence.checkpoints.enabled) -}}
 {{- fail "at_least_once/exactly_once with a file:// checkpoint URL requires persistence.checkpoints.enabled=true" -}}
 {{- end -}}
+{{- if and .Values.processFunctions (semverCompare "<1.29.0-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail "processFunctions needs Kubernetes 1.29 or newer, which runs sidecar containers" -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -21,6 +24,9 @@ metadata:
   labels:
     {{- include "laminardb.labels" . | nindent 4 }}
 data:
+  {{- range .Values.processFunctions }}
+  {{ include "laminardb.processManifest" . }}: {{ required "processFunctions[].manifest must hold the function's manifest" .manifest | toJson }}
+  {{- end }}
   laminardb.toml: |
     {{- if .Values.laminardb.configOverride }}
     {{ .Values.laminardb.configOverride | nindent 4 }}
@@ -140,6 +146,18 @@ data:
     {{- end }}
     {{- end }}
 
+    {{- range .Values.processFunctions }}
+
+    [[process_function]]
+    source = {{ .source | quote }}
+    output = {{ .output | quote }}
+    source_sql = {{ .sourceSql | toJson }}
+    manifest = {{ include "laminardb.processManifest" . | quote }}
+    endpoint = {{ include "laminardb.processEndpoint" . | quote }}
+    max_in_flight = {{ include "laminardb.processMaxInFlight" . }}
+    timeout = "{{ .timeout | default "15s" }}"
+    {{- end }}
+
     {{- range .Values.pipelines }}
 
     [[pipeline]]
@@ -158,6 +176,9 @@ data:
     name = "{{ .name }}"
     pipeline = "{{ .pipeline }}"
     connector = "{{ .connector }}"
+    {{- if .format }}
+    format = "{{ .format }}"
+    {{- end }}
     {{- if .properties }}
     [sink.properties]
     {{- range $key, $val := .properties }}

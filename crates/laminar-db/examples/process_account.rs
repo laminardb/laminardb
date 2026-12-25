@@ -201,8 +201,7 @@ async fn run_python(mode: &DemoMode) -> Result<(), Box<dyn Error>> {
             )
         })?;
         let client =
-            RemoteProcessClient::connect_loopback(endpoint, descriptor.clone(), 2, DEADLINE)
-                .await?;
+            RemoteProcessClient::connect(endpoint, descriptor.clone(), 2, DEADLINE).await?;
         return run_database(&descriptor, &DemoHandler::Python(Arc::new(client)), mode).await;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
