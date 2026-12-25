@@ -1,21 +1,26 @@
-"""PyArrow handler contract for the LaminarDB process worker."""
+"""Stateful process functions for LaminarDB, written in Python.
 
-from .contract import (
+Import from this package and from ``laminardb_process.testing``. The other modules can change between
+versions.
+"""
+
+from .calls import (
     ActivationRows,
     Changes,
     DueTimers,
     KeyedRows,
-    Manifest,
     RecordError,
     TimerChange,
 )
+from .function import Limits, ProcessFunction
 
 __all__ = [
     "ActivationRows",
     "Changes",
     "DueTimers",
     "KeyedRows",
-    "Manifest",
+    "Limits",
+    "ProcessFunction",
     "RecordError",
     "TimerChange",
 ]

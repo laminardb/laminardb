@@ -420,8 +420,8 @@ and restart beside it (`endpoint`). It sends the calls of a lost worker to the n
 | `source` | required | Source the function reads. |
 | `output` | required | Output stream name, which a `[[sink]]` may read. |
 | `source_sql` | required | One `CREATE SOURCE` statement for `source`. |
-| `manifest` | required | Process manifest path, relative to the configuration file. |
-| `handler_file` | none | Python file with the manifest's `handler_function`, which the server runs in a worker of its own. Set this or `endpoint`. |
+| `manifest` | required | Process manifest path, relative to the configuration file. `laminardb-process build handler.py` writes it. |
+| `handler_file` | none | Python file that the manifest was built from. The server runs it in a worker of its own. Set this or `endpoint`. |
 | `python` | `"python"` | Interpreter for `handler_file`. |
 | `python_paths` | empty | Extra import paths for `handler_file`. |
 | `endpoint` | none | `unix:` and the absolute path of the socket of a worker that you run, such as a sidecar container. A cluster node that cannot reach it for 3 minutes exits, and the other nodes take over its keys. |

@@ -63,7 +63,7 @@ pub enum ProcessRuntime {
     RemoteRust,
     /// Python code in a separate worker process over the local transport.
     RemotePython {
-        /// Function in the handler file that the worker calls.
+        /// Function or `ProcessFunction` class in the handler file that the worker calls.
         handler_function: String,
     },
 }

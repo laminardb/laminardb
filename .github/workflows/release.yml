@@ -453,6 +453,33 @@ jobs:
         continue-on-error: true
 
   # ============================================
+  # Publish the Python Process SDK to PyPI
+  # ============================================
+  # PyPI trusts this workflow and its environment `pypi`, so there is no token.
+  publish-python:
+    name: Publish laminardb-process to PyPI
+    needs: [verify, release]
+    runs-on: ubuntu-latest
+    if: needs.verify.outputs.prerelease == 'false'
+    environment:
+      name: pypi
+      url: https://pypi.org/p/laminardb-process
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Build the wheel and the source distribution
+        run: |
+          perl -i -pe 's/^version = ".*"/version = "${{ needs.verify.outputs.version }}"/' python/laminardb_process/pyproject.toml
+          python -m pip install uv==0.11.32
+          uv build --out-dir dist python/laminardb_process
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  # ============================================
   # Update Compatibility Manifest
   # ============================================
   update-manifest:

@@ -3,26 +3,25 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from hashlib import sha256
 import os
 import py_compile
 import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 
 import grpc
 import pyarrow as pa
-
-from laminardb_process import ActivationRows, Changes, Manifest, TimerChange
+from laminardb_process import ActivationRows, Changes, TimerChange
 from laminardb_process import process_worker_pb2 as wire
-from laminardb_process.worker import (
-    _TIMER_SCHEMA, _check, _decode_batch, _encode_batch, _encode_changes, _load_bound_module, serve)
+from laminardb_process.handler_file import load_handler_module
+from laminardb_process.manifest import Manifest
+from laminardb_process.worker import _TIMER_SCHEMA, _check, _decode_batch, _encode_batch, _encode_changes, serve
 
 
 def manifest_bytes() -> bytes:
@@ -183,7 +182,7 @@ class WorkerBoundaryTests(unittest.TestCase):
     def test_worker_rejects_a_handler_that_its_manifest_does_not_bind(self) -> None:
         for source, digest, reason in (
             ("def handle(_):\n    pass\n", "a" * 64, "handler file digest differs"),
-            ("def other(_):\n    pass\n", None, "handler module has no function 'handle'"),
+            ("def other(_):\n    pass\n", None, "handler file defines no 'handle' that can be called"),
         ):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
                 handler, manifest = write_handler(directory, source, digest)
@@ -205,7 +204,7 @@ class WorkerBoundaryTests(unittest.TestCase):
             handler.write_bytes(source)
             os.utime(handler, ns=(timestamp.st_atime_ns, timestamp.st_mtime_ns))
             try:
-                module = _load_bound_module(handler, sha256(source).digest())
+                module = load_handler_module(handler, source)
                 self.assertEqual(module.VALUE, 2)
             finally:
                 sys.modules.pop(handler.stem, None)

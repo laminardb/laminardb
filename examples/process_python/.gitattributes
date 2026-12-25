@@ -1,2 +1,2 @@
 handler.py text eol=lf
-manifest.json text eol=lf
+handler.manifest.json text eol=lf

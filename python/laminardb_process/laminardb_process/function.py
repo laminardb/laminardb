@@ -1,0 +1,139 @@
+"""A process function as a class: its contract and its handler in one file."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from typing import ClassVar, Literal
+
+import pyarrow as pa
+
+from .calls import Changes, DueTimers, KeyedRows
+
+COLUMN_TYPES = {
+    "boolean": pa.bool_(),
+    "int8": pa.int8(),
+    "int16": pa.int16(),
+    "int32": pa.int32(),
+    "int64": pa.int64(),
+    "float32": pa.float32(),
+    "float64": pa.float64(),
+    "utf8": pa.utf8(),
+    "binary": pa.binary(),
+    "timestamp_microsecond_utc": pa.timestamp("us"),
+}
+"""The types that a column can have besides ``decimal128``, by their names in a manifest."""
+_MAX_COLUMNS = 256
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Bounds that the engine enforces. The defaults are the engine's own."""
+
+    max_keys: int = 100_000
+    """Keys with state or timers."""
+    max_timers: int = 100_000
+    max_state_bytes: int = 64 * 1024 * 1024
+    max_batch_rows: int = 256
+    """Rows or timers of one call."""
+    max_input_rows: int = 4096
+    """Rows of one engine step. A larger delivery takes several."""
+    max_input_bytes: int = 16 * 1024 * 1024
+    max_output_rows: int = 4096
+    """Output rows of one call, so size it for ``max_batch_rows`` activations."""
+    max_output_bytes: int = 16 * 1024 * 1024
+    max_timer_callbacks_per_step: int = 256
+
+
+class ProcessFunction(ABC):
+    """A keyed function whose state and timers the engine owns.
+
+    A subclass sets the attributes and implements :meth:`process_rows`, and :meth:`on_timers` when it
+    has timers. A worker creates one instance without arguments and calls it from up to
+    ``max_in_flight`` threads at once. What the instance keeps is not managed state: it is lost with
+    the worker, so keep only what ``__init__`` can load again.
+    """
+
+    function_id: ClassVar[str]
+    """Identity of the function. A new version continues the state only under the same one."""
+    pipeline_state_id: ClassVar[str]
+    """Identity of the pipeline's state. Two pipelines need different ones."""
+    input_schema: ClassVar[pa.Schema]
+    """The source's columns, with their exact types and nullability."""
+    output_schema: ClassVar[pa.Schema]
+    state_schema: ClassVar[pa.Schema]
+    """What the engine keeps for each key. Every column is nullable."""
+    key_columns: ClassVar[Sequence[str]]
+    """The input column that rows are keyed by. The engine takes one, of type ``utf8``."""
+    event_time_column: ClassVar[str]
+    output_event_time_column: ClassVar[str]
+    timer_names: ClassVar[Sequence[str]] = ()
+    record_error_policy: ClassVar[Literal["fail", "skip"]] = "fail"
+    """Whether a :class:`RecordError` stops the pipeline, or the engine counts and skips the record."""
+    limits: ClassVar[Limits] = Limits()
+
+    @abstractmethod
+    def process_rows(self, call: KeyedRows) -> Changes:
+        """Propose the changes that new input rows make."""
+
+    def on_timers(self, call: DueTimers) -> Changes:
+        """Propose the changes that timers make when they fire."""
+        raise NotImplementedError(f"{type(self).__name__} has no on_timers")
+
+    def __call__(self, call: KeyedRows | DueTimers) -> Changes:
+        return self.on_timers(call) if isinstance(call, DueTimers) else self.process_rows(call)
+
+
+def check_contract(function: type[ProcessFunction]) -> None:
+    """Raise ``ValueError`` for a contract that breaks the engine's rules, which it checks again."""
+    if not function.__name__.isascii():
+        raise ValueError(f"the class name {function.__name__} has characters that are not ASCII")
+    missing = [name for name in ProcessFunction.__annotations__ if not hasattr(function, name)]
+    if missing:
+        raise ValueError(f"{function.__name__} does not set {', '.join(missing)}")
+    if not function.function_id or not function.pipeline_state_id:
+        raise ValueError("function_id and pipeline_state_id must not be empty")
+    for attribute in ("input_schema", "output_schema", "state_schema"):
+        _check_columns(attribute, getattr(function, attribute))
+    if isinstance(function.key_columns, str) or len(function.key_columns) != 1:
+        raise ValueError("key_columns must be a sequence of one column name")
+    _require_column(function.input_schema, "key_columns", function.key_columns[0], pa.utf8())
+    _require_column(function.input_schema, "event_time_column", function.event_time_column, pa.timestamp("us"))
+    _require_column(function.output_schema, "output_event_time_column", function.output_event_time_column,
+                    pa.timestamp("us"))
+    if len(function.state_schema) == 0 or not all(field.nullable for field in function.state_schema):
+        raise ValueError("state_schema needs at least one column, and all of them nullable")
+    if isinstance(function.timer_names, str) or len(set(function.timer_names)) != len(function.timer_names) \
+            or not all(function.timer_names):
+        raise ValueError("timer_names must be a sequence of different names")
+    if function.timer_names and function.on_timers is ProcessFunction.on_timers:
+        raise ValueError(f"{function.__name__} has timer_names but no on_timers")
+    if function.record_error_policy not in ("fail", "skip"):
+        raise ValueError("record_error_policy must be 'fail' or 'skip'")
+    not_positive = [name for name, limit in asdict(function.limits).items() if limit < 1 and name != "max_timers"]
+    if not_positive:
+        raise ValueError(f"limits must be positive: {', '.join(not_positive)}")
+
+
+def _check_columns(attribute: str, schema: pa.Schema) -> None:
+    if len(schema) > _MAX_COLUMNS:
+        raise ValueError(f"{attribute} has more than {_MAX_COLUMNS} columns")
+    if len({name for name in schema.names if name}) != len(schema):
+        raise ValueError(f"{attribute}: column names must be different and not empty")
+    if schema.metadata or any(field.metadata for field in schema):
+        raise ValueError(f"{attribute} must not have metadata")
+    for field in schema:
+        if field.type not in COLUMN_TYPES.values() and not pa.types.is_decimal128(field.type):
+            raise ValueError(
+                f"{attribute}: column '{field.name}' has type {field.type}; a process function takes "
+                f"decimal128, {', '.join(str(data_type) for data_type in COLUMN_TYPES.values())}")
+
+
+def _require_column(schema: pa.Schema, attribute: str, name: str, data_type: pa.DataType) -> None:
+    index = schema.get_field_index(name)
+    if index < 0:
+        raise ValueError(f"{attribute}: there is no column '{name}'")
+    field = schema.field(index)
+    if field.type != data_type or field.nullable:
+        raise ValueError(f"{attribute}: column '{name}' must be {data_type} and not nullable")

@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import time
+from pathlib import Path
 
 import pyarrow as pa
-
 from laminardb_process import ActivationRows, Changes, DueTimers, KeyedRows, RecordError, TimerChange
-
 
 OUTPUT_SCHEMA = pa.schema([
     pa.field("key", pa.utf8(), nullable=False),

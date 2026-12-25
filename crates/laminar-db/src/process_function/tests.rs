@@ -2689,7 +2689,7 @@ pub(crate) mod remote_pipeline {
         }
         LocalPythonWorkerConfig {
             python: python.into(),
-            manifest: example.join("manifest.json"),
+            manifest: example.join("handler.manifest.json"),
             handler_file: example.join("handler.py"),
             python_paths,
             max_in_flight: 2,
@@ -2765,9 +2765,13 @@ def handle(call):
         std::fs::write(&handler_path, handler).unwrap();
         let repository = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut descriptor = ProcessFunctionDescriptor::from_manifest_json(
-            &std::fs::read(repository.join("examples/process_python/manifest.json")).unwrap(),
+            &std::fs::read(repository.join("examples/process_python/handler.manifest.json"))
+                .unwrap(),
         )
         .unwrap();
+        descriptor.runtime = ProcessRuntime::RemotePython {
+            handler_function: "handle".into(),
+        };
         descriptor.implementation_digest = format!("{:x}", Sha256::digest(handler.as_bytes()));
         let manifest_path = directory.join("manifest.json");
         std::fs::write(&manifest_path, descriptor.to_manifest_json().unwrap()).unwrap();
@@ -2786,11 +2790,12 @@ def handle(call):
         let handler = format!(
             r#"from pathlib import Path
 import time
-from handler import handle as account_activity
+from handler import RunningTotal
 from laminardb_process import KeyedRows
 
 ENTERED = Path({entered})
 RELEASE = Path({release})
+running_total = RunningTotal()
 
 def handle(call):
     if isinstance(call, KeyedRows) and 50 in call.rows.column("amount").to_pylist():
@@ -2801,7 +2806,7 @@ def handle(call):
             if time.monotonic() >= deadline:
                 raise TimeoutError("pending invocation was not released")
             time.sleep(0.01)
-    return account_activity(call)
+    return running_total(call)
 "#
         );
         let mut config = python_test_handler_config(python, directory, &handler);
@@ -4673,7 +4678,7 @@ def handle(call):
         std::fs::write(&changed, bytes).unwrap();
         let error = LocalPythonWorker::start(LocalPythonWorkerConfig {
             python: "python".into(),
-            manifest: example.join("manifest.json"),
+            manifest: example.join("handler.manifest.json"),
             handler_file: changed,
             python_paths: Vec::new(),
             max_in_flight: 1,

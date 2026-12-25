@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use laminar_db::process_function::ProcessFunctionDescriptor;
+use laminar_db::process_function::{ProcessFunctionDescriptor, ProcessRuntime};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
@@ -58,7 +58,7 @@ def _sample_memory():
         _time.sleep(1)
 if _Path({probe}).exists():
     _threading.Thread(target=_sample_memory, daemon=True).start()
-_original_handle = handle
+_running_total = RunningTotal()
 def handle(call):
     if _delay.exists():
         _time.sleep(float(_delay.read_text()))
@@ -67,14 +67,17 @@ def handle(call):
             marker.write(f"{{call.state.column('total').to_pylist()}}\n")
         while _hold.exists():
             _time.sleep(0.01)
-    return _original_handle(call)
+    return _running_total(call)
 "#
     );
     let handler_path = root.join("host_loss_handler.py");
     std::fs::write(&handler_path, &handler)?;
     let mut descriptor = ProcessFunctionDescriptor::from_manifest_json(&std::fs::read(
-        repository.join("examples/process_python/manifest.json"),
+        repository.join("examples/process_python/handler.manifest.json"),
     )?)?;
+    descriptor.runtime = ProcessRuntime::RemotePython {
+        handler_function: "handle".into(),
+    };
     descriptor.implementation_digest = format!("{:x}", Sha256::digest(handler.as_bytes()));
     let manifest_path = root.join("manifest.json");
     std::fs::write(&manifest_path, descriptor.to_manifest_json()?)?;

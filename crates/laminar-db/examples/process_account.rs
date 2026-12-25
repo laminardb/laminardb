@@ -148,7 +148,7 @@ fn invalid_batch(error: ArrowError) -> DbError {
 
 fn descriptor() -> Result<ProcessFunctionDescriptor, DbError> {
     ProcessFunctionDescriptor::from_manifest_json(include_bytes!(
-        "../../../examples/process_account/manifest.json"
+        "../../../examples/process_account/handler.manifest.json"
     ))
 }
 
@@ -213,7 +213,7 @@ async fn run_python(mode: &DemoMode) -> Result<(), Box<dyn Error>> {
     let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
         python: std::env::var_os("LAMINAR_PROCESS_PYTHON")
             .map_or_else(|| PathBuf::from("python"), PathBuf::from),
-        manifest: example.join("manifest.json"),
+        manifest: example.join("handler.manifest.json"),
         handler_file: example.join("handler.py"),
         python_paths,
         max_in_flight: 2,
