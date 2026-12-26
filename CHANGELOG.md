@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.47.0]
+
+Upgrading a cluster: 0.47.0 speaks the same cluster protocol as 0.46.0 and 0.46.1, so nodes can be
+replaced one at a time. A pipeline with a process function needs changes first: its handler, manifest
+and configuration, and a new checkpoint location. They are under *Changed*.
+
 ### Added
 
 - MongoDB CDC: `change.time.idle.advance` and `event.time.idle.column` run exactly-once in embedded
@@ -125,7 +131,6 @@
 - Process functions: `RemoteProcessClient::connect` replaces `connect_loopback`. It takes the endpoint
   as text, a Unix socket or a loopback port, waits for the worker, and refuses one that runs another
   manifest. The client is no longer `Clone`, so share it in an `Arc`.
-
 - MongoDB CDC: `reshardCollection`, `unshardCollection` and `moveCollection` stop the source, in
   every output mode and whatever `pipeline` filters. They give the collection a new UUID, which the
   source noticed only when it next opened the stream, and then it could not start again.
