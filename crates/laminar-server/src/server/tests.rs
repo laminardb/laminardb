@@ -322,11 +322,34 @@ async fn dropping_single_server_handle_fences_and_aborts_owned_tasks() {
     db.shutdown().await.unwrap();
 }
 
+/// Write a handler file with a function `handle`, and the manifest that binds it with the contract of
+/// the quickstart.
+#[cfg(feature = "process-remote")]
+fn write_process_handler(
+    root: &std::path::Path,
+    repository: &std::path::Path,
+    handler: &str,
+) -> (PathBuf, PathBuf) {
+    use laminar_db::process_function::{remote::read_manifest, ProcessRuntime};
+    use sha2::{Digest, Sha256};
+
+    let handler_path = root.join("crash_handler.py");
+    std::fs::write(&handler_path, handler).unwrap();
+    let mut descriptor =
+        read_manifest(&repository.join("examples/process_python/handler.manifest.json")).unwrap();
+    descriptor.runtime = ProcessRuntime::RemotePython {
+        handler_function: "handle".into(),
+    };
+    descriptor.implementation_digest = format!("{:x}", Sha256::digest(handler));
+    let manifest_path = root.join("manifest.json");
+    std::fs::write(&manifest_path, descriptor.to_manifest_json().unwrap()).unwrap();
+    (handler_path, manifest_path)
+}
+
 #[cfg(feature = "process-remote")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_python_worker_that_keeps_exiting_stops_the_server() {
     use futures::FutureExt as _;
-    use sha2::{Digest, Sha256};
 
     let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
         return;
@@ -359,16 +382,8 @@ def exit_on_signal():
 
 {invocation}"#
         );
-        let handler_path = directory.path().join("crash_handler.py");
-        std::fs::write(&handler_path, &handler).unwrap();
-        let mut descriptor =
-            laminar_db::process_function::ProcessFunctionDescriptor::from_manifest_json(
-                &std::fs::read(repository.join("examples/process_python/manifest.json")).unwrap(),
-            )
-            .unwrap();
-        descriptor.implementation_digest = format!("{:x}", Sha256::digest(handler.as_bytes()));
-        let manifest_path = directory.path().join("manifest.json");
-        std::fs::write(&manifest_path, descriptor.to_manifest_json().unwrap()).unwrap();
+        let (handler_path, manifest_path) =
+            write_process_handler(directory.path(), &repository, &handler);
 
         let mut config = crate::config::load_config(&config_path).unwrap();
         config.server.bind = "127.0.0.1:0".into();
@@ -486,8 +501,6 @@ fn process_failure_handler(
     root: &std::path::Path,
     repository: &std::path::Path,
 ) -> (PathBuf, PathBuf) {
-    use sha2::{Digest, Sha256};
-
     let fail_literal = serde_json::to_string(&root.join("fail-second").to_string_lossy()).unwrap();
     let exit_literal = serde_json::to_string(&root.join("exit-worker").to_string_lossy()).unwrap();
     let alive_literal =
@@ -516,7 +529,7 @@ def _watch_exit():
         _time.sleep(0.01)
     _os._exit(47)
 _threading.Thread(target=_watch_exit, daemon=True).start()
-_original_handle = handle
+_running_total = RunningTotal()
 def handle(call):
     if isinstance(call, KeyedRows) and 50 in call.rows.column('amount').to_pylist():
         with _entered.open('a') as marker:
@@ -525,20 +538,10 @@ def handle(call):
             _time.sleep(0.01)
         if _fail.exists():
             _os._exit(47)
-    return _original_handle(call)
+    return _running_total(call)
 "#
     );
-    let handler_path = root.join("crash_handler.py");
-    std::fs::write(&handler_path, &handler).unwrap();
-    let mut descriptor =
-        laminar_db::process_function::ProcessFunctionDescriptor::from_manifest_json(
-            &std::fs::read(repository.join("examples/process_python/manifest.json")).unwrap(),
-        )
-        .unwrap();
-    descriptor.implementation_digest = format!("{:x}", Sha256::digest(handler.as_bytes()));
-    let manifest_path = root.join("manifest.json");
-    std::fs::write(&manifest_path, descriptor.to_manifest_json().unwrap()).unwrap();
-    (handler_path, manifest_path)
+    write_process_handler(root, repository, &handler)
 }
 
 #[cfg(all(feature = "process-remote", feature = "files"))]

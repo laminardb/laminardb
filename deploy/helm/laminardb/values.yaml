@@ -160,7 +160,7 @@ lookups: []
 # -- Python process functions (rendered into laminardb.toml [[process_function]] sections). The
 # -- worker of each one runs as a sidecar of the server, which needs Kubernetes 1.29 or newer.
 processFunctions: []
-# Example, installed with `--set-file 'processFunctions[0].manifest=manifest.json'`:
+# Example, installed with `--set-file 'processFunctions[0].manifest=handler.manifest.json'`:
 # - output: activity
 #   source: events
 #   sourceSql: |

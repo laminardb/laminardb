@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             )
         })?;
         let descriptor = ProcessFunctionDescriptor::from_manifest_json(include_bytes!(
-            "../../../examples/process_python/manifest.json"
+            "../../../examples/process_python/handler.manifest.json"
         ))?;
         let client = Arc::new(
             RemoteProcessClient::connect(endpoint, descriptor, 2, Duration::from_secs(5)).await?,
@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map_or_else(|| PathBuf::from("python"), PathBuf::from);
     let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
         python,
-        manifest: example.join("manifest.json"),
+        manifest: example.join("handler.manifest.json"),
         handler_file: example.join("handler.py"),
         python_paths: vec![root.join("python/laminardb_process")],
         max_in_flight: 2,

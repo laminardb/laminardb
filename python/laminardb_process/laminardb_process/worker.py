@@ -3,25 +3,25 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-import importlib.util
-from hashlib import sha256
+import inspect
 import ipaddress
 import os
-from pathlib import Path
 import signal
 import sys
 import threading
 import traceback
-from types import ModuleType
-from typing import Callable
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from pathlib import Path
 
 import grpc
 import pyarrow as pa
 
 from . import process_worker_pb2 as wire
-from .contract import ActivationRows, Changes, DueTimers, KeyedRows, Manifest
-
+from .calls import ActivationRows, Changes, DueTimers, KeyedRows
+from .handler_file import load_handler_module
+from .manifest import Manifest
 
 Handler = Callable[[KeyedRows | DueTimers], Changes]
 _SERVICE = wire.DESCRIPTOR.services_by_name["ProcessWorker"].full_name
@@ -54,8 +54,8 @@ def _decode_call(call: wire.Call, manifest: Manifest) -> KeyedRows | DueTimers:
     if call.HasField("rows"):
         rows = _decode_batch(call.rows.input_ipc, manifest.input_schema)
         return KeyedRows(rows, pa.array(call.rows.key_indices, pa.uint32()), state)
-    timers = _decode_batch(call.timers_ipc, _TIMER_SCHEMA)
-    return DueTimers(*timers.columns, state)
+    keys, names, times = _decode_batch(call.timers_ipc, _TIMER_SCHEMA).columns
+    return DueTimers(keys, names, times, state)
 
 
 def _encode_rows(rows: ActivationRows | None) -> wire.ActivationRows | None:
@@ -195,28 +195,17 @@ def _check(manifest: Manifest, bind: str) -> None:
         check(wire.CheckRequest(manifest_sha256=manifest.digest), timeout=_CHECK_TIMEOUT_SECONDS)
 
 
-def _load_bound_module(handler_file: Path, digest: bytes) -> ModuleType:
-    module_name = handler_file.stem
-    if handler_file.suffix != ".py":
-        raise ValueError("handler file is not a .py file")
-    if module_name in sys.modules:
-        raise ValueError("handler module was loaded before verification")
+def _load_handler(handler_file: Path, manifest: Manifest) -> Handler:
     source = handler_file.read_bytes()
-    if sha256(source).digest() != digest:
+    if sha256(source).digest() != manifest.implementation_digest:
         raise ValueError("handler file digest differs from process manifest")
-    spec = importlib.util.spec_from_file_location(module_name, handler_file)
-    if spec is None or spec.loader is None:
-        raise ValueError("handler file is not a Python source module")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    try:
-        # Execute the exact bytes just hashed; importlib may otherwise reuse stale .pyc code.
-        exec(compile(source, str(handler_file), "exec"), module.__dict__)
-    except BaseException:
-        if sys.modules.get(module_name) is module:
-            del sys.modules[module_name]
-        raise
-    return module
+    module = load_handler_module(handler_file, source)
+    handler = getattr(module, manifest.handler_function, None)
+    if inspect.isclass(handler):
+        handler = handler()
+    if not callable(handler):
+        raise ValueError(f"handler file defines no '{manifest.handler_function}' that can be called")
+    return handler
 
 
 def _exit_on_stdin_close() -> None:
@@ -227,11 +216,10 @@ def _exit_on_stdin_close() -> None:
     os._exit(0)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="LaminarDB Python process worker")
+def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--handler-file", required=True, type=Path,
-                        help="module file with the manifest's handler function and digest")
+                        help="the file that the manifest was built from")
     parser.add_argument("--bind", default="127.0.0.1:0",
                         help="unix:/path/to/socket, or a loopback IP and port (0 picks a free one)")
     parser.add_argument("--max-in-flight", type=int, default=2)
@@ -239,7 +227,9 @@ def main() -> None:
                         help="stop when the host's end of stdin closes, as when the host dies")
     parser.add_argument("--check", action="store_true",
                         help="ask the worker that serves --bind whether it takes calls, and exit")
-    args = parser.parse_args()
+
+
+def run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.exit_on_stdin_close:
         # Before the handler loads, because an import can take long.
         threading.Thread(target=_exit_on_stdin_close, daemon=True).start()
@@ -251,13 +241,17 @@ def main() -> None:
             parser.exit(1, f"{exc.code().name}: {exc.details()}\n")
         return
     try:
-        module = _load_bound_module(args.handler_file, manifest.implementation_digest)
+        handler = _load_handler(args.handler_file, manifest)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    handler = getattr(module, manifest.handler_function, None)
-    if not callable(handler):
-        parser.error(f"handler module has no function '{manifest.handler_function}'")
     serve(manifest, handler, args.bind, args.max_in_flight)
+
+
+def main() -> None:
+    """The command that the engine starts a worker with. ``laminardb-process run`` does the same."""
+    parser = argparse.ArgumentParser(description="LaminarDB Python process worker")
+    add_arguments(parser)
+    run(parser, parser.parse_args())
 
 
 if __name__ == "__main__":

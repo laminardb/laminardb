@@ -16,9 +16,8 @@ From the repository root, native Rust needs no process-worker feature:
 cargo run -p laminar-db --no-default-features --example process_account -- native
 ```
 
-For Python, install the locked worker package using the
-[SDK quickstart](../../python/laminardb_process/README.md#local-worker-quickstart),
-then run:
+For Python, install the package as in the
+[running total example](../process_python/README.md#embedded), then run:
 
 ```bash
 cargo run -p laminar-db --no-default-features --features process-remote --example process_account -- python
@@ -129,7 +128,7 @@ source and `BestEffort`: uncheckpointed input cannot be recovered after a crash.
 ## Container recovery
 
 The account targets reuse the SDK Dockerfile and the
-[bounded Compose deployment](../../python/laminardb_process/README.md#container-checkpoint-quickstart).
+[bounded Compose deployment](../process_python/README.md#containers).
 Build from the repository root:
 
 ```bash

@@ -13,7 +13,7 @@ CREATE SOURCE events (
     WATERMARK FOR ts AS ts - INTERVAL '0' SECOND
 )
 """
-manifest = "manifest.json"
+manifest = "handler.manifest.json"
 handler_file = "handler.py"
 python = "${LAMINAR_PROCESS_PYTHON:-python}"
 python_paths = ["../../python/laminardb_process"]

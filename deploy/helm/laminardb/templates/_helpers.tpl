@@ -143,7 +143,7 @@ it alone, and stops it after the server.
 {{- range .Values.processFunctions }}
 {{- $manifest := include "laminardb.processManifest" . }}
 {{- $worker := include "laminardb.processWorkerName" . }}
-{{- $command := list "laminardb-process-worker"
+{{- $command := list "laminardb-process" "run"
       "--manifest" (printf "/etc/laminardb/%s" $manifest)
       "--handler-file" (.handlerFile | default "handler.py")
       "--bind" (include "laminardb.processEndpoint" .)

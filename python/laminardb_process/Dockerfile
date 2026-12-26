@@ -7,8 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-confi
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 COPY vendor/ ./vendor/
-COPY examples/process_python/manifest.json ./examples/process_python/manifest.json
-COPY examples/process_account/manifest.json ./examples/process_account/manifest.json
+COPY examples/process_python/handler.manifest.json ./examples/process_python/handler.manifest.json
+COPY examples/process_account/handler.manifest.json ./examples/process_account/handler.manifest.json
 RUN cargo build --locked -p laminar-db --no-default-features --features process-remote --example process_python --example process_account
 
 FROM debian:bookworm-slim AS example-runtime
@@ -30,7 +30,7 @@ WORKDIR /opt/laminardb-process
 COPY python/laminardb_process/requirements.lock ./requirements.lock
 RUN python -m pip install --no-cache-dir -r requirements.lock
 
-COPY python/laminardb_process/pyproject.toml ./pyproject.toml
+COPY python/laminardb_process/pyproject.toml python/laminardb_process/README.md python/laminardb_process/LICENSE ./
 COPY python/laminardb_process/laminardb_process ./laminardb_process
 # The import caches the standard library's bytecode, which the worker's user cannot write.
 RUN python -m pip install --no-cache-dir --no-build-isolation --no-deps . \
@@ -38,10 +38,10 @@ RUN python -m pip install --no-cache-dir --no-build-isolation --no-deps . \
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 HEALTHCHECK --interval=10s --timeout=35s --start-period=15s --retries=3 \
-    CMD ["laminardb-process-worker", "--manifest", "manifest.json", "--handler-file", "handler.py", "--bind", "127.0.0.1:50051", "--check"]
+    CMD ["laminardb-process", "run", "--manifest", "handler.manifest.json", "--handler-file", "handler.py", "--bind", "127.0.0.1:50051", "--check"]
 USER 10001:10001
-ENTRYPOINT ["laminardb-process-worker"]
-CMD ["--manifest", "manifest.json", "--handler-file", "handler.py", "--bind", "127.0.0.1:50051"]
+ENTRYPOINT ["laminardb-process", "run"]
+CMD ["--manifest", "handler.manifest.json", "--handler-file", "handler.py", "--bind", "127.0.0.1:50051"]
 
 FROM example-runtime AS account-example
 COPY --from=example-builder /build/target/debug/examples/process_account /usr/local/bin/process_account
@@ -49,8 +49,8 @@ ENTRYPOINT ["process_account", "python"]
 
 FROM worker-runtime AS account-worker
 COPY examples/process_account/handler.py ./handler.py
-COPY examples/process_account/manifest.json ./manifest.json
+COPY examples/process_account/handler.manifest.json ./handler.manifest.json
 
 FROM worker-runtime AS worker
 COPY examples/process_python/handler.py ./handler.py
-COPY examples/process_python/manifest.json ./manifest.json
+COPY examples/process_python/handler.manifest.json ./handler.manifest.json

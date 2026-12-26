@@ -1,165 +1,158 @@
-# LaminarDB Python process worker
+# laminardb-process
 
-This package supplies the Python/PyArrow worker for the versioned process
-function transport. A handler gets the rows or the timers of many keys as Arrow
-columns, with the state of each key, and returns the output, new state and timers
-that it proposes. LaminarDB owns the state, timers, checkpoints and output
-publication. What a handler keeps in its own variables is not managed state. See
-[Writing a handler](#writing-a-handler).
-
-The [account activity example](../../examples/process_account) runs the
-same monitor in native Rust and Python. It checks running totals,
-threshold crossings, named inactivity timers and completed-checkpoint recovery
-against a fixed independent reference. Its container targets reuse the Compose
-controls below. The smaller running-total quickstart remains available here.
-
-## Local worker quickstart
-
-Use Python 3.13 in a virtual environment. From the repository root on Bash:
+Stateful process functions for [LaminarDB](https://github.com/laminardb/laminardb), written in Python.
+A function gets the rows of a source by key, keeps state for each key and sets event-time timers.
+LaminarDB owns the state, the timers, the checkpoints and the output. The function runs in a worker
+process beside the database and works on PyArrow columns.
 
 ```bash
-python3.13 -m venv .venv
-export LAMINAR_PROCESS_PYTHON="$PWD/.venv/bin/python"
-"$LAMINAR_PROCESS_PYTHON" -m pip install -r python/laminardb_process/requirements.lock
-"$LAMINAR_PROCESS_PYTHON" -m pip install --no-deps ./python/laminardb_process
-cargo run -p laminar-db --no-default-features --features process-remote --example process_python
+python3 -m venv .venv
+source .venv/bin/activate
+pip install laminardb-process
 ```
 
-On PowerShell:
+It needs Python 3.11 or later and no Rust toolchain. Install the version of your LaminarDB server.
 
-```powershell
-py -3.13 -m venv .venv
-$env:LAMINAR_PROCESS_PYTHON = (Resolve-Path .venv/Scripts/python.exe).Path
-& $env:LAMINAR_PROCESS_PYTHON -m pip install -r python/laminardb_process/requirements.lock
-& $env:LAMINAR_PROCESS_PYTHON -m pip install --no-deps ./python/laminardb_process
-cargo run -p laminar-db --no-default-features --features process-remote --example process_python
+## Quickstart
+
+Write the function and its contract in one file, `handler.py`:
+
+```python
+"""Running total of each key; LaminarDB owns the total and the timer that clears it."""
+
+import pyarrow as pa
+from laminardb_process import ActivationRows, Changes, DueTimers, KeyedRows, ProcessFunction, TimerChange
+
+FLUSH_AFTER_US = 100
+
+
+class RunningTotal(ProcessFunction):
+    function_id = "running_total"
+    pipeline_state_id = "python_quickstart"
+    input_schema = pa.schema([
+        pa.field("key", pa.utf8(), nullable=False),
+        pa.field("amount", pa.int64(), nullable=False),
+        pa.field("ts", pa.timestamp("us"), nullable=False),
+    ])
+    output_schema = pa.schema([
+        pa.field("key", pa.utf8(), nullable=False),
+        pa.field("total", pa.int64(), nullable=False),
+        pa.field("ts", pa.timestamp("us"), nullable=False),
+    ])
+    state_schema = pa.schema([pa.field("total", pa.int64())])
+    key_columns = ("key",)
+    event_time_column = "ts"
+    output_event_time_column = "ts"
+    timer_names = ("flush",)
+
+    def process_rows(self, call: KeyedRows) -> Changes:
+        amounts = call.rows.column("amount").to_pylist()
+        totals_by_key = call.state.column("total").to_pylist()
+        totals = []
+        for key, amount in zip(call.key_indices.to_pylist(), amounts):
+            totals_by_key[key] = (totals_by_key[key] or 0) + amount
+            totals.append(totals_by_key[key])
+
+        totals = pa.array(totals, pa.int64())
+        times = call.rows.column("ts")
+        output = pa.record_batch([call.rows.column("key"), totals, times], schema=self.output_schema)
+        changed = [row for row, amount in enumerate(amounts) if amount != 0]
+        return Changes(
+            output=ActivationRows(output.take(pa.array(changed, pa.uint32())), changed),
+            state=ActivationRows(pa.record_batch([totals], schema=self.state_schema)),
+            timers=[TimerChange(row, "flush", time + FLUSH_AFTER_US)
+                    for row, time in enumerate(times.cast(pa.int64()).to_pylist())],
+        )
+
+    def on_timers(self, call: DueTimers) -> Changes:
+        cleared = pa.record_batch([pa.nulls(len(call.keys), pa.int64())], schema=self.state_schema)
+        return Changes(state=ActivationRows(cleared))
 ```
 
-The example accepts a `key`, `amount`, and UTC microsecond `ts` row, returns the
-updated total, and registers a named event-time timer. See `handler.py` for the
-complete user function. The Rust example checks the manifest and handler digest,
-starts the Python child, registers its connected client, prints totals `60` and
-`110`, then stops the database and worker. Set `LAMINAR_PROCESS_PYTHON` when the
-Python executable is not named `python`. The worker listens only on a Unix socket
-or a loopback address, because its transport is not encrypted.
-Local worker concurrency is capped at 32 calls per process. A call above the
-worker's limit waits for a free slot, and the wait counts towards its deadline.
-The supervised local launcher and container set `OMP_NUM_THREADS=1` and
-`OPENBLAS_NUM_THREADS=1` before Python imports native libraries. Arrow's CPU and
-I/O pools use the configured call limit. These settings limit nested native
-parallelism; they do not impose an OS CPU quota or control handler-created threads.
+Try it in a unit test, without a database:
 
-To see state survive a database and Python worker restart, use a new checkpoint
-directory and run these as two separate commands from the repository root:
+```python
+from handler import RunningTotal
+from laminardb_process.testing import ProcessHarness
+
+harness = ProcessHarness(RunningTotal())
+output = harness.process_rows([{"key": "a", "amount": 60, "ts": 0}, {"key": "a", "amount": 50, "ts": 10}])
+assert output.column("total").to_pylist() == [60, 110]
+harness.advance_watermark(110)  # The timer clears the total.
+assert harness.state("a") is None
+```
+
+Write its manifest, which binds the exact file and the contract:
 
 ```bash
-checkpoint_dir="$(mktemp -d)"
-cargo run -p laminar-db --no-default-features --features process-remote --example process_python -- checkpoint "$checkpoint_dir"
-cargo run -p laminar-db --no-default-features --features process-remote --example process_python -- resume "$checkpoint_dir"
+laminardb-process build handler.py  # writes handler.manifest.json beside it
 ```
 
-On PowerShell:
+Give both files to a server that has process functions, in its `laminardb.toml`:
 
-```powershell
-$checkpointDir = Join-Path $env:TEMP ("laminardb-process-" + [guid]::NewGuid())
-cargo run -p laminar-db --no-default-features --features process-remote --example process_python -- checkpoint $checkpointDir
-cargo run -p laminar-db --no-default-features --features process-remote --example process_python -- resume $checkpointDir
+```toml
+[server]
+bind = "127.0.0.1:8080"
+delivery = "best_effort"  # the source below has no connector, so it cannot be replayed
+
+[[process_function]]
+source = "events"
+output = "totals"
+source_sql = """
+CREATE SOURCE events (
+    key VARCHAR NOT NULL,
+    amount BIGINT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    WATERMARK FOR ts AS ts - INTERVAL '5' SECOND
+)
+"""
+manifest = "handler.manifest.json"
+handler_file = "handler.py"
+python = ".venv/bin/python"  # the interpreter with this package
 ```
-
-The first command prints `key=a total=60` and commits a local checkpoint. The
-second starts a new database and worker, restores the checkpoint, and prints
-`key=a total=110`. Both commands use a direct in-memory source, so input that
-was not checkpointed cannot be replayed after a crash. The local recovery test
-also checks that a saved event-time timer fires after restart.
-
-To exercise the real Rust host client against this Python worker, set
-`LAMINAR_PROCESS_PYTHON` to the Python executable that has the dependencies and
-run:
 
 ```bash
-cargo test -p laminar-db --no-default-features --features process-remote,files --lib process_function::tests::remote_pipeline
+laminardb --config laminardb.toml
 ```
 
-The local Rust API can register a connected Rust or Python worker into an
-embedded pipeline. The example uses the Python supervisor and a running
-database. Embedded registration also accepts an append-only connector source.
-When that connector can resume from a committed cursor, a fresh database and
-worker replay the input that was pending when the worker or the host process
-exited; the tests above cover both with the `FILES` source and a file sink. See
-[Delivery guarantees](#delivery-guarantees).
-
-## Single-node server
-
-The server can register the same Python package at startup from
-[`examples/process_python/server.toml`](../../examples/process_python/server.toml).
-Install the locked Python requirements above, then run from the repository root:
+The server starts the worker and publishes the stream `totals`. Subscribe to
+`ws://127.0.0.1:8080/ws/totals` and insert a row to see it:
 
 ```bash
-cargo run -p laminar-server --no-default-features --features process-remote --bin laminardb -- --config examples/process_python/server.toml
+curl http://127.0.0.1:8080/api/v1/sql -H 'Content-Type: application/json' \
+  -d "{\"sql\":\"INSERT INTO events VALUES ('a', 60, 100000)\"}"
 ```
 
-The config creates a direct `events` source, verifies the immutable manifest and
-handler file, starts the loopback worker, and registers the `activity` output
-before other pipeline DDL. Paths in `[[process_function]]` are relative to the
-config file. In a second terminal, inspect the binding and insert one event:
+[Changing a handler](#changing-a-handler) says what a new version may change, and
+[Delivery guarantees](#delivery-guarantees) what a source that can be replayed adds.
 
-```bash
-curl http://127.0.0.1:8080/api/v1/process-functions
-curl -X POST http://127.0.0.1:8080/api/v1/sql \
-  -H 'Content-Type: application/json' \
-  --data-binary @- <<'JSON'
-{"sql":"INSERT INTO events VALUES ('a', 60, 100000)"}
-JSON
-```
-
-On PowerShell, use `Invoke-RestMethod` with the same endpoints:
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:8080/api/v1/process-functions
-Invoke-RestMethod http://127.0.0.1:8080/api/v1/sql -Method Post `
-  -ContentType 'application/json' `
-  -Body '{"sql":"INSERT INTO events VALUES (''a'', 60, 100000)"}'
-```
-
-The integer timestamp is signed microseconds since the Unix epoch. Subscribe
-to `ws://127.0.0.1:8080/ws/activity` before inserting to observe the result;
-for example, a browser console can use:
-
-```javascript
-const ws = new WebSocket("ws://127.0.0.1:8080/ws/activity");
-ws.onmessage = event => console.log(event.data);
-```
-
-Use a dedicated local `[checkpoint].url` for a restartable deployment. On
-restart, the same config and immutable artefacts must be present so the
-checkpoint binding can be verified. A committed state/timer checkpoint can be
-restored by a new server and worker; the direct source cannot replay input
-that was not committed. Install the worker package of the server's own release.
-[Running the worker](#running-the-worker) describes what happens when a worker is
-lost, and how to run it beside the server instead of under it.
-For replayable server input, set `server.delivery = "at_least_once"` and create a
-replayable connector source in `source_sql`; see [Delivery guarantees](#delivery-guarantees).
-The HTTP control API uses the
-existing console bearer token policy; configure `server.console_token` before
-binding it beyond loopback.
-
-The manifest fixes the input, output and state schemas, key, timer names, resource
-limits, runtime, an implementation digest and `handler_function`, the function of the handler file
-that the worker calls. The worker checks the canonical manifest digest on every
-invocation; one final file newline is ignored. `LocalPythonWorker` verifies the
-direct handler file before launch. The child checks the same digest and executes
-the verified source bytes, including when a stale Python bytecode cache exists.
-The supervised child uses the handler directory and configured
-`python_paths`; it ignores the host's `PYTHONPATH`, Python user site, implicit
-current-directory imports, and `PYTHONHOME`. Install dependencies into the
-selected virtual environment or provide explicit import roots.
+More to run: the
+[quickstart with checkpoints and containers](https://github.com/laminardb/laminardb/tree/main/examples/process_python)
+and the
+[account activity monitor](https://github.com/laminardb/laminardb/tree/main/examples/process_account), a
+larger function in native Rust and in Python.
 
 ## Writing a handler
 
-The engine calls the handler with one of two values, and the handler returns `Changes`:
+A handler is a subclass of `ProcessFunction`. Its attributes are the contract:
+
+| Attribute | Meaning |
+|---|---|
+| `function_id`, `pipeline_state_id` | Who owns the state. A new version keeps both, and two pipelines need different `pipeline_state_id`s |
+| `input_schema` | The columns of the source, with their types and `nullable=False` where the source says `NOT NULL` |
+| `output_schema`, `state_schema` | The columns of the output stream, and those kept for each key. All state columns are nullable |
+| `key_columns` | The one input column to key by, a `utf8` column that is not nullable |
+| `event_time_column`, `output_event_time_column` | A `timestamp("us")` column in UTC that is not nullable |
+| `timer_names` | The timers that a key can have. Default: none |
+| `record_error_policy` | `"fail"` (default) or `"skip"`, see below |
+| `limits` | A `Limits`, whose fields have the engine's defaults |
+
+Columns can be `bool`, `int8` to `int64`, `float32`, `float64`, `utf8`, `binary`, `decimal128` and
+`timestamp("us")`. The engine calls one of two methods, and each returns `Changes`:
 
 ```python
-def handle(call: KeyedRows | DueTimers) -> Changes:
+def process_rows(self, call: KeyedRows) -> Changes:
+def on_timers(self, call: DueTimers) -> Changes:
 ```
 
 - `KeyedRows` holds up to `max_batch_rows` input rows of any number of keys. The rows of a key are in
@@ -168,22 +161,25 @@ def handle(call: KeyedRows | DueTimers) -> Changes:
 - `DueTimers` holds timers that fired, at most one for each key. Row `i` of `keys`, `names`, `times`
   and `state` belongs to timer `i`.
 
-`state` has the columns of the manifest's `state_schema`, each of them nullable. All columns are null
-for a key that has no state.
+`state` has the columns of `state_schema`. All of them are null for a key that has no state.
+
+A worker creates one instance and calls it from up to `max_in_flight` threads at once. What it keeps in
+its own attributes is not managed state and is lost with the worker, so keep there only what `__init__`
+can load again, such as a model.
 
 `Changes` names an input row or a timer by its position in the call, its *activation*. `output` and
 `state` are an `ActivationRows`: a record batch, and the activation of each of its rows in ascending
 order, or `None` when row `i` belongs to activation `i`. `output` may hold any number of rows for an
 activation, and `state` at most one. The engine applies the changes of a call together, or none of
-them when any part is invalid.
+them when any part is invalid. A later timer change of a key replaces an earlier one with the same name,
+so one for the last row of each key is enough.
 
 A call holds a key's state once, before its first row. When a call has several rows of a key, the
 handler carries the state from one to the next, and the last state row of the key is the one that is
-kept. A handler may return a state row for every input row, as
-[`handler.py`](../../examples/process_python/handler.py) does, or only the last one of each key.
-Return only the last one when a key's state is large, because a call and its response must fit in
-the larger of `max_input_bytes` and `max_output_bytes`, plus `max_state_bytes`. A state row of nulls
-clears the state, and a key without a state row in the response keeps what it had.
+kept. A handler may return a state row for every input row, as the quickstart does, or only the last
+one of each key. Return only the last one when a key's state is large, because a call and its response
+must fit in the larger of `max_input_bytes` and `max_output_bytes`, plus `max_state_bytes`. A state
+row of nulls clears the state, and a key without a state row in the response keeps what it had.
 
 Work on whole columns where you can: a loop in Python over the rows is the slow part of most
 handlers.
@@ -196,9 +192,8 @@ period that the watermark passes. Rows older than the watermark do not reach the
 handler. The engine counts them in `events_dropped_total` when they are late at
 the source, and in `process_late_rows_total` when they are late at the function.
 
-Put `RecordError(activation, "reason")` in `errors` for a record that the
-handler cannot process, and nothing else for that activation. The manifest's
-`record_error_policy` decides what follows:
+Put `RecordError(activation, "reason")` in `errors` for a record that the handler cannot process, and
+nothing else for that activation. `record_error_policy` decides what follows:
 
 - `fail` stops the pipeline. The error holds the reason and the record's event time. A restart meets
   the same record again, so fix the handler first.
@@ -212,12 +207,27 @@ The worker writes the traceback of an exception to its standard error. A result 
 above, such as one with another schema or an unknown timer name, stops the pipeline for good.
 
 A call can reach the handler again when its worker was lost before it answered. The engine applies
-one answer only, so this matters only to a handler that writes to something else.
+one answer only, so this matters only to a handler that writes to something else. Make such a write
+safe to repeat: the replay after a failure repeats it too, and a restored checkpoint does not undo it.
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
 of one handler call, so size them for the output of `max_batch_rows` rows. The output of a call is
 published as soon as the call has finished, together with that of others that finished meanwhile.
+
+## Testing a handler
+
+`ProcessHarness` holds the state and the timers of a function in memory and applies its changes by the
+engine's rules. It splits rows into calls, drops late rows, and fires timers when the watermark reaches
+them. Changes that the engine would refuse, such as an output row with a null in a column that takes
+none, raise `ValueError`.
+
+- `process_rows` takes a record batch or a list of dictionaries, and `advance_watermark` a time in
+  microseconds. Both return the output rows as a `pyarrow.Table`.
+- `state(key)` and `timers(key)` return what the function keeps for a key.
+- `late_rows` and `skipped_records` count what the engine would count.
+
+The harness does not check the limits in bytes, and it calls the function from one thread.
 
 ## Running the worker
 
@@ -232,7 +242,9 @@ covers the wait for a free call slot, the restart and the second call.
   that exits, cannot be reached, or leaves a call unanswered until its timeout. After more than five
   replacements within a minute the server exits with an error, and in a cluster the other nodes take
   over its keys. The worker exits when its server does, also after `kill -9`. Native code in the
-  handler that holds the GIL delays this until it returns.
+  handler that holds the GIL delays this until it returns. The handler imports from its own directory,
+  from `python_paths`, and from the packages of `python`, but not from the server's `PYTHONPATH` or a
+  user's site directory. OpenMP and OpenBLAS get one thread for each call.
 - With `endpoint` you run the worker, for example as a container beside the server's. The server
   connects to its Unix socket when it starts, checks that it has the same manifest, and connects
   again whenever the worker comes back. Restarting a worker that is stuck is up to you. While the
@@ -247,23 +259,23 @@ covers the wait for a free call slot, the restart and the second call.
 source = "events"
 output = "activity"
 source_sql = "CREATE SOURCE events (...)"
-manifest = "manifest.json"
+manifest = "handler.manifest.json"
 endpoint = "unix:/run/laminardb/activity.sock"
 ```
 
 ```bash
-laminardb-process-worker --manifest manifest.json --handler-file handler.py \
+laminardb-process run --manifest handler.manifest.json --handler-file handler.py \
   --bind unix:/run/laminardb/activity.sock --max-in-flight 2
 ```
 
-Give `--max-in-flight` the value of `max_in_flight` in the server's configuration. The worker's user
-and group can connect to the socket, and nobody else. A new worker takes over the path of an earlier
-one, so give every worker its own path. The same command with `--check` asks the worker behind
+Give `--max-in-flight` the value of `max_in_flight` in the server's configuration, at most 32. The
+worker's user and group can connect to the socket, and nobody else. A new worker takes over the path of
+an earlier one, so give every worker its own path. The same command with `--check` asks the worker behind
 `--bind` whether it takes calls, and exits with 1 if it does not. It waits up to 30 seconds for a free
 call slot, so a health check that uses it needs a longer timeout.
 
-The image `laminardb/laminardb-process-worker` holds Python, PyArrow and this package. Add your
-handler and what it imports:
+The image `laminardb/laminardb-process-worker` holds Python, PyArrow and this package, and runs the
+`handler.py` and `handler.manifest.json` of its working directory. Add your handler and what it imports:
 
 ```dockerfile
 FROM laminardb/laminardb-process-worker:latest
@@ -271,11 +283,12 @@ COPY requirements.txt ./
 USER root
 RUN python -m pip install --no-cache-dir -r requirements.txt
 USER 10001:10001
-COPY handler.py ./
+COPY handler.py handler.manifest.json ./
 ```
 
-The [Helm chart](../../deploy/helm/laminardb/README.md#python-process-functions) runs such an image as
-a sidecar of each server pod.
+The
+[Helm chart](https://github.com/laminardb/laminardb/blob/main/deploy/helm/laminardb/README.md#python-process-functions)
+runs such an image as a sidecar of each server pod.
 
 An embedded application starts a worker with `LocalPythonWorker::start`, or connects to one that
 something else runs with `RemoteProcessClient::connect`.
@@ -317,12 +330,8 @@ late after it. To keep such rows:
 
 ## Changing a handler
 
-`implementation_digest` is the SHA-256 of the handler file. After an edit, write the new digest to
-the manifest, or the worker does not start:
-
-```bash
-sha256sum handler.py
-```
+The manifest holds the SHA-256 of the handler file, so run `laminardb-process build` after every edit,
+or the worker does not start.
 
 Stop the pipeline, deploy the new files and start it again. In a cluster, stop every node before the
 first one starts with the new files: a node does not start beside nodes that run another handler or
@@ -330,105 +339,29 @@ manifest. The new version continues the state and the timers of the last checkpo
 `pipeline_state_id`, key, event-time columns and the input, output and state schemas must stay the
 same. To change one of them, start with a new checkpoint location.
 
-The new version may also change `handler_function`, `record_error_policy`, `limits` and
-`timer_names`. The database refuses to start when the stored state is above the new limits, or when a
-stored timer has a name that `timer_names` no longer lists. To retire a periodic timer, first deploy a
+The new version may change the name of the class, `record_error_policy`, `limits` and `timer_names`. The
+database refuses to start when the stored state is above the new limits, or when a stored timer has a
+name that `timer_names` no longer lists. To retire a periodic timer, first deploy a
 version that lists it but no longer sets it, and remove the name once the last one has fired.
 
 Imported modules and installed packages are not part of the digest. Pin them in the image or the
 virtual environment that the worker runs in.
 
-## Container checkpoint quickstart
+## Working on this package
 
-Use Docker with Linux containers and the Compose plugin. From the repository
-root, build the pinned worker and the Rust engine example:
-
-```sh
-docker build --target worker -f python/laminardb_process/Dockerfile -t laminardb-process-local .
-docker build --target example -f python/laminardb_process/Dockerfile -t laminardb-process-example .
-```
-
-The default Dockerfile target is the worker. The `example` target builds the same
-Rust example with the workspace MSRV and locked dependencies, without debug
-symbols. It is a development build, not a performance reference.
-
-Resolve the tags to local content-addressed image IDs before activation. On Bash:
+From a checkout of the repository:
 
 ```bash
-export LAMINAR_PROCESS_WORKER_IMAGE="$(docker image inspect --format '{{.Id}}' laminardb-process-local)"
-export LAMINAR_PROCESS_EXAMPLE_IMAGE="$(docker image inspect --format '{{.Id}}' laminardb-process-example)"
-mkdir -p target/process-container
+pip install ./python/laminardb_process
+python -m unittest discover -s python/laminardb_process/tests -p 'test_*.py'
 ```
 
-On PowerShell:
-
-```powershell
-$env:LAMINAR_PROCESS_WORKER_IMAGE = docker image inspect --format '{{.Id}}' laminardb-process-local
-$env:LAMINAR_PROCESS_EXAMPLE_IMAGE = docker image inspect --format '{{.Id}}' laminardb-process-example
-New-Item -ItemType Directory -Path target/process-container -Force | Out-Null
-```
-
-The following commands work in either shell. Use a fresh Compose project name
-for the first checkpoint; reusing an existing checkpoint causes the example's
-expected-total check to fail.
-
-```sh
-docker compose -p laminar-process-quickstart -f examples/process_python/compose.yaml config --output target/process-container/compose.resolved.yaml
-docker compose -f target/process-container/compose.resolved.yaml run --rm example checkpoint /var/lib/laminardb-process/checkpoints
-docker compose -f target/process-container/compose.resolved.yaml restart worker
-docker compose -f target/process-container/compose.resolved.yaml run --rm example resume /var/lib/laminardb-process/checkpoints
-docker compose -f target/process-container/compose.resolved.yaml down
-```
-
-The saved configuration retains the selected image IDs, so subsequent commands
-do not resolve the build tags again. Keep it and the named checkpoint volume
-for recovery. Local image IDs are specific to the Docker daemon. For registry
-distribution, operators should use a resolved `repository@sha256:...` reference
-and retain that image; the engine does not pull images or access a Docker socket.
-
-The first engine container prints `key=a total=60` and commits a checkpoint.
-After the worker restart, a new engine container restores state and prints
-`key=a total=110`. `down` removes the containers and retains the checkpoint
-volume. This demonstrates embedded `BestEffort` recovery from a completed cut;
-the direct source does not replay uncommitted input. The descriptor binds the
-handler and protocol; the saved deployment configuration pins the complete
-images.
-
-The worker verifies `handler.py` before loading it. Both images run as UID/GID
-10001. The [Compose configuration](../../examples/process_python/compose.yaml)
-sets each container to one CPU, 256 MiB memory without swap, 64 tasks, a read-only
-root filesystem, and a 16 MiB temporary filesystem with execution disabled.
-It drops Linux capabilities and forbids privilege escalation. The engine writes
-only to its checkpoint volume. That volume uses ordinary Docker storage and has
-no quota; provision its capacity separately for longer runs.
-See the [Compose service options](https://docs.docker.com/reference/compose-file/services/)
-for these deployment controls.
-
-The worker's network namespace has only loopback, and the engine shares it.
-The example publishes no ports and has no external egress. The worker answers the
-health check once it has loaded the handler, and Compose waits for that before
-launching the engine. The check of the image asks port 50051; override it if
-you change the worker's bind address. Worker logs rotate at 1 MiB with two files.
-
-SIGTERM stops new calls and gives active calls five seconds to complete before
-gRPC cancellation. Compose allows ten seconds before forcibly stopping the
-container. A blocked handler cannot be interrupted safely inside Python; the
-container deadline is the final bound. A running engine sends the calls that were
-cut off to the next worker, if one comes up within the function's timeout.
-The drain uses [gRPC's graceful stop](https://grpc.github.io/grpc/python/grpc.html#grpc.Server.stop).
-
-To use an independently deployed worker with the local Rust example, set
-`LAMINAR_PROCESS_ENDPOINT=http://127.0.0.1:50051`, or `unix:` with the path of its
-socket. It connects through the existing bounded client and uses the example's
-compiled descriptor. The caller owns the worker lifecycle, and must run on the
-same machine with the matching example package. Without this variable, the local
-Python quickstart starts its own supervised worker.
-
-The checked-in Protobuf messages are generated from
-`crates/laminar-db/proto/process_worker.proto` with `grpcio-tools==1.84.0`:
+The Protobuf messages are generated from `crates/laminar-db/proto/process_worker.proto` with
+`grpcio-tools==1.76.0`. Code from that version runs with every `protobuf` that the package allows:
 
 ```bash
 python -m grpc_tools.protoc -I crates/laminar-db/proto \
   --python_out=python/laminardb_process/laminardb_process \
+  --pyi_out=python/laminardb_process/laminardb_process \
   crates/laminar-db/proto/process_worker.proto
 ```

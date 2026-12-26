@@ -348,8 +348,8 @@ sidecar container with its Python worker to every server pod. The two containers
 socket. Kubernetes 1.29 or newer starts the worker before the server, restarts it on its own when it
 fails, and stops it after the server.
 
-Build an image from `laminardb/laminardb-process-worker` that adds your handler, and give the chart the
-function's manifest file:
+Build an image from `laminardb/laminardb-process-worker` that adds your handler, write its manifest with
+`laminardb-process build handler.py`, and give the chart the manifest file:
 
 ```yaml
 laminardb:
@@ -382,7 +382,7 @@ sinks:
 ```bash
 helm install my-laminardb laminardb/laminardb -f values.yaml \
   --set laminardb.consoleToken.existingSecret=laminardb-console \
-  --set-file 'processFunctions[0].manifest=manifest.json'
+  --set-file 'processFunctions[0].manifest=handler.manifest.json'
 ```
 
 A worker that takes no more calls fails its liveness probe, and Kubernetes restarts it within about

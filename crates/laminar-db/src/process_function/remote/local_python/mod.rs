@@ -25,7 +25,7 @@ pub struct LocalPythonWorkerConfig {
     pub python: PathBuf,
     /// Canonical descriptor manifest consumed by the worker.
     pub manifest: PathBuf,
-    /// Top-level Python module file containing the manifest's handler function.
+    /// Python file that the manifest was built from.
     pub handler_file: PathBuf,
     /// Explicit import roots for the SDK and handler dependencies, at most 15. The child does not
     /// inherit the host's `PYTHONPATH` or Python user site.

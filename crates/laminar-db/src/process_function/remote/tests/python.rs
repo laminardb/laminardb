@@ -13,7 +13,7 @@ use super::{
     assert_accumulates, assert_refuses_invalid_calls, descriptor, every_type, one_row_call, TIMEOUT,
 };
 use crate::error::DbError;
-use crate::process_function::remote::RemoteProcessClient;
+use crate::process_function::remote::{read_manifest, RemoteProcessClient};
 use crate::process_function::{KeyedRows, ProcessCall, ProcessFunctionDescriptor, ProcessRuntime};
 
 struct PythonWorker {
@@ -115,23 +115,26 @@ fn python_descriptor(handler_function: &str) -> ProcessFunctionDescriptor {
 }
 
 #[test]
-fn quickstart_manifest_is_canonical_and_binds_example_handler() {
-    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/process_python");
-    let raw = std::fs::read(example.join("manifest.json")).unwrap();
-    let canonical = raw.strip_suffix(b"\n").unwrap_or(&raw);
-    let descriptor = ProcessFunctionDescriptor::from_manifest_json(canonical).unwrap();
-    assert_eq!(
-        descriptor.runtime,
-        ProcessRuntime::RemotePython {
-            handler_function: "handle".into()
-        }
-    );
-    assert_eq!(descriptor.to_manifest_json().unwrap(), canonical);
-    let handler = std::fs::read(example.join("handler.py")).unwrap();
-    assert_eq!(
-        descriptor.implementation_digest,
-        format!("{:x}", Sha256::digest(handler))
-    );
+fn manifests_built_in_python_are_canonical_and_bind_their_handler() {
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    for (example, class) in [
+        ("process_python", "RunningTotal"),
+        ("process_account", "AccountActivity"),
+    ] {
+        let descriptor =
+            read_manifest(&examples.join(example).join("handler.manifest.json")).unwrap();
+        assert_eq!(
+            descriptor.runtime,
+            ProcessRuntime::RemotePython {
+                handler_function: class.into()
+            }
+        );
+        let handler = std::fs::read(examples.join(example).join("handler.py")).unwrap();
+        assert_eq!(
+            descriptor.implementation_digest,
+            format!("{:x}", Sha256::digest(handler))
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
