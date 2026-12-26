@@ -97,7 +97,7 @@ def held_worker():
         )
 
         def next_line() -> bytes:
-            return reader.submit(process.stdout.readline).result(timeout=5)
+            return reader.submit(process.stdout.readline).result(timeout=5).rstrip()
 
         try:
             ready = next_line()
@@ -129,7 +129,7 @@ class WorkerBoundaryTests(unittest.TestCase):
     def test_sigterm_drains_an_active_call_and_rejects_new_calls(self) -> None:
         with held_worker() as (process, next_line, call):
             active = call(timeout=10)
-            self.assertEqual(next_line(), b"ENTERED\n")
+            self.assertEqual(next_line(), b"ENTERED")
             process.send_signal(signal.SIGTERM)
             for _ in range(20):
                 try:
@@ -148,11 +148,11 @@ class WorkerBoundaryTests(unittest.TestCase):
     def test_a_call_waits_for_the_handler_of_a_cancelled_call(self) -> None:
         with held_worker() as (process, next_line, call):
             given_up = call(timeout=10)
-            self.assertEqual(next_line(), b"ENTERED\n")
+            self.assertEqual(next_line(), b"ENTERED")
             given_up.cancel()
             second = call(timeout=10)
             process.stdin.write(b"x")
-            self.assertEqual(next_line(), b"ENTERED\n")
+            self.assertEqual(next_line(), b"ENTERED")
             process.stdin.write(b"x")
             self.assertEqual(second.result().WhichOneof("outcome"), "changes")
 
