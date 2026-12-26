@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- MongoDB CDC: a `document` or `changelog` source no longer stops when a change gives the number in
+  an `_id` or shard key field another type, such as `3` to `NumberLong(3)`, if the key column can
+  store both.
+
 ## [0.47.0]
 
 Upgrading a cluster: 0.47.0 speaks the same cluster protocol as 0.46.0 and 0.46.1, so nodes can be

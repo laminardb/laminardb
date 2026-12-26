@@ -1,6 +1,6 @@
 use arrow_array::{Array, BinaryArray, Decimal128Array, Int64Array, StringArray};
 use arrow_schema::{Field, Schema};
-use mongodb::bson::{doc, oid::ObjectId, Binary, Decimal128, Document, RawDocumentBuf};
+use mongodb::bson::{doc, oid::ObjectId, Binary, Bson, Decimal128, Document, RawDocumentBuf};
 
 use super::*;
 
@@ -150,6 +150,31 @@ fn integers_and_decimals_are_exact_or_rejected() {
     assert_eq!(decimal_unscaled("-0.50", 10, 2), Some(-50));
     assert_eq!(decimal_unscaled("1.230", 10, 2), Some(123));
     assert_eq!(decimal_unscaled("Infinity", 10, 2), None);
+}
+
+#[test]
+fn a_document_keeps_its_key_when_only_the_type_of_a_key_number_changes() {
+    let decimal = |text: &str| Bson::Decimal128(text.parse().unwrap());
+    let bigint = || Field::new("_id", DataType::Int64, false);
+    let numeric = || Field::new("_id", DataType::Decimal128(10, 2), false);
+    for (column, key, held, is_built) in [
+        (bigint(), Bson::Int32(3), Bson::Int64(3), true),
+        (bigint(), Bson::Int64(3), Bson::Int32(3), true),
+        (bigint(), Bson::Int32(3), Bson::Int64(4), false),
+        (numeric(), Bson::Int32(3), decimal("3.00"), true),
+        (numeric(), Bson::Int32(3), decimal("3.01"), false),
+        // A type that the column cannot hold stops the source at the next change, which has it in
+        // its key.
+        (bigint(), Bson::Int32(3), decimal("3.0"), true),
+        (bigint(), decimal("3.0"), decimal("3.0"), false),
+    ] {
+        let built = projection(vec![column], &[], None).build(&[DocumentRow::Put {
+            key: &raw(&doc! { "_id": &key }),
+            document: &raw(&doc! { "_id": &held }),
+            changed_at_ms: None,
+        }]);
+        assert_eq!(built.is_ok(), is_built, "{key} {held} {:?}", built.err());
+    }
 }
 
 #[test]

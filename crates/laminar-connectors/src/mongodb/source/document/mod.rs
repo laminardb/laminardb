@@ -20,8 +20,9 @@ use mongodb::bson::{RawBsonRef, RawDocument};
 
 use laminar_core::changelog::fields_before_weight;
 
-use super::super::change_event::canonical_document_extjson;
+use super::super::change_event::{canonical_document_extjson, canonical_extjson_value};
 use super::super::config::SourceOutputMode;
+use super::document_key::index_key;
 use super::ConnectorError;
 use crate::connector::SourceMutation;
 
@@ -412,14 +413,21 @@ fn key_value<'a>(key: &'a RawDocument, name: &str) -> Result<RawBsonRef<'a>, Con
     }
 }
 
+/// `MongoDB` lets a change replace a key's number with an equal one of another type; it is still the
+/// same key.
 fn check_key_unchanged(
     key: &RawDocument,
     document: &RawDocument,
     name: &str,
     expected: RawBsonRef<'_>,
 ) -> Result<(), ConnectorError> {
-    if document.get(name).ok().flatten() == Some(expected) {
-        return Ok(());
+    if let Some(held) = document.get(name).ok().flatten() {
+        if held == expected
+            || index_key(canonical_extjson_value(held)?)
+                == index_key(canonical_extjson_value(expected)?)
+        {
+            return Ok(());
+        }
     }
     Err(ConnectorError::SchemaMismatch(format!(
         "MongoDB document image key field '{name}' differs from document key {}; an in-place key \

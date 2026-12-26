@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+use arrow_cast::display::array_value_to_string;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures_util::{StreamExt, TryStreamExt};
 use mongodb::bson::{doc, Bson, Decimal128};
@@ -1433,6 +1434,20 @@ async fn poll_ids_through(
     assert!(polled.is_ok(), "no row of {last} after {ids:?}");
 }
 
+/// Creates a collection that keeps the pre-images `changelog` needs.
+async fn collection_with_images(
+    db: &mongodb::Database,
+    name: &str,
+) -> mongodb::Collection<mongodb::bson::Document> {
+    db.run_command(doc! {
+        "create": name,
+        "changeStreamPreAndPostImages": { "enabled": true },
+    })
+    .await
+    .unwrap();
+    db.collection(name)
+}
+
 /// The row ids a copying `mode` source emits when the copy's snapshot time is the commit time
 /// of the write before it (`a`), followed by one later write (`b`). Retries on a new collection
 /// when another write moved the snapshot time past `a`.
@@ -1444,13 +1459,7 @@ async fn ids_around_a_write_at_the_snapshot_time(
     let db = client.database("test_snapshot_handoff");
     for attempt in 0..5 {
         let collection = format!("{mode}_{attempt}");
-        db.run_command(doc! {
-            "create": &collection,
-            "changeStreamPreAndPostImages": { "enabled": true },
-        })
-        .await
-        .unwrap();
-        let coll = db.collection::<mongodb::bson::Document>(&collection);
+        let coll = collection_with_images(&db, &collection).await;
         let mut session = client.start_session().await.unwrap();
         coll.insert_one(doc! { "_id": "a", "v": 0_i64 })
             .session(&mut session)
@@ -1503,6 +1512,50 @@ async fn a_write_at_the_snapshot_time_arrives_once_in_every_output_mode() {
             ["a", "b"],
             "output.mode={mode}"
         );
+    }
+}
+
+/// MongoDB lets a replacement change an `_id` to an equal number of another type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_that_retypes_the_id_keeps_the_key_of_its_rows() {
+    let (_container, uri) = start_mongo().await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let db = client.database("test_retyped_id");
+    for (mode, expected) in [
+        (
+            SourceOutputMode::Document,
+            &["+1 3=1", "+1 3=2", "+1 3=3"][..],
+        ),
+        (
+            SourceOutputMode::Changelog,
+            &["+1 3=1", "-1 3=1", "+1 3=2", "-1 3=2", "+1 3=3"],
+        ),
+    ] {
+        let collection = mode.to_string();
+        let coll = collection_with_images(&db, &collection).await;
+        coll.insert_one(doc! { "_id": 3_i32, "v": 1_i64 })
+            .await
+            .unwrap();
+        let key = [("_id", DataType::Int64)];
+        let config = copying_source_config(&uri, db.name(), &collection, mode, &key);
+        let delivery = DeliveryGuarantee::ExactlyOnce;
+        let cut = fresh_cut(&config, delivery).await;
+
+        coll.replace_one(doc! { "_id": 3 }, doc! { "_id": 3_i64, "v": 2_i64 })
+            .await
+            .unwrap();
+        let retyped = coll.find_one(doc! { "_id": 3 }).await.unwrap().unwrap();
+        assert_eq!(retyped.get("_id"), Some(&Bson::Int64(3)));
+        coll.update_one(doc! { "_id": 3 }, doc! { "$set": { "v": 3_i64 } })
+            .await
+            .unwrap();
+
+        let mut source = start_copy(&config, delivery, resume_from(cut))
+            .await
+            .unwrap();
+        let emitted = emit_rows_through(&mut source, "+1 3=3").await;
+        source.close().await.unwrap();
+        assert_eq!(emitted.rows, expected, "output.mode={mode}");
     }
 }
 
@@ -1596,13 +1649,14 @@ fn describe_rows(batch: &laminar_connectors::connector::SourceBatch) -> Vec<Stri
             .column_by_name(name)
             .map(|column| column.as_any().downcast_ref::<Int64Array>().unwrap())
     };
-    let ids = string_column(records, "_id");
+    let ids = records.column_by_name("_id").unwrap();
     let versions = integers("v").unwrap();
     let weights = integers("__weight");
     (0..records.num_rows())
         .map(|row| {
             let weight = weights.map_or(1, |weights| weights.value(row));
-            format!("{weight:+} {}={}", ids.value(row), versions.value(row))
+            let id = array_value_to_string(ids, row).unwrap();
+            format!("{weight:+} {id}={}", versions.value(row))
         })
         .collect()
 }
@@ -1702,8 +1756,16 @@ fn streamed_rows(mode: SourceOutputMode) -> Vec<String> {
             .map(|(operation, key)| format!("{operation} {key}"))
             .into();
         }
-        SourceOutputMode::Document => &["+1 moved=3", "+1 later=3", "+1 later2=3", "+1 z=4"],
+        SourceOutputMode::Document => &[
+            "+1 kept=1",
+            "+1 moved=3",
+            "+1 later=3",
+            "+1 later2=3",
+            "+1 z=4",
+        ],
         SourceOutputMode::Changelog => &[
+            "-1 kept=0",
+            "+1 kept=1",
             "-1 moved=1",
             "+1 moved=3",
             "+1 later=3",
@@ -1787,6 +1849,14 @@ async fn check_copy_beside_a_transaction(
         coll.replace_one(
             doc! { "_id": 8, "r": 8 },
             doc! { "_id": decimal_eight(), "r": 8, "v": 1_i64 },
+        )
+        .await
+        .unwrap();
+    } else if mode != SourceOutputMode::Insert {
+        // An equal number of another type is the same shard key too.
+        coll.update_one(
+            doc! { "_id": "kept", "r": 2 },
+            doc! { "$set": { "r": 2_i64, "v": 1_i64 } },
         )
         .await
         .unwrap();
