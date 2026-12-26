@@ -67,7 +67,8 @@ key is admitted. A Delta Lake change feed and the `changelog` mode of PostgreSQL
 carry retractions. Whatever the cell shows, a sink that takes no changelog, such as plain Kafka or
 Iceberg append, refuses a stream that passes them on through projections, filters or an
 `EMIT CHANGES` aggregate. After the initial copy of a sharded MongoDB collection, a transaction that
-leaves the documents it touched as they were can repeat its rows in an append sink; see
+leaves the documents it touched as they were, or only inserts documents and changes their shard key,
+can repeat its rows in an append sink; see
 [the copy of a sharded collection](../crates/laminar-connectors/README.md#the-copy-of-a-sharded-collection).
 
 <!-- delivery-matrix:begin -->
