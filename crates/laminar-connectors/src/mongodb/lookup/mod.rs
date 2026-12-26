@@ -4,13 +4,15 @@
 //! (`find({ pk: { $in: [keys] } })`), so all missed keys of a probe fold into
 //! one round trip. `MongoDB` is schemaless, so the source projects each
 //! returned document into the table's **declared** Arrow schema (from
-//! `CREATE LOOKUP TABLE`); [`KeyAligner`] handles key decode and realignment.
+//! `CREATE LOOKUP TABLE`). Keys match by value, whatever the type of a number; an array is no match.
 //!
 //! v1 limits: single-column key; declared column types Int32/Int64/Float64/
 //! Boolean/Utf8/LargeUtf8.
 
 pub(super) mod schema_resolution;
 
+#[cfg(feature = "mongodb-cdc")]
+use std::collections::HashMap;
 #[cfg(feature = "mongodb-cdc")]
 use std::sync::Arc;
 #[cfg(feature = "mongodb-cdc")]
@@ -30,11 +32,12 @@ use mongodb::{Client, IndexModel};
 #[cfg(feature = "mongodb-cdc")]
 use laminar_core::lookup::predicate::Predicate;
 #[cfg(feature = "mongodb-cdc")]
-use laminar_core::lookup::source::{
-    projection_names, ColumnId, LookupError, LookupSource, LookupSourceCapabilities,
-};
+use laminar_core::lookup::source::{ColumnId, LookupError, LookupSource, LookupSourceCapabilities};
 #[cfg(feature = "mongodb-cdc")]
 use laminar_core::lookup::KeyAligner;
+
+#[cfg(feature = "mongodb-cdc")]
+use super::change_event::index_key;
 
 #[cfg(feature = "mongodb-cdc")]
 const LOOKUP_SERVER_TIMEOUT: Duration = Duration::from_secs(25);
@@ -476,51 +479,40 @@ impl LookupSource for MongoLookupSource {
 
         let pk_arrays = self.aligner.decode_keys(keys)?;
         let pk_array = pk_arrays[0].as_ref();
-        let mut in_values: Vec<Bson> = Vec::with_capacity(keys.len());
+        let mut requested: HashMap<String, Bson> = HashMap::with_capacity(keys.len());
+        let mut index_keys: Vec<Option<String>> = Vec::with_capacity(keys.len());
         for row in 0..pk_array.len() {
-            if let Some(b) = Self::cell_to_bson(pk_array, row)? {
-                in_values.push(b);
-            }
+            index_keys.push(Self::cell_to_bson(pk_array, row)?.map(|value| {
+                let key = lookup_key(value.clone());
+                requested.insert(key.clone(), value);
+                key
+            }));
         }
-        if in_values.is_empty() {
+        if requested.is_empty() {
             return Ok(vec![None; keys.len()]);
         }
-        let result_limit = i64::try_from(in_values.len()).map_err(|_| {
+        let result_limit = i64::try_from(requested.len()).map_err(|_| {
             LookupError::Internal("mongodb lookup key count exceeds i64::MAX".into())
         })?;
 
+        let in_values: Vec<Bson> = requested.values().cloned().collect();
         let filter = doc! { &self.pk_field: doc! { "$in": in_values } };
 
-        // Projection pushdown: ask Mongo for only the requested fields (always
-        // incl. the key), and build the batch in the matching projected schema.
-        let mut project_needed = false;
-        let (out_schema, projection_document) =
-            if projection.is_empty() {
-                (Arc::clone(&self.schema), None)
-            } else {
-                let mut names = projection_names(&self.schema, projection)?;
-                let mut idx: Vec<usize> = projection.iter().map(|&c| c as usize).collect();
-                if !names.contains(&self.pk_field) {
-                    names.push(self.pk_field.clone());
-                    let pk_idx = self
-                        .schema
-                        .index_of(&self.pk_field)
-                        .map_err(|e| LookupError::Internal(format!("pk column index: {e}")))?;
-                    idx.push(pk_idx);
-                    project_needed = true;
-                }
-
-                let mut proj_doc = Document::new();
-                for name in &names {
-                    proj_doc.insert(name.clone(), 1);
-                }
-                (
-                    Arc::new(self.schema.project(&idx).map_err(|e| {
-                        LookupError::Internal(format!("project mongodb schema: {e}"))
-                    })?),
-                    Some(proj_doc),
-                )
-            };
+        // Projection pushdown: ask Mongo for only the requested fields and the key.
+        let (out_schema, projection_document) = if projection.is_empty() {
+            (Arc::clone(&self.schema), None)
+        } else {
+            let columns: Vec<usize> = projection.iter().map(|&c| c as usize).collect();
+            let schema = self
+                .schema
+                .project(&columns)
+                .map_err(|e| LookupError::Internal(format!("project mongodb schema: {e}")))?;
+            let mut fields = doc! { &self.pk_field: 1 };
+            for field in schema.fields() {
+                fields.insert(field.name().clone(), 1);
+            }
+            (Arc::new(schema), Some(fields))
+        };
 
         validate_lookup_command(
             &self.database,
@@ -535,8 +527,8 @@ impl LookupSource for MongoLookupSource {
         let client = self.client.clone();
         let database = self.database.clone();
         let collection = self.collection.clone();
-        let task_schema = Arc::clone(&out_schema);
-        let batches = tokio::spawn(async move {
+        let pk_field = self.pk_field.clone();
+        let (row_by_key, batch) = tokio::spawn(async move {
             let collection = client
                 .database(&database)
                 .collection::<RawDocumentBuf>(&collection);
@@ -551,6 +543,7 @@ impl LookupSource for MongoLookupSource {
                 .await
                 .map_err(|e| LookupError::Query(format!("mongodb find: {e}")))?;
             let mut docs: Vec<Document> = Vec::new();
+            let mut row_by_key: HashMap<String, usize> = HashMap::new();
             let mut result_bytes = 0_usize;
             while let Some(next) = cursor.next().await {
                 let raw = next.map_err(|e| LookupError::Query(format!("mongodb cursor: {e}")))?;
@@ -564,47 +557,41 @@ impl LookupSource for MongoLookupSource {
                         "mongodb lookup result is at least {result_bytes} bytes, exceeding the fixed {MAX_LOOKUP_RESULT_BYTES}-byte limit"
                     )));
                 }
-                docs.push(raw.to_document().map_err(|error| {
+                let mut document = raw.to_document().map_err(|error| {
                     LookupError::Query(format!("decode mongodb lookup result: {error}"))
-                })?);
+                })?;
+                let held = document.get_mut(&pk_field).ok_or_else(|| {
+                    LookupError::Query(format!(
+                        "a document that mongodb found by '{pk_field}' has no field of that name"
+                    ))
+                })?;
+                let key = lookup_key(std::mem::take(held));
+                // `$in` also finds an array that holds the key.
+                let Some(value) = requested.get(&key) else {
+                    continue;
+                };
+                // The document's number can have a type that the key column cannot hold.
+                *held = value.clone();
+                if row_by_key.insert(key, docs.len()).is_some() {
+                    return Err(LookupError::Query(format!(
+                        "mongodb returned several documents for one '{pk_field}'; its unique index \
+                         is required"
+                    )));
+                }
+                docs.push(document);
             }
-            if docs.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![Self::docs_to_batch(&task_schema, &docs)?])
-            }
+            Ok((row_by_key, Self::docs_to_batch(&out_schema, &docs)?))
         })
         .await
         .map_err(|error| LookupError::Internal(format!("mongodb lookup task failed: {error}")))??;
-        let aligned = self.aligner.align(keys, &batches)?;
-
-        if project_needed {
-            let orig_names = projection_names(&self.schema, projection)?;
-            let mut projected_aligned = Vec::with_capacity(aligned.len());
-            for maybe_batch in aligned {
-                if let Some(batch) = maybe_batch {
-                    let indices: Vec<usize> = orig_names
-                        .iter()
-                        .map(|name| {
-                            batch.schema().index_of(name).map_err(|e| {
-                                LookupError::Internal(format!(
-                                    "column not found in aligned schema: {e}"
-                                ))
-                            })
-                        })
-                        .collect::<Result<Vec<usize>, LookupError>>()?;
-                    let projected = batch.project(&indices).map_err(|e| {
-                        LookupError::Internal(format!("project aligned batch: {e}"))
-                    })?;
-                    projected_aligned.push(Some(projected));
-                } else {
-                    projected_aligned.push(None);
-                }
-            }
-            Ok(projected_aligned)
-        } else {
-            Ok(aligned)
-        }
+        Ok(index_keys
+            .iter()
+            .map(|key| {
+                row_by_key
+                    .get(key.as_ref()?)
+                    .map(|&row| batch.slice(row, 1))
+            })
+            .collect())
     }
 
     fn capabilities(&self) -> LookupSourceCapabilities {
@@ -638,6 +625,12 @@ impl LookupSource for MongoLookupSource {
         .await
         .map_err(|error| LookupError::Internal(format!("mongodb health task failed: {error}")))?
     }
+}
+
+/// Equal for the keys that `$in` takes as equal: numbers by value, whatever their type.
+#[cfg(feature = "mongodb-cdc")]
+fn lookup_key(key: Bson) -> String {
+    index_key(key.into_canonical_extjson())
 }
 
 /// Extract an integer-valued BSON field as `i64` (Int32/Int64/Double).

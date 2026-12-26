@@ -14,8 +14,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+use arrow_array::{
+    Array, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray,
+};
 use arrow_cast::display::array_value_to_string;
+use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures_util::{StreamExt, TryStreamExt};
 use mongodb::bson::{doc, Bson, Decimal128};
@@ -37,6 +40,7 @@ use laminar_connectors::mongodb::{
     CollectionKind, FullDocumentMode, MongoDbCdcSource, MongoDbSink, MongoDbSinkConfig,
     MongoDbSourceConfig, SourceOutputMode, TimeSeriesConfig, TimeSeriesGranularity, WriteMode,
 };
+use laminar_core::lookup::source::LookupSource;
 use testcontainers::core::ExecCommand;
 use testcontainers::ImageExt;
 
@@ -288,6 +292,95 @@ async fn lookup_open_requires_a_usable_unique_key_index() {
     MongoLookupSource::open(lookup_config(&uri, database, "_id"))
         .await
         .expect("MongoDB's implicit _id index must be admitted");
+}
+
+/// `$in` finds a document by the value of its key's number, whatever the number's type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_finds_a_key_stored_as_any_type_of_number() {
+    let (_container, uri) = start_mongo().await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let decimal = |text: &str| Bson::Decimal128(text.parse().unwrap());
+    let above_f64 = 9_007_199_254_740_993_i64;
+    for (stored, requested, found) in [
+        (
+            vec![
+                ("int 1", Bson::Int32(1)),
+                ("double 2", Bson::Double(2.0)),
+                ("decimal 3", decimal("3.0")),
+                ("decimal above f64", decimal("9007199254740993")),
+                ("array of 5", vec![5_i64, 6].into()),
+            ],
+            Arc::new(Int64Array::from(vec![1, 2, 3, 3, 4, 5, above_f64])) as arrow_array::ArrayRef,
+            vec![
+                Some("int 1"),
+                Some("double 2"),
+                Some("decimal 3"),
+                Some("decimal 3"),
+                None,
+                None,
+                Some("decimal above f64"),
+            ],
+        ),
+        (
+            vec![
+                ("long 0", Bson::Int64(0)),
+                ("decimal 0.1", decimal("0.1")),
+                ("decimal 0.5", decimal("0.5")),
+                ("decimal infinity", decimal("Infinity")),
+            ],
+            // The double nearest to 0.1 is another number than the decimal.
+            Arc::new(Float64Array::from(vec![0.0, -0.0, 0.1, 0.5, f64::INFINITY])),
+            vec![
+                Some("long 0"),
+                Some("long 0"),
+                None,
+                Some("decimal 0.5"),
+                Some("decimal infinity"),
+            ],
+        ),
+    ] {
+        let key_type = requested.data_type();
+        let mut config = lookup_config(&uri, "test_lookup_number_types", "key");
+        config.collection = key_type.to_string();
+        config.schema = Arc::new(Schema::new(vec![
+            Field::new("key", key_type.clone(), false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        let items = client
+            .database(&config.database)
+            .collection::<mongodb::bson::Document>(&config.collection);
+        items
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "key": 1 })
+                    .options(IndexOptions::builder().unique(true).build())
+                    .build(),
+            )
+            .await
+            .unwrap();
+        items
+            .insert_many(
+                stored
+                    .into_iter()
+                    .map(|(value, key)| doc! { "key": key, "value": value }),
+            )
+            .await
+            .unwrap();
+        let source = MongoLookupSource::open(config).await.unwrap();
+        let keys = RowConverter::new(vec![SortField::new(key_type.clone())])
+            .unwrap()
+            .convert_columns(&[Arc::clone(&requested)])
+            .unwrap();
+        let keys: Vec<&[u8]> = keys.iter().map(|key| key.data()).collect();
+        for projection in [&[][..], &[1]] {
+            let rows = source.query(&keys, &[], projection).await.unwrap();
+            let values: Vec<_> = rows
+                .iter()
+                .map(|row| Some(string_column(row.as_ref()?, "value").value(0)))
+                .collect();
+            assert_eq!(values, found, "{key_type} {projection:?}");
+        }
+    }
 }
 
 // ── Source Tests ──

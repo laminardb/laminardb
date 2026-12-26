@@ -9,6 +9,9 @@
   store both.
 - MongoDB sink: `write.mode=cdc_replay` no longer stops when a change gives a key number another
   type, such as `3` to `NumberLong(3)`.
+- MongoDB lookup tables: a number key that a document stores as `NumberDecimal`, or in an array, no
+  longer fails the fetch, which was then retried without end. The decimal is found; the array is no
+  match. A `-0.0` key finds a stored `0`.
 
 ## [0.47.0]
 

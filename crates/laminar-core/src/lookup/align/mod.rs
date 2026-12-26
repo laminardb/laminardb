@@ -7,6 +7,9 @@
 //! primary-key columns with the *same* converter. [`KeyAligner`] owns that
 //! converter and performs the decode + realign so each source only writes its
 //! fetch.
+//!
+//! [`KeyAligner::align`] needs a backend whose equal keys have equal row bytes. `MongoDB` also
+//! matches numbers of another type, so its source only decodes here.
 
 use std::sync::Arc;
 

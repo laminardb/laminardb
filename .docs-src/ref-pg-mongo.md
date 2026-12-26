@@ -397,6 +397,7 @@ Other connector keys are rejected.
 #### Production notes
 
 - One fetch takes at most 4,096 keys and 4 MiB of key bytes, sends at most an 8 MiB command, returns at most 64 MiB and runs for at most 25 s on the server.
+- Number keys match by value, whatever type of number the document stores, `NumberDecimal` included. An array never matches.
 - A source error holds the stream back rather than dropping rows.
 - The cache holds at most `cache.memory` bytes (64 MiB unless set); with `cache.ttl` set, entries expire after that many seconds, otherwise they stay until evicted.
 
