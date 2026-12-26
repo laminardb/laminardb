@@ -82,10 +82,9 @@ async fn probe(
     let Some(sealed) = sealed else {
         let cursor = open_bootstrap_cursor(db, config, None, servers).await?;
         let (_, token) = fresh_stream_anchor(&cursor)?;
-        let emitted = EmittedPosition {
-            position: MongoCheckpointPosition::Stream(StreamPosition::ResumeAfter(token)),
-            next_sequence: 0,
-        };
+        let emitted = EmittedPosition::starting_at(MongoCheckpointPosition::Stream(
+            StreamPosition::ResumeAfter(token),
+        ));
         return Ok(encode_checkpoint(
             config,
             collection_uuid,

@@ -10,10 +10,10 @@
 //! the output, by the copy or by the stream, and every acknowledged insert and delete must be in
 //! it. This is process-kill evidence only; it does not model power loss.
 //!
-//! On a sharded cluster, where the source refuses a copy, the pipeline follows the change stream
-//! only: the parent replaces every document until the first generation has committed a change of
-//! each, and starts writing once that generation is dead. Chunks move between the shards and
-//! transactions span both while later generations are killed.
+//! On a sharded cluster chunks move between the shards and transactions span both meanwhile. One
+//! test there follows the change stream without a copy: the parent replaces every document until
+//! the first generation has committed a change of each, and starts writing once that generation is
+//! dead.
 //!
 //! Needs `docker compose -f tests/docker/mongodb-cdc-compose.yml up -d --wait`; the Iceberg test
 //! also needs `tests/docker/iceberg-compose.yml`, and the Kafka test the `redpanda` service of
@@ -64,10 +64,10 @@ const CHILD_S3_SECRET: &str = "LAMINAR_MONGODB_EXACT_S3_SECRET";
 const KILLS: u64 = 4;
 /// Documents in the collection before the first generation starts: a copy of several commits.
 const SEED: i64 = 100_000;
-/// Kills of the pipeline that reads the sharded collection, the first once the stream is open:
-/// more than over a copy, because without one a generation commits changes sooner.
+/// Kills of the pipeline that reads the sharded collection without a copy, the first once the
+/// stream is open: more than over a copy, because a generation commits changes sooner.
 const SHARDED_KILLS: u64 = 10;
-/// Documents in the sharded collection before the first generation starts.
+/// Documents in that collection before its first generation starts.
 const SHARDED_SEED: i64 = 200;
 /// The one mongos the writer uses, whose count of two-phase commits is then the writer's.
 const WRITER_MONGOS_URI: &str = "mongodb://127.0.0.1:27401/?tls=false";
@@ -77,6 +77,33 @@ const WRITE_INTERVAL: Duration = Duration::from_millis(2);
 const CATCH_UP: Duration = Duration::from_secs(180);
 /// What the history stream forwards of each row.
 const HISTORY_COLUMNS: &str = "operation, document_key, full_document";
+
+/// The MongoDB deployment that a pipeline copies from, and what happens to it between the kills.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Deployment {
+    SingleMember,
+    /// Three members; the primary steps down once.
+    ReplicaSet,
+    /// Two shards; chunks move and transactions span both.
+    ShardedCluster,
+}
+
+impl Deployment {
+    fn uri(self) -> &'static str {
+        match self {
+            Self::SingleMember => MONGO_URI,
+            Self::ReplicaSet => MONGO_RS3_URI,
+            Self::ShardedCluster => MONGO_SHARDED_URI,
+        }
+    }
+
+    fn writer_uri(self) -> &'static str {
+        match self {
+            Self::SingleMember | Self::ReplicaSet => self.uri(),
+            Self::ShardedCluster => WRITER_MONGOS_URI,
+        }
+    }
+}
 
 /// How the source shapes changes, and so what the output table holds.
 #[derive(Clone, Copy, Debug)]
@@ -221,6 +248,8 @@ async fn seed(docs: &Collection<Document>, count: i64) {
         docs.insert_many(
             (start..count.min(start + 10_000)).map(|id| doc! { "_id": id, "v": 0_i64 }),
         )
+        // In order, a mongos would send each run of ids on one shard by itself.
+        .ordered(false)
         .await
         .expect("seed");
     }
@@ -636,19 +665,28 @@ async fn step_down_later(client: Client) {
     }
 }
 
-/// Seed a collection on `uri`, write to it while killing the child pipeline `KILLS` times, the
-/// first inside the copy, then require `output` to hold every change once.
-async fn process_kills_commit_every_change_once(uri: &str, output: Output, step_down: bool) {
-    let Some(client) = mongo(uri).await else {
+/// Seed a collection on `deployment`, write to it while killing the child pipeline `KILLS` times,
+/// the first inside the copy, then require `output` to hold every change once.
+async fn process_kills_commit_every_change_once(deployment: Deployment, output: Output) {
+    let Some(client) = mongo(deployment.writer_uri()).await else {
         return;
     };
     let mode = output.mode();
     let database = unique(&format!("exact_{}", mode.name()));
     let docs = new_collection(&client, &database).await;
+    let is_sharded = deployment == Deployment::ShardedCluster;
+    if is_sharded {
+        shard_by_hashed_id(&client, &database, "docs").await;
+    }
     seed(&docs, SEED).await;
     let dir = tempfile::tempdir().expect("dir");
     let deleting = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
+    let moving_chunks = if is_sharded {
+        Some(MovingChunks::start(&client, &database, &stop).await)
+    } else {
+        None
+    };
     let writer = tokio::spawn(write(
         client.clone(),
         docs.clone(),
@@ -656,12 +694,13 @@ async fn process_kills_commit_every_change_once(uri: &str, output: Output, step_
         Arc::clone(&deleting),
         Arc::clone(&stop),
     ));
-    let statements = mode.statements(uri, &database, "initial", &output.sink());
+    let statements = mode.statements(deployment.uri(), &database, "initial", &output.sink());
     let spawn = || spawn_child(dir.path(), &statements);
 
     kill_inside_the_copy(spawn(), &output).await;
     deleting.store(true, Ordering::Release);
-    let election = step_down.then(|| tokio::spawn(step_down_later(client.clone())));
+    let election = (deployment == Deployment::ReplicaSet)
+        .then(|| tokio::spawn(step_down_later(client.clone())));
     // Each later generation finishes the copy, if it is not done, and commits changes of its own
     // before it is killed.
     let child = kill_later_generations(KILLS - 1, spawn, &output).await;
@@ -671,6 +710,9 @@ async fn process_kills_commit_every_change_once(uri: &str, output: Output, step_
     stop.store(true, Ordering::Release);
     let (rounds, acknowledged) = writer.await.expect("writer");
     let rows = committed_every_change_once(child, &output, &docs, &acknowledged).await;
+    if let Some(moving_chunks) = moving_chunks {
+        moving_chunks.assert_moved(&client).await;
+    }
     let _ = client.database(&database).drop().await;
     eprintln!(
         "exactly-once MongoDB {} run: {KILLS} kills, {rounds} write rounds, {rows} rows \
@@ -786,6 +828,37 @@ async fn move_chunks(client: Client, namespace: String, stop: Arc<AtomicBool>) -
     moves
 }
 
+/// Chunks of a sharded collection that move while transactions are written to it.
+struct MovingChunks {
+    mover: tokio::task::JoinHandle<u32>,
+    commits_before: i64,
+}
+
+impl MovingChunks {
+    /// Move chunks of `docs` in `database` until `stop`.
+    async fn start(client: &Client, database: &str, stop: &Arc<AtomicBool>) -> Self {
+        let commits_before = two_phase_commits(client).await;
+        let namespace = format!("{database}.docs");
+        let mover = tokio::spawn(move_chunks(client.clone(), namespace, Arc::clone(stop)));
+        Self {
+            mover,
+            commits_before,
+        }
+    }
+
+    /// Require that chunks moved and that transactions spanned both shards meanwhile.
+    async fn assert_moved(self, client: &Client) {
+        let moves = self.mover.await.expect("mover");
+        let across_shards = two_phase_commits(client).await - self.commits_before;
+        assert!(moves >= 3, "only {moves} chunk moves");
+        assert!(
+            across_shards >= 3,
+            "only {across_shards} transactions spanned both shards"
+        );
+        eprintln!("{moves} chunk moves, {across_shards} transactions across shards");
+    }
+}
+
 /// The transactions this client's mongos committed on more than one shard.
 async fn two_phase_commits(client: &Client) -> i64 {
     client
@@ -804,14 +877,21 @@ async fn two_phase_commits(client: &Client) -> i64 {
 async fn process_kills_commit_every_change_of_a_copied_collection_once() {
     let dir = tempfile::tempdir().expect("dir");
     let output = Output::DeltaChangelog(dir.path().join("output"));
-    process_kills_commit_every_change_once(MONGO_URI, output, false).await;
+    process_kills_commit_every_change_once(Deployment::SingleMember, output).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn process_kills_and_an_election_commit_every_history_change_once() {
     let dir = tempfile::tempdir().expect("dir");
     let output = Output::DeltaHistory(dir.path().join("output"));
-    process_kills_commit_every_change_once(MONGO_RS3_URI, output, true).await;
+    process_kills_commit_every_change_once(Deployment::ReplicaSet, output).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_commit_every_change_of_a_copied_sharded_collection_once() {
+    let dir = tempfile::tempdir().expect("dir");
+    let output = Output::DeltaChangelog(dir.path().join("output"));
+    process_kills_commit_every_change_once(Deployment::ShardedCluster, output).await;
 }
 
 #[cfg(feature = "iceberg")]
@@ -821,7 +901,7 @@ async fn process_kills_commit_every_history_change_to_iceberg_once() {
         return;
     }
     let output = Output::IcebergHistory(unique("history"));
-    process_kills_commit_every_change_once(MONGO_URI, output, false).await;
+    process_kills_commit_every_change_once(Deployment::SingleMember, output).await;
 }
 
 #[cfg(feature = "kafka")]
@@ -831,7 +911,7 @@ async fn process_kills_commit_every_history_change_to_kafka_once() {
         return;
     };
     let output = Output::KafkaHistory(HistoryTopic::create(brokers).await);
-    process_kills_commit_every_change_once(MONGO_URI, output, false).await;
+    process_kills_commit_every_change_once(Deployment::SingleMember, output).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -852,13 +932,8 @@ async fn process_kills_commit_every_change_of_a_sharded_collection_once() {
     let spawn = || spawn_child(dir.path(), &statements);
     kill_once_the_stream_is_open(spawn(), &docs, &output).await;
 
-    let commits_before = two_phase_commits(&client).await;
     let stop = Arc::new(AtomicBool::new(false));
-    let mover = tokio::spawn(move_chunks(
-        client.clone(),
-        format!("{database}.docs"),
-        Arc::clone(&stop),
-    ));
+    let moving_chunks = MovingChunks::start(&client, &database, &stop).await;
     let writer = tokio::spawn(write(
         client.clone(),
         docs.clone(),
@@ -869,18 +944,12 @@ async fn process_kills_commit_every_change_of_a_sharded_collection_once() {
     let child = kill_later_generations(SHARDED_KILLS - 1, spawn, &output).await;
     stop.store(true, Ordering::Release);
     let (rounds, acknowledged) = writer.await.expect("writer");
-    let moves = mover.await.expect("mover");
     let rows = committed_every_change_once(child, &output, &docs, &acknowledged).await;
-    let across_shards = two_phase_commits(&client).await - commits_before;
+    moving_chunks.assert_moved(&client).await;
     let _ = client.database(&database).drop().await;
-    assert!(moves >= 3, "only {moves} chunk moves");
-    assert!(
-        across_shards >= 3,
-        "only {across_shards} transactions spanned both shards"
-    );
     eprintln!(
-        "exactly-once sharded MongoDB run: {SHARDED_KILLS} kills, {moves} chunk moves, {rounds} write \
-         rounds, {across_shards} transactions across shards, {rows} rows committed once"
+        "exactly-once sharded MongoDB run: {SHARDED_KILLS} kills, {rounds} write rounds, {rows} \
+         rows committed once"
     );
 }
 

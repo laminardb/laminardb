@@ -19,10 +19,13 @@ const COMMAND_NOT_FOUND: i32 = 59;
 const INVALID_OPTIONS: i32 = 72;
 const COMMAND_NOT_SUPPORTED: i32 = 115;
 const SNAPSHOT_TOO_OLD: i32 = 239;
+const SNAPSHOT_UNAVAILABLE: i32 = 246;
+const STALE_CHUNK_HISTORY: i32 = 250;
 const INVALID_RESUME_TOKEN: i32 = 260;
 const CHANGE_STREAM_FATAL: i32 = 280;
 const CHANGE_STREAM_HISTORY_LOST: i32 = 286;
 const IDL_UNKNOWN_FIELD: i32 = 40415;
+const SHARD_NOT_FOUND: i32 = 70;
 /// Election, shutdown, and routing codes the resume specification treats as resumable.
 const TRANSIENT_CODES: &[i32] = &[
     6, 7, 43, 63, 89, 91, 133, 150, 189, 234, 262, 9001, 10107, 11600, 11602, 13388, 13435, 13436,
@@ -35,6 +38,12 @@ pub(super) enum ReadFailure {
     Transient(String),
     /// A condition that reconnecting cannot repair; the source stops with this error.
     Permanent(ConnectorError),
+}
+
+impl From<ConnectorError> for ReadFailure {
+    fn from(error: ConnectorError) -> Self {
+        Self::Permanent(error)
+    }
 }
 
 fn permanent(message: String) -> ReadFailure {
@@ -58,16 +67,16 @@ pub(super) fn classify_stream_error(error: &mongodb::error::Error, namespace: &s
              was removed since it was saved; changes after the last checkpoint may be lost. A \
              saved token does not reserve oplog history: increase the oplog window, and before \
              removing a shard let the source checkpoint every change. Then rebuild the targets \
-             with fresh pipeline state, on a replica set from a new snapshot: {error}"
+             with fresh pipeline state and a new snapshot: {error}"
         )),
         INVALID_RESUME_TOKEN | CHANGE_STREAM_FATAL => permanent(format!(
             "MongoDB CDC cannot resume {namespace} from its checkpointed token; the server \
              rejected the position. Rebuild the targets with fresh pipeline state: {error}"
         )),
         NO_MATCHING_DOCUMENT => permanent(format!(
-            "MongoDB CDC full.document.mode=required found no post-image for a change on \
-             {namespace}; the image expired (expireAfterSeconds) or \
-             changeStreamPreAndPostImages was disabled. Never treated as a delete: {error}"
+            "MongoDB CDC found no pre- or post-image for a change on {namespace}; the image \
+             expired (expireAfterSeconds) or changeStreamPreAndPostImages was disabled. Never \
+             treated as a delete: {error}"
         )),
         UNAUTHORIZED | AUTHENTICATION_FAILED => permanent(format!(
             "MongoDB CDC is not authorized to read the change stream of {namespace}; grant \
@@ -86,6 +95,24 @@ pub(super) fn classify_stream_error(error: &mongodb::error::Error, namespace: &s
             "MongoDB CDC snapshot of {namespace} outlived the server snapshot history window \
              (minSnapshotHistoryWindowInSeconds). The targets hold a partial snapshot: empty \
              them and restart with fresh pipeline state after raising the window: {error}"
+        )),
+        SNAPSHOT_UNAVAILABLE => permanent(format!(
+            "MongoDB CDC can no longer read {namespace} at its snapshot time, because the \
+             collection's indexes, options or shard key changed during the initial copy. The \
+             targets hold a partial snapshot: empty them and restart with fresh pipeline state: \
+             {error}"
+        )),
+        STALE_CHUNK_HISTORY => permanent(format!(
+            "MongoDB no longer knows which shard held a chunk of {namespace} at the snapshot \
+             time, because the chunk moved more than once during the initial copy or the copy \
+             outlived minSnapshotHistoryWindowInSeconds. The targets hold a partial snapshot: \
+             empty them, turn balancing of the collection off until the copy ends, and restart \
+             with fresh pipeline state: {error}"
+        )),
+        SHARD_NOT_FOUND => permanent(format!(
+            "MongoDB CDC cannot read {namespace} from a shard that was removed. An initial copy \
+             needs every shard that held the collection at its snapshot time: rebuild the targets \
+             with fresh pipeline state, and remove shards only after the copy: {error}"
         )),
         code if TRANSIENT_CODES.contains(&code)
             || error.contains_label(RESUMABLE_CHANGE_STREAM_ERROR) =>
@@ -121,10 +148,16 @@ mod tests {
             (CHANGE_STREAM_HISTORY_LOST, "no longer in the oplog"),
             (INVALID_RESUME_TOKEN, "checkpointed token"),
             (CHANGE_STREAM_FATAL, "checkpointed token"),
-            (NO_MATCHING_DOCUMENT, "post-image"),
+            (NO_MATCHING_DOCUMENT, "no pre- or post-image"),
             (UNAUTHORIZED, "not authorized"),
             (INVALID_OPTIONS, "rejected the change-stream options"),
             (SNAPSHOT_TOO_OLD, "snapshot history window"),
+            (
+                SNAPSHOT_UNAVAILABLE,
+                "shard key changed during the initial copy",
+            ),
+            (STALE_CHUNK_HISTORY, "chunk moved more than once"),
+            (SHARD_NOT_FOUND, "shard that was removed"),
         ] {
             match classify_stream_error(&command_error(code), "app.users") {
                 ReadFailure::Permanent(error) => {

@@ -6,6 +6,7 @@ use mongodb::bson::RawDocumentBuf;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::super::change_event::ChangeOperation;
+use super::copied_transactions::CopiedTransactions;
 use super::ConnectorError;
 
 /// One change event exactly as the server returned it.
@@ -21,18 +22,22 @@ pub(super) struct SnapshotRecord {
     pub(super) raw: RawDocumentBuf,
     /// Canonical Extended JSON of the document `_id`; the scan resumes after it.
     pub(super) key: String,
+    pub(super) document_key: RawDocumentBuf,
 }
 
 pub(super) enum BufferedMongoPayload {
     Change(ChangeRecord),
     Snapshot(SnapshotRecord),
-    /// Post-batch progress with no event. It never overtakes queued records.
+    /// Progress with no row: a post-batch token, or a change that the copy holds. It never overtakes
+    /// queued records.
     HighWatermark {
         token: String,
         requires_start_after: bool,
     },
-    /// The snapshot scan finished; the stream continues after the snapshot time.
-    SnapshotComplete,
+    /// The snapshot scan finished; the stream continues after the snapshot time and skips `copied`.
+    SnapshotComplete {
+        copied: Option<CopiedTransactions>,
+    },
 }
 
 pub(super) struct BufferedMongoEvent {
@@ -63,6 +68,23 @@ impl BufferedMongoEvent {
                 if record.operation == ChangeOperation::Invalidate
         )
     }
+
+    /// Turn a change made by one of `copied` into progress without a row.
+    pub(super) fn skip_if_copied(
+        &mut self,
+        copied: &mut Option<CopiedTransactions>,
+    ) -> Result<(), ConnectorError> {
+        let BufferedMongoPayload::Change(record) = &mut self.payload else {
+            return Ok(());
+        };
+        if CopiedTransactions::made(copied, &record.raw)? {
+            self.payload = BufferedMongoPayload::HighWatermark {
+                token: std::mem::take(&mut record.token),
+                requires_start_after: false,
+            };
+        }
+        Ok(())
+    }
 }
 
 /// Bytes owned by one buffered item: the exact BSON bytes plus its fixed and string overhead.
@@ -79,9 +101,14 @@ pub(super) fn buffered_retained_bytes(
             .raw
             .as_bytes()
             .len()
-            .checked_add(record.key.capacity()),
+            .checked_add(record.key.capacity())
+            .and_then(|bytes| bytes.checked_add(record.document_key.as_bytes().len())),
         BufferedMongoPayload::HighWatermark { token, .. } => Some(token.capacity()),
-        BufferedMongoPayload::SnapshotComplete => Some(0),
+        BufferedMongoPayload::SnapshotComplete { copied } => Some(
+            copied
+                .as_ref()
+                .map_or(0, CopiedTransactions::retained_bytes),
+        ),
     };
     variable
         .and_then(|bytes| bytes.checked_add(size_of::<BufferedMongoEvent>()))

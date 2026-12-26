@@ -394,10 +394,9 @@ The server chooses a majority snapshot time *T*. The source checks the change st
 just after *T*, commits *T* in a checkpoint before copying anything, copies the collection in
 `_id` order with `readConcern: snapshot` at *T*, then streams every change after *T*. The copy
 holds every write at or before *T* and the stream every change after it, so each write arrives
-once in every output mode. The changes of one transaction share its commit time, so a
-transaction is never split between the copy and the stream. Only
-[`change.time.idle.advance` and `event.time.idle.column`](#quiet-collections) read a resume
-token's contents.
+once in every output mode. On a replica set the changes of one transaction share its commit time,
+so a transaction is never split between the copy and the stream; on a sharded cluster the source
+[skips the transactions that the copy holds](#the-copy-of-a-sharded-collection).
 
 - A restart during the copy resumes after the last checkpointed `_id` at the same *T*. A
   restart before *T* commits copies nothing, so no partial copy can mix two snapshot times.
@@ -410,9 +409,9 @@ token's contents.
   window keeps more history on the server's disk. The source logs `MongoDB CDC initial copy
   started` and `MongoDB CDC initial copy finished` with `snapshot_age_secs`, the part of the
   window used so far.
-- Supported on replica sets only, because `_id` need not be unique across shards. It needs
-  checkpointing and at-least-once or exactly-once delivery. With manual checkpoints (no
-  interval), the copy starts after the first `checkpoint()` and logs that it is waiting.
+- It needs checkpointing and at-least-once or exactly-once delivery. With manual checkpoints (no
+  interval), the copy starts after the first `checkpoint()` and logs that it is waiting. On a
+  sharded cluster, see also [the copy there](#the-copy-of-a-sharded-collection).
 - Use new or empty targets. The snapshot never truncates or deletes rows that are absent from
   the source.
 - `mongodb_cdc_snapshot_in_progress` is 1 while copied documents are being emitted. Once it is
@@ -449,7 +448,8 @@ token's contents.
   authorisation failures, and rejected options stop the source with a specific error. It never
   restarts from "now".
 - Required privileges: `changeStream` and `find` on the collection, `listCollections` on the
-  database, and `replSetGetConfig` (or read on `config.version` for sharded clusters).
+  database, and `replSetGetConfig` (or read on `config.version` for sharded clusters, and on
+  `config.collections` for the initial copy there).
 - A sink write that exceeds `sink.write.timeout.ms` has an unknown outcome: the engine retires
   that writer and replays from the last checkpoint. Within one process the late write was
   tested not to overwrite newer values. After a crash, a MongoDB `bulkWrite` the dead process
@@ -460,9 +460,9 @@ token's contents.
 
 #### Sharded clusters
 
-The source reads a sharded cluster through its mongos, with `snapshot.mode=never` only: the
-`history`, `insert` and `document` output modes, in every delivery guarantee and in a LaminarDB
-cluster too. List several mongos in `connection.uri`, so that the source goes on when one is down.
+The source reads a sharded cluster through its mongos, in every output mode and delivery guarantee
+and in a LaminarDB cluster too. List several mongos in `connection.uri`, so that the source goes on
+when one is down.
 
 - **Exactly-once needs MongoDB 8.0.** The source starts, and opens its change stream, only on a
   mongos of 8.0 or later, so upgrade every mongos first. An exactly-once stream reads the primaries
@@ -479,19 +479,46 @@ cluster too. List several mongos in `connection.uri`, so that the source goes on
   give the collection a new UUID. The source stops at that event in every output mode and does not
   resume from an earlier checkpoint: rebuild the targets with fresh pipeline state. Adding a
   shard, moving chunks and an election within a shard are safe.
-- **A rebuild leaves out the existing documents.** A sharded cluster has no initial copy, so targets
-  rebuilt with fresh pipeline state hold only the changes made after the source first opens or, for
-  a source added to a running cluster, after the topology change was sealed. LaminarDB cannot add
-  the earlier changes, or the documents that do not change again.
+- **A rebuild without the copy leaves out the existing documents.** With `snapshot.mode=never`,
+  targets rebuilt with fresh pipeline state hold only the changes made after the source first opens
+  or, for a source added to a running cluster, after the topology change was sealed.
 - **A quiet shard delays changes.** A mongos returns a change only once every shard has reached its
   time, and a shard without writes reaches it at its next no-op write, every 10 s by default. If
   that is too slow, start the members of every shard and of the config server with a shorter
   interval, for example `--setParameter periodicNoopIntervalSecs=1`.
-- The `PRIMARY KEY` of a `document` source must include the shard key. Avoid changing the shard key
-  of a document. When that moves the document to another shard, it arrives as a delete and an
-  insert, in either order, so an `insert` source emits the document a second time. Otherwise it
-  arrives as an update, which stops a `document` source.
+- The `PRIMARY KEY` of a `document` or `changelog` source must include the shard key. Avoid changing
+  the shard key of a document. When that moves the document to another shard, it arrives as a delete
+  and an insert, in either order, so an `insert` source emits the document a second time. Otherwise
+  it arrives as an update, which stops a `document` or `changelog` source.
 - In `history` an index change can be recorded once per shard.
+
+##### The copy of a sharded collection
+
+With `snapshot.mode=initial` the change stream of a sharded cluster can deliver a transaction that
+the copy already holds, because each shard records its part of the commit a little later than the
+transaction's commit time. After the copy the source reads the changes made meanwhile a second time,
+finds those transactions and skips them in the stream. This adds some rules to those of the
+[initial copy](#initial-snapshot):
+
+- Exactly-once `history` needs pre-images on the collection
+  (`changeStreamPreAndPostImages: { enabled: true }`), as `document` and `changelog` always do. At
+  at-least-once `history` works without them but can repeat such a transaction. If
+  `expireAfterSeconds` is set in the server's `changeStreamOptions`, make it longer than the time
+  from the snapshot time to the end of the second read, restarts included.
+- Each `_id` must be unique in the whole collection. MongoDB ensures this only if `_id` is the shard
+  key; generated ObjectIds are unique too. The copy stops at an `_id` that two shards hold; numbers
+  of equal value count as one `_id`, whatever their type. Strings that are equal only under the
+  collection's collation stop it when it restarts at one of them.
+- Turn balancing off for the collection while it is copied (`sh.disableBalancing("app.users")`).
+  With three or more shards a chunk that moves twice loses the record of where it was at the
+  snapshot time, which stops the copy. One move of each chunk is safe.
+- Do not remove a shard, change the shard key, or change the collection's indexes or options during
+  the copy.
+- The second read keeps about 40 bytes in memory for each document changed during the copy.
+- One case remains: a transaction that wrote to several shards at the snapshot time, but left every
+  document it touched as it was before, or only inserted documents and changed their shard key, is
+  not found. The table or topic of an append sink then holds its changes although the copy has their
+  result. A `changelog` still adds up to the collection.
 
 #### Cluster
 

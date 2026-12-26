@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use arrow_array::{BinaryArray, UInt32Array};
 use arrow_schema::SchemaRef;
-use mongodb::bson::{RawDocumentBuf, Timestamp};
+use mongodb::bson::Timestamp;
 use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
@@ -46,8 +46,10 @@ mod admission;
 mod buffering;
 mod checkpoint;
 mod cluster_time_floor;
+mod copied_transactions;
 mod decoding;
 mod document;
+mod document_key;
 mod history;
 mod lifecycle;
 mod reader;
@@ -65,7 +67,7 @@ use checkpoint::{
 use cluster_time_floor::ClusterTimeFloor;
 use decoding::decode_change;
 use document::{DocumentProjection, DocumentRow, ProjectionOptions};
-use history::{history_batch, id_key, HistoryIdentity};
+use history::{history_batch, HistoryIdentity};
 use reader::{run_change_stream_reader, MongoResumePosition, ReaderStart, READER_SHUTDOWN_TIMEOUT};
 
 /// `MongoDB` CDC source connector.
@@ -311,11 +313,12 @@ impl MongoDbCdcSource {
                     StreamPosition::ResumeAfter(token.clone())
                 });
             }
-            BufferedMongoPayload::SnapshotComplete => {
+            BufferedMongoPayload::SnapshotComplete { copied } => {
                 let at = snapshot_at.ok_or_else(|| {
                     ConnectorError::Internal("snapshot completion outside a snapshot scan".into())
                 })?;
                 position.position = MongoCheckpointPosition::Stream(StreamPosition::StartAt(at));
+                position.copied.clone_from(copied);
             }
         }
         Ok(snapshot_at)
@@ -363,16 +366,18 @@ impl MongoDbCdcSource {
 
     /// Select the next batch: at most `max_records` items, ending at an invalidation.
     fn plan_batch(&mut self, max_records: usize) -> Result<Option<PendingBatch>, ConnectorError> {
-        let Some(start) = self.emitted.clone() else {
+        let Some(mut next) = self.emitted.clone() else {
             return Err(ConnectorError::InvalidState {
                 expected: "admitted position".into(),
                 actual: "no emitted position".into(),
             });
         };
-        let mut next = start.clone();
+        let first_sequence = next.next_sequence;
         let mut snapshot_at = None;
         let mut count = 0;
-        for item in self.event_buffer.iter().take(max_records) {
+        for index in 0..self.event_buffer.len().min(max_records) {
+            self.event_buffer[index].skip_if_copied(&mut next.copied)?;
+            let item = &self.event_buffer[index];
             let at = self.advance(&mut next, item)?;
             snapshot_at = snapshot_at.or(at);
             count += 1;
@@ -388,7 +393,7 @@ impl MongoDbCdcSource {
         Ok(Some(PendingBatch {
             items: self.event_buffer.drain(..count).collect(),
             next,
-            first_sequence: start.next_sequence,
+            first_sequence,
             snapshot_at,
         }))
     }
@@ -497,35 +502,13 @@ impl MongoDbCdcSource {
         pending: &PendingBatch,
         partition: &[u8],
     ) -> Result<SourceBatch, ConnectorError> {
-        let snapshot_keys = pending
-            .items
-            .iter()
-            .filter_map(|item| match &item.payload {
-                BufferedMongoPayload::Snapshot(record) => Some(record),
-                _ => None,
-            })
-            .map(|record| {
-                record
-                    .raw
-                    .get("_id")
-                    .ok()
-                    .flatten()
-                    .map(id_key)
-                    .ok_or_else(|| {
-                        ConnectorError::SchemaMismatch("snapshot document has no _id".into())
-                    })
-            })
-            .collect::<Result<Vec<RawDocumentBuf>, _>>()?;
-        let mut snapshot_keys = snapshot_keys.iter();
         let mode = self.config.output_mode;
         let mut rows = Vec::with_capacity(pending.items.len());
         for item in &pending.items {
             match &item.payload {
                 BufferedMongoPayload::Change(record) => self.push_change_rows(record, &mut rows)?,
                 BufferedMongoPayload::Snapshot(record) => {
-                    let key = snapshot_keys.next().ok_or_else(|| {
-                        ConnectorError::Internal("snapshot key bookkeeping".into())
-                    })?;
+                    let key = &record.document_key;
                     rows.push(match mode {
                         SourceOutputMode::Changelog => DocumentRow::Weighted {
                             key,
@@ -552,7 +535,7 @@ impl MongoDbCdcSource {
                     });
                 }
                 BufferedMongoPayload::HighWatermark { .. }
-                | BufferedMongoPayload::SnapshotComplete => {}
+                | BufferedMongoPayload::SnapshotComplete { .. } => {}
             }
         }
         let (records, mutations) = projection.build(&rows)?;
@@ -633,8 +616,7 @@ impl MongoDbCdcSource {
             "MongoDB CDC source of {}.{} stopped at a reshardCollection event; no rows were \
              emitted for it. Resharding, unsharding or moving a collection gives it a new UUID, \
              which this source's checkpoints cannot follow: rebuild the targets with fresh \
-             pipeline state. A sharded cluster has no initial copy, so the new start reads only \
-             later changes",
+             pipeline state. Without snapshot.mode=initial the new start reads only later changes",
             self.config.database, self.config.collection
         ))
     }
