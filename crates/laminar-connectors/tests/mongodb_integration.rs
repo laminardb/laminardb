@@ -17,7 +17,7 @@ use std::time::Duration;
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures_util::{StreamExt, TryStreamExt};
-use mongodb::bson::{doc, Decimal128};
+use mongodb::bson::{doc, Bson, Decimal128};
 use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::IndexModel;
 use testcontainers::runners::AsyncRunner;
@@ -1653,25 +1653,36 @@ async fn fresh_cut(config: &ConnectorConfig, delivery: DeliveryGuarantee) -> Sou
     cut
 }
 
-fn history_key(r: i32, id: &str) -> String {
-    format!(r#"{{"r":{{"$numberInt":"{r}"}},"_id":"{id}"}}"#)
+fn history_key(r: i32, id: impl Into<Bson>) -> String {
+    Bson::from(doc! { "r": r, "_id": id })
+        .into_canonical_extjson()
+        .to_string()
+}
+
+fn decimal_eight() -> Bson {
+    Bson::Decimal128("8.0".parse().unwrap())
 }
 
 /// The rows of [`check_copy_beside_a_transaction`]'s copy, which holds the transaction's result.
 fn copied_rows(mode: SourceOutputMode) -> Vec<String> {
-    [
-        ("added", 601, 1),
-        ("kept", 2, 0),
-        ("moved", 700, 1),
-        ("rekeyed", 4, 0),
-        ("twice", 600, 2),
-    ]
-    .iter()
-    .map(|(id, r, v)| match mode {
-        SourceOutputMode::History => format!("snapshot {}", history_key(*r, id)),
-        _ => format!("+1 {id}={v}"),
-    })
-    .collect()
+    let mut rows = Vec::new();
+    if mode == SourceOutputMode::History {
+        rows.push(format!("snapshot {}", history_key(8, 8)));
+    }
+    rows.extend(
+        [
+            ("added", 601, 1),
+            ("kept", 2, 0),
+            ("moved", 700, 1),
+            ("rekeyed", 4, 0),
+            ("twice", 600, 2),
+        ]
+        .map(|(id, r, v)| match mode {
+            SourceOutputMode::History => format!("snapshot {}", history_key(r, id)),
+            _ => format!("+1 {id}={v}"),
+        }),
+    );
+    rows
 }
 
 /// The rows of the changes made after that copy's snapshot time.
@@ -1679,14 +1690,16 @@ fn streamed_rows(mode: SourceOutputMode) -> Vec<String> {
     let rows: &[&str] = match mode {
         SourceOutputMode::History => {
             return [
-                ("update", 4, "rekeyed"),
-                ("update", 40, "rekeyed"),
-                ("update", 700, "moved"),
-                ("insert", 6, "later"),
-                ("insert", 602, "later2"),
-                ("insert", 7, "z"),
+                ("update", history_key(4, "rekeyed")),
+                ("update", history_key(40, "rekeyed")),
+                ("replace", history_key(8, 8)),
+                ("update", history_key(8, decimal_eight())),
+                ("update", history_key(700, "moved")),
+                ("insert", history_key(6, "later")),
+                ("insert", history_key(602, "later2")),
+                ("insert", history_key(7, "z")),
             ]
-            .map(|(operation, r, id)| format!("{operation} {}", history_key(r, id)))
+            .map(|(operation, key)| format!("{operation} {key}"))
             .into();
         }
         SourceOutputMode::Document => &["+1 moved=3", "+1 later=3", "+1 later2=3", "+1 z=4"],
@@ -1726,6 +1739,12 @@ async fn check_copy_beside_a_transaction(
     ])
     .await
     .unwrap();
+    let is_history = mode == SourceOutputMode::History;
+    if is_history {
+        coll.insert_one(doc! { "_id": 8, "r": 8, "v": 0_i64 })
+            .await
+            .unwrap();
+    }
 
     session.start_transaction().await.unwrap();
     coll.insert_one(doc! { "_id": "gone", "r": 5, "v": 1_i64 })
@@ -1757,7 +1776,6 @@ async fn check_copy_beside_a_transaction(
 
     // The copy at that commit timestamp must not hide these later changes. A changed shard key
     // stops the projected modes.
-    let is_history = mode == SourceOutputMode::History;
     if is_history {
         coll.update_one(
             doc! { "_id": "rekeyed", "r": 4 },
@@ -1765,16 +1783,22 @@ async fn check_copy_beside_a_transaction(
         )
         .await
         .unwrap();
+        // The server takes an equal number of another type for the same `_id`.
+        coll.replace_one(
+            doc! { "_id": 8, "r": 8 },
+            doc! { "_id": decimal_eight(), "r": 8, "v": 1_i64 },
+        )
+        .await
+        .unwrap();
     }
     session.start_transaction().await.unwrap();
     if is_history {
-        coll.update_one(
-            doc! { "_id": "rekeyed", "r": 40 },
-            doc! { "$set": { "v": 3_i64 } },
-        )
-        .session(&mut *session)
-        .await
-        .unwrap();
+        for (id, r) in [("rekeyed".into(), 40), (decimal_eight(), 8)] {
+            coll.update_one(doc! { "_id": id, "r": r }, doc! { "$set": { "v": 3_i64 } })
+                .session(&mut *session)
+                .await
+                .unwrap();
+        }
     }
     if mode != SourceOutputMode::Insert {
         coll.update_one(

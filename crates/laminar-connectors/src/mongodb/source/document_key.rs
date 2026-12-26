@@ -101,9 +101,11 @@ fn field_at<'a>(
     }
 }
 
-/// The key under which the `_id` index holds the canonical Extended JSON `id`. The index compares
-/// numbers by value, also inside a document, so two shards can hold one each of `1` and `1.0`.
-pub(super) fn index_key(mut id: Value) -> String {
+/// Equal for two canonical Extended JSON `_id`s, or document keys, whose numbers differ only in
+/// type or form. An index compares them so, also inside a document: two shards can hold one each of
+/// `1` and `1.0`, and a replacement can change one into the other. Strings are compared exactly, not
+/// under the collection's collation.
+pub(super) fn index_key(mut key: Value) -> String {
     fn untype_numbers(value: &mut Value) {
         match value {
             Value::Array(items) => items.iter_mut().for_each(untype_numbers),
@@ -117,9 +119,9 @@ pub(super) fn index_key(mut id: Value) -> String {
             _ => {}
         }
     }
-    untype_numbers(&mut id);
+    untype_numbers(&mut key);
     // As text, because the index also compares the order of fields.
-    id.to_string()
+    key.to_string()
 }
 
 /// The value of a canonical Extended JSON number without rounding, as one text for every type.

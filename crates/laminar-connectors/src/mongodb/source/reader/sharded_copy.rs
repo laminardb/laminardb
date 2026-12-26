@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use super::super::checkpoint::{encode_resume_token, resume_token_cluster_time};
 use super::super::copied_transactions::{CopiedTransactions, TransactionId};
 use super::super::decoding::{decode_change, DecodedChange};
-use super::super::document_key::{document_id, DocumentKeyFields};
+use super::super::document_key::{document_id, index_key, DocumentKeyFields};
 use super::failure::{classify_stream_error, ReadFailure};
 use super::reconnect::back_off;
 use super::snapshot::snapshot_session;
@@ -30,7 +30,9 @@ use super::{
     change_stream_options, reader_stopping, ConnectorError, MongoResumePosition, ReaderSession,
 };
 use crate::connector::DeliveryGuarantee;
-use crate::mongodb::change_event::{canonical_extjson, ChangeOperation};
+use crate::mongodb::change_event::{
+    canonical_document_extjson, canonical_extjson_value, ChangeOperation,
+};
 use crate::mongodb::config::SourceOutputMode;
 
 /// Documents looked up in the copy at once.
@@ -218,7 +220,7 @@ async fn look_up(
     while let Some(document) = held.next(&mut snapshot).await {
         let document = document.map_err(failure)?;
         let id = document_id(&document, &session.namespace)?;
-        let Some(change) = first_changes.remove(&fingerprint(id)?) else {
+        let Some(change) = first_changes.remove(&key_fingerprint(id)?) else {
             continue;
         };
         if change.is_copied(Some(&document), key_fields)? {
@@ -275,7 +277,7 @@ impl ChangesDuringCopy {
             ))
         })?;
         let id = document_id(key, namespace)?;
-        let id_fingerprint = fingerprint(id)?;
+        let id_fingerprint = key_fingerprint(id)?;
         if !self.changed_ids.insert(id_fingerprint) {
             return Ok(());
         }
@@ -284,11 +286,11 @@ impl ChangesDuringCopy {
         };
         let started_from = if operation == ChangeOperation::Insert {
             StartedFrom::Nothing {
-                inserted_key: fingerprint(RawBsonRef::Document(key))?,
+                inserted_key: key_fingerprint(RawBsonRef::Document(key))?,
             }
         } else {
-            let pre_image = change.full_document_before_change.map(RawBsonRef::Document);
-            StartedFrom::Version(pre_image.map(fingerprint).transpose()?)
+            let pre_image = change.full_document_before_change;
+            StartedFrom::Version(pre_image.map(version_fingerprint).transpose()?)
         };
         self.unchecked.insert(
             id_fingerprint,
@@ -329,10 +331,10 @@ impl FirstChange {
         Ok(match (&self.started_from, held) {
             (StartedFrom::Nothing { inserted_key }, Some(held)) => {
                 let held_key = key_fields.key_of(held)?;
-                fingerprint(RawBsonRef::Document(&held_key))? == *inserted_key
+                key_fingerprint(RawBsonRef::Document(&held_key))? == *inserted_key
             }
             (StartedFrom::Version(Some(version)), Some(held)) => {
-                fingerprint(RawBsonRef::Document(held))? != *version
+                version_fingerprint(held)? != *version
             }
             (StartedFrom::Nothing { .. }, None) | (StartedFrom::Version(None), Some(_)) => false,
             (StartedFrom::Version(_), None) => true,
@@ -340,11 +342,19 @@ impl FirstChange {
     }
 }
 
-fn fingerprint(value: RawBsonRef<'_>) -> Result<u128, ConnectorError> {
-    let digest = Sha256::digest(canonical_extjson(value)?);
+fn key_fingerprint(key: RawBsonRef<'_>) -> Result<u128, ConnectorError> {
+    Ok(fingerprint(&index_key(canonical_extjson_value(key)?)))
+}
+
+fn version_fingerprint(document: &RawDocument) -> Result<u128, ConnectorError> {
+    Ok(fingerprint(&canonical_document_extjson(document)?))
+}
+
+fn fingerprint(text: &str) -> u128 {
+    let digest = Sha256::digest(text);
     let mut head = [0; 16];
     head.copy_from_slice(&digest[..16]);
-    Ok(u128::from_be_bytes(head))
+    u128::from_be_bytes(head)
 }
 
 #[cfg(test)]
@@ -384,14 +394,17 @@ mod tests {
         let before = |v: i32| doc! { "fullDocumentBeforeChange": { "_id": 7, "r": 1, "v": v } };
         let held = doc! { "_id": 7, "r": 1, "v": 1 };
         let moved = doc! { "_id": 7, "r": 9, "v": 1 };
+        let retyped = doc! { "_id": 7.0, "r": 1, "v": 0 };
         let fields = DocumentKeyFields::of_shard_key(&doc! { "r": 1 });
         for (operation, more, copy, is_copied) in [
             ("insert", doc! {}, Some(&held), true),
             ("insert", doc! {}, Some(&moved), false),
+            ("insert", doc! {}, Some(&retyped), true),
             ("insert", doc! {}, None, false),
             ("update", before(0), Some(&held), true),
             ("update", before(1), Some(&held), false),
             ("replace", before(0), Some(&held), true),
+            ("replace", before(0), Some(&retyped), true),
             ("delete", before(0), Some(&moved), true),
             ("delete", before(1), Some(&held), false),
             ("delete", before(1), None, true),
@@ -412,11 +425,13 @@ mod tests {
     }
 
     #[test]
-    fn a_document_is_recognised_by_its_id_after_its_shard_key_changed() {
+    fn a_document_is_recognised_after_its_shard_key_or_the_type_of_its_id_changed() {
         let changes = changes(&[
             event("update", None, doc! { "r": 1, "_id": 7 }, doc! {}),
             event("update", Some(1), doc! { "r": 2, "_id": 7 }, doc! {}),
             event("insert", Some(1), doc! { "r": 2, "_id": 8 }, doc! {}),
+            event("replace", None, doc! { "r": 1, "_id": 9 }, doc! {}),
+            event("update", Some(1), doc! { "r": 1, "_id": 9.0 }, doc! {}),
         ]);
         let ids: Vec<_> = changes
             .unchecked
