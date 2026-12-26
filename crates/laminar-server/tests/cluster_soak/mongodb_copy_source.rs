@@ -9,6 +9,11 @@
 //!   collection exactly once, and an `insert` source a second one that takes the same inserts and
 //!   deletes but no update, which that mode refuses. Each is forwarded to its own Delta table on S3,
 //!   and the view reads the changelog.
+//! - `three_node_sharded_mongodb_copy_delta_eo_kill9_soak`: the same over collections sharded by
+//!   hashed `_id` and read through two mongos. A quarter of each moves to the other shard during the
+//!   copy and after every kill, and each of the writer's transactions spans both shards. The writer
+//!   starts after the snapshot times are chosen, so no copy holds a transaction that the change
+//!   stream repeats; the connector's integration tests cover that.
 //!
 //! The first round kills the node copying the changelog once a cut inside its copy has committed,
 //! and a survivor must continue that copy. After every copy has ended, the observed leader and each
@@ -40,8 +45,9 @@
 //! `LAMINAR_SOAK_DISCOVERY` knobs, plus `LAMINAR_SOAK_KILLS` (default 4), `LAMINAR_SOAK_SECONDS`
 //! (steady phase after the rounds, default 30), `LAMINAR_SOAK_RPS` (documents per second the
 //! writer inserts, default 400), `LAMINAR_SOAK_MONGODB_SEED_DOCUMENTS` (default 300000), and the
-//! replica set in `LAMINAR_SOAK_MONGODB_SOURCE_URI`. The at-least-once leg writes to the
-//! `LAMINAR_SOAK_POSTGRES_*` server of the PostgreSQL sink soak, the exactly-once leg to
+//! replica set in `LAMINAR_SOAK_MONGODB_SOURCE_URI`, or for the sharded leg the cluster in
+//! `LAMINAR_SOAK_MONGODB_SHARDED_URI`. The at-least-once leg writes to the
+//! `LAMINAR_SOAK_POSTGRES_*` server of the PostgreSQL sink soak, the exactly-once legs to
 //! `LAMINAR_SOAK_DELTA_BUCKET`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +58,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt as _;
 use mongodb::bson::{doc, Document};
+use mongodb::ClientSession;
 
 use super::bucket_view::{converged_reads, view_sql, Buckets, BUCKETS};
 use super::delta_output::{query_table, DeltaOutput};
@@ -59,7 +66,9 @@ use super::kill_rejoin::{
     boot, cluster_nodes, kill_reader, kill_round, pause_reader, source_owners, source_reader,
     steady_phase, SoakSettings, CHECKPOINTS_COMPLETED,
 };
-use super::mongodb_source::{connect, create_with_images, SOURCE_DATABASE, SOURCE_URI};
+use super::mongodb_source::{
+    connect, create_with_images, move_chunk, shard_by_hashed_id, Deployment, SOURCE_DATABASE,
+};
 use super::multi_writer_sinks::postgres::Postgres;
 use super::multi_writer_sinks::{block_on, Destination as _};
 use super::temporal_pricing::Worker;
@@ -163,7 +172,7 @@ impl CopyingSource {
         format!("{}_forwarded", self.name)
     }
 
-    fn config(self, run: &str) -> String {
+    fn config(self, uri_variable: &str, run: &str) -> String {
         let Self {
             name,
             output_mode,
@@ -178,7 +187,7 @@ impl CopyingSource {
 name = "{name}"
 connector = "mongodb-cdc"
 {primary_key}[source.properties]
-"connection.uri" = "$${{{SOURCE_URI}}}"
+"connection.uri" = "$${{{uri_variable}}}"
 database = "{SOURCE_DATABASE}"
 collection = "{collection}"
 "output.mode" = "{output_mode}"
@@ -438,24 +447,31 @@ fn difference(held: &Documents, collection: &Documents) -> String {
 #[test]
 #[ignore = "spawns 3 real laminardb processes with S3, a MongoDB replica set and PostgreSQL"]
 fn three_node_mongodb_changelog_copy_kill9_soak() {
-    soak(JoinDelivery::AtLeastOnce);
+    soak(JoinDelivery::AtLeastOnce, Deployment::ReplicaSet);
 }
 
 #[test]
 #[ignore = "spawns 3 real laminardb processes with S3, a MongoDB replica set and Delta sinks"]
 fn three_node_mongodb_copy_delta_eo_kill9_soak() {
-    soak(JoinDelivery::ExactlyOnce);
+    soak(JoinDelivery::ExactlyOnce, Deployment::ReplicaSet);
 }
 
-fn soak(delivery: JoinDelivery) {
+#[test]
+#[ignore = "spawns 3 real laminardb processes with S3, sharded MongoDB and Delta sinks"]
+fn three_node_sharded_mongodb_copy_delta_eo_kill9_soak() {
+    soak(JoinDelivery::ExactlyOnce, Deployment::ShardedCluster);
+}
+
+fn soak(delivery: JoinDelivery, deployment: Deployment) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
             .unwrap_or_else(|error| panic!("invalid soak server executable: {error}")),
     );
     executable.describe();
     let settings = SoakSettings::from_environment(delivery);
-    let source_uri = std::env::var(SOURCE_URI)
-        .unwrap_or_else(|_| panic!("the MongoDB copy soak requires {SOURCE_URI}"));
+    let uri_variable = deployment.uri_variable();
+    let source_uri = std::env::var(uri_variable)
+        .unwrap_or_else(|_| panic!("the MongoDB copy soak requires {uri_variable}"));
     let run_id = soak_run_id();
     let checkpoint_url =
         scoped_soak_storage_url("LAMINAR_SOAK_CHECKPOINT_URL", &run_id, "checkpoints");
@@ -466,9 +482,17 @@ fn soak(delivery: JoinDelivery) {
     let sources = output.sources();
     let changed = CHANGELOG.collection(&run);
     let inserted = matches!(output, Output::Tables { .. }).then(|| INSERTS.collection(&run));
-    for collection in std::iter::once(&changed).chain(&inserted) {
-        block_on(create_and_seed(&source_uri, collection, seed));
+    let collections: Vec<_> = std::iter::once(&changed).chain(&inserted).collect();
+    for collection in &collections {
+        block_on(create_and_seed(&source_uri, collection, deployment, seed));
     }
+    let move_chunks = |shard| {
+        if deployment == Deployment::ShardedCluster {
+            for collection in &collections {
+                block_on(move_chunk(&source_uri, collection, shard));
+            }
+        }
+    };
 
     let dir = tempfile::tempdir().expect("tempdir");
     let log_dir: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("soak-{run_id}"));
@@ -476,7 +500,7 @@ fn soak(delivery: JoinDelivery) {
     eprintln!("soak: MongoDB copy node logs in {}", log_dir.display());
     let workload = sources
         .iter()
-        .map(|source| source.config(&run))
+        .map(|source| source.config(uri_variable, &run))
         .chain([output.sinks()])
         .collect::<String>();
     let mut nodes = cluster_nodes(
@@ -512,6 +536,7 @@ fn soak(delivery: JoinDelivery) {
         Arc::clone(&ids),
     );
     let mut live = || writer.assert_running();
+    move_chunks("sh1");
     latest = copier_kill_round(&mut nodes, &mut live, &settings, latest);
     output.assert_committed_once("the kill inside the copy", &ids);
     wait_for_copies(&nodes, &mut live, sources);
@@ -527,6 +552,7 @@ fn soak(delivery: JoinDelivery) {
             latest,
         );
         output.assert_committed_once(&format!("round {round}"), &ids);
+        move_chunks(if round % 2 == 0 { "sh2" } else { "sh1" });
     }
     let reader = source_reader(&nodes, CHANGELOG.name);
     latest = pause_reader(
@@ -550,14 +576,12 @@ fn soak(delivery: JoinDelivery) {
     let expected = buckets(&documents);
     let epoch = converged_reads(&mut nodes, &expected, &settings, latest);
     output.converge(&documents, &ids, revisions);
-    let owners: Vec<_> = sources
-        .iter()
-        .map(|source| (source.name, source_owners(&nodes, source.name)))
-        .collect();
+    // A killed node can rejoin before a survivor opens the other sources.
+    let owners = source_owners(&nodes, CHANGELOG.name);
     eprintln!(
-        "soak: MongoDB copy ({delivery:?}) across {NODES} nodes: {seed} seeded documents, ids \
+        "soak: MongoDB copy ({deployment:?}, {delivery:?}) across {NODES} nodes: {seed} seeded documents, ids \
          0..{written} written, every node read the {} buckets of {} documents at epoch {epoch} and \
-         the output holds them; owners={owners:?} kills={} (followers {killed_followers:?})",
+         the output holds them; changelog owners={owners:?} kills={} (followers {killed_followers:?})",
         expected.len(),
         documents.len(),
         settings.kills
@@ -567,7 +591,7 @@ fn soak(delivery: JoinDelivery) {
         postgres.delete(table);
     }
     block_on(async {
-        for collection in std::iter::once(&changed).chain(&inserted) {
+        for collection in &collections {
             connect(&source_uri, collection)
                 .await
                 .drop()
@@ -666,13 +690,18 @@ fn wait_for_copies(nodes: &[Node], live: &mut dyn FnMut(), sources: &[CopyingSou
 }
 
 /// Create the collection and seed ids `0..seed`.
-async fn create_and_seed(uri: &str, name: &str, seed: i64) {
+async fn create_and_seed(uri: &str, name: &str, deployment: Deployment, seed: i64) {
     create_with_images(uri, name).await;
+    if deployment == Deployment::ShardedCluster {
+        shard_by_hashed_id(uri, name).await;
+    }
     let collection = connect(uri, name).await;
     for first in (0..seed).step_by(SEED_BATCH) {
         let last = seed.min(first + i64::try_from(SEED_BATCH).expect("batch fits i64"));
         collection
             .insert_many((first..last).map(document))
+            // In order, a mongos would send each run of ids on one shard by itself.
+            .ordered(false)
             .await
             .expect("seed a copied collection");
     }
@@ -683,8 +712,9 @@ fn document(id: i64) -> Document {
     doc! {"_id": id, "id": id, "amount": id % 100, "note": "x".repeat(1024)}
 }
 
-/// Every [`COMMIT_INTERVAL`], insert new ids above the seed, update every seventh recent id, delete
-/// some even recent ones, and update a few seeded ids and delete one, wherever the copy stands.
+/// Every [`COMMIT_INTERVAL`], in one transaction, insert new ids above the seed, update every seventh
+/// recent id, delete some even recent ones, and update a few seeded ids and delete one, wherever the
+/// copy stands.
 /// `inserted` takes the inserts and the deletes only. The ids written are `0..ids`, which covers an
 /// insert before it is sent. Returns how many updates and deletions MongoDB made in `changed`.
 fn spawn_writer(
@@ -698,10 +728,13 @@ fn spawn_writer(
     let per_insert = (i64::try_from(rps).expect("rps fits i64") / 2).max(1);
     Worker::spawn("collection writer", move |stop| async move {
         let changed = connect(&uri, &changed).await;
-        let inserted = match &inserted {
-            Some(name) => Some(connect(&uri, name).await),
-            None => None,
-        };
+        let database = changed.client().database(SOURCE_DATABASE);
+        let inserted = inserted.map(|name| database.collection::<Document>(&name));
+        let mut session = changed
+            .client()
+            .start_session()
+            .await
+            .expect("start the writer's session");
         let increment = doc! {"$inc": {"amount": 1_i64}};
         let mut next_id = seed;
         let mut revisions = 0;
@@ -716,23 +749,28 @@ fn spawn_writer(
                 {"_id": {"$gte": recent, "$mod": [22, round % 11 * 2]}},
                 {"_id": (round * 104_729).rem_euclid(seed)},
             ]};
-            let written = async {
-                changed.insert_many(new()).await?;
+            let write = async |session: &mut ClientSession| {
+                changed.insert_many(new()).session(&mut *session).await?;
+                let mut revised = 0;
                 for updated in [
                     doc! {"_id": {"$gte": recent, "$mod": [7, round % 7]}},
                     doc! {"_id": {"$gte": seeded, "$lte": seeded + 20}},
                 ] {
-                    let result = changed.update_many(updated, increment.clone()).await?;
-                    revisions += result.modified_count;
+                    let update = changed.update_many(updated, increment.clone());
+                    revised += update.session(&mut *session).await?.modified_count;
                 }
-                revisions += changed.delete_many(dropped.clone()).await?.deleted_count;
+                let delete = changed.delete_many(dropped.clone());
+                revised += delete.session(&mut *session).await?.deleted_count;
                 if let Some(inserted) = &inserted {
-                    inserted.insert_many(new()).await?;
-                    inserted.delete_many(dropped).await?;
+                    inserted.insert_many(new()).session(&mut *session).await?;
+                    let delete = inserted.delete_many(dropped.clone());
+                    delete.session(&mut *session).await?;
                 }
-                Ok::<_, mongodb::error::Error>(())
+                Ok(revised)
             };
-            written
+            revisions += session
+                .start_transaction()
+                .and_run2(write)
                 .await
                 .unwrap_or_else(|error| panic!("writer round {round}: {error}"));
             next_id += per_insert;

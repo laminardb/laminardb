@@ -13,6 +13,7 @@ use super::{
     MongoDbCdcMetrics, MongoDbSourceConfig, MongoDeploymentIdentity, MongoResumePosition, ReadyTx,
     Uuid, MAX_FAILURES,
 };
+use crate::connector::DeliveryGuarantee;
 
 enum AdmissionPhase {
     BeforeCursorOpen,
@@ -36,7 +37,9 @@ pub(super) struct ReaderAdmission {
     pub(super) pipeline: Vec<mongodb::bson::Document>,
     pub(super) collection_uuid: Uuid,
     pub(super) deployment_identity: MongoDeploymentIdentity,
-    stream_servers: Option<SelectionCriteria>,
+    pub(super) post_images_enabled: bool,
+    pub(super) delivery: DeliveryGuarantee,
+    pub(super) stream_servers: Option<SelectionCriteria>,
 }
 
 /// Count one transient failure and back off. `Ok(false)` means shutdown interrupted the wait.
@@ -140,6 +143,8 @@ pub(super) async fn prepare_reader_admission(
         collection_uuid,
         stream_servers: stream_servers(delivery, &deployment_identity),
         deployment_identity,
+        post_images_enabled: observation.collection.post_images_enabled,
+        delivery,
     }))
 }
 

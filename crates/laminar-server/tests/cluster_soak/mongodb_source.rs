@@ -101,7 +101,7 @@ fn three_node_sharded_mongodb_source_delta_eo_kill9_soak() {
 
 /// The MongoDB deployment the source reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Deployment {
+pub(super) enum Deployment {
     ReplicaSet,
     #[cfg_attr(not(feature = "delta-lake-s3"), allow(dead_code))]
     ShardedCluster,
@@ -109,7 +109,7 @@ enum Deployment {
 
 impl Deployment {
     /// The variable that holds its connection URI, for this test and for the nodes.
-    fn uri_variable(self) -> &'static str {
+    pub(super) fn uri_variable(self) -> &'static str {
         match self {
             Self::ReplicaSet => SOURCE_URI,
             Self::ShardedCluster => SHARDED_URI,
@@ -274,17 +274,7 @@ async fn create_input(uri: &str, name: &str, deployment: Deployment) {
         .await
         .expect("create the input collection");
     if deployment == Deployment::ShardedCluster {
-        let sharded = doc! {
-            "shardCollection": format!("{SOURCE_DATABASE}.{name}"),
-            "key": { "_id": "hashed" },
-        };
-        let admin = database.client().database("admin");
-        admin
-            .run_command(sharded)
-            .await
-            .expect("shard the input collection");
-        // The first round moves this range to the other shard.
-        move_chunk(uri, name, "sh2").await;
+        shard_by_hashed_id(uri, name).await;
     }
     connect(uri, name)
         .await
@@ -293,8 +283,25 @@ async fn create_input(uri: &str, name: &str, deployment: Deployment) {
         .expect("insert the warm-up document");
 }
 
-/// Move a quarter of the sharded input to `shard`.
-async fn move_chunk(uri: &str, name: &str, shard: &str) {
+/// Shard the empty collection `name` by its hashed `_id`, with the quarter that [`move_chunk`]
+/// moves on sh2.
+pub(super) async fn shard_by_hashed_id(uri: &str, name: &str) {
+    let sharded = doc! {
+        "shardCollection": format!("{SOURCE_DATABASE}.{name}"),
+        "key": { "_id": "hashed" },
+    };
+    connect_database(uri)
+        .await
+        .client()
+        .database("admin")
+        .run_command(sharded)
+        .await
+        .unwrap_or_else(|error| panic!("shard collection {name}: {error}"));
+    move_chunk(uri, name, "sh2").await;
+}
+
+/// Move a quarter of the sharded collection `name` to `shard`.
+pub(super) async fn move_chunk(uri: &str, name: &str, shard: &str) {
     let moved = connect_database(uri)
         .await
         .client()

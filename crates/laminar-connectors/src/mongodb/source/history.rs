@@ -10,7 +10,7 @@ use arrow_array::builder::{
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use mongodb::bson::{RawBsonRef, RawDocumentBuf, Timestamp};
+use mongodb::bson::Timestamp;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -199,12 +199,6 @@ impl HistoryBuilders {
         identity: &HistoryIdentity<'_>,
     ) -> Result<(), ConnectorError> {
         let snapshot_id = encode_timestamp(snapshot_at);
-        let id = record
-            .raw
-            .get("_id")
-            .map_err(|error| ConnectorError::ReadError(format!("snapshot document _id: {error}")))?
-            .ok_or_else(|| ConnectorError::ReadError("snapshot document has no _id".into()))?;
-        let key = id_key(id);
         self.event_id.append_value(identity.digest(
             b"snapshot\0",
             &[snapshot_id.as_bytes(), record.key.as_bytes()],
@@ -216,7 +210,7 @@ impl HistoryBuilders {
         self.collection_uuid
             .append_value(identity.collection_uuid.hyphenated().to_string());
         self.document_key
-            .append_value(canonical_document_extjson(&key)?);
+            .append_value(canonical_document_extjson(&record.document_key)?);
         self.full_document
             .append_value(canonical_document_extjson(&record.raw)?);
         self.update_description.append_null();
@@ -272,7 +266,8 @@ pub(super) fn history_batch<'a>(
                 })?;
                 builders.append_snapshot(record, at, identity)?;
             }
-            BufferedMongoPayload::HighWatermark { .. } | BufferedMongoPayload::SnapshotComplete => {
+            BufferedMongoPayload::HighWatermark { .. }
+            | BufferedMongoPayload::SnapshotComplete { .. } => {
                 return Err(ConnectorError::Internal(
                     "MongoDB history batch received a progress marker as a record".into(),
                 ));
@@ -280,11 +275,4 @@ pub(super) fn history_batch<'a>(
         }
     }
     builders.finish(schema)
-}
-
-/// `{ "_id": <value> }`, the document key of a replica-set collection.
-pub(super) fn id_key(id: RawBsonRef<'_>) -> RawDocumentBuf {
-    let mut key = RawDocumentBuf::new();
-    key.append("_id", id.to_raw_bson());
-    key
 }

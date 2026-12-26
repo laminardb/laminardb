@@ -66,10 +66,16 @@ impl ChangeOperation {
 /// # Errors
 /// Returns an error when the raw value is malformed.
 pub fn canonical_extjson(value: RawBsonRef<'_>) -> Result<String, ConnectorError> {
+    Ok(canonical_extjson_value(value)?.to_string())
+}
+
+pub(super) fn canonical_extjson_value(
+    value: RawBsonRef<'_>,
+) -> Result<serde_json::Value, ConnectorError> {
     let value = Bson::try_from(value.to_raw_bson()).map_err(|error| {
         ConnectorError::ReadError(format!("malformed MongoDB BSON value: {error}"))
     })?;
-    Ok(value.into_canonical_extjson().to_string())
+    Ok(value.into_canonical_extjson())
 }
 
 /// Canonical Extended JSON v2 text for one raw document.

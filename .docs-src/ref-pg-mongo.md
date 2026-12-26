@@ -231,16 +231,16 @@ Reads one collection's change stream with the official MongoDB driver: `CREATE S
 The `history` schema is `event_id`, `event_version`, `operation`, `database`, `collection`, `collection_uuid`, `document_key`, `full_document`, `update_description`, `event_details`, `resume_token`, `cluster_time_seconds`, `cluster_time_increment`, `wall_time`, `txn_number`, `lsid`, `snapshot_id`. Document values are canonical Extended JSON v2, and `event_id` stays the same when an event is replayed.
 
 **Runs in:** embedded, single-node server, cluster (one node at a time; `change.time.idle.advance` only with `document` and `snapshot.mode = 'never'`, and `event.time.idle.column` is rejected).
-**Delivery:** exactly-once in every mode the source runs in, on a replica set or on a sharded cluster running MongoDB 8.0 or later; otherwise at-least-once; best effort only with `snapshot.mode = 'never'`; `snapshot.mode = 'initial'` requires checkpointing.
+**Delivery:** exactly-once in every mode the source runs in, on a replica set or on a sharded cluster running MongoDB 8.0 or later; otherwise at-least-once; best effort only with `snapshot.mode = 'never'`; `snapshot.mode = 'initial'` requires checkpointing. After the copy of a sharded collection, [one kind of transaction](https://github.com/laminardb/laminardb/blob/main/crates/laminar-connectors/README.md#the-copy-of-a-sharded-collection), one that leaves its documents as they were, can still repeat rows in an append sink.
 **Build:** `mongodb-cdc` feature, on by default; included in every release binary and the Docker image.
 
 #### Prerequisites
 
 - A replica set or sharded cluster running MongoDB 6.0 or later; a standalone server is rejected. Atlas M0 and Flex tiers are not supported, because they refuse `replSetGetConfig`.
 - The collection must exist and must not be a view or a time series collection.
-- Privileges: `changeStream` and `find` on the collection, `listCollections` on the database, and `replSetGetConfig` (replica set) or read on `config.version` (sharded cluster).
+- Privileges: `changeStream` and `find` on the collection, `listCollections` on the database, and `replSetGetConfig` (replica set) or read on `config.version` (sharded cluster), and on `config.collections` for `snapshot.mode = 'initial'` there.
 - `document`, `changelog` and `full.document.mode = 'required'` need pre- and post-images on the collection: `db.runCommand({ collMod: "users", changeStreamPreAndPostImages: { enabled: true } })`. `changelog` reads the pre-image too, so images must outlive the source's lag (`expireAfterSeconds` in the server's `changeStreamOptions`).
-- `snapshot.mode = 'initial'`, and so `output.mode = 'changelog'`, works on replica sets only.
+- `snapshot.mode = 'initial'` on a sharded cluster needs `_id` values that are unique in the whole collection; numbers of equal value count as one, whatever their type. Exactly-once `history` also needs pre-images there.
 
 #### Connection and capture
 
@@ -278,7 +278,8 @@ Removed keys fail with a reason: `batch.size`, `max.buffered.events`, `max.await
 - A missing pre- or post-image stops the source and is never treated as a delete. A drop, rename or recreate of the collection, or a different deployment behind the URI, stops the source, because checkpoints bind the deployment identity and the collection UUID.
 - On a sharded cluster, keep every source running while a shard is removed. When `removeShard` reports `completed`, insert a document that passes the source's `pipeline` filter (an update would stop an `insert` source), and stop the pipeline only after a checkpoint has committed that change. On MongoDB 8.0 a restart from an older checkpoint stops the source with an error. On 6.0 and 7.0 it can skip the removed shard's unread changes without an error.
 - `reshardCollection`, `unshardCollection` and `moveCollection` give the collection a new UUID and stop the source; recovery means rebuilding the targets with fresh pipeline state. Adding a shard and moving chunks are safe.
-- A sharded cluster has no initial copy, so targets rebuilt with fresh pipeline state hold only the changes made after the source first opens or, for a source added to a running cluster, after the topology change was sealed. LaminarDB cannot add the earlier changes, or the documents that do not change again.
+- With `snapshot.mode = 'never'`, targets rebuilt with fresh pipeline state hold only the changes made after the source first opens or, for a source added to a running cluster, after the topology change was sealed.
+- While a sharded collection is copied, turn balancing off for it (`sh.disableBalancing("app.users")`): with three or more shards, a chunk that moves twice stops the copy. Do not remove a shard or change the shard key, the indexes or the collection options during the copy. The [connector guide](https://github.com/laminardb/laminardb/blob/main/crates/laminar-connectors/README.md#the-copy-of-a-sharded-collection) lists the other rules.
 - A mongos returns a change only once every shard has reached its time, so a shard without writes can delay changes until its next no-op write, every 10 s by default (`periodicNoopIntervalSecs`).
 - Network errors, elections and resumable server errors retry with bounded backoff. Authentication failures, rejected resume tokens, missing images and rejected options stop the source with a specific error.
 - An event larger than 16 MiB, or one larger than `max.buffered.bytes`, fails the source; `$changeStreamSplitLargeEvent` is not supported.
