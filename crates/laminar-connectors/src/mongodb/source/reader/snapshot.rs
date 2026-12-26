@@ -16,11 +16,11 @@ use serde_json::Value;
 
 use super::super::buffering::{BufferedMongoPayload, SnapshotRecord};
 use super::super::checkpoint::SnapshotCut;
-use super::super::document_key::{document_id, index_key, DocumentKeyFields};
+use super::super::document_key::{document_id, DocumentKeyFields};
 use super::failure::{classify_stream_error, ReadFailure};
 use super::reconnect::back_off;
 use super::{namespace, reader_stopping, ConnectorError, MongoDbSourceConfig, ReaderSession};
-use crate::mongodb::change_event::canonical_extjson_value;
+use crate::mongodb::change_event::{canonical_extjson_value, index_key};
 
 fn driver_error(config: &MongoDbSourceConfig, error: &mongodb::error::Error) -> ConnectorError {
     match classify_stream_error(error, &namespace(config)) {

@@ -20,9 +20,8 @@ use mongodb::bson::{RawBsonRef, RawDocument};
 
 use laminar_core::changelog::fields_before_weight;
 
-use super::super::change_event::{canonical_document_extjson, canonical_extjson_value};
+use super::super::change_event::{canonical_document_extjson, canonical_extjson_value, index_key};
 use super::super::config::SourceOutputMode;
-use super::document_key::index_key;
 use super::ConnectorError;
 use crate::connector::SourceMutation;
 

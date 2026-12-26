@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use super::super::checkpoint::{encode_resume_token, resume_token_cluster_time};
 use super::super::copied_transactions::{CopiedTransactions, TransactionId};
 use super::super::decoding::{decode_change, DecodedChange};
-use super::super::document_key::{document_id, index_key, DocumentKeyFields};
+use super::super::document_key::{document_id, DocumentKeyFields};
 use super::failure::{classify_stream_error, ReadFailure};
 use super::reconnect::back_off;
 use super::snapshot::snapshot_session;
@@ -31,7 +31,7 @@ use super::{
 };
 use crate::connector::DeliveryGuarantee;
 use crate::mongodb::change_event::{
-    canonical_document_extjson, canonical_extjson_value, ChangeOperation,
+    canonical_document_extjson, canonical_extjson_value, index_key, ChangeOperation,
 };
 use crate::mongodb::config::SourceOutputMode;
 

@@ -2730,6 +2730,21 @@ async fn sink_cdc_replay() {
         .await
         .unwrap();
     sink.flush().await.unwrap();
+    let key = |id: Bson| {
+        Bson::from(doc! { "_id": id })
+            .into_canonical_extjson()
+            .to_string()
+    };
+    let (old, new) = (key(3_i32.into()), key(3_i64.into()));
+    sink.write_batch(&history(&[
+        ("insert", &old, Some(&old)),
+        ("replace", &old, Some(&new)),
+        // No such document: the replacement inserts it.
+        ("replace", &key(4_i32.into()), Some(&key(4_i64.into()))),
+    ]))
+    .await
+    .unwrap();
+    sink.flush().await.unwrap();
 
     let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
     let coll = client
@@ -2737,20 +2752,19 @@ async fn sink_cdc_replay() {
         .collection::<mongodb::bson::Document>("replay_out");
     let remaining: Vec<_> = coll
         .find(doc! {})
+        .sort(doc! { "_id": 1 })
         .await
         .unwrap()
         .try_collect()
         .await
         .unwrap();
     assert_eq!(
-        remaining.len(),
-        1,
-        "expected 1 document after insert+delete"
-    );
-    assert_eq!(
-        remaining[0].get_i64("val").unwrap(),
-        1,
-        "Int64 survives replay as Int64"
+        remaining,
+        [
+            doc! { "_id": 3_i64 },
+            doc! { "_id": 4_i64 },
+            doc! { "_id": "c2", "val": 1_i64 },
+        ]
     );
 
     sink.close().await.unwrap();

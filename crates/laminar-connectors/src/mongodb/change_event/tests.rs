@@ -72,3 +72,53 @@ fn canonical_extended_json_keeps_bson_types_distinct() {
         "canonical Extended JSON must round-trip exactly"
     );
 }
+
+fn decimal(text: &str) -> Bson {
+    Bson::Decimal128(text.parse::<Decimal128>().unwrap())
+}
+
+/// Each expectation is what a unique index of MongoDB 8.0 answers.
+#[test]
+fn ids_share_an_index_key_when_their_numbers_are_equal() {
+    let key = |id: Bson| index_key(id.into_canonical_extjson());
+    for (a, b) in [
+        (Bson::Int32(3), Bson::Int64(3)),
+        (Bson::Int32(3), Bson::Double(3.0)),
+        (Bson::Int32(3), decimal("3.00")),
+        (Bson::Int32(1000), decimal("1E+3")),
+        (Bson::Int32(0), Bson::Double(-0.0)),
+        (Bson::Int32(0), decimal("0E+3")),
+        (Bson::Double(-0.5), decimal("-0.5")),
+        (Bson::Double(f64::NEG_INFINITY), decimal("-Infinity")),
+        (Bson::Double(f64::NAN), decimal("NaN")),
+        (doc! { "n": 3 }.into(), doc! { "n": decimal("3") }.into()),
+    ] {
+        assert_eq!(key(a.clone()), key(b.clone()), "{a} {b}");
+    }
+    for (a, b) in [
+        (Bson::Int32(3), Bson::Int32(-3)),
+        (Bson::Int32(3), Bson::Int32(30)),
+        (Bson::Int32(3), Bson::String("3".into())),
+        (
+            Bson::Int64(i64::MAX),
+            Bson::Double(9_223_372_036_854_775_808.0),
+        ),
+        (
+            Bson::Int64(9_007_199_254_740_993),
+            Bson::Double(9_007_199_254_740_992.0),
+        ),
+        (Bson::Double(0.1), decimal("0.1")),
+        (
+            Bson::Double(0.1),
+            decimal("0.1000000000000000055511151231257827"),
+        ),
+        (Bson::Double(1e300), decimal("1E+300")),
+        (doc! { "n": 3 }.into(), doc! { "m": 3 }.into()),
+        (
+            doc! { "m": 1, "n": 2 }.into(),
+            doc! { "n": 2, "m": 1 }.into(),
+        ),
+    ] {
+        assert_ne!(key(a.clone()), key(b.clone()), "{a} {b}");
+    }
+}

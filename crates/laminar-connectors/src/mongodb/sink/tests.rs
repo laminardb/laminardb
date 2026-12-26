@@ -683,13 +683,28 @@ fn cdc_replay_rejects_replacement_key_drift() {
         "database": "db",
         "collection": "coll",
         "operation": "insert",
-        "document_key": r#"{"_id":"a","tenant":"source"}"#,
-        "full_document": r#"{"_id":"a","tenant":"other","value":1}"#,
+        "document_key": r#"{"_id":"a","tenant":7}"#,
+        "full_document": r#"{"_id":"a","tenant":8,"value":1}"#,
         "update_description": null
     })];
     let error =
         MongoDbSink::prepare_cdc_writes(&rows, MAX_SINK_WORKING_SET_BYTES, "db.coll").unwrap_err();
     assert!(error.to_string().contains("tenant"), "{error}");
+}
+
+#[test]
+fn cdc_replay_accepts_a_replacement_that_changes_only_the_type_of_its_key_numbers() {
+    for operation in ["replace", "update"] {
+        let rows = vec![serde_json::json!({
+            "database": "db",
+            "collection": "coll",
+            "operation": operation,
+            "document_key": r#"{"_id":{"$numberInt":"3"},"tenant":{"$numberInt":"7"}}"#,
+            "full_document": r#"{"_id":{"$numberLong":"3"},"tenant":{"$numberDecimal":"7.0"}}"#,
+            "update_description": null
+        })];
+        MongoDbSink::prepare_cdc_writes(&rows, MAX_SINK_WORKING_SET_BYTES, "db.coll").unwrap();
+    }
 }
 
 #[test]

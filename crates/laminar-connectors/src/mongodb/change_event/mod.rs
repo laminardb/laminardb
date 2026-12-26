@@ -5,6 +5,7 @@
 //! use the engine's `_op` changelog vocabulary.
 
 use mongodb::bson::{Bson, RawBsonRef, RawDocument};
+use serde_json::{json, Map, Value};
 
 use crate::error::ConnectorError;
 
@@ -84,6 +85,54 @@ pub(super) fn canonical_extjson_value(
 /// Returns an error when the document is malformed.
 pub fn canonical_document_extjson(document: &RawDocument) -> Result<String, ConnectorError> {
     canonical_extjson(RawBsonRef::Document(document))
+}
+
+/// Equal for two canonical Extended JSON `_id`s, or document keys, whose numbers differ only in
+/// type or form. An index compares them so, also inside a document: two shards can hold one each of
+/// `1` and `1.0`, and a replacement can change one into the other. Strings are compared exactly, not
+/// under the collection's collation.
+pub(super) fn index_key(mut key: Value) -> String {
+    fn untype_numbers(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(untype_numbers),
+            Value::Object(fields) => {
+                if let Some(number) = exact_number(fields) {
+                    *value = json!({ "$number": number });
+                } else {
+                    fields.values_mut().for_each(untype_numbers);
+                }
+            }
+            _ => {}
+        }
+    }
+    untype_numbers(&mut key);
+    // As text, because the index also compares the order of fields.
+    key.to_string()
+}
+
+/// The value of a canonical Extended JSON number without rounding, as one text for every type.
+fn exact_number(fields: &Map<String, Value>) -> Option<String> {
+    let (bson_type, Value::String(text)) = fields.iter().next()? else {
+        return None;
+    };
+    let text = match bson_type.as_str() {
+        "$numberInt" | "$numberLong" | "$numberDecimal" => text.replace("Infinity", "inf"),
+        // No double has more than 767 significant digits.
+        "$numberDouble" => format!("{:.766e}", text.parse::<f64>().ok()?),
+        _ => return None,
+    };
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((&text, "0"));
+    let point = mantissa.find('.').unwrap_or(mantissa.len());
+    let digits = mantissa.replace('.', "");
+    let digits = digits.trim_end_matches('0');
+    let significant = digits.trim_start_matches(['-', '0']);
+    if significant.is_empty() {
+        return Some("0".to_owned());
+    }
+    let sign = if digits.starts_with('-') { "-" } else { "" };
+    let shift = i64::try_from(point).ok()? - i64::try_from(digits.len()).ok()?;
+    let exponent = exponent.parse::<i64>().ok()? + shift;
+    Some(format!("{sign}{significant}e{exponent}"))
 }
 
 #[cfg(test)]

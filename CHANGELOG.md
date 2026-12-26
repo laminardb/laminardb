@@ -7,6 +7,8 @@
 - MongoDB CDC: a `document` or `changelog` source no longer stops when a change gives the number in
   an `_id` or shard key field another type, such as `3` to `NumberLong(3)`, if the key column can
   store both.
+- MongoDB sink: `write.mode=cdc_replay` no longer stops when a change gives a key number another
+  type, such as `3` to `NumberLong(3)`.
 
 ## [0.47.0]
 
