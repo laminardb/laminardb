@@ -9,17 +9,18 @@
 //! transaction that the copy holds, so `sharded_copy` finds those before the stream starts.
 
 use futures_util::StreamExt;
-use mongodb::bson::{doc, Bson, RawBson, RawBsonRef, RawDocumentBuf, Timestamp};
+use mongodb::bson::{doc, Bson, RawDocumentBuf, Timestamp};
 use mongodb::options::{Hint, SessionOptions};
 use mongodb::ClientSession;
+use serde_json::Value;
 
 use super::super::buffering::{BufferedMongoPayload, SnapshotRecord};
 use super::super::checkpoint::SnapshotCut;
-use super::super::document_key::{document_id, DocumentKeyFields};
+use super::super::document_key::{document_id, index_key, DocumentKeyFields};
 use super::failure::{classify_stream_error, ReadFailure};
 use super::reconnect::back_off;
 use super::{namespace, reader_stopping, ConnectorError, MongoDbSourceConfig, ReaderSession};
-use crate::mongodb::change_event::canonical_extjson;
+use crate::mongodb::change_event::canonical_extjson_value;
 
 fn driver_error(config: &MongoDbSourceConfig, error: &mongodb::error::Error) -> ConnectorError {
     match classify_stream_error(error, &namespace(config)) {
@@ -150,9 +151,8 @@ async fn scan_from(
         .sort(doc! { "_id": 1 })
         .hint(Hint::Keys(doc! { "_id": 1 }))
         .batch_size(session.config.cursor_batch_size());
-    let mut last_integer = None;
     if let Some(key) = after_key.as_deref() {
-        let value: serde_json::Value = serde_json::from_str(key).map_err(|error| {
+        let value: Value = serde_json::from_str(key).map_err(|error| {
             ConnectorError::ConfigurationError(format!(
                 "MongoDB snapshot resume key is invalid: {error}"
             ))
@@ -162,9 +162,16 @@ async fn scan_from(
                 "MongoDB snapshot resume key is not Extended JSON: {error}"
             ))
         })?;
-        last_integer = RawBson::try_from(id.clone())
-            .ok()
-            .and_then(|id| integer(id.as_raw_bson_ref()));
+        // Strings can also be equal under the collection's collation, which only the server knows.
+        let copies = collection
+            .count_documents(doc! { "_id": { "$eq": id.clone() } })
+            .limit(2)
+            .session(&mut snapshot)
+            .await
+            .map_err(|error| classify_stream_error(&error, namespace))?;
+        if copies > 1 {
+            return Err(repeated_id(key, namespace));
+        }
         find = find.min(doc! { "_id": id });
     }
     let mut cursor = find
@@ -172,30 +179,24 @@ async fn scan_from(
         .await
         .map_err(|error| classify_stream_error(&error, namespace))?;
     let mut stream = cursor.stream(&mut snapshot);
-    let mut skip_resume_key = after_key.is_some();
+    let mut last_index_key = None;
     while let Some(next) = stream.next().await {
         if reader_stopping(shutdown_rx) {
             return Ok(false);
         }
         let raw = next.map_err(|error| classify_stream_error(&error, namespace))?;
         let id = document_id(&raw, namespace)?;
-        let key = canonical_extjson(id)?;
-        if std::mem::take(&mut skip_resume_key) && after_key.as_deref() == Some(key.as_str()) {
+        let id = canonical_extjson_value(id)?;
+        let key = id.to_string();
+        let index_key = Some(index_key(id));
+        if index_key == last_index_key {
+            return Err(repeated_id(&key, namespace));
+        }
+        last_index_key = index_key;
+        // `min` includes the last document copied before.
+        if after_key.as_deref() == Some(key.as_str()) {
             continue;
         }
-        let id_integer = integer(id);
-        if after_key.as_deref() == Some(key.as_str())
-            || (id_integer.is_some() && id_integer == last_integer)
-        {
-            return Err(ConnectorError::ConfigurationError(format!(
-                "MongoDB CDC snapshot.mode=initial found two documents with _id {key} in \
-                 {namespace}, on different shards. A copy continues after the last _id, so each \
-                 must be unique: remove one of the two, then rebuild the targets with fresh \
-                 pipeline state"
-            ))
-            .into());
-        }
-        last_integer = id_integer;
         let record = SnapshotRecord {
             document_key: key_fields.key_of(&raw)?,
             raw,
@@ -214,42 +215,11 @@ async fn scan_from(
     Ok(true)
 }
 
-/// The whole number an `_id` holds: the index orders `1`, `1L` and `1.0` as equal, so shards can
-/// hold one each.
-fn integer(id: RawBsonRef<'_>) -> Option<i64> {
-    match id {
-        RawBsonRef::Int32(id) => Some(i64::from(id)),
-        RawBsonRef::Int64(id) => Some(id),
-        RawBsonRef::Double(id) => {
-            #[allow(clippy::cast_possible_truncation)] // Checked by converting back.
-            let whole = id as i64;
-            #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
-            (whole as f64 == id).then_some(whole)
-        }
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn whole_numbers_of_every_type_compare_as_the_index_orders_them() {
-        for id in [
-            RawBsonRef::Int32(3),
-            RawBsonRef::Int64(3),
-            RawBsonRef::Double(3.0),
-        ] {
-            assert_eq!(integer(id), Some(3));
-        }
-        for id in [
-            RawBsonRef::Double(3.5),
-            RawBsonRef::Double(f64::NAN),
-            RawBsonRef::Double(f64::INFINITY),
-            RawBsonRef::String("3"),
-        ] {
-            assert_eq!(integer(id), None);
-        }
-    }
+fn repeated_id(key: &str, namespace: &str) -> ReadFailure {
+    ConnectorError::ConfigurationError(format!(
+        "MongoDB CDC snapshot.mode=initial found two documents with _id {key} in {namespace}, on \
+         different shards. A copy continues after the last _id, so each must be unique: remove \
+         one of the two, then rebuild the targets with fresh pipeline state"
+    ))
+    .into()
 }

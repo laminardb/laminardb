@@ -2,6 +2,7 @@
 
 use mongodb::bson::{doc, Document, RawBsonRef, RawDocument, RawDocumentBuf};
 use mongodb::options::{ReadPreference, SelectionCriteria};
+use serde_json::{json, Map, Value};
 
 use super::admission::mongodb_identity_probe_is_permanent;
 use super::ConnectorError;
@@ -100,8 +101,56 @@ fn field_at<'a>(
     }
 }
 
+/// The key under which the `_id` index holds the canonical Extended JSON `id`. The index compares
+/// numbers by value, also inside a document, so two shards can hold one each of `1` and `1.0`.
+pub(super) fn index_key(mut id: Value) -> String {
+    fn untype_numbers(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(untype_numbers),
+            Value::Object(fields) => {
+                if let Some(number) = exact_number(fields) {
+                    *value = json!({ "$number": number });
+                } else {
+                    fields.values_mut().for_each(untype_numbers);
+                }
+            }
+            _ => {}
+        }
+    }
+    untype_numbers(&mut id);
+    // As text, because the index also compares the order of fields.
+    id.to_string()
+}
+
+/// The value of a canonical Extended JSON number without rounding, as one text for every type.
+fn exact_number(fields: &Map<String, Value>) -> Option<String> {
+    let (bson_type, Value::String(text)) = fields.iter().next()? else {
+        return None;
+    };
+    let text = match bson_type.as_str() {
+        "$numberInt" | "$numberLong" | "$numberDecimal" => text.replace("Infinity", "inf"),
+        // No double has more than 767 significant digits.
+        "$numberDouble" => format!("{:.766e}", text.parse::<f64>().ok()?),
+        _ => return None,
+    };
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((&text, "0"));
+    let point = mantissa.find('.').unwrap_or(mantissa.len());
+    let digits = mantissa.replace('.', "");
+    let digits = digits.trim_end_matches('0');
+    let significant = digits.trim_start_matches(['-', '0']);
+    if significant.is_empty() {
+        return Some("0".to_owned());
+    }
+    let sign = if digits.starts_with('-') { "-" } else { "" };
+    let shift = i64::try_from(point).ok()? - i64::try_from(digits.len()).ok()?;
+    let exponent = exponent.parse::<i64>().ok()? + shift;
+    Some(format!("{sign}{significant}e{exponent}"))
+}
+
 #[cfg(test)]
 mod tests {
+    use mongodb::bson::{Bson, Decimal128};
+
     use super::*;
 
     /// The expected keys are the `documentKey`s that MongoDB 6.0, 7.0 and 8.0 reported.
@@ -145,6 +194,56 @@ mod tests {
                 RawDocumentBuf::from_document(&key).unwrap(),
                 "{shard_key}"
             );
+        }
+    }
+
+    fn decimal(text: &str) -> Bson {
+        Bson::Decimal128(text.parse::<Decimal128>().unwrap())
+    }
+
+    /// Each expectation is what a unique index of MongoDB 8.0 answers.
+    #[test]
+    fn ids_share_an_index_key_when_their_numbers_are_equal() {
+        let key = |id: Bson| index_key(id.into_canonical_extjson());
+        for (a, b) in [
+            (Bson::Int32(3), Bson::Int64(3)),
+            (Bson::Int32(3), Bson::Double(3.0)),
+            (Bson::Int32(3), decimal("3.00")),
+            (Bson::Int32(1000), decimal("1E+3")),
+            (Bson::Int32(0), Bson::Double(-0.0)),
+            (Bson::Int32(0), decimal("0E+3")),
+            (Bson::Double(-0.5), decimal("-0.5")),
+            (Bson::Double(f64::NEG_INFINITY), decimal("-Infinity")),
+            (Bson::Double(f64::NAN), decimal("NaN")),
+            (doc! { "n": 3 }.into(), doc! { "n": decimal("3") }.into()),
+        ] {
+            assert_eq!(key(a.clone()), key(b.clone()), "{a} {b}");
+        }
+        for (a, b) in [
+            (Bson::Int32(3), Bson::Int32(-3)),
+            (Bson::Int32(3), Bson::Int32(30)),
+            (Bson::Int32(3), Bson::String("3".into())),
+            (
+                Bson::Int64(i64::MAX),
+                Bson::Double(9_223_372_036_854_775_808.0),
+            ),
+            (
+                Bson::Int64(9_007_199_254_740_993),
+                Bson::Double(9_007_199_254_740_992.0),
+            ),
+            (Bson::Double(0.1), decimal("0.1")),
+            (
+                Bson::Double(0.1),
+                decimal("0.1000000000000000055511151231257827"),
+            ),
+            (Bson::Double(1e300), decimal("1E+300")),
+            (doc! { "n": 3 }.into(), doc! { "m": 3 }.into()),
+            (
+                doc! { "m": 1, "n": 2 }.into(),
+                doc! { "n": 2, "m": 1 }.into(),
+            ),
+        ] {
+            assert_ne!(key(a.clone()), key(b.clone()), "{a} {b}");
         }
     }
 }

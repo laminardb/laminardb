@@ -240,7 +240,7 @@ The `history` schema is `event_id`, `event_version`, `operation`, `database`, `c
 - The collection must exist and must not be a view or a time series collection.
 - Privileges: `changeStream` and `find` on the collection, `listCollections` on the database, and `replSetGetConfig` (replica set) or read on `config.version` (sharded cluster), and on `config.collections` for `snapshot.mode = 'initial'` there.
 - `document`, `changelog` and `full.document.mode = 'required'` need pre- and post-images on the collection: `db.runCommand({ collMod: "users", changeStreamPreAndPostImages: { enabled: true } })`. `changelog` reads the pre-image too, so images must outlive the source's lag (`expireAfterSeconds` in the server's `changeStreamOptions`).
-- `snapshot.mode = 'initial'` on a sharded cluster needs `_id` values that are unique in the whole collection. Exactly-once `history` also needs pre-images there.
+- `snapshot.mode = 'initial'` on a sharded cluster needs `_id` values that are unique in the whole collection; numbers of equal value count as one, whatever their type. Exactly-once `history` also needs pre-images there.
 
 #### Connection and capture
 

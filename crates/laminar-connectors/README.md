@@ -502,9 +502,13 @@ finds those transactions and skips them in the stream. This adds some rules to t
 
 - Exactly-once `history` needs pre-images on the collection
   (`changeStreamPreAndPostImages: { enabled: true }`), as `document` and `changelog` always do. At
-  at-least-once `history` works without them but can repeat such a transaction.
+  at-least-once `history` works without them but can repeat such a transaction. If
+  `expireAfterSeconds` is set in the server's `changeStreamOptions`, make it longer than the time
+  from the snapshot time to the end of the second read, restarts included.
 - Each `_id` must be unique in the whole collection. MongoDB ensures this only if `_id` is the shard
-  key; generated ObjectIds are unique too. The copy stops at an `_id` that two shards hold.
+  key; generated ObjectIds are unique too. The copy stops at an `_id` that two shards hold; numbers
+  of equal value count as one `_id`, whatever their type. Strings that are equal only under the
+  collection's collation stop it when it restarts at one of them.
 - Turn balancing off for the collection while it is copied (`sh.disableBalancing("app.users")`).
   With three or more shards a chunk that moves twice loses the record of where it was at the
   snapshot time, which stops the copy. One move of each chunk is safe.

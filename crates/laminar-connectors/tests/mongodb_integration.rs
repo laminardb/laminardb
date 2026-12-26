@@ -17,7 +17,7 @@ use std::time::Duration;
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures_util::{StreamExt, TryStreamExt};
-use mongodb::bson::doc;
+use mongodb::bson::{doc, Decimal128};
 use mongodb::options::{ClientOptions, IndexOptions};
 use mongodb::IndexModel;
 use testcontainers::runners::AsyncRunner;
@@ -1541,24 +1541,30 @@ const COPYING_MODES: [SourceOutputMode; 4] = [
     SourceOutputMode::Insert,
 ];
 
+fn simple_collation() -> mongodb::bson::Document {
+    doc! { "locale": "simple" }
+}
+
 /// A collection of `database` with pre-images, sharded by `r`: values below 500 are on sh1, the
 /// others on sh2.
 async fn sharded_by_r(
     client: &mongodb::Client,
     database: &str,
     collection: &str,
+    collation: mongodb::bson::Document,
 ) -> mongodb::Collection<mongodb::bson::Document> {
     let namespace = format!("{database}.{collection}");
     let db = client.database(database);
     db.run_command(doc! {
         "create": collection,
         "changeStreamPreAndPostImages": { "enabled": true },
+        "collation": collation,
     })
     .await
     .unwrap();
     for command in [
         doc! { "movePrimary": database, "to": "sh1" },
-        doc! { "shardCollection": &namespace, "key": { "r": 1 } },
+        doc! { "shardCollection": &namespace, "key": { "r": 1 }, "collation": simple_collation() },
         doc! { "split": &namespace, "middle": { "r": 500 } },
         doc! { "moveChunk": &namespace, "find": { "r": 500 }, "to": "sh2" },
     ] {
@@ -1847,7 +1853,13 @@ async fn check_sharded_copies(version: &str, delivery: DeliveryGuarantee) {
     let client = mongodb::Client::with_uri_str(&uris[0]).await.unwrap();
     let mut sessions = Vec::new();
     for mode in COPYING_MODES {
-        sharded_by_r(&client, SHARDED_COPY_DATABASE, &mode.to_string()).await;
+        sharded_by_r(
+            &client,
+            SHARDED_COPY_DATABASE,
+            &mode.to_string(),
+            simple_collation(),
+        )
+        .await;
         sessions.push((mode, client.start_session().await.unwrap()));
     }
     futures_util::stream::iter(sessions)
@@ -1900,23 +1912,33 @@ async fn a_sharded_copy_that_cannot_be_exact_stops_the_source() {
         copying_source_config(&uri, database, collection, SourceOutputMode::History, &[])
     };
 
-    let coll = sharded_by_r(&client, database, "equal_ids").await;
+    let coll = sharded_by_r(&client, database, "equal_ids", simple_collation()).await;
     coll.insert_many([
-        doc! { "_id": 1, "r": 1 },
-        doc! { "_id": 2, "r": 2 },
-        doc! { "_id": 2.0, "r": 600 },
+        doc! { "_id": { "n": 1 }, "r": 1 },
+        doc! { "_id": { "n": 2 }, "r": 2 },
+        doc! { "_id": { "n": "2.0".parse::<Decimal128>().unwrap() }, "r": 600 },
     ])
     .await
     .unwrap();
     let equal_ids = config("equal_ids");
     let cut = fresh_cut(&equal_ids, delivery).await;
     let mut after_first = cut.clone();
-    after_first.set_offset("snapshot_after_key", r#"{"$numberInt":"2"}"#);
+    after_first.set_offset("snapshot_after_key", r#"{"n":{"$numberInt":"2"}}"#);
     for cut in [cut, after_first] {
         assert_copy_stops(&equal_ids, cut, "two documents with _id").await;
     }
 
-    let coll = sharded_by_r(&client, database, "refined").await;
+    let ignore_case = doc! { "locale": "en", "strength": 2 };
+    let coll = sharded_by_r(&client, database, "equal_strings", ignore_case).await;
+    coll.insert_many([doc! { "_id": "k", "r": 1 }, doc! { "_id": "K", "r": 600 }])
+        .await
+        .unwrap();
+    let equal_strings = config("equal_strings");
+    let mut after_first = fresh_cut(&equal_strings, delivery).await;
+    after_first.set_offset("snapshot_after_key", r#""k""#);
+    assert_copy_stops(&equal_strings, after_first, "two documents with _id").await;
+
+    let coll = sharded_by_r(&client, database, "refined", simple_collation()).await;
     coll.create_index(IndexModel::builder().keys(doc! { "r": 1, "s": 1 }).build())
         .await
         .unwrap();
