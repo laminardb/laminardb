@@ -113,6 +113,16 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual([call.names.to_pylist() for call in function.calls[1:]], [["expire", "flush"], ["flush"]])
         self.assertEqual(harness.timers("a"), {})
 
+    def test_a_step_limit_on_timers_bounds_a_call(self):
+        class OneTimer(Scripted):
+            limits = Limits(max_timer_callbacks_per_step=1)
+
+        function = OneTimer(on_rows=Changes(timers=[TimerChange(0, "flush", 5), TimerChange(1, "flush", 5)]))
+        harness = ProcessHarness(function)
+        harness.process_rows(rows(("a", 1), ("b", 2)))
+        harness.advance_watermark(5)
+        self.assertEqual([call.keys.to_pylist() for call in function.calls[1:]], [["a"], ["b"]])
+
     def test_a_timer_behind_the_watermark_fires_after_the_rows(self):
         function = Scripted(on_rows=Changes(timers=[TimerChange(0, "flush", 3)]))
         harness = ProcessHarness(function)

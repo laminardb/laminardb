@@ -5,12 +5,6 @@
 Rust toolchain. This page runs it from a checkout of the repository: embedded in a Rust program, in the
 server, and in containers.
 
-After an edit of the handler, write its manifest again:
-
-```bash
-laminardb-process build examples/process_python/handler.py
-```
-
 ## Embedded
 
 Use Python 3.13 in a virtual environment. From the repository root on Bash:
@@ -31,6 +25,18 @@ $env:LAMINAR_PROCESS_PYTHON = (Resolve-Path .venv/Scripts/python.exe).Path
 & $env:LAMINAR_PROCESS_PYTHON -m pip install -r python/laminardb_process/requirements.lock
 & $env:LAMINAR_PROCESS_PYTHON -m pip install --no-deps ./python/laminardb_process
 cargo run -p laminar-db --no-default-features --features process-remote --example process_python
+```
+
+After an edit of the handler, write its manifest again:
+
+```bash
+"$LAMINAR_PROCESS_PYTHON" -m laminardb_process build examples/process_python/handler.py
+```
+
+On PowerShell:
+
+```powershell
+& $env:LAMINAR_PROCESS_PYTHON -m laminardb_process build examples/process_python/handler.py
 ```
 
 The Rust program checks the manifest and the handler's digest, starts the Python

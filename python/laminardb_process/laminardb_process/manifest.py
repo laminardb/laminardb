@@ -16,6 +16,7 @@ _PROTOCOL_VERSION = 2
 # How the engine spreads keys over a cluster.
 _PARTITIONING_ABI = 2
 _RUNTIME = "remote_python"
+_MAX_BYTES = 64 * 1024
 _TYPE_NAMES = {data_type: name for name, data_type in COLUMN_TYPES.items()}
 
 
@@ -72,7 +73,7 @@ class Manifest:
 def build_manifest(function: type[ProcessFunction], implementation_digest: bytes) -> bytes:
     """The canonical manifest of a function. The engine compares it byte for byte with its own form."""
     check_contract(function)
-    return json.dumps({
+    manifest = json.dumps({
         "version": _VERSION,
         "protocol_version": _PROTOCOL_VERSION,
         "runtime": _RUNTIME,
@@ -91,6 +92,9 @@ def build_manifest(function: type[ProcessFunction], implementation_digest: bytes
         "timer_names": list(function.timer_names),
         "limits": asdict(function.limits),
     }, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(manifest) > _MAX_BYTES:
+        raise ValueError(f"the manifest has {len(manifest)} bytes, and the engine takes at most {_MAX_BYTES}")
+    return manifest
 
 
 def _canonical_fields(schema: pa.Schema) -> list[dict[str, Any]]:

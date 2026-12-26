@@ -25,6 +25,7 @@ COLUMN_TYPES = {
 }
 """The types that a column can have besides ``decimal128``, by their names in a manifest."""
 _MAX_COLUMNS = 256
+_CHANGELOG_COLUMNS = {"_op", "__op", "__weight"}
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,10 @@ def check_contract(function: type[ProcessFunction]) -> None:
         raise ValueError("function_id and pipeline_state_id must not be empty")
     for attribute in ("input_schema", "output_schema", "state_schema"):
         _check_columns(attribute, getattr(function, attribute))
+    for attribute in ("input_schema", "output_schema"):
+        reserved = [name for name in getattr(function, attribute).names if name.lower() in _CHANGELOG_COLUMNS]
+        if reserved:
+            raise ValueError(f"{attribute}: {', '.join(reserved)} is reserved for changelogs")
     if isinstance(function.key_columns, str) or len(function.key_columns) != 1:
         raise ValueError("key_columns must be a sequence of one column name")
     _require_column(function.input_schema, "key_columns", function.key_columns[0], pa.utf8())
@@ -114,6 +119,10 @@ def check_contract(function: type[ProcessFunction]) -> None:
     not_positive = [name for name, limit in asdict(function.limits).items() if limit < 1 and name != "max_timers"]
     if not_positive:
         raise ValueError(f"limits must be positive: {', '.join(not_positive)}")
+    if function.limits.max_timers < 0:
+        raise ValueError("max_timers must not be negative")
+    if function.limits.max_batch_rows >= 2**32:
+        raise ValueError("max_batch_rows must be less than 2**32")
 
 
 def _check_columns(attribute: str, schema: pa.Schema) -> None:

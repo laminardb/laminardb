@@ -6,6 +6,8 @@ LaminarDB owns the state, the timers, the checkpoints and the output. The functi
 process beside the database and works on PyArrow columns.
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install laminardb-process
 ```
 

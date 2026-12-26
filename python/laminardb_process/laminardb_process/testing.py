@@ -90,7 +90,8 @@ class ProcessHarness:
         first_of_keys = (
             min((at_us, key, name) for name, at_us in timers.items()) for key, timers in self._timers.items())
         due = sorted(timer for timer in first_of_keys if timer[0] <= self.watermark_us)
-        return due[:self._contract.limits.max_batch_rows]
+        limits = self._contract.limits
+        return due[:min(limits.max_batch_rows, limits.max_timer_callbacks_per_step)]
 
     def _state_of(self, keys: list[str]) -> pa.RecordBatch:
         schema = self._contract.state_schema

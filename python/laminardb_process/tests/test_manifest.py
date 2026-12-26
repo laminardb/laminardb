@@ -59,6 +59,7 @@ class ManifestTests(unittest.TestCase):
             ({"output_schema": Contract.output_schema.append(pa.field("day", pa.date32()))}, "'day' has type date32"),
             ({"output_schema": Contract.output_schema.append(pa.field("ts", pa.int64()))}, "must be different"),
             ({"input_schema": Contract.input_schema.with_metadata({"owner": "test"})}, "must not have metadata"),
+            ({"output_schema": Contract.output_schema.append(pa.field("_OP", pa.utf8()))}, "_OP is reserved"),
             ({"state_schema": pa.schema([(f"c{i}", pa.int64()) for i in range(257)])}, "more than 256 columns"),
             ({"state_schema": pa.schema([])}, "at least one column"),
             ({"state_schema": pa.schema([pa.field("total", pa.int64(), nullable=False)])}, "all of them nullable"),
@@ -66,6 +67,9 @@ class ManifestTests(unittest.TestCase):
             ({"timer_names": ("flush",)}, "no on_timers"),
             ({"record_error_policy": "ignore"}, "'fail' or 'skip'"),
             ({"limits": Limits(max_keys=0)}, "limits must be positive: max_keys"),
+            ({"limits": Limits(max_timers=-1)}, "max_timers must not be negative"),
+            ({"limits": Limits(max_batch_rows=2**32)}, "max_batch_rows must be less than"),
+            ({"state_schema": pa.schema([("c" * 64 * 1024, pa.int64())])}, "the engine takes at most 65536"),
         ):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
                 build_manifest(type("Changed", (Contract,), change), bytes(32))

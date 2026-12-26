@@ -478,6 +478,9 @@ jobs:
           python -m pip install uv==0.11.32
           uv build --out-dir dist python/laminardb_process
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A second run completes an upload that stopped halfway.
+          skip-existing: true
 
   # ============================================
   # Update Compatibility Manifest
