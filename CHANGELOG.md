@@ -48,6 +48,11 @@
 - Process functions: the image `laminardb/laminardb-process-worker`, a base for images with a Python
   handler, and `processFunctions` in the Helm chart, which runs such an image as a sidecar on
   Kubernetes 1.29 or newer.
+- Process functions: the Python package `laminardb-process` is on PyPI, for Python 3.11 and later. A
+  handler can be a `ProcessFunction` class that declares its schemas, key, timers and limits.
+  `laminardb-process build handler.py` writes its manifest, so no Rust is needed, and
+  `laminardb_process.testing.ProcessHarness` runs it in a unit test. See
+  [the guide](python/laminardb_process/README.md).
 - Process functions: metrics for worker calls (`process_worker_call_seconds`,
   `process_worker_calls_in_flight`, `process_worker_resent_calls_total`), worker restarts
   (`process_worker_restarts_total`), and the keys and timers held (`process_keys`, `process_timers`).
@@ -78,7 +83,8 @@
   and a configuration that still has `function` is refused. Cluster nodes that name different
   functions therefore do not run together. In Rust, `LocalPythonWorkerConfig` no longer has
   `function`, and `ProcessRuntime::RemotePython` holds the name, so `ProcessRuntime` is not `Copy`.
-- Process functions: a worker that you start yourself needs `--handler-file handler.py` instead of
+- Process functions: a worker that you start yourself is now `laminardb-process run`, in place of
+  `laminardb-process-worker`, and needs `--handler-file handler.py` instead of
   `--handler module:callable`. It always checks the digest of the file, and loads it as a top-level
   module, so a handler inside a package needs absolute imports.
 - Process functions: a checkpoint no longer binds the handler. After a stop (in a cluster, of every

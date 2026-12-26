@@ -131,10 +131,6 @@ jobs:
           python -m pip install -r python/laminardb_process/requirements.lock
           python -m pip install --no-deps ./python/laminardb_process
 
-      - name: Python process worker tests
-        if: runner.os == 'Linux'
-        run: python -m unittest discover -s python/laminardb_process/tests -p 'test_*.py'
-
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libelf-dev zlib1g-dev libcurl4-openssl-dev cmake pkg-config libsasl2-dev libclang-dev libudev-dev mold protobuf-compiler
@@ -169,6 +165,45 @@ jobs:
       - name: Run doc tests
         if: runner.os == 'Linux'
         run: cargo test --doc --workspace
+
+  # ============================================
+  # Python Process SDK
+  # ============================================
+  # Installs the wheel as a user does, with the oldest and the newest dependencies it allows.
+  process-sdk:
+    name: Python process SDK (${{ matrix.python }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: '3.11', versions: '--resolution lowest' }
+          - { os: ubuntu-latest, python: '3.13', versions: '--constraint python/laminardb_process/requirements.lock' }
+          - { os: ubuntu-latest, python: '3.14' }
+          - { os: windows-latest, python: '3.14' }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the wheel
+        run: |
+          python -m pip install uv==0.11.32
+          uv build --wheel --out-dir dist python/laminardb_process
+          uv pip install --system ${{ matrix.versions }} dist/*.whl
+      - name: Tests
+        run: |
+          python -m unittest discover -s python/laminardb_process/tests -p 'test_*.py'
+          python -m unittest discover -s examples/process_account -p 'test_*.py'
+      - name: Lint and types
+        if: runner.os == 'Linux' && matrix.python == '3.14'
+        run: |
+          uvx ruff@0.17.8 check --config python/laminardb_process/pyproject.toml \
+            python/laminardb_process examples/process_python examples/process_account
+          cd python/laminardb_process && uvx mypy@2.5.0
 
   # ============================================
   # PostgreSQL CDC Compatibility
@@ -862,7 +897,7 @@ jobs:
   # ============================================
   ci-success:
     name: CI Success
-    needs: [fmt, clippy, build-and-test, postgres-cdc-integration, mongodb-cdc-integration, rabbitmq-integration, nats-integration, features, iceberg-integration, files-object-store-integration, iceberg-source-exactly-once, process-function-kafka, dependency-generations, msrv, docs, audit, deny, soak-contract-scaffold]
+    needs: [fmt, clippy, build-and-test, process-sdk, postgres-cdc-integration, mongodb-cdc-integration, rabbitmq-integration, nats-integration, features, iceberg-integration, files-object-store-integration, iceberg-source-exactly-once, process-function-kafka, dependency-generations, msrv, docs, audit, deny, soak-contract-scaffold]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -871,6 +906,7 @@ jobs:
           if [[ "${{ needs.fmt.result }}" != "success" ]] || \
              [[ "${{ needs.clippy.result }}" != "success" ]] || \
              [[ "${{ needs.build-and-test.result }}" != "success" ]] || \
+             [[ "${{ needs.process-sdk.result }}" != "success" ]] || \
              [[ "${{ needs.postgres-cdc-integration.result }}" != "success" ]] || \
              [[ "${{ needs.mongodb-cdc-integration.result }}" != "success" ]] || \
              [[ "${{ needs.nats-integration.result }}" != "success" ]] || \

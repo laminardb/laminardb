@@ -239,7 +239,7 @@ fn python_end_to_end(criterion: &mut Criterion) {
         let (db, worker) = runtime.block_on(async {
             let worker = LocalPythonWorker::start(LocalPythonWorkerConfig {
                 python: python.clone().into(),
-                manifest: example.join("manifest.json"),
+                manifest: example.join("handler.manifest.json"),
                 handler_file: example.join("handler.py"),
                 python_paths: vec![repository.join("python/laminardb_process")],
                 max_in_flight: 2,

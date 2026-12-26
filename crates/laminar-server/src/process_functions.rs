@@ -353,7 +353,7 @@ mod tests {
     async fn a_new_wait_does_not_restart_the_outage_of_an_external_worker() {
         const OUTAGE_LIMIT: Duration = Duration::from_millis(100);
         let mut descriptor = ProcessFunctionDescriptor::from_manifest_json(include_bytes!(
-            "../../../examples/process_python/manifest.json"
+            "../../../examples/process_python/handler.manifest.json"
         ))
         .unwrap();
         descriptor.runtime = ProcessRuntime::RemoteRust;

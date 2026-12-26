@@ -375,7 +375,7 @@ The main GitHub Actions workflows that test, build and publish the artefacts abo
 | Workflow | File | Triggers | Purpose |
 |---|---|---|---|
 | CI | `ci.yml` | push, pull request | Format, clippy, tests, MSRV, feature matrix |
-| Release | `release.yml` | `v*` tags | CI and fault soak, six release archives, `SHA256SUMS`, GitHub release, crates.io publication, `compatibility.json` pull request |
+| Release | `release.yml` | `v*` tags | CI and fault soak, six release archives, `SHA256SUMS`, GitHub release, crates.io publication, `laminardb-process` on PyPI, `compatibility.json` pull request |
 | Docker | `docker.yml` | push to `main`, `v*` tags, pull request, manual | Multi-arch images of the server (SBOM, Trivy scan) and the Python process worker to Docker Hub and GHCR |
 | Helm lint | `helm-lint.yml` | push or pull request touching `deploy/helm/**` | Lint and render the chart with each `ci/*.yaml` file |
 | Documentation | `docs.yml` | push to `main` (docs, code, site, examples, chart), release published, Docker workflow finished for a tag, manual | Site, API documentation and the Helm repository at `/charts` on GitHub Pages |

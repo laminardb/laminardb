@@ -1,24 +1,66 @@
 [build-system]
-requires = ["setuptools==84.0.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "laminardb-process"
-version = "0.1.0"
-description = "Python worker for LaminarDB stateful process functions"
+version = "0.46.1"
+description = "Stateful process functions for LaminarDB, written in Python"
+readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.13,<3.14"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "LaminarDB Contributors" }]
+keywords = ["laminardb", "streaming", "stream-processing", "stateful", "arrow"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
 dependencies = [
-    "grpcio==1.84.0",
-    "protobuf==7.36.2",
-    "pyarrow==23.0.1",
-    "numpy==2.4.0",
-    "typing-extensions==4.16.0",
+    "grpcio>=1.60",
+    "protobuf>=6.31.1,<8",
+    "pyarrow>=18",
 ]
 
+[project.urls]
+Homepage = "https://laminardb.io"
+Documentation = "https://github.com/laminardb/laminardb/tree/main/python/laminardb_process#readme"
+Repository = "https://github.com/laminardb/laminardb"
+Changelog = "https://github.com/laminardb/laminardb/blob/main/CHANGELOG.md"
+Issues = "https://github.com/laminardb/laminardb/issues"
+
 [project.scripts]
-laminardb-process-worker = "laminardb_process.worker:main"
+laminardb-process = "laminardb_process.__main__:main"
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["laminardb_process*"]
+include = ["laminardb_process"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["*_pb2.py", "*_pb2.pyi"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "UP"]
+# The columns of a batch have one length.
+ignore = ["B905"]
+
+[tool.mypy]
+packages = ["laminardb_process"]
+python_version = "3.11"
+strict = true
+# Values of the untyped libraries below come back as Any.
+warn_return_any = false
+
+[[tool.mypy.overrides]]
+module = ["google.protobuf.*", "grpc.*", "pyarrow.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "laminardb_process.process_worker_pb2"
+ignore_errors = true
