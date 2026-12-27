@@ -4,13 +4,13 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema};
 use laminar_connectors::config::{encode_arrow_schema_ipc, ConnectorConfig};
 use laminar_connectors::registry::ConnectorRegistry;
 use laminar_connectors::schema::resolution::SchemaOrigin;
-use mongodb::bson::doc;
+use mongodb::bson::{doc, Bson};
 
 async fn database() -> mongodb::Database {
     let uri = std::env::var("LAMINAR_SCHEMA_TEST_MONGO").expect("set LAMINAR_SCHEMA_TEST_MONGO");
@@ -115,6 +115,55 @@ async fn empty_closed_validator_resolves_lookup_and_collection_replacement_is_fe
         .unwrap_err()
         .to_string()
         .contains("identity"));
+}
+
+#[tokio::test]
+#[ignore = "requires LAMINAR_SCHEMA_TEST_MONGO"]
+async fn a_lookup_reads_a_declared_field_that_the_validator_types_as_decimal() {
+    let database = database().await;
+    let name = "schema_lookup_decimal";
+    let _ = database
+        .collection::<mongodb::bson::Document>(name)
+        .drop()
+        .await;
+    database
+        .create_collection(name)
+        .validator(doc! {"$jsonSchema":{"required":["_id","price"],"properties":{"_id":{"bsonType":"long"},"price":{"bsonType":"decimal"}}}})
+        .await
+        .unwrap();
+    database
+        .collection(name)
+        .insert_one(doc! {"_id":7_i64,"price":Bson::Decimal128("19.99".parse().unwrap())})
+        .await
+        .unwrap();
+    let mut config = config("mongodb", name);
+    config.set("_primary_key_columns", "_id");
+    let declared = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Int64, false),
+        Field::new("price", DataType::Float64, true),
+    ]));
+    let lookup = registry()
+        .create_lookup_source(config, Some(Arc::clone(&declared)))
+        .await
+        .unwrap()
+        .unwrap();
+    let keys = RowConverter::new(vec![SortField::new(DataType::Int64)])
+        .unwrap()
+        .convert_columns(&[Arc::new(Int64Array::from(vec![7]))])
+        .unwrap();
+    let rows = lookup
+        .query_batch(&[keys.row(0).as_ref()], &[], &[])
+        .await
+        .unwrap();
+    let expected = RecordBatch::try_new(
+        declared,
+        vec![
+            Arc::new(Int64Array::from(vec![7])),
+            Arc::new(Float64Array::from(vec![19.99])),
+        ],
+    )
+    .unwrap();
+    assert_eq!(rows, [Some(expected)]);
 }
 
 #[tokio::test]

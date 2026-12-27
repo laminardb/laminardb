@@ -82,10 +82,22 @@ fn reader_schema(
                 }
                 continue;
             };
-            let (kind, nullable) = property_type(property, is_required(field.name()))?;
-            let same_type = kind == *field.data_type()
-                || (kind == DataType::Utf8 && field.data_type() == &DataType::LargeUtf8);
-            if !same_type || (nullable && !field.is_nullable()) {
+            let (bson_type, nullable) = property_type(property, is_required(field.name()))?;
+            let readable = match (bson_type, field.data_type()) {
+                // A number column reads a decimal that it cannot hold as NULL. A text column that
+                // is NOT NULL may be the key, which never equals a decimal.
+                (
+                    "decimal",
+                    DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float64
+                    | DataType::Utf8
+                    | DataType::LargeUtf8,
+                ) => field.is_nullable(),
+                ("string", DataType::LargeUtf8) => true,
+                (_, declared) => column_type(bson_type)? == *declared,
+            };
+            if !readable || (nullable && !field.is_nullable()) {
                 return Err(ConnectorError::SchemaMismatch(format!(
                     "MongoDB validator cannot establish the declared type/nullability for '{}'",
                     field.name()
@@ -102,14 +114,15 @@ fn reader_schema(
     let fields = properties
         .into_iter()
         .map(|(name, property)| {
-            let (kind, nullable) = property_type(property, is_required(name))?;
-            Ok(Field::new(name, kind, nullable))
+            let (bson_type, nullable) = property_type(property, is_required(name))?;
+            Ok(Field::new(name, column_type(bson_type)?, nullable))
         })
         .collect::<Result<Vec<_>, ConnectorError>>()?;
     validate_reader(Arc::new(Schema::new(fields)))
 }
 
-fn property_type(property: &Bson, required: bool) -> Result<(DataType, bool), ConnectorError> {
+/// The one BSON type of a field's values, and whether the field can be null or missing.
+fn property_type(property: &Bson, required: bool) -> Result<(&str, bool), ConnectorError> {
     let property = property.as_document().ok_or_else(unsupported)?;
     if property
         .keys()
@@ -132,15 +145,18 @@ fn property_type(property: &Bson, required: bool) -> Result<(DataType, bool), Co
     if kinds.len() != 1 {
         return Err(unsupported());
     }
-    let kind = match *kinds[0] {
-        "int" => DataType::Int32,
-        "long" => DataType::Int64,
-        "double" => DataType::Float64,
-        "bool" => DataType::Boolean,
-        "string" => DataType::Utf8,
-        _ => return Err(unsupported()),
-    };
-    Ok((kind, !required || types.contains(&"null")))
+    Ok((*kinds[0], !required || types.contains(&"null")))
+}
+
+fn column_type(bson_type: &str) -> Result<DataType, ConnectorError> {
+    match bson_type {
+        "int" => Ok(DataType::Int32),
+        "long" => Ok(DataType::Int64),
+        "double" => Ok(DataType::Float64),
+        "bool" => Ok(DataType::Boolean),
+        "string" => Ok(DataType::Utf8),
+        _ => Err(unsupported()),
+    }
 }
 
 fn validate_reader(schema: SchemaRef) -> Result<SchemaRef, ConnectorError> {
@@ -167,7 +183,7 @@ fn validate_reader(schema: SchemaRef) -> Result<SchemaRef, ConnectorError> {
 }
 
 fn unsupported() -> ConnectorError {
-    ConnectorError::FeatureUnsupported("MongoDB lookup metadata discovery needs a flat closed $jsonSchema with one supported bsonType per field; ObjectId, nested/heterogeneous fields and complex predicates need an explicit supported projection. Keys remain separately declared and index-validated".into())
+    ConnectorError::FeatureUnsupported("MongoDB lookup metadata discovery needs a flat closed $jsonSchema with one supported bsonType per field; ObjectId, decimal, nested/heterogeneous fields and complex predicates need an explicit supported projection. Keys remain separately declared and index-validated".into())
 }
 
 #[cfg(test)]
@@ -199,5 +215,30 @@ mod tests {
             explicit
         );
         assert!(reader_schema(&doc! {"$jsonSchema":{"additionalProperties":false,"properties":{"id":{"bsonType":["long","string"]}}}}, None).is_err());
+        assert!(reader_schema(&doc! {"$jsonSchema":{"additionalProperties":false,"properties":{"price":{"bsonType":"decimal"}}}}, None).is_err());
+    }
+
+    #[test]
+    fn a_declared_column_must_fit_the_type_that_the_validator_gives() {
+        fn accepts(bson_type: impl Into<Bson>, column: DataType, nullable: bool) -> bool {
+            let validator = doc! {"$jsonSchema":{"required":["value"],"properties":{"value":{"bsonType":bson_type.into()}}}};
+            let explicit = Schema::new(vec![Field::new("value", column, nullable)]);
+            reader_schema(&validator, Some(Arc::new(explicit))).is_ok()
+        }
+        for column in [
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Utf8,
+            DataType::LargeUtf8,
+        ] {
+            assert!(accepts("decimal", column.clone(), true), "{column}");
+            assert!(!accepts("decimal", column.clone(), false), "{column}");
+        }
+        assert!(!accepts("decimal", DataType::Boolean, true));
+        assert!(accepts("string", DataType::LargeUtf8, false));
+        assert!(!accepts(vec!["string", "null"], DataType::Utf8, false));
+        assert!(accepts("long", DataType::Int64, false));
+        assert!(!accepts("long", DataType::Float64, true));
     }
 }
