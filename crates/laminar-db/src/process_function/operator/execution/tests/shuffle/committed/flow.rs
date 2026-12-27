@@ -81,11 +81,12 @@ async fn a_checkpoint_takes_rows_of_a_blocked_send_from_behind_due_timers() {
     let drained = drain(&mut graphs, 116).await;
     assert!(activity_rows(&drained).iter().all(|row| row.0 != last_due));
 
-    let output = progress(&mut graphs, 116).await;
+    // The new watermark follows the rows, so a peer that has it has them all.
+    let output = progress(&mut graphs, 117).await;
     let mut rows = activity_rows(&output[1]);
     rows.retain(|row| row.0 == last_due);
     assert_eq!((rows[0].1.as_str(), rows[0].2), ("inactive", 1));
     let total = i64::try_from(sent).unwrap() + 1;
-    let rows = rows[1..].iter().map(|row| row.2);
-    assert!(rows.eq(2..=total));
+    let totals = rows[1..].iter().map(|row| row.2).collect::<Vec<_>>();
+    assert_eq!(totals, (2..=total).collect::<Vec<_>>());
 }

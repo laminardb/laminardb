@@ -83,8 +83,8 @@ async fn reach(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<RecordBatch>
     .unwrap()
 }
 
-/// Drain two nodes as a checkpoint does, until the second has all input of the first, which reached
-/// the watermark.
+/// Drain two nodes as a checkpoint does, until the second has the watermark of the first, and so the
+/// rows that were sent before it.
 async fn drain(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<RecordBatch> {
     tokio::time::timeout(DEADLINE, async {
         let mut output = Vec::new();
