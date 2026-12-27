@@ -696,7 +696,7 @@ url = "s3://my-bucket/laminardb/prod"</code></pre></div>
 <tr><td class="field-name"><code>cache.ttl</code></td><td><code>"300s"</code></td><td>On-demand cache entry lifetime, in whole seconds.</td></tr>
 </tbody></table></div>
 <h3 id="process-functions">[[process_function]]</h3>
-<p>Binds one source to a Python process function with engine-owned keyed state and timers. At most 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once is refused. In a cluster every node needs the same entry and runs the function for the keys it owns. The server runs the Python worker and restarts it (<code>handler_file</code>), or connects to one that you run and restart beside it (<code>endpoint</code>). It sends the calls of a lost worker to the next one.</p>
+<p>Binds one source to a Python process function with engine-owned keyed state and timers. At most 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka, and exactly-once also a source and sinks that are certified for it. In a cluster every node needs the same entry and runs the function for the keys it owns. The server runs the Python worker and restarts it (<code>handler_file</code>), or connects to one that you run and restart beside it (<code>endpoint</code>). It sends the calls of a lost worker to the next one.</p>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Key</th>

@@ -2,6 +2,7 @@ use super::open_call::StepRows;
 use super::restoration::MAX_OPERATOR_FRAME_BYTES;
 use super::results::halt_unless_recoverable;
 use super::step_output::StepOutput;
+use super::waiting_rows::WAITING_BUDGET_DIVISOR;
 use super::{KeyedStateSize, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator::capability::{OperatorCapability, OperatorImplementation};
@@ -27,10 +28,10 @@ impl GraphOperator for ProcessFunctionOperator {
         let (prepared, retired) = (0, 0);
         #[cfg(feature = "cluster")]
         let live = self
-            .live_bytes
+            .keyed_bytes()
             .saturating_add(self.cluster_retained_bytes());
         #[cfg(not(feature = "cluster"))]
-        let live = self.live_bytes;
+        let live = self.keyed_bytes();
         Some(ManagedStateAccountingSnapshot {
             live,
             prepared,
@@ -82,8 +83,8 @@ impl GraphOperator for ProcessFunctionOperator {
                 "process startup assignment requires fresh or restored state".into(),
             ));
         }
-        for (slot, state) in self.state.iter().enumerate() {
-            if state.is_empty() {
+        for (slot, keys) in self.vnodes.iter().enumerate() {
+            if keys.is_empty() {
                 continue;
             }
             let vnode = u32::try_from(slot)
@@ -136,7 +137,7 @@ impl GraphOperator for ProcessFunctionOperator {
             let shuffle =
                 super::execution::shuffle::ProcessShuffle::new(&authority, &self.shuffle)?;
             if self
-                .live_bytes
+                .keyed_bytes()
                 .saturating_add(self.cluster_retained_bytes())
                 .saturating_add(shuffle.retained_bytes())
                 > self.graph_budget
@@ -214,24 +215,25 @@ impl GraphOperator for ProcessFunctionOperator {
             .shuffle
             .active()
             .map_or(input, super::execution::shuffle::ProcessShuffle::frontier);
-        // The graph can offer a frontier whose input still waits for a step. A waiting row behind
+        // The graph can offer a frontier whose input still waits for a step. A queued row behind
         // the applied watermark will be dropped, so the output may go as far as that watermark.
-        let mut output =
-            input.with_watermark_ceiling(Some(self.applied_watermark_ms().unwrap_or(i64::MIN)));
+        let reached_ms = self.applied_watermark_ms().unwrap_or(i64::MIN);
+        #[cfg(feature = "process-remote")]
+        let reached_ms = match &self.remote {
+            // Rows that waited arrived behind an earlier watermark, and their output is still to come.
+            Some(remote) => remote
+                .rows_watermark_us()
+                .map_or(reached_ms, |us| reached_ms.min(us.div_euclid(1_000))),
+            None => reached_ms,
+        };
+        let mut output = input.with_watermark_ceiling(Some(reached_ms));
         output.idle &= self.wants_input();
-        if let Some(timer) = self.next_due_timer() {
-            // Below the row's own time, so that a timer downstream cannot fire ahead of it.
-            output = output.held_at(Some(timer.at_us.saturating_sub(1).div_euclid(1_000)));
-        }
-        output
+        output.held_at(self.due_work_hold_ms())
     }
 
     fn deferred_work_is_runnable(&self) -> bool {
         if !self.step_pending() {
-            return !self.backlog.is_empty() || self.has_due_timer();
-        }
-        if self.rows_behind_timers.is_some() && !self.worker_pending() {
-            return true;
+            return !self.backlog.is_empty() || self.has_due_work();
         }
         #[cfg(feature = "cluster")]
         if self
@@ -249,20 +251,20 @@ impl GraphOperator for ProcessFunctionOperator {
     }
 
     fn wants_input(&self) -> bool {
-        !self.has_unfinished_step() && !self.timers_go_first()
+        !self.has_unfinished_step() && !self.due_work_goes_first()
     }
 
-    /// Timers that are due are part of the state, so a cut may leave them unfired.
+    /// Due timers and the rows that wait for them are part of the state, so a cut may leave them.
     fn checkpoint_drain_pending(&self) -> bool {
         self.has_unfinished_step()
     }
 
-    fn drain_waits_for_timers(&self) -> bool {
-        self.rows_behind_timers.is_some()
-    }
-
     fn set_execution_mode(&mut self, mode: GraphExecutionMode) {
         self.draining = mode.is_checkpoint_pass();
+    }
+
+    fn set_free_managed_state(&mut self, bytes: usize) {
+        self.max_waiting_bytes = self.waiting_bytes.saturating_add(bytes) / WAITING_BUDGET_DIVISOR;
     }
 
     fn advances_frontier_without_input(&self) -> bool {
@@ -369,11 +371,11 @@ impl GraphOperator for ProcessFunctionOperator {
         let mut remaining = max_capture_bytes;
         let mut captured = Vec::with_capacity(required_vnodes.len());
         for &vnode in required_vnodes {
-            let state = self.state.get(vnode as usize).ok_or_else(|| {
+            let keys = self.vnodes.get(vnode as usize).ok_or_else(|| {
                 DbError::Checkpoint("process checkpoint requested invalid vnode".into())
             })?;
             let max_bytes = usize::try_from(remaining).unwrap_or(usize::MAX);
-            let bytes = self.frame_codec().encode(vnode, state, max_bytes)?;
+            let bytes = self.frame_codec().encode(vnode, keys, max_bytes)?;
             remaining = remaining
                 .checked_sub(u64::try_from(bytes.capacity()).unwrap_or(u64::MAX))
                 .ok_or_else(|| {
@@ -408,35 +410,21 @@ impl GraphOperator for ProcessFunctionOperator {
                 "process restore vnode domain mismatch".into(),
             ));
         }
-        let state_limit = self
-            .descriptor
-            .limits
-            .max_state_bytes
-            .min(self.graph_budget);
-        #[cfg(feature = "cluster")]
-        let state_limit = state_limit.min(
-            self.graph_budget
-                .saturating_sub(self.cluster_retained_bytes()),
-        );
-        let remaining_state_bytes = state_limit.checked_sub(self.live_bytes).ok_or_else(|| {
-            DbError::Checkpoint("process restored state exceeds its budget".into())
-        })?;
-        if !self.state[vnode as usize].is_empty() {
+        if !self.vnodes[vnode as usize].is_empty() {
             return Err(DbError::Checkpoint("process vnode restored twice".into()));
         }
-        let restored = self.decode_vnode(vnode, bytes, remaining_state_bytes)?;
-        let key_count = self.key_count + restored.state.len();
-        let timer_count = self.timer_count + restored.due.len();
-        if key_count > self.descriptor.limits.max_keys
-            || timer_count > self.descriptor.limits.max_timers
-        {
-            return Err(DbError::Checkpoint(
-                "process restored state or timer budget exceeded".into(),
-            ));
-        }
+        let available_bytes = self.graph_budget.saturating_sub(self.keyed_bytes());
+        #[cfg(feature = "cluster")]
+        let available_bytes = available_bytes.saturating_sub(self.cluster_retained_bytes());
+        let restored = self.decode_vnode(vnode, bytes, available_bytes, self.watermark_us)?;
+        let state_bytes = self.state_bytes + restored.state_bytes;
+        let key_count = self.key_count + restored.keys.state.len();
+        let timer_count = self.timer_count + restored.timer_count;
+        self.check_restored_limits(state_bytes, key_count, timer_count)?;
         self.due.extend(restored.due);
-        self.state[vnode as usize] = restored.state;
-        self.live_bytes += restored.live_bytes;
+        self.vnodes[vnode as usize] = restored.keys;
+        self.state_bytes = state_bytes;
+        self.waiting_bytes += restored.waiting_bytes;
         self.key_count = key_count;
         self.timer_count = timer_count;
         Ok(())
@@ -473,12 +461,9 @@ impl ProcessFunctionOperator {
         (self.watermark_us != i64::MIN).then(|| self.watermark_us.div_euclid(1_000))
     }
 
-    fn worker_pending(&self) -> bool {
-        #[cfg(feature = "process-remote")]
-        if let Some(remote) = &self.remote {
-            return remote.is_pending();
-        }
-        false
+    /// What the function keeps for its keys: state, timers and waiting rows.
+    pub(super) fn keyed_bytes(&self) -> usize {
+        self.state_bytes.saturating_add(self.waiting_bytes)
     }
 
     /// Whether input the graph handed over is not applied yet, or a call has not returned.
@@ -501,7 +486,11 @@ impl ProcessFunctionOperator {
 
     /// Whether rows handed to the handler's step are not applied yet.
     pub(super) fn is_applying(&self) -> bool {
-        self.worker_pending() || self.rows_behind_timers.is_some()
+        #[cfg(feature = "process-remote")]
+        if let Some(remote) = &self.remote {
+            return remote.is_pending();
+        }
+        false
     }
 
     /// Apply one step's input. In a distributed assignment, first send each row to its key's owner.
@@ -529,10 +518,11 @@ impl ProcessFunctionOperator {
     ) -> Result<Vec<RecordBatch>, DbError> {
         let rows = if self.is_applying() {
             None
+        } else if let Some(arrived) = self.on_time_rows(input)? {
+            self.has_applied_rows = true;
+            self.keep_rows_behind_timers(arrived)?
         } else {
-            let rows = self.on_time_rows(input)?;
-            self.has_applied_rows |= rows.is_some();
-            self.hold_rows_behind_timers(rows, frontier)
+            self.release_waiting_rows()?
         };
         #[cfg(feature = "process-remote")]
         if matches!(&self.handler, ProcessHandler::Remote(_)) {
@@ -550,15 +540,6 @@ impl ProcessFunctionOperator {
         frontier: InputFrontier,
         output: &mut StepOutput,
     ) -> Result<(), DbError> {
-        if self.rows_behind_timers.is_some() {
-            self.fire_due_timers(output)?;
-            if let Some(released) = self.release_rows_behind_timers() {
-                self.process_rows(&released.rows, output)?;
-                self.advance_watermark(released.frontier);
-            }
-            // The callback limit covers the whole step, so the next one fires what became due.
-            return Ok(());
-        }
         if let Some(rows) = rows {
             self.process_rows(&rows, output)?;
         }

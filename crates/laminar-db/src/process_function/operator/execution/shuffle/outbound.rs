@@ -186,7 +186,7 @@ impl ProcessShuffle {
         };
         if self
             .retained_bytes()
-            .saturating_add(operator.live_bytes)
+            .saturating_add(operator.keyed_bytes())
             .saturating_add(retained_bytes)
             .saturating_add(send_bytes)
             > graph_budget
@@ -236,7 +236,7 @@ impl ProcessShuffle {
             ));
         };
         let available = graph_budget
-            .checked_sub(operator.live_bytes)
+            .checked_sub(operator.keyed_bytes())
             .and_then(|bytes| bytes.checked_sub(self.retained_bytes()))
             .and_then(|bytes| bytes.checked_sub(input_bytes))
             .ok_or_else(budget_error)?;

@@ -410,8 +410,9 @@ Each structured table becomes one SQL statement, so anything here can also be wr
 ### [[process_function]] {#process-functions}
 
 Binds one source to a Python process function with engine-owned keyed state and timers. At most
-32 entries. At-least-once needs a connector source that can be replayed, such as Kafka; exactly-once
-is refused. In a cluster every node needs the same entry and runs the function for the keys it owns.
+32 entries. At-least-once needs a connector source that can be replayed, such as Kafka, and
+exactly-once also a source and sinks that are certified for it. In a cluster every node needs the
+same entry and runs the function for the keys it owns.
 The server runs the Python worker and restarts it (`handler_file`), or connects to one that you run
 and restart beside it (`endpoint`). It sends the calls of a lost worker to the next one.
 

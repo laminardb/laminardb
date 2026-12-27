@@ -120,18 +120,22 @@ state and timers of the rows, which it names by their position in the call. The 
 arrival order, and a handler that gets several of them carries the key's state from one to the next.
 The [account activity example](examples/process_account.rs) shows a complete handler.
 
-`AtLeastOnce` delivery needs checkpoints on durable storage, a durable sink if one is configured,
-and an append-only connector source that can be replayed from a checkpoint, such as Kafka or
-`FILES`. A source that the application pushes rows into works only with `BestEffort`. In a cluster
+`AtLeastOnce` and `ExactlyOnce` delivery need checkpoints on durable storage, a durable sink if one
+is configured, and an append-only connector source that can be replayed from a checkpoint, such as
+Kafka or `FILES`. `ExactlyOnce` also needs a source and sinks that are certified for it, which
+[delivery guarantees](../../docs/DELIVERY_GUARANTEES.md) lists. A source that the application pushes
+rows into works only with `BestEffort`. In a cluster
 each node runs the function for the keys it owns, over any such source that a cluster can place, and
 every node must register the same handler with the same limits. To change them, stop every node and
 start them all with the new version, which continues the state.
 
 After a crash the function's state and timers are restored and the input after the checkpoint is
-replayed, so an output row can be published again. A handler that reads a clock, a random number or
-an external service can publish a different row the second time. The replay decides again which rows
-are late, so give the watermark a delay that covers the disorder between partitions or files.
-`ExactlyOnce` is refused. See the
+replayed. With `AtLeastOnce` an output row can then be published again, and a handler that reads a
+clock, a random number or an external service can publish a different row the second time. With
+`ExactlyOnce` the sinks publish the output of a checkpoint once it has committed, and never what a
+failed attempt produced, whatever the handler reads. Two things are the same in both: what a handler
+itself writes to another system can repeat, and the replay decides again which rows are late, so give
+the watermark a delay that covers the disorder between partitions or files. See the
 [Python worker package](../../python/laminardb_process/README.md) and the
 [account activity example](../../examples/process_account).
 
@@ -157,19 +161,19 @@ row older than its own watermark counts it in `process_late_rows_total{operator}
 
 The timers of a key fire in event-time order once the watermark reaches them. Those that are due fire before the
 next step takes rows. A checkpoint does not wait for them: it keeps them in the state, and they fire
-after it or after a restart from it. Rows that the function had already taken are applied before the
-checkpoint, each one after the due timers of its own key.
+after it or after a restart from it. A row that the function had already taken is applied before the
+checkpoint, unless a timer of its key is due: the checkpoint then keeps the row too, and it is applied
+after that timer.
 
 - A row may set a timer at any time. A time behind the watermark becomes the watermark. The timer
   fires after the rows of the same step, so a later one of them can still replace or cancel it.
 - A timer callback may set a timer only later than its own time. A periodic timer therefore fires
   once for every period that the watermark passes. After a long gap in event time, sources pause
-  until those callbacks have run. A checkpoint in that time waits only for the callbacks of keys
-  with rows already taken. Should these take more than half of its remaining time, a checkpoint
-  outside a cluster is skipped: it counts in `checkpoints_failed_total` and stays due. In a cluster
-  it fails if they outlast its timeout, and the pipeline restarts from the previous one. Keep
-  `event_time_max_future_skew` above zero: zero lets a single row with a wrong, far-future time
-  start a catch-up that hardly ends.
+  until those callbacks have run. Checkpoints go on in that time, until the rows that they keep take
+  a quarter of the managed-state budget that the pipeline leaves free. A checkpoint then waits for
+  the callbacks, and if they outlast its timeout, the pipeline restarts from the previous one. Keep
+  `event_time_max_future_skew` above zero: zero lets a single row with a wrong, far-future time start
+  a catch-up that hardly ends.
 
 The watermark of a function in a cluster is the lowest of all nodes that read the source. A node whose
 partitions are all idle does not hold it back. When keys move between running nodes, the function

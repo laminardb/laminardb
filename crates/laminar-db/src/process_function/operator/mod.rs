@@ -4,17 +4,18 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, SchemaRef};
 use laminar_core::state::PartitionKeyCodecV1;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use self::input::InputBacklog;
-use self::keyed_state::{KeyState, StateCodec};
+use self::keyed_state::{KeyState, RowCodec, VnodeKeys};
 use self::open_call::{OpenCall, OpenKey, StepRows};
 pub(crate) use self::record_errors::DroppedInputCounters;
 use self::record_errors::SKIP_WARNING_INTERVAL;
 use self::step_output::StepOutput;
-use self::timers::{DueTimer, KeyTimers, RowsBehindTimers};
+use self::timers::{DueWork, KeyTimers};
 use self::vnode_frame::VnodeFrameCodec;
+use self::waiting_rows::WAITING_ROW_CHARGE;
+use super::schema::null_row_bytes;
 use super::{NativeProcessFunction, ProcessFunctionDescriptor, ProcessHandler, ProcessRuntime};
 use crate::error::DbError;
 use crate::log_throttle::LogThrottle;
@@ -48,16 +49,16 @@ pub(crate) struct ProcessFunctionOperator {
     #[cfg(feature = "process-remote")]
     remote: Option<remote::RemoteExecution>,
     key_codec: PartitionKeyCodecV1,
-    state_codec: StateCodec,
+    state_codec: RowCodec,
+    input_codec: RowCodec,
     frame_schema: SchemaRef,
     key_indices: Vec<usize>,
     time_index: usize,
     output_time_index: usize,
     vnode_count: NonZeroU32,
-    state: Vec<FxHashMap<Vec<u8>, KeyState>>,
-    due: BTreeSet<DueTimer>,
+    vnodes: Vec<VnodeKeys>,
+    due: BTreeSet<DueWork>,
     backlog: InputBacklog,
-    rows_behind_timers: Option<RowsBehindTimers>,
     /// A checkpoint is draining this operator.
     draining: bool,
     /// Set for good by the first on-time row.
@@ -65,7 +66,11 @@ pub(crate) struct ProcessFunctionOperator {
     dropped_input: Option<DroppedInputCounters>,
     skip_warnings: LogThrottle,
     watermark_us: i64,
-    live_bytes: usize,
+    state_bytes: usize,
+    waiting_bytes: usize,
+    waiting_row_overhead: usize,
+    /// What waiting rows may take before a checkpoint's drain works them off.
+    max_waiting_bytes: usize,
     key_count: usize,
     timer_count: usize,
     graph_budget: usize,
@@ -130,11 +135,13 @@ impl ProcessFunctionOperator {
         let (key_codec, key_indices, time_index, output_time_index) =
             validate_descriptor(&descriptor)?;
         let state_contract_sha256 = descriptor.state_contract_sha256()?;
-        let state_codec = StateCodec::new(Arc::clone(&descriptor.state_schema))?;
+        let state_codec = RowCodec::new(Arc::clone(&descriptor.state_schema))?;
+        let input_codec = RowCodec::new(Arc::clone(&descriptor.input_schema))?;
         let count = usize::try_from(vnode_count.get()).map_err(|_| {
             DbError::Config("process function vnode count exceeds addressable memory".into())
         })?;
         Ok(Self {
+            waiting_row_overhead: WAITING_ROW_CHARGE + null_row_bytes(&descriptor.input_schema),
             descriptor,
             state_contract_sha256,
             handler,
@@ -143,20 +150,22 @@ impl ProcessFunctionOperator {
             key_codec,
             frame_schema: vnode_frame::frame_schema(state_codec.schema()),
             state_codec,
+            input_codec,
             key_indices,
             time_index,
             output_time_index,
             vnode_count,
-            state: (0..count).map(|_| FxHashMap::default()).collect(),
+            vnodes: (0..count).map(|_| VnodeKeys::default()).collect(),
             due: BTreeSet::new(),
             backlog: InputBacklog::default(),
-            rows_behind_timers: None,
             draining: false,
             has_applied_rows: false,
             dropped_input: None,
             skip_warnings: LogThrottle::every(SKIP_WARNING_INTERVAL),
             watermark_us: i64::MIN,
-            live_bytes: 0,
+            state_bytes: 0,
+            waiting_bytes: 0,
+            max_waiting_bytes: usize::MAX,
             key_count: 0,
             timer_count: 0,
             graph_budget: usize::MAX,
@@ -188,13 +197,9 @@ impl ProcessFunctionOperator {
         !self.has_applied_rows && !self.metadata_restored && self.watermark_us == i64::MIN
     }
 
-    fn state_for(&self, key: &[u8]) -> &KeyState {
-        let state = &self.state[self.vnode_for(key)];
-        state.get(key).unwrap_or(&NO_STATE)
-    }
-
     fn key_state(&self, open: &OpenKey) -> &KeyState {
-        self.state[open.vnode].get(&open.key).unwrap_or(&NO_STATE)
+        let state = &self.vnodes[open.vnode].state;
+        state.get(&open.key).unwrap_or(&NO_STATE)
     }
 
     fn vnode_for(&self, key: &[u8]) -> usize {
@@ -205,6 +210,7 @@ impl ProcessFunctionOperator {
         VnodeFrameCodec {
             keys: &self.key_codec,
             state: &self.state_codec,
+            input: &self.input_codec,
             schema: &self.frame_schema,
         }
     }
@@ -381,3 +387,4 @@ mod timers;
 #[cfg(feature = "cluster")]
 mod transition;
 mod vnode_frame;
+mod waiting_rows;

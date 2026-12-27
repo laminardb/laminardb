@@ -7,7 +7,7 @@ use arrow::buffer::ScalarBuffer;
 use arrow::row::Rows;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use super::timers::DueTimer;
+use super::timers::DueWork;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::process_function::{DueTimers, KeyedRows, ProcessCall};
@@ -17,6 +17,8 @@ pub(super) struct StepRows {
     pub(super) rows: RecordBatch,
     pub(super) keys: Rows,
     pub(super) event_times: ScalarBuffer<i64>,
+    /// The watermark that the rows arrived behind.
+    pub(super) watermark_us: i64,
 }
 
 /// A call whose result is not applied yet.
@@ -25,6 +27,7 @@ pub(super) struct OpenCall {
     /// The key of each state row.
     pub(super) keys: Vec<OpenKey>,
     pub(super) event_times: ScalarBuffer<i64>,
+    pub(super) watermark_us: i64,
 }
 
 pub(super) struct OpenKey {
@@ -82,12 +85,13 @@ impl ProcessFunctionOperator {
             }),
             keys,
             event_times: step.event_times.slice(range.start, range.len()),
+            watermark_us: step.watermark_us,
         })
     }
 
     /// `timers` holds at most one timer of each key.
-    pub(super) fn open_timers(&self, timers: Vec<DueTimer>) -> Result<OpenCall, DbError> {
-        let names = StringArray::from_iter_values(timers.iter().map(|timer| &timer.name));
+    pub(super) fn open_timers(&self, timers: Vec<DueWork>) -> Result<OpenCall, DbError> {
+        let names = StringArray::from_iter_values(timers.iter().map(|timer| &timer.timer_name));
         let firing_times = timers
             .iter()
             .map(|timer| timer.at_us)
@@ -95,7 +99,7 @@ impl ProcessFunctionOperator {
         let mut keys = Vec::with_capacity(timers.len());
         for timer in timers {
             let open = self.open_key(timer.key);
-            if self.key_state(&open).timers.get(&timer.name) != Some(&timer.at_us) {
+            if self.key_state(&open).timers.get(&timer.timer_name) != Some(&timer.at_us) {
                 return Err(DbError::StatefulOperatorPartialApply(
                     "process timer index disagrees with managed state".into(),
                 ));
@@ -116,6 +120,7 @@ impl ProcessFunctionOperator {
             }),
             keys,
             event_times: firing_times,
+            watermark_us: self.watermark_us,
         })
     }
 

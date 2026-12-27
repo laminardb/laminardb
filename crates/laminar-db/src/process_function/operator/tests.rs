@@ -7,6 +7,7 @@ use arrow::array::{Int64Array, RecordBatch};
 use arrow::compute::concat_batches;
 use prometheus::IntCounter;
 
+use super::waiting_rows::WAITING_BUDGET_DIVISOR;
 use super::{DroppedInputCounters, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator_graph::{GraphExecutionMode, GraphOperator, InputFrontier, OperatorCheckpoint};
@@ -75,6 +76,7 @@ struct Subject {
     runtime: &'static str,
     operator: ProcessFunctionOperator,
     dropped: DroppedInputCounters,
+    published_ms: i64,
 }
 
 impl Subject {
@@ -84,7 +86,27 @@ impl Subject {
             runtime,
             operator,
             dropped,
+            published_ms: i64::MIN,
         }
+    }
+
+    /// One step, whose output must not be late downstream.
+    async fn step(
+        &mut self,
+        batches: Vec<RecordBatch>,
+        watermark_ms: i64,
+    ) -> Result<Vec<RecordBatch>, DbError> {
+        let frontier = active(watermark_ms);
+        let output = self
+            .operator
+            .process_with_frontiers(&[batches], &[frontier])
+            .await?;
+        let published_us = self.published_ms.saturating_mul(1_000);
+        let is_on_time = event_times(&output).iter().all(|at| *at >= published_us);
+        assert!(is_on_time, "{}: behind {published_us}", self.runtime);
+        let published = self.operator.output_frontier(frontier).watermark;
+        self.published_ms = self.published_ms.max(published.unwrap_or(i64::MIN));
+        Ok(output)
     }
 
     async fn each(binding: ProcessFunctionDescriptor, period_us: i64) -> Vec<Self> {
@@ -140,14 +162,10 @@ impl Subject {
         batches: Vec<RecordBatch>,
         watermark_ms: i64,
     ) -> Result<Vec<RecordBatch>, DbError> {
-        let frontier = [active(watermark_ms)];
-        let mut output = self
-            .operator
-            .process_with_frontiers(&[batches], &frontier)
-            .await?;
+        let mut output = self.step(batches, watermark_ms).await?;
         tokio::time::timeout(STEP_DEADLINE, async {
             while !self.operator.wants_input() {
-                output.extend(self.operator.process_with_frontiers(&[], &frontier).await?);
+                output.extend(self.step(Vec::new(), watermark_ms).await?);
                 tokio::task::yield_now().await;
             }
             Ok(output)
@@ -160,20 +178,10 @@ impl Subject {
     async fn drain(&mut self, batches: Vec<RecordBatch>, watermark_ms: i64) -> Vec<RecordBatch> {
         self.operator
             .set_execution_mode(GraphExecutionMode::CheckpointDrain);
-        let frontier = [active(watermark_ms)];
-        let mut output = self
-            .operator
-            .process_with_frontiers(&[batches], &frontier)
-            .await
-            .unwrap();
+        let mut output = self.step(batches, watermark_ms).await.unwrap();
         tokio::time::timeout(STEP_DEADLINE, async {
             while self.operator.checkpoint_drain_pending() {
-                output.extend(
-                    self.operator
-                        .process_with_frontiers(&[], &frontier)
-                        .await
-                        .unwrap(),
-                );
+                output.extend(self.step(Vec::new(), watermark_ms).await.unwrap());
                 tokio::task::yield_now().await;
             }
         })
@@ -440,48 +448,6 @@ async fn due_timers_fire_before_the_next_input() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_step_that_releases_waiting_rows_keeps_the_callback_limit() {
-    let binding = ticking_descriptor(ProcessFunctionLimits {
-        max_timer_callbacks_per_step: 2,
-        ..ProcessFunctionLimits::default()
-    });
-    let mut operator = ProcessFunctionOperator::new(
-        binding,
-        Arc::new(Ticking {
-            period_us: SECOND_US,
-        }),
-        4,
-    )
-    .unwrap();
-    operator
-        .process_with_frontiers(&[vec![input_batch(&[("a", SECOND_US, 0)])]], &[active(0)])
-        .await
-        .unwrap();
-    // Only a drain takes a row while ticks are due. The row waits for the fifth, and the watermark
-    // that came with it then makes four more due.
-    let row = input_batch(&[("a", 0, 5_600_000)]);
-    let mut fired = Vec::new();
-    for (mode, input, watermark_ms) in [
-        (GraphExecutionMode::Normal, vec![], 5_500),
-        (GraphExecutionMode::CheckpointDrain, vec![row], 9_000),
-        (GraphExecutionMode::Normal, vec![], 9_000),
-        (GraphExecutionMode::Normal, vec![], 9_000),
-        (GraphExecutionMode::Normal, vec![], 9_000),
-    ] {
-        operator.set_execution_mode(mode);
-        let output = operator
-            .process_with_frontiers(&[input], &[active(watermark_ms)])
-            .await
-            .unwrap();
-        let ticks = event_times(&output)
-            .into_iter()
-            .filter(|at_us| at_us % SECOND_US == 0);
-        fired.push(ticks.count());
-    }
-    assert_eq!(fired, [2, 2, 1, 2, 2]);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpoint_keeps_due_timers_and_each_fires_once_after_it() {
     let binding = ticking_descriptor(ProcessFunctionLimits {
         max_timer_callbacks_per_step: 2,
@@ -524,43 +490,225 @@ async fn a_checkpoint_keeps_due_timers_and_each_fires_once_after_it() {
     }
 }
 
+/// Key, running count and time of each output row.
+fn counts(output: &[RecordBatch]) -> Vec<(String, i64, i64)> {
+    let rows = activity_rows(output).into_iter();
+    rows.map(|row| (row.0, row.2, row.4)).collect()
+}
+
+fn counts_of(output: &[(String, i64, i64)], key: &str) -> Vec<(i64, i64)> {
+    let rows = output.iter().filter(|row| row.0 == key);
+    rows.map(|row| (row.1, row.2)).collect()
+}
+
+/// Two keys, the first of which has five ticks due and the second none.
+async fn catching_up_beside_an_idle_key(subject: &mut Subject) {
+    let rows = [("late", SECOND_US, 0), ("quiet", NEVER_US, 0)];
+    subject.deliver(vec![input_batch(&rows)], 0).await.unwrap();
+    assert!(subject.drain(Vec::new(), 5_500).await.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_drain_applies_a_row_after_the_due_timers_of_its_key_alone() {
+async fn a_drain_applies_rows_at_once_but_those_behind_due_timers() {
+    let binding = ticking_descriptor(ProcessFunctionLimits::default());
+    let subjects = Subject::each(binding.clone(), SECOND_US).await;
+    let restored = Subject::each(binding, SECOND_US).await;
+    for (mut subject, mut restored) in subjects.into_iter().zip(restored) {
+        catching_up_beside_an_idle_key(&mut subject).await;
+        let rows = [("late", 0, 5_600_000), ("quiet", 0, 5_700_000)];
+        let drained = counts(&subject.drain(vec![input_batch(&rows)], 6_500).await);
+        assert_eq!(
+            drained,
+            [
+                ("quiet".to_string(), 2, 5_700_000),
+                ("quiet".to_string(), 2, 5_700_000)
+            ],
+            "{}",
+            subject.runtime
+        );
+
+        restored.restore(&mut subject);
+        for continued in [&mut subject, &mut restored] {
+            assert_eq!(
+                continued.operator.output_frontier(active(6_500)),
+                active(999),
+                "{}",
+                continued.runtime
+            );
+            let output = counts(&continued.deliver(Vec::new(), 6_500).await.unwrap());
+            assert_eq!(
+                counts_of(&output, "late"),
+                [
+                    (1, SECOND_US),
+                    (1, 2 * SECOND_US),
+                    (1, 3 * SECOND_US),
+                    (1, 4 * SECOND_US),
+                    (1, 5 * SECOND_US),
+                    (2, 5_600_000),
+                    (2, 5_600_000),
+                    (2, 6 * SECOND_US),
+                ],
+                "{}",
+                continued.runtime
+            );
+            assert_eq!(counts_of(&output, "quiet"), []);
+            assert_eq!(continued.operator.waiting_bytes, 0);
+            assert_eq!(continued.dropped.late_rows.get(), 0);
+            assert_eq!(
+                continued.operator.output_frontier(active(6_500)),
+                active(6_500)
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_does_not_wait_for_the_catch_up_of_another_key() {
     let binding = ticking_descriptor(ProcessFunctionLimits {
         max_timer_callbacks_per_step: 2,
         ..ProcessFunctionLimits::default()
     });
     for mut subject in Subject::each(binding, SECOND_US).await {
-        let first_ticks = [("a", SECOND_US, 0), ("b", SECOND_US, 0)];
-        subject
-            .deliver(vec![input_batch(&first_ticks)], 0)
-            .await
-            .unwrap();
-        subject.drain(Vec::new(), 5_500).await;
+        let rows = [("late", SECOND_US, 0), ("soon", 9 * SECOND_US, 0)];
+        subject.deliver(vec![input_batch(&rows)], 0).await.unwrap();
+        let row = vec![input_batch(&[("soon", 0, 9_600_000)])];
+        assert!(subject.drain(Vec::new(), 9_500).await.is_empty());
+        assert!(subject.drain(row, 9_500).await.is_empty());
 
-        let row = input_batch(&[("a", 0, 5_600_000)]);
-        let drained = activity_rows(&subject.drain(vec![row], 6_500).await);
-        assert!(drained.iter().all(|row| row.0 == "a"), "{drained:?}");
+        let output = counts(&subject.deliver(Vec::new(), 9_500).await.unwrap());
+        assert_eq!(counts_of(&output, "late").len(), 9);
+        let expected = [(1, 9 * SECOND_US), (2, 9_600_000), (2, 9_600_000)];
+        assert_eq!(counts_of(&output, "soon"), expected, "{}", subject.runtime);
+        let last = output.last().map(|row| row.0.as_str());
+        assert_eq!(last, Some("late"), "{}", subject.runtime);
+    }
+}
+
+/// Checkpoints during a catch-up change neither the output of a key nor its order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_waits_overtakes_no_timer_of_the_watermarks_before_it() {
+    let binding = ticking_descriptor(ProcessFunctionLimits::default());
+    let deliveries = [
+        (vec![("late", 0, 5_600_000)], 6_500),
+        (vec![("late", 0, 6_600_000), ("quiet", 0, 6_600_000)], 6_500),
+        (vec![], 8_500),
+        (vec![("late", 0, 8_600_000), ("late", 0, 8_700_000)], 8_500),
+    ];
+    let undisturbed = Subject::each(binding.clone(), SECOND_US).await;
+    let drained = Subject::each(binding, SECOND_US).await;
+    for (mut undisturbed, mut drained) in undisturbed.into_iter().zip(drained) {
+        catching_up_beside_an_idle_key(&mut undisturbed).await;
+        catching_up_beside_an_idle_key(&mut drained).await;
+        let mut expected = undisturbed.deliver(Vec::new(), 5_500).await.unwrap();
+        let mut output = Vec::new();
+        for (rows, watermark_ms) in &deliveries {
+            let input = || vec![input_batch(rows)];
+            expected.extend(undisturbed.deliver(input(), *watermark_ms).await.unwrap());
+            output.extend(drained.drain(input(), *watermark_ms).await);
+        }
+        output.extend(drained.deliver(Vec::new(), 8_500).await.unwrap());
+        let (expected, output) = (counts(&expected), counts(&output));
+        for key in ["late", "quiet"] {
+            assert_eq!(
+                counts_of(&output, key),
+                counts_of(&expected, key),
+                "{}",
+                drained.runtime
+            );
+        }
+        assert_eq!(drained.dropped.late_rows.get(), 0);
+    }
+}
+
+/// The first row sets a timer at its amount, and every later row the same one again.
+struct Rearming;
+
+impl EachActivation for Rearming {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let fired_at_us = activation.event_time_us;
+        Ok(match activation.amount {
+            Some(at_us) => Proposal {
+                state: Some(Some(1)),
+                timers: vec![("tick", TimerOperation::Set { at_us })],
+                ..Proposal::default()
+            },
+            None => Proposal {
+                output: vec![output_row(&activation.key, "fired", 0, false, fired_at_us)],
+                state: Some(Some(1)),
+                ..Proposal::default()
+            },
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_that_waited_sets_timers_as_if_it_had_not() {
+    let binding = ticking_descriptor(ProcessFunctionLimits::default());
+    for mut subject in Subject::each_with(binding, Arc::new(Rearming)).await {
+        let first = input_batch(&[("a", SECOND_US, 0)]);
+        subject.deliver(vec![first], 0).await.unwrap();
+        subject.drain(Vec::new(), 2_000).await;
+        // The row arrives behind 2 s and sets a timer at 3 s, which the watermark passes meanwhile.
+        let row = input_batch(&[("a", 3 * SECOND_US, 2_500_000)]);
+        subject.drain(vec![row], 9_000).await;
+        let output = subject.deliver(Vec::new(), 9_000).await.unwrap();
         assert_eq!(
-            drained.iter().map(|row| (row.2, row.4)).collect::<Vec<_>>(),
-            [
-                (1, SECOND_US),
-                (1, 2 * SECOND_US),
-                (1, 3 * SECOND_US),
-                (1, 4 * SECOND_US),
-                (1, 5 * SECOND_US),
-                (2, 5_600_000),
-                (2, 5_600_000),
-            ],
+            event_times(&output),
+            [SECOND_US, 3 * SECOND_US],
             "{}",
             subject.runtime
         );
-        assert_eq!(subject.dropped.late_rows.get(), 0);
+    }
+}
 
-        // The frontier behind the row made one more tick of its key due.
-        let rest = activity_rows(&subject.deliver(Vec::new(), 6_500).await.unwrap());
-        let ticks_of = |key: &str| rest.iter().filter(|row| row.0 == key).count();
-        assert_eq!([ticks_of("a"), ticks_of("b")], [1, 6], "{rest:?}");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_that_waited_are_applied_in_steps_within_the_input_limits() {
+    let limits = ProcessFunctionLimits {
+        max_batch_rows: 2,
+        max_input_rows: 3,
+        ..ProcessFunctionLimits::default()
+    };
+    let rows = (0..8)
+        .zip(["a", "b"].into_iter().cycle())
+        .map(|(row, key)| (key, 0, 2_100_000 + row))
+        .collect::<Vec<_>>();
+    for mut subject in Subject::each(ticking_descriptor(limits), SECOND_US).await {
+        let first = [("a", SECOND_US, 0), ("b", SECOND_US, 0)];
+        subject.deliver(vec![input_batch(&first)], 0).await.unwrap();
+        subject.drain(Vec::new(), 2_000).await;
+        assert!(subject
+            .drain(vec![input_batch(&rows)], 2_000)
+            .await
+            .is_empty());
+        let output = counts(&subject.deliver(Vec::new(), 2_000).await.unwrap());
+        for (key, first_row) in [("a", 0), ("b", 1)] {
+            let ticks = [(1, SECOND_US), (1, 2 * SECOND_US)];
+            let applied = (0..4).flat_map(|row| [(row + 2, 2_100_000 + first_row + 2 * row); 2]);
+            let expected = ticks.into_iter().chain(applied).collect::<Vec<_>>();
+            assert_eq!(counts_of(&output, key), expected, "{}", subject.runtime);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_works_off_rows_that_take_too_much_of_the_state_budget() {
+    let binding = ticking_descriptor(ProcessFunctionLimits::default());
+    for mut subject in Subject::each(binding, SECOND_US).await {
+        catching_up_beside_an_idle_key(&mut subject).await;
+        let row = |at_us| vec![input_batch(&[("late", 0, at_us)])];
+        assert!(subject.drain(row(5_600_000), 5_500).await.is_empty());
+        let enough = subject.operator.waiting_bytes * (WAITING_BUDGET_DIVISOR - 1);
+        subject.operator.set_free_managed_state(enough);
+        assert!(subject.drain(Vec::new(), 5_500).await.is_empty());
+
+        subject.operator.set_free_managed_state(enough - 1);
+        subject
+            .operator
+            .set_execution_mode(GraphExecutionMode::CheckpointDrain);
+        assert!(!subject.operator.wants_input(), "{}", subject.runtime);
+        let output = counts(&subject.deliver(Vec::new(), 5_500).await.unwrap());
+        assert_eq!(counts_of(&output, "late").len(), 7, "{}", subject.runtime);
+        assert_eq!(subject.operator.waiting_bytes, 0);
     }
 }
 

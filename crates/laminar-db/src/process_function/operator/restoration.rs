@@ -3,9 +3,11 @@ use std::collections::BTreeSet;
 use laminar_core::state::PARTITIONING_ABI_VERSION;
 use rustc_hash::FxHashMap;
 
-use super::keyed_state::{charged_bytes, KeyState};
-use super::timers::due_timers;
-use super::{DueTimer, OperatorFrame, ProcessFunctionOperator};
+use super::keyed_state::{charged_bytes, VnodeKeys};
+use super::timers::timer_work;
+use super::vnode_frame::DecodedKeys;
+use super::waiting_rows::waiting_work;
+use super::{DueWork, OperatorFrame, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::process_function::STATE_CODEC_VERSION;
 
@@ -17,9 +19,11 @@ pub(super) const MAX_LOCAL_METADATA_FRAME_BYTES: usize = 512;
 pub(super) const MAX_OPERATOR_FRAME_BYTES: usize = MAX_LOCAL_METADATA_FRAME_BYTES;
 
 pub(super) struct RestoredVnode {
-    pub(super) state: FxHashMap<Vec<u8>, KeyState>,
-    pub(super) due: BTreeSet<DueTimer>,
-    pub(super) live_bytes: usize,
+    pub(super) keys: VnodeKeys,
+    pub(super) due: BTreeSet<DueWork>,
+    pub(super) timer_count: usize,
+    pub(super) state_bytes: usize,
+    pub(super) waiting_bytes: usize,
 }
 
 impl ProcessFunctionOperator {
@@ -71,7 +75,7 @@ impl ProcessFunctionOperator {
             shuffle.validate(self.vnode_count.get(), frame.watermark_us)?;
             if shuffle
                 .retained_bytes()
-                .saturating_add(self.live_bytes)
+                .saturating_add(self.keyed_bytes())
                 .saturating_add(self.cluster_retained_bytes())
                 > self.graph_budget
             {
@@ -83,25 +87,54 @@ impl ProcessFunctionOperator {
         Ok(frame)
     }
 
+    pub(super) fn check_restored_limits(
+        &self,
+        state_bytes: usize,
+        key_count: usize,
+        timer_count: usize,
+    ) -> Result<(), DbError> {
+        let limits = &self.descriptor.limits;
+        if state_bytes > limits.max_state_bytes
+            || key_count > limits.max_keys
+            || timer_count > limits.max_timers
+        {
+            return Err(DbError::Checkpoint(
+                "process restored state, key or timer budget exceeded".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decode a vnode for an operator that continues from `watermark_us`.
     pub(super) fn decode_vnode(
         &self,
         vnode: u32,
         bytes: &[u8],
         available_bytes: usize,
+        watermark_us: i64,
     ) -> Result<RestoredVnode, DbError> {
-        let keys = self.frame_codec().decode(vnode, bytes, available_bytes)?;
-        if !keys.is_sorted_by(|left, right| left.0 < right.0) {
+        let DecodedKeys { state, waiting } =
+            self.frame_codec().decode(vnode, bytes, available_bytes)?;
+        if !state.is_sorted_by(|left, right| left.0 < right.0) {
             return Err(DbError::Checkpoint(
                 "process vnode keys are repeated or out of order".into(),
             ));
         }
         let mut restored = RestoredVnode {
-            state: FxHashMap::with_capacity_and_hasher(keys.len(), rustc_hash::FxBuildHasher),
+            keys: VnodeKeys {
+                state: FxHashMap::with_capacity_and_hasher(state.len(), rustc_hash::FxBuildHasher),
+                waiting,
+            },
             due: BTreeSet::new(),
-            live_bytes: 0,
+            timer_count: 0,
+            state_bytes: 0,
+            waiting_bytes: 0,
         };
-        for (key, state) in keys {
-            if self.vnode_for(&key) != vnode as usize || state.is_empty() {
+        for (key, state) in state {
+            let has_state = !state.is_empty();
+            if self.vnode_for(&key) != vnode as usize
+                || !(has_state || restored.keys.waiting.contains_key(&key))
+            {
                 return Err(DbError::Checkpoint(
                     "process vnode holds an empty key or a key of another vnode".into(),
                 ));
@@ -115,18 +148,23 @@ impl ProcessFunctionOperator {
                     )));
                 }
             }
-            restored.live_bytes += charged_bytes(&key, &state.value, &state.timers);
-            if restored.live_bytes > available_bytes
-                || restored.state.len() >= self.descriptor.limits.max_keys
-                || restored.due.len().saturating_add(state.timers.len())
-                    > self.descriptor.limits.max_timers
-            {
-                return Err(DbError::Checkpoint(
-                    "process restored state or timer budget exceeded".into(),
-                ));
+            restored.state_bytes += charged_bytes(&key, &state.value, &state.timers);
+            restored.timer_count += state.timers.len();
+            restored.due.extend(timer_work(&key, &state.timers));
+            if has_state {
+                restored.keys.state.insert(key, state);
             }
-            restored.due.extend(due_timers(&key, &state.timers));
-            restored.state.insert(key, state);
+        }
+        let waiting = restored.keys.waiting.iter();
+        restored.due.extend(waiting.filter_map(|(key, rows)| {
+            let first = rows.front()?;
+            Some(waiting_work(key, first.behind_us, watermark_us))
+        }));
+        restored.waiting_bytes = self.waiting_charge(&restored.keys.waiting);
+        if restored.state_bytes.saturating_add(restored.waiting_bytes) > available_bytes {
+            return Err(DbError::Checkpoint(
+                "process restored state and rows exceed the state budget".into(),
+            ));
         }
         Ok(restored)
     }

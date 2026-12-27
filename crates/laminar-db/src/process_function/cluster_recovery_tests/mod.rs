@@ -16,7 +16,9 @@ use laminar_core::cluster::discovery::NodeId;
 use laminar_core::state::{NodeId as StateNodeId, VnodeRegistry};
 
 use super::each_activation::{Activation, EachActivation, Proposal};
-use super::tests::{activity_rows, descriptor, input_batch, AccountActivity, SlowTicks, TICK_US};
+use super::tests::{
+    activity_rows, descriptor, input_batch, wait_until, AccountActivity, SlowTicks, TICK_US,
+};
 #[cfg(feature = "process-remote")]
 use super::ProcessRuntime;
 use super::{NativeProcessFunction, ProcessFunctionDescriptor, ProcessHandler};
@@ -74,16 +76,6 @@ fn script() -> Arc<[RecordBatch]> {
         input_batch(&[(&later_account, 2, 145_000)]),
         input_batch(&[(&watermark_account, 0, 165_000)]),
     ])
-}
-
-async fn wait_until(mut predicate: impl FnMut() -> bool) {
-    tokio::time::timeout(DEADLINE, async {
-        while !predicate() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("database process qualification did not reach its bounded condition");
 }
 
 impl runtime::Rig {
@@ -429,6 +421,7 @@ async fn a_cluster_checkpoint_does_not_wait_for_a_timer_catch_up() {
     const TICKS: usize = 1_000;
     let start_us = 100_000;
     let after_the_gap_us = start_us + i64::try_from(TICKS).unwrap() * TICK_US;
+    let last_us = after_the_gap_us + 2 * TICK_US;
     let ticking = [key_for(0, "a"), key_for(1, "b")];
     let waiting = [key_for(0, "c"), key_for(1, "d")];
     let mut rig = runtime::Rig::new(&[7, 8]);
@@ -436,8 +429,10 @@ async fn a_cluster_checkpoint_does_not_wait_for_a_timer_catch_up() {
         input_batch(&[(&ticking[0], 0, start_us), (&ticking[1], 0, start_us)]),
         input_batch(&[(&waiting[0], 0, after_the_gap_us + TICK_US)]),
         input_batch(&[
-            (&waiting[0], 0, after_the_gap_us + 2 * TICK_US),
-            (&waiting[1], 0, after_the_gap_us + 2 * TICK_US),
+            (&ticking[0], 0, last_us),
+            (&ticking[1], 0, last_us),
+            (&waiting[0], 0, last_us),
+            (&waiting[1], 0, last_us),
         ]),
     ]);
     let handler = Arc::new(SlowTicks::default());
@@ -459,17 +454,13 @@ async fn a_cluster_checkpoint_does_not_wait_for_a_timer_catch_up() {
     rig.commit_source_cut("3", after_the_gap_ms + 1).await;
     for key in &ticking {
         assert!(handler.times_of(key).len() < TICKS, "the cut waited");
+        assert_eq!(handler.rows_of(key), [start_us]);
     }
 
-    wait_until(|| {
-        ticking
-            .iter()
-            .all(|key| handler.times_of(key).len() > TICKS)
-    })
-    .await;
+    wait_until(|| ticking.iter().all(|key| handler.rows_of(key).len() == 2)).await;
     for key in &ticking {
-        let expected =
-            (1..=TICKS + 1).map(|tick| start_us + i64::try_from(tick).unwrap() * TICK_US);
+        // The row replaces the timer of the tick after the watermark that it arrived behind.
+        let expected = (1..=TICKS).map(|tick| start_us + i64::try_from(tick).unwrap() * TICK_US);
         assert!(handler.times_of(key).into_iter().eq(expected), "{key}");
     }
     assert_eq!(rig.close().await, Vec::<String>::new());

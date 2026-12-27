@@ -2135,19 +2135,19 @@ handler_file = "handler.py"
         .contains("unknown pipeline"));
     config.sinks.clear();
 
-    config.server.delivery = DeliveryGuarantee::AtLeastOnce;
-    for mode in [ServerMode::Single, ServerMode::Cluster] {
-        config.server.mode = mode;
-        assert_eq!(
-            validate_process_functions(&config).is_ok(),
-            cfg!(feature = "process-remote")
-        );
+    for delivery in [
+        DeliveryGuarantee::AtLeastOnce,
+        DeliveryGuarantee::ExactlyOnce,
+    ] {
+        config.server.delivery = delivery;
+        for mode in [ServerMode::Single, ServerMode::Cluster] {
+            config.server.mode = mode;
+            assert_eq!(
+                validate_process_functions(&config).is_ok(),
+                cfg!(feature = "process-remote")
+            );
+        }
     }
-    config.server.delivery = DeliveryGuarantee::ExactlyOnce;
-    assert!(validate_process_functions(&config)
-        .unwrap_err()
-        .to_string()
-        .contains("exactly_once"));
     config.server.delivery = DeliveryGuarantee::BestEffort;
     config.process_functions[0].max_in_flight = 33;
     assert!(validate_process_functions(&config)

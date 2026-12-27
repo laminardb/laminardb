@@ -1,29 +1,32 @@
 //! Checkpoint encoding of one vnode's keyed state.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
-    ArrayRef, AsArray, Int64Builder, ListArray, RecordBatch, StringBuilder, StructArray,
+    AsArray, Int64Array, Int64Builder, ListArray, RecordBatch, StringBuilder, StructArray,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{ArrowNativeType, Int64Type};
+use arrow::row::Rows;
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema, SchemaRef};
 use laminar_core::serialization::{
     deserialize_batch_stream, serialize_batches_stream_bounded, BoundedBytesWriter,
 };
 use laminar_core::state::PartitionKeyCodecV1;
-use rustc_hash::FxHashMap;
 
-use super::keyed_state::{KeyState, StateCodec, KEY_CHARGE};
+use super::keyed_state::{KeyState, RowCodec, VnodeKeys, KEY_CHARGE};
 use super::timers::KeyTimers;
+use super::waiting_rows::{VnodeWaitingRows, WaitingRow};
+use super::NO_STATE;
 use crate::error::DbError;
 use crate::process_function::schema::null_row_bytes;
-use crate::process_function::STATE_CODEC_VERSION;
+use crate::process_function::{STATE_CODEC_VERSION, WAITING_ROWS_CODEC_VERSION};
 
 /// What a frame can hold besides its keys: the envelope, the Arrow schema with up to 64 KiB of names
-/// from the manifest, and the padding of up to 256 state columns.
-const FRAME_OVERHEAD_BYTES: usize = 256 * 1_024;
+/// from the manifest, and the padding of up to 256 state columns and as many input columns.
+const FRAME_OVERHEAD_BYTES: usize = 512 * 1_024;
 
 /// Arrow addresses the text of one column with signed 32-bit offsets.
 const MAX_COLUMN_TEXT_BYTES: usize = i32::MAX as usize;
@@ -34,6 +37,13 @@ struct VnodeFrame {
     vnode: u32,
     /// One Arrow IPC batch in encoded-key order, or empty when the vnode has no key.
     keys_ipc: Vec<u8>,
+}
+
+/// What a frame holds.
+pub(super) struct DecodedKeys {
+    /// Every key in frame order, also one that has only waiting rows.
+    pub(super) state: Vec<(Vec<u8>, KeyState)>,
+    pub(super) waiting: VnodeWaitingRows,
 }
 
 static TIMER_FIELDS: LazyLock<Fields> = LazyLock::new(|| {
@@ -51,6 +61,19 @@ fn timer_item() -> Arc<Field> {
     ))
 }
 
+fn waiting_row_fields(input_schema: &Schema) -> Fields {
+    let columns = DataType::Struct(input_schema.fields().clone());
+    Fields::from(vec![
+        Field::new("behind_us", DataType::Int64, false),
+        Field::new("columns", columns, false),
+    ])
+}
+
+fn waiting_row_item(input_schema: &Schema) -> Arc<Field> {
+    let row = DataType::Struct(waiting_row_fields(input_schema));
+    Arc::new(Field::new("waiting_row", row, false))
+}
+
 /// Columns of a frame: a key, its state columns as one struct, and its timers.
 pub(super) fn frame_schema(state_schema: &Schema) -> SchemaRef {
     let state = DataType::Struct(state_schema.fields().clone());
@@ -64,7 +87,8 @@ pub(super) fn frame_schema(state_schema: &Schema) -> SchemaRef {
 /// Converts between the keys of one vnode and the bytes of its frame.
 pub(super) struct VnodeFrameCodec<'a> {
     pub(super) keys: &'a PartitionKeyCodecV1,
-    pub(super) state: &'a StateCodec,
+    pub(super) state: &'a RowCodec,
+    pub(super) input: &'a RowCodec,
     pub(super) schema: &'a SchemaRef,
 }
 
@@ -72,21 +96,27 @@ impl VnodeFrameCodec<'_> {
     pub(super) fn encode(
         &self,
         vnode: u32,
-        state: &FxHashMap<Vec<u8>, KeyState>,
+        keys: &VnodeKeys,
         max_bytes: usize,
     ) -> Result<Vec<u8>, DbError> {
         let budget_error = |error: &dyn std::fmt::Display| {
             DbError::Checkpoint(format!("process vnode capture budget exceeded: {error}"))
         };
-        let keys_ipc = if state.is_empty() {
+        let keys_ipc = if keys.is_empty() {
             Vec::new()
         } else {
-            let keys = self.keys_batch(state)?;
-            serialize_batches_stream_bounded(self.schema, [&keys], max_bytes)
+            let batch = self
+                .keys_batch(keys)
+                .map_err(|error| DbError::Checkpoint(format!("process vnode: {error}")))?;
+            serialize_batches_stream_bounded(batch.schema_ref(), [&batch], max_bytes)
                 .map_err(|error| budget_error(&error))?
         };
         let frame = VnodeFrame {
-            codec: STATE_CODEC_VERSION,
+            codec: if keys.waiting.is_empty() {
+                STATE_CODEC_VERSION
+            } else {
+                WAITING_ROWS_CODEC_VERSION
+            },
             vnode,
             keys_ipc,
         };
@@ -96,71 +126,72 @@ impl VnodeFrameCodec<'_> {
             .map_err(|error| budget_error(&error))
     }
 
-    fn keys_batch(&self, state: &FxHashMap<Vec<u8>, KeyState>) -> Result<RecordBatch, DbError> {
+    fn schema_with_waiting_rows(&self) -> SchemaRef {
+        let mut fields = self.schema.fields().to_vec();
+        let rows = DataType::List(waiting_row_item(self.input.schema()));
+        fields.push(Arc::new(Field::new("waiting_rows", rows, false)));
+        Arc::new(Schema::new(fields))
+    }
+
+    fn keys_batch(&self, keys: &VnodeKeys) -> Result<RecordBatch, ArrowError> {
+        let VnodeKeys { state, waiting } = keys;
         let mut entries = state.iter().collect::<Vec<_>>();
+        let without_state = waiting.keys().filter(|key| !state.contains_key(*key));
+        entries.extend(without_state.map(|key| (key, &NO_STATE)));
         entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
 
         // An encoded key is never shorter than its text.
-        let key_bytes = entries.iter().map(|(key, _)| key.len()).sum::<usize>();
-        let value_bytes = entries.iter().map(|(_, state)| state.value.len()).sum();
-        let timer_count = entries.iter().map(|(_, state)| state.timers.len()).sum();
-        let timer_name_bytes = entries
-            .iter()
-            .flat_map(|(_, state)| state.timers.keys())
-            .map(String::len)
-            .sum();
-        if key_bytes.max(value_bytes).max(timer_name_bytes) > MAX_COLUMN_TEXT_BYTES {
-            return Err(DbError::Checkpoint(
-                "process vnode holds more than 2 GiB of key, state or timer data".into(),
-            ));
+        column_bytes(entries.iter().map(|(key, _)| key.len()))?;
+        column_bytes(entries.iter().map(|(_, state)| state.value.len()))?;
+        let mut columns = self
+            .keys
+            .decode_columns(entries.iter().map(|(key, _)| key.as_slice()))?;
+        let state = self
+            .state
+            .columns(entries.iter().map(|(_, state)| state.value.as_slice()))?;
+        columns.push(Arc::new(StructArray::from(state)));
+        let timers = entries.iter().map(|(_, state)| &state.timers);
+        columns.push(Arc::new(timers_column(timers)?));
+        if waiting.is_empty() {
+            return RecordBatch::try_new(Arc::clone(self.schema), columns);
         }
-        let mut timer_names = StringBuilder::with_capacity(timer_count, timer_name_bytes);
-        let mut timer_times = Int64Builder::with_capacity(timer_count);
-        for (name, at_us) in entries.iter().flat_map(|(_, state)| &state.timers) {
-            timer_names.append_value(name);
-            timer_times.append_value(*at_us);
-        }
-        let mut columns = || -> Result<Vec<ArrayRef>, ArrowError> {
-            let mut columns = self
-                .keys
-                .decode_columns(entries.iter().map(|(key, _)| key.as_slice()))?;
-            let state = self
-                .state
-                .columns(entries.iter().map(|(_, state)| state.value.as_slice()))?;
-            let timers = StructArray::try_new(
-                TIMER_FIELDS.clone(),
-                vec![
-                    Arc::new(timer_names.finish()),
-                    Arc::new(timer_times.finish()),
-                ],
-                None,
-            )?;
-            columns.push(Arc::new(StructArray::from(state)));
-            columns.push(Arc::new(ListArray::try_new(
-                timer_item(),
-                OffsetBuffer::from_lengths(entries.iter().map(|(_, state)| state.timers.len())),
-                Arc::new(timers),
-                None,
-            )?));
-            Ok(columns)
-        };
-        columns()
-            .and_then(|columns| RecordBatch::try_new(Arc::clone(self.schema), columns))
-            .map_err(|error| DbError::Checkpoint(format!("process vnode: {error}")))
+        let waiting = entries.iter().map(|(key, _)| waiting.get(*key));
+        let waiting = waiting.collect::<Vec<_>>();
+        columns.push(Arc::new(self.waiting_rows_column(&waiting)?));
+        RecordBatch::try_new(self.schema_with_waiting_rows(), columns)
     }
 
-    /// Returns the state by encoded key, in frame order. `max_state_bytes` is the state budget that
-    /// the frame's keys still have to fit in.
+    fn waiting_rows_column(
+        &self,
+        keys: &[Option<&VecDeque<WaitingRow>>],
+    ) -> Result<ListArray, ArrowError> {
+        let rows = keys.iter().copied().flatten().flatten();
+        column_bytes(rows.clone().map(|row| row.columns.len()))?;
+        let behind_us = Int64Array::from_iter_values(rows.clone().map(|row| row.behind_us));
+        let columns = self.input.columns(rows.map(|row| row.columns.as_slice()))?;
+        let rows = StructArray::try_new(
+            waiting_row_fields(self.input.schema()),
+            vec![Arc::new(behind_us), Arc::new(StructArray::from(columns))],
+            None,
+        )?;
+        ListArray::try_new(
+            waiting_row_item(self.input.schema()),
+            OffsetBuffer::from_lengths(keys.iter().map(|rows| rows.map_or(0, VecDeque::len))),
+            Arc::new(rows),
+            None,
+        )
+    }
+
+    /// `max_bytes` is the state budget that the keys and their waiting rows still have to fit in.
     pub(super) fn decode(
         &self,
         vnode: u32,
         bytes: &[u8],
-        max_state_bytes: usize,
-    ) -> Result<Vec<(Vec<u8>, KeyState)>, DbError> {
-        // A key is charged more than its encoding, but for the nulls in its state columns.
-        let nulls =
-            (max_state_bytes / KEY_CHARGE).saturating_mul(null_row_bytes(self.state.schema()));
-        let max_bytes = max_state_bytes
+        max_bytes: usize,
+    ) -> Result<DecodedKeys, DbError> {
+        // Keys and rows are charged more than their encoding, but for the nulls in a key's state.
+        let nulls = (max_bytes / KEY_CHARGE).saturating_mul(null_row_bytes(self.state.schema()));
+        let max_bytes = max_bytes
             .saturating_add(nulls)
             .saturating_add(FRAME_OVERHEAD_BYTES);
         if bytes.len() > max_bytes {
@@ -175,23 +206,32 @@ impl VnodeFrameCodec<'_> {
             rkyv::from_bytes::<VnodeFrame, rkyv::rancor::Error>(bytes)
                 .map_err(|error| decode_error(&error))
         })?;
-        if frame.codec != STATE_CODEC_VERSION || frame.vnode != vnode {
-            return Err(DbError::Checkpoint(
-                "process vnode codec or identity mismatch".into(),
-            ));
+        let schema = match frame.codec {
+            STATE_CODEC_VERSION => Arc::clone(self.schema),
+            WAITING_ROWS_CODEC_VERSION => self.schema_with_waiting_rows(),
+            codec => return Err(decode_error(&format!("unknown state codec {codec}"))),
+        };
+        if frame.vnode != vnode {
+            return Err(decode_error(&format!(
+                "the frame is of vnode {}",
+                frame.vnode
+            )));
         }
         if frame.keys_ipc.is_empty() {
-            return Ok(Vec::new());
+            return Ok(DecodedKeys {
+                state: Vec::new(),
+                waiting: VnodeWaitingRows::new(),
+            });
         }
         let batch =
             deserialize_batch_stream(&frame.keys_ipc).map_err(|error| decode_error(&error))?;
-        if batch.schema_ref() != self.schema {
+        if *batch.schema_ref() != schema {
             return Err(decode_error(&"unexpected key columns"));
         }
         self.keys_from_batch(&batch)
     }
 
-    fn keys_from_batch(&self, batch: &RecordBatch) -> Result<Vec<(Vec<u8>, KeyState)>, DbError> {
+    fn keys_from_batch(&self, batch: &RecordBatch) -> Result<DecodedKeys, DbError> {
         let encode_error = |error: ArrowError| {
             DbError::Checkpoint(format!("encode restored process state: {error}"))
         };
@@ -204,19 +244,87 @@ impl VnodeFrameCodec<'_> {
             .encode(&RecordBatch::from(batch.column(1).as_struct()))
             .map_err(encode_error)?;
         let timers = batch.column(2).as_list::<i32>();
-        let entries = timers.values().as_struct();
-        keys.iter()
+        let timer_entries = timers.values().as_struct();
+        let state = keys
+            .iter()
             .zip(&values)
             .zip(timers.value_offsets().windows(2))
             .map(|((key, value), range)| {
                 let state = KeyState {
                     value: self.state.value(value.data()).to_vec(),
-                    timers: key_timers(entries, range[0].as_usize()..range[1].as_usize())?,
+                    timers: key_timers(timer_entries, range[0].as_usize()..range[1].as_usize())?,
                 };
                 Ok((key.data().to_vec(), state))
             })
-            .collect()
+            .collect::<Result<_, DbError>>()?;
+        let waiting = match batch.columns().get(3) {
+            Some(column) => self
+                .waiting_rows(&keys, column.as_list())
+                .map_err(encode_error)?,
+            None => VnodeWaitingRows::new(),
+        };
+        Ok(DecodedKeys { state, waiting })
     }
+
+    fn waiting_rows(
+        &self,
+        keys: &Rows,
+        column: &ListArray,
+    ) -> Result<VnodeWaitingRows, ArrowError> {
+        let rows = column.values().as_struct();
+        let behind_us = rows.column(0).as_primitive::<Int64Type>();
+        let columns = self
+            .input
+            .encode(&RecordBatch::from(rows.column(1).as_struct()))?;
+        let row = |index| WaitingRow {
+            behind_us: behind_us.value(index),
+            columns: columns.row(index).data().to_vec(),
+        };
+        Ok(keys
+            .iter()
+            .zip(column.value_offsets().windows(2))
+            .filter(|(_, range)| range[0] != range[1])
+            .map(|(key, range)| {
+                let rows = (range[0].as_usize()..range[1].as_usize()).map(row);
+                (key.data().to_vec(), rows.collect())
+            })
+            .collect())
+    }
+}
+
+/// The bytes of a column whose values have these lengths.
+fn column_bytes(lengths: impl Iterator<Item = usize>) -> Result<usize, ArrowError> {
+    let bytes = lengths.sum();
+    if bytes > MAX_COLUMN_TEXT_BYTES {
+        return Err(ArrowError::InvalidArgumentError(
+            "one vnode holds more than 2 GiB in a column".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn timers_column<'a>(
+    keys: impl Iterator<Item = &'a KeyTimers> + Clone,
+) -> Result<ListArray, ArrowError> {
+    let name_bytes = column_bytes(keys.clone().flat_map(BTreeMap::keys).map(String::len))?;
+    let timer_count = keys.clone().map(BTreeMap::len).sum();
+    let mut names = StringBuilder::with_capacity(timer_count, name_bytes);
+    let mut firing_times = Int64Builder::with_capacity(timer_count);
+    for (name, at_us) in keys.clone().flatten() {
+        names.append_value(name);
+        firing_times.append_value(*at_us);
+    }
+    let timers = StructArray::try_new(
+        TIMER_FIELDS.clone(),
+        vec![Arc::new(names.finish()), Arc::new(firing_times.finish())],
+        None,
+    )?;
+    ListArray::try_new(
+        timer_item(),
+        OffsetBuffer::from_lengths(keys.map(BTreeMap::len)),
+        Arc::new(timers),
+        None,
+    )
 }
 
 fn key_timers(entries: &StructArray, range: Range<usize>) -> Result<KeyTimers, DbError> {
@@ -236,14 +344,23 @@ fn key_timers(entries: &StructArray, range: Range<usize>) -> Result<KeyTimers, D
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Int64Array, StringArray};
+    use arrow::array::{ArrayRef, StringArray};
+    use rustc_hash::FxHashMap;
 
+    use super::super::keyed_state::charged_bytes;
     use super::*;
+
+    /// A frame of [`recorded_state`] in vnode 3 that 0.47.0 wrote.
+    const FRAME_0_47_0: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/process_state/vnode-frame-0.47.0.bin"
+    ));
 
     /// A codec for text keys.
     struct Fixture {
         keys: PartitionKeyCodecV1,
-        state: StateCodec,
+        state: RowCodec,
+        input: RowCodec,
         schema: SchemaRef,
     }
 
@@ -267,7 +384,12 @@ mod tests {
             Self {
                 keys: PartitionKeyCodecV1::try_new([DataType::Utf8]).unwrap(),
                 schema: frame_schema(&state_schema),
-                state: StateCodec::new(state_schema).unwrap(),
+                state: RowCodec::new(state_schema).unwrap(),
+                input: RowCodec::new(Arc::new(Schema::new(vec![
+                    Field::new("account", DataType::Utf8, false),
+                    Field::new("amount", DataType::Int64, true),
+                ])))
+                .unwrap(),
             }
         }
 
@@ -275,8 +397,31 @@ mod tests {
             VnodeFrameCodec {
                 keys: &self.keys,
                 state: &self.state,
+                input: &self.input,
                 schema: &self.schema,
             }
+        }
+
+        fn waiting(&self, rows: &[(&str, &[(i64, Option<i64>)])]) -> VnodeWaitingRows {
+            let row = |key: &str, behind_us, amount| {
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(StringArray::from(vec![key])),
+                    Arc::new(Int64Array::from(vec![amount])),
+                ];
+                let row = RecordBatch::try_new(Arc::clone(self.input.schema()), columns).unwrap();
+                WaitingRow {
+                    behind_us,
+                    columns: self.input.encode(&row).unwrap().row(0).data().to_vec(),
+                }
+            };
+            rows.iter()
+                .map(|&(key, rows)| {
+                    let rows = rows
+                        .iter()
+                        .map(|&(behind, amount)| row(key, behind, amount));
+                    (self.key(key), rows.collect())
+                })
+                .collect()
         }
 
         /// The state of keys whose columns are `(total, label)`, those of [`Self::new`].
@@ -310,43 +455,95 @@ mod tests {
         }
     }
 
+    fn recorded_state(fixture: &Fixture) -> FxHashMap<Vec<u8>, KeyState> {
+        fixture.state(&[
+            ("", (Some(i64::MIN), Some("")), &[]),
+            ("one null", (None, Some("label")), &[]),
+            ("timers only", (None, None), &[("a", -1), ("b", i64::MAX)]),
+            ("ключ", (Some(0), None), &[("a", 0)]),
+        ])
+    }
+
+    fn without_waiting_rows(state: FxHashMap<Vec<u8>, KeyState>) -> VnodeKeys {
+        VnodeKeys {
+            state,
+            ..VnodeKeys::default()
+        }
+    }
+
     fn assert_restored_under_its_own_budget(
         fixture: &Fixture,
-        state: &FxHashMap<Vec<u8>, KeyState>,
+        state: FxHashMap<Vec<u8>, KeyState>,
     ) {
-        let budget = state
+        let keys = without_waiting_rows(state);
+        let budget = keys
+            .state
             .iter()
-            .map(|(key, state)| {
-                super::super::keyed_state::charged_bytes(key, &state.value, &state.timers)
-            })
+            .map(|(key, state)| charged_bytes(key, &state.value, &state.timers))
             .sum();
-        let frame = fixture.codec().encode(0, state, usize::MAX).unwrap();
-        let restored = fixture.codec().decode(0, &frame, budget).unwrap();
-        assert_eq!(restored.len(), state.len());
+        let codec = fixture.codec();
+        let frame = codec.encode(0, &keys, usize::MAX).unwrap();
+        let restored = codec.decode(0, &frame, budget).unwrap();
+        assert_eq!(restored.state.len(), keys.state.len());
     }
 
     #[test]
     fn a_frame_restores_every_kind_of_state_and_timer() {
         let fixture = Fixture::new();
+        let kept = without_waiting_rows(recorded_state(&fixture));
+        let codec = fixture.codec();
+        let frame = codec.encode(3, &kept, usize::MAX).unwrap();
+        let keys = codec.decode(3, &frame, usize::MAX).unwrap();
+        assert!(keys.state.is_sorted_by(|left, right| left.0 < right.0));
+        assert!(keys.waiting.is_empty());
+        assert_eq!(FxHashMap::from_iter(keys.state), kept.state);
+    }
+
+    #[test]
+    fn a_frame_without_waiting_rows_is_the_one_that_0_47_0_wrote() {
+        let fixture = Fixture::new();
+        let kept = without_waiting_rows(recorded_state(&fixture));
+        let codec = fixture.codec();
+        let frame = codec.encode(3, &kept, usize::MAX).unwrap();
+        // This also pins Arrow's encoding. When an upgrade of Arrow changes that, compare the
+        // codec and the decoded batches instead.
+        assert_eq!(frame, FRAME_0_47_0);
+        let keys = codec.decode(3, FRAME_0_47_0, usize::MAX).unwrap();
+        assert_eq!(FxHashMap::from_iter(keys.state), kept.state);
+    }
+
+    #[test]
+    fn a_frame_restores_the_waiting_rows_of_each_key_in_order() {
+        let fixture = Fixture::new();
         let state = fixture.state(&[
-            ("", (Some(i64::MIN), Some("")), &[]),
-            ("one null", (None, Some("label")), &[]),
-            ("timers only", (None, None), &[("a", -1), ("b", i64::MAX)]),
-            ("ключ", (Some(0), None), &[("a", 0)]),
+            ("b", (Some(1), None), &[("tick", 5)]),
+            ("d", (Some(2), None), &[]),
         ]);
-        let frame = fixture.codec().encode(3, &state, usize::MAX).unwrap();
-        let keys = fixture.codec().decode(3, &frame, usize::MAX).unwrap();
-        assert!(keys.is_sorted_by(|left, right| left.0 < right.0));
-        assert_eq!(keys.into_iter().collect::<FxHashMap<_, _>>(), state);
+        let waiting = fixture.waiting(&[
+            ("a", &[(1, Some(1))]),
+            ("b", &[(5, Some(2)), (5, None), (6, Some(1))]),
+            ("c", &[(i64::MIN, Some(0))]),
+        ]);
+        let kept = VnodeKeys { state, waiting };
+        let codec = fixture.codec();
+        let frame = codec.encode(3, &kept, usize::MAX).unwrap();
+        let keys = codec.decode(3, &frame, usize::MAX).unwrap();
+        let names = ["a", "b", "c", "d"].map(|key| fixture.key(key));
+        assert!(keys.state.iter().map(|(key, _)| key).eq(&names));
+        for (key, state) in &keys.state {
+            assert_eq!(state, kept.state.get(key).unwrap_or(&NO_STATE));
+        }
+        assert_eq!(keys.waiting, kept.waiting);
     }
 
     #[test]
     fn an_empty_vnode_takes_no_arrow_batch() {
         let fixture = Fixture::new();
         let codec = fixture.codec();
-        let frame = codec.encode(0, &FxHashMap::default(), usize::MAX).unwrap();
+        let frame = codec.encode(0, &VnodeKeys::default(), usize::MAX);
+        let frame = frame.unwrap();
         assert!(frame.len() <= 64, "{} bytes", frame.len());
-        assert!(codec.decode(0, &frame, 0).unwrap().is_empty());
+        assert!(codec.decode(0, &frame, 0).unwrap().state.is_empty());
     }
 
     #[test]
@@ -357,7 +554,7 @@ mod tests {
             .iter()
             .map(|key| (key.as_str(), (Some(1), None), [("tick", 1)].as_slice()))
             .collect::<Vec<_>>();
-        assert_restored_under_its_own_budget(&fixture, &fixture.state(&rows));
+        assert_restored_under_its_own_budget(&fixture, fixture.state(&rows));
 
         let column =
             |index| Field::new(format!("price_{index}"), DataType::Decimal128(38, 9), true);
@@ -372,27 +569,34 @@ mod tests {
                 (wide.key(key), state)
             })
             .collect();
-        assert_restored_under_its_own_budget(&wide, &only_timers);
+        assert_restored_under_its_own_budget(&wide, only_timers);
     }
 
     #[test]
     fn a_truncated_frame_or_one_of_another_vnode_or_schema_is_refused() {
         let fixture = Fixture::new();
         let codec = fixture.codec();
-        let state = fixture.state(&[("a", (Some(1), Some("b")), &[("tick", 5)])]);
-        let frame = codec.encode(3, &state, usize::MAX).unwrap();
-        assert!(codec.decode(4, &frame, usize::MAX).is_err());
-        for length in 0..frame.len() {
-            assert!(codec.decode(3, &frame[..length], usize::MAX).is_err());
-        }
+        let state = || fixture.state(&[("a", (Some(1), Some("b")), &[("tick", 5)])]);
         let renamed = frame_schema(&Schema::new(vec![
             Field::new("sum", DataType::Int64, true),
             Field::new("label", DataType::Utf8, true),
         ]));
         let other = VnodeFrameCodec {
             schema: &renamed,
-            ..codec
+            ..fixture.codec()
         };
-        assert!(other.decode(3, &frame, usize::MAX).is_err());
+        for waiting in [
+            VnodeWaitingRows::new(),
+            fixture.waiting(&[("a", &[(5, None)])]),
+        ] {
+            let state = state();
+            let kept = VnodeKeys { state, waiting };
+            let frame = codec.encode(3, &kept, usize::MAX).unwrap();
+            assert!(codec.decode(4, &frame, usize::MAX).is_err());
+            for length in 0..frame.len() {
+                assert!(codec.decode(3, &frame[..length], usize::MAX).is_err());
+            }
+            assert!(other.decode(3, &frame, usize::MAX).is_err());
+        }
     }
 }

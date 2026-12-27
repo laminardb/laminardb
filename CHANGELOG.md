@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+Upgrading a cluster: nodes can be replaced one at a time, unless the cluster runs a process function.
+Then stop every node first, as for a new handler: a node of this release does not start beside nodes
+of 0.47.0, which cannot read all of its state. The state continues.
+
+### Added
+
+- Process functions: exactly-once delivery in embedded, single-node server and cluster mode, with the
+  sources and sinks that are certified for it, such as Kafka to Kafka or Delta Lake. State, timers
+  and the output in the sinks count every row that is not late once. After a failure, a source
+  decides again which rows are late, and what a handler writes to another system can repeat.
+
+### Changed
+
+- Process functions: a checkpoint saves the rows that wait for due timers of their keys, in place of
+  running those timers first. A long timer catch-up on a key with new rows no longer skips
+  checkpoints (`timer_catch_up`), or makes a cluster recover. 0.47.0 reads the state that this release
+  writes, except while such rows wait: to go back to it, stop the pipeline when no catch-up runs.
+
+### Removed
+
+- Rust: `pipeline::CheckpointDrain` and `SkipReason::TimerCatchUp`.
+  `PipelineCallback::drain_checkpoint_edges_until` returns `()`.
+
 ### Fixed
 
 - MongoDB CDC: a `document` or `changelog` source no longer stops when a change gives the number in

@@ -135,6 +135,18 @@ impl NativeProcessBenchmark {
             .await
     }
 
+    /// Advance the watermark without input, which fires at most one step's timers.
+    ///
+    /// # Errors
+    /// Returns the ordinary operator errors.
+    pub async fn advance(&mut self, watermark_ms: i64) -> Result<Vec<RecordBatch>, DbError> {
+        let frontier = InputFrontier {
+            watermark: Some(watermark_ms),
+            idle: false,
+        };
+        self.operator.process_with_frontiers(&[], &[frontier]).await
+    }
+
     /// Capture the metadata and every vnode, as the compute thread does for a checkpoint.
     ///
     /// # Errors

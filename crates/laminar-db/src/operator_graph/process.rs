@@ -66,12 +66,6 @@ impl OperatorGraph {
         Ok(())
     }
 
-    pub(crate) fn drain_waits_for_timers(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| !node.removed && node.operator.drain_waits_for_timers())
-    }
-
     /// The one wake for work that arrives between cycles: shuffle input and finished worker calls.
     pub(crate) fn work_arrival_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
         #[cfg(feature = "cluster")]

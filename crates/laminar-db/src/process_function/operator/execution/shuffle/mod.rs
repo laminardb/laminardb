@@ -243,7 +243,7 @@ impl ProcessShuffle {
                 PendingInput::Apply(application) => self.apply(operator, application, graph_budget),
             };
         }
-        if operator.timers_go_first() {
+        if operator.due_work_goes_first() {
             return self.apply(operator, Application::without_input(), graph_budget);
         }
         if let Some(event) = self.events.pop_front() {

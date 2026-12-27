@@ -31,8 +31,18 @@ impl KafkaExactlyOnce {
     }
 }
 
-fn commit_topic(topic: &str) -> String {
+pub(crate) fn commit_topic(topic: &str) -> String {
     format!("{topic}-commits")
+}
+
+/// The sink properties that make the rows of `topic` exactly-once.
+pub(crate) fn exactly_once_properties(topic: &str) -> String {
+    format!(
+        r#""commit.topic" = "{commits}"
+"partition.count" = "{OUTPUT_PARTITIONS}"
+"#,
+        commits = commit_topic(topic),
+    )
 }
 
 impl Destination for KafkaExactlyOnce {
@@ -62,11 +72,9 @@ impl Destination for KafkaExactlyOnce {
         format!(
             r#""bootstrap.servers" = "{brokers}"
 topic = "{topic}"
-"commit.topic" = "{commits}"
-"partition.count" = "{OUTPUT_PARTITIONS}"
-"#,
+{exactly_once}"#,
             brokers = self.brokers,
-            commits = commit_topic(topic),
+            exactly_once = exactly_once_properties(topic),
         )
     }
 

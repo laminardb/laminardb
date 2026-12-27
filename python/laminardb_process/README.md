@@ -310,13 +310,19 @@ These metrics have the label `operator`, the name of the function's output. The 
 
 | Mode | `best_effort` | `at_least_once` | `exactly_once` |
 |---|---|---|---|
-| Embedded, single-node server | An append-only source | A replayable append-only connector source, checkpoints on durable storage and an at-least-once sink | Refused |
-| Cluster | Refused | The same, with a source that a cluster can place and the same handler and manifest on every node | Refused |
+| Embedded, single-node server | An append-only source | A replayable append-only connector source, checkpoints on durable storage and an at-least-once sink | The same, with a source and sinks that are certified for exactly-once |
+| Cluster | Refused | The same, with a source that a cluster can place and the same handler and manifest on every node | The same, with a source and sinks that are certified for exactly-once in a cluster |
 
-After a failure, at-least-once restores state and timers from the last checkpoint and replays the
-input that followed it. Each input row that is not late changes the state once, but output rows can
-be published again. A handler whose results depend on more than the rows and their state, such as
-the clock, a random number or an external service, can publish a different row the second time.
+The [delivery guarantees](https://github.com/laminardb/laminardb/blob/main/docs/DELIVERY_GUARANTEES.md)
+of LaminarDB list the certified sources and sinks.
+
+After a failure, both restore state and timers from the last checkpoint and replay the input that
+followed it. Each input row that is not late changes the state once. At-least-once, output rows can
+be published again, and a handler whose results depend on more than the rows and their state, such
+as the clock, a random number or an external service, can publish a different row the second time.
+Exactly-once, the sinks publish the output of a checkpoint once it has committed, and never what a
+failed attempt produced. That covers what the handler returns. What it writes to another system
+itself can repeat after a failure.
 
 A checkpoint is one consistent cut over the source positions, the state and the timers. It does not
 record the order in which rows of different keys, or of different source partitions, arrived. The
