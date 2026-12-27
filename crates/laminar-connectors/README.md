@@ -137,8 +137,8 @@ again.
 #### Setup
 
 The source needs MongoDB 6.0+ (tested with 8.0) as a replica set or a
-[sharded cluster](#sharded-clusters); a MongoDB sink needs 8.0+ and is untested on sharded
-clusters. The sink writes boolean, integer, floating-point, `DECIMAL`, string, `BYTEA`, `DATE` and
+[sharded cluster](#sharded-clusters); a MongoDB sink needs 8.0+ and is tested on sharded clusters
+at [exactly-once](#exactly-once-mongodb-sink) only. The sink writes boolean, integer, floating-point, `DECIMAL`, string, `BYTEA`, `DATE` and
 `TIMESTAMP` columns, and arrays, structs and maps with text keys. It rejects other input types, such
 as `TIME`, unsigned 64-bit integers and a `DECIMAL` of more than 34 digits, at startup.
 
@@ -426,7 +426,7 @@ so a transaction is never split between the copy and the stream; on a sharded cl
   briefly lead another, and a replayed history record keeps its `event_id`.
 - Exactly-once in every output mode, with or without the copy, and in a cluster in the modes it
   runs ([Cluster](#cluster)), into the sinks that publish at checkpoints (Delta Lake, Iceberg
-  append, Kafka with `delivery.guarantee = 'exactly_once'`;
+  append, Kafka with `delivery.guarantee = 'exactly_once'`, and MongoDB outside a cluster;
   [`docs/DELIVERY_GUARANTEES.md`](../../docs/DELIVERY_GUARANTEES.md) lists the pairs). A checkpoint's resume token covers exactly the changes emitted before it, so a
   restart reads every later change once and the sink publishes it once. A checkpoint can fall
   between the changes of one MongoDB transaction; the rest follow in the next one.
@@ -453,7 +453,7 @@ so a transaction is never split between the copy and the stream; on a sharded cl
   `config.collections` for the initial copy there).
 - A sink write that exceeds `sink.write.timeout.ms` has an unknown outcome: the engine retires
   that writer and replays from the last checkpoint. Within one process the late write was
-  tested not to overwrite newer values. After a crash, a MongoDB `bulkWrite` the dead process
+  tested not to overwrite newer values. After a crash, an at-least-once `bulkWrite` the dead process
   already sent can still complete on the server after the restarted process writes; driver
   3.x has no server-side time limit for `bulkWrite`, so only the server bounds that window.
 - Events are limited to 16 MiB unsplit;
@@ -1515,7 +1515,7 @@ rejects `CREATE LOOKUP TABLE`.
 | RabbitMQ | `rabbitmq` | Publisher-confirmed publishes to one exchange, `mandatory` by default (an unroutable message fails the write); durable at-least-once for persistent messages on durable queues; `delivery.mode = 'transient'` is best effort only | Implemented |
 | IBM MQ | `ibmmq` | `MQPUT` under syncpoint with `MQCMIT` per unit of work; durable at-least-once for persistent messages; `persistence = 'not-persistent'` or `'as-queue-definition'` is best effort only | Implemented |
 | PostgreSQL | `postgres-sink` | COPY BINARY, upsert, durable at-least-once; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster) | Implemented |
-| MongoDB | `mongodb-cdc` | Majority-journalled ordered writes, upsert, history `cdc_replay` (not in a cluster), durable at-least-once; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster) | Implemented |
+| MongoDB | `mongodb-cdc` | Majority-journalled ordered writes, upsert, history `cdc_replay` (not in a cluster), durable at-least-once; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster); [exactly-once](#exactly-once-mongodb-sink) outside a cluster via checkpoint-staged output and fenced transactions | Implemented |
 | Delta Lake | `delta-lake` | Coordinated append (cluster EO certified only for direct S3/S3A); at-least-once append, MERGE upsert on non-null keys, and whole-table overwrite | Implemented |
 | Iceberg | `iceberg` | Rolling append writer; direct ALO, coordinated local EO, and REST + direct S3/S3A cluster EO; MOR/COW fail closed. In a cluster a local (`fs`) warehouse is rejected, and a warehouse given by name is at-least-once only | Implemented |
 | WebSocket Server | `websocket` | Fan-out to connected subscribers | Implemented |
@@ -1613,6 +1613,49 @@ have dedicated tests; the rest rely on the upstream check.
 S3 commits use native conditional put. delta-rs 1.0 removed the DynamoDB log store, so
 `storage.s3_locking_provider`, `storage.dynamodb_table_name`, `AWS_S3_LOCKING_PROVIDER` and
 `DELTA_DYNAMO_TABLE_NAME` are rejected on S3 tables, for reads and writes.
+
+### Exactly-once MongoDB sink
+
+With exactly-once delivery the sink stages its writes in the checkpoint, as the Kafka sink does,
+and publishes them after the engine's durable Commit. This runs embedded and on a single node; a
+cluster runs the sink at-least-once only.
+
+1. During a checkpoint, `write_batch` turns rows into BSON writes and holds them in memory, at most
+   `epoch.max.bytes`. An upsert sink keeps only the last write of each key. An inserted row without
+   an `_id` gets one here, so every attempt writes the same document.
+2. `pre_commit` checks that the collection's identity and validator are unchanged, and returns the
+   compressed writes as the phase-one descriptor.
+3. The committer owns the sink's marker, one document per pipeline and sink in `commit.collection`
+   that names the last published checkpoint and the server session of its one writer. A process that
+   takes over ends that session with `killSessions`, which aborts a transaction the previous
+   process left open, and puts its own session into the marker.
+4. Each transaction first replaces the marker, on the condition that it is unchanged, and then
+   applies the writes with one ordered `bulkWrite`. A checkpoint that needs several transactions
+   records in the marker how many of its writes are published.
+
+| Failure point | Recovery |
+|---|---|
+| Before Commit | The checkpoint is abandoned and its input replayed; nothing was written |
+| Inside a transaction | The successor ends it and publishes the checkpoint from its descriptor |
+| Between two transactions of a checkpoint | The successor continues after the writes the marker counts |
+| Commit response lost | The commit is sent again; if its outcome stays unknown, the marker decides |
+| Write conflict, or an election | The transaction is repeated until the engine's deadline |
+| The server's cache refuses the transaction | It is split in halves until it fits |
+| MongoDB refuses a document | The pipeline stops and names it; the checkpoint keeps it for the next start |
+
+- The user needs `listCollections` on the database, and `find`, `insert` and `update` on
+  `commit.collection`; `insert` also lets the sink create it. A user may end its own sessions. When
+  the pipeline restarts under another user that lacks `killAnySession`, it waits for the server to
+  abort the open transaction, one minute by default (`transactionLifetimeLimitSeconds`).
+- An upsert target with a unique index that lacks a key field is refused. Two keys can pass one
+  indexed value between them within a checkpoint, and publishing only each key's last write could
+  break the index after the checkpoint has committed.
+- A marker whose collection was dropped, replaced or resharded stops the sink, because rows
+  published earlier may be missing.
+
+Evidence: `tests/mongodb_exactly_once_sink.rs` runs the failures above against MongoDB 8.0, and
+`crates/laminar-db/tests/mongodb_sink_exactly_once.rs` kills a pipeline while its transactions are
+open and between two transactions of one checkpoint.
 
 ### Upsert sinks and changelog collapse
 

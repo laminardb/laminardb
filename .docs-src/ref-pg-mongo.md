@@ -306,7 +306,7 @@ CREATE SOURCE users (
 Writes a stream to one MongoDB collection: `CREATE SINK users_copy FROM users_history INTO "mongodb-sink" (...)`. `write.mode = 'insert'` appends documents. `write.mode = 'upsert'` replaces documents by `write.mode.key_fields`; when the input is a changelog with `__weight`, it keeps the last change per key and deletes retracted keys. `write.mode = 'cdc_replay'` applies MongoDB CDC `history` records to a copy: inserts, replaces and copied documents replace by document key, updates apply the post-image or the update description, deletes delete by key, metadata events write nothing, and destructive lifecycle events stop the sink. Time series collections take `insert` only.
 
 **Runs in:** embedded, single-node server, cluster (`insert`, and `upsert` on input placed by its key; `cdc_replay` is rejected).
-**Delivery:** at-least-once, or best effort outside a cluster; exactly-once is rejected.
+**Delivery:** exactly-once in embedded and single-node server mode; at-least-once everywhere; best effort outside a cluster.
 **Build:** `mongodb-cdc` feature, on by default; included in every release binary and the Docker image.
 
 #### Prerequisites
@@ -346,14 +346,35 @@ Writes a stream to one MongoDB collection: `CREATE SINK users_copy FROM users_hi
 
 Every other `timeseries.*` key requires `timeseries.time_field`. `batch.size` and `write_concern.timeout_ms` were removed; any other unknown key is rejected.
 
+#### Exactly-once {#mongodb-sink-exactly-once}
+
+Under exactly-once delivery the documents of a checkpoint wait inside the checkpoint. They reach the collection after it commits, in a transaction that also advances the sink's record in `commit.collection`. Each change is applied once, whatever fails, and readers see it one checkpoint later. A checkpoint of more than 16 MiB, or more than the server's cache can hold, takes several transactions, so readers can see a part of it first.
+
+| Option | Default | Description |
+|---|---|---|
+| `commit.collection` | `laminardb_commits` | Collection of the target database that records the last checkpoint of every sink. Created when missing; it must differ from `collection` and must not be capped. |
+| `epoch.max.bytes` | `67108864` | Most output one checkpoint may hold, from 1 to 268435456 bytes of BSON, with 128 bytes added per write. `upsert` counts only the last write of each key. A checkpoint over the bound fails. |
+
+Both options are rejected under a weaker guarantee. Exactly-once also needs:
+
+- a replica set or a sharded cluster, because a standalone server has no transactions;
+- an ordinary target collection: not a time series and not capped;
+- for `upsert`, a simple default collation, an index that starts with the key fields (simple collation, no partial filter, not hidden), and every unique index except the one on `_id` to contain all key fields.
+
+In production:
+
+- A row that MongoDB refuses after its checkpoint has committed, for example by a new validator or a unique index, stops the pipeline. The log names the write, and so does the next start. The checkpoint keeps the row; make the collection accept it and start the pipeline again.
+- Keep the documents of `commit.collection` as long as the pipeline exists. Without its record a sink stops, because it cannot tell what is published.
+- `sink.write.timeout.ms` also bounds one attempt to publish a checkpoint. The next attempt continues after the transactions already committed. `flush.interval.ms` has no effect.
+
 #### Production notes
 
 - Writes use write concern `majority` with journaling; this is not configurable.
 - Fixed limits: 16 MiB of buffered rows, a 64 MiB working set per bulk write, 16 MiB per document (4 MiB for time series collections) and 1,000 documents per flush. A flush is one ordered bulk write; `insert` and `upsert` documents that do not fit one working set go out in several. A row whose nested values hold more than about 400,000 numbers does not fit at all and stops the sink.
 - A flush that exceeds `sink.write.timeout.ms` has an unknown outcome: the writer is retired and the pipeline replays from the last checkpoint. A `bulkWrite` already sent by a crashed process can still complete on the server after the restarted process writes.
-- MongoDB writes are not transactional. In a cluster, a write sent shortly before a node's lease expired can land after its successor's write of the same key and leave the older value until that key's next change.
+- At-least-once writes are not transactional. In a cluster, a write sent shortly before a node's lease expired can land after its successor's write of the same key and leave the older value until that key's next change.
 - In a cluster an `upsert` target shared by several nodes needs a simple default collation and a unique index on exactly the key fields with the simple collation and no partial filter (`_id` alone qualifies). Key fields with microsecond or nanosecond timestamps are rejected; cast them to milliseconds. The input must produce each key on one node at a time (otherwise LDB-5035).
-- The collection's identity and validator are checked before every flush; a recreated or changed collection stops the sink.
+- The collection's identity and validator are checked before every flush, and before every checkpoint under exactly-once. A change of either stops the sink, also after a restart. Restore a changed validator and start the pipeline again. Under exactly-once, a collection that was recreated or resharded needs a new pipeline, with a new checkpoint location and an empty collection.
 - Metrics: `mongodb_sink_records_written_total`, `mongodb_sink_bytes_written_total`, `mongodb_sink_batches_flushed_total`, `mongodb_sink_bulk_writes_total`, `mongodb_sink_inserts_total`, `mongodb_sink_upserts_total`, `mongodb_sink_deletes_total`, `mongodb_sink_errors_total`.
 
 ```sql title="Example"

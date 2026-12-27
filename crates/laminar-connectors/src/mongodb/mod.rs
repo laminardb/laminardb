@@ -12,8 +12,8 @@ pub mod write_model;
 
 // Re-export primary types at module level.
 pub use config::{
-    FullDocumentMode, IdleEventTime, MongoDbSinkConfig, MongoDbSourceConfig, SnapshotMode,
-    SourceOutputMode,
+    ExactlyOnceConfig, FullDocumentMode, IdleEventTime, MongoDbSinkConfig, MongoDbSourceConfig,
+    SnapshotMode, SourceOutputMode,
 };
 pub use sink::MongoDbSink;
 pub use source::{
@@ -300,6 +300,17 @@ fn mongodb_sink_config_keys() -> Vec<ConfigKeySpec> {
             "sink.write.timeout.ms",
             "Complete MongoDB sink write deadline in milliseconds",
             "30000",
+        ),
+        ConfigKeySpec::optional(
+            "commit.collection",
+            "Exactly-once only: collection of the target database that records each sink's last \
+             published checkpoint",
+            config::DEFAULT_COMMIT_COLLECTION,
+        ),
+        ConfigKeySpec::optional(
+            "epoch.max.bytes",
+            "Exactly-once only: most output one node holds for one checkpoint",
+            crate::connector::staged_output::DEFAULT_EPOCH_MAX_BYTES.to_string(),
         ),
     ]
 }

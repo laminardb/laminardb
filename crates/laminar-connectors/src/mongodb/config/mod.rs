@@ -15,6 +15,11 @@ use crate::error::ConnectorError;
 use super::timeseries::{CollectionKind, TimeSeriesConfig, TimeSeriesGranularity};
 use super::write_model::WriteMode;
 
+mod exactly_once;
+
+pub use exactly_once::ExactlyOnceConfig;
+pub(super) use exactly_once::DEFAULT_COMMIT_COLLECTION;
+
 const REMOVED_SOURCE_CONFIG_KEYS: &[&str] = &[
     "batch.size",
     "max.buffered.events",
@@ -69,6 +74,8 @@ const SINK_CONFIG_KEYS: &[&str] = &[
     "timeseries.bucket_rounding_seconds",
     "timeseries.expire_after_seconds",
     "delivery.guarantee",
+    "commit.collection",
+    "epoch.max.bytes",
     "sink.write.timeout.ms",
     "_arrow_schema",
 ];
@@ -694,6 +701,10 @@ pub struct MongoDbSinkConfig {
     /// Defaults to the target namespace itself.
     #[serde(default)]
     pub replay_source_namespace: Option<String>,
+
+    /// Present when the pipeline delivers exactly-once.
+    #[serde(default)]
+    pub exactly_once: Option<ExactlyOnceConfig>,
 }
 
 fn default_flush_interval_ms() -> u64 {
@@ -711,6 +722,7 @@ impl Default for MongoDbSinkConfig {
             write_mode: WriteMode::default(),
             flush_interval_ms: default_flush_interval_ms(),
             replay_source_namespace: None,
+            exactly_once: None,
         }
     }
 }
@@ -790,7 +802,18 @@ impl MongoDbSinkConfig {
             super::write_model::validate_timeseries_write_mode(&self.write_mode)?;
         }
 
-        Ok(())
+        let Some(exactly_once) = &self.exactly_once else {
+            return Ok(());
+        };
+        if matches!(self.collection_kind, CollectionKind::TimeSeries(_)) {
+            return Err(ConnectorError::ConfigurationError(
+                "MongoDB does not write time series collections in a transaction, which \
+                 exactly-once delivery needs; write to an ordinary collection or run the pipeline \
+                 at-least-once"
+                    .into(),
+            ));
+        }
+        exactly_once.validate(&self.collection)
     }
 
     /// Parses configuration from a generic [`ConnectorConfig`].
@@ -808,6 +831,7 @@ impl MongoDbSinkConfig {
             ..Self::default()
         };
 
+        cfg.exactly_once = ExactlyOnceConfig::from_config(config)?;
         cfg.auto_create = config.get_parsed::<bool>("auto.create")?.unwrap_or(false);
         if let Some(interval) = config.get_parsed::<u64>("flush.interval.ms")? {
             cfg.flush_interval_ms = interval;

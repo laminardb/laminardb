@@ -290,7 +290,8 @@ and sink can honour it, and refuses the pipeline if one cannot. It never downgra
 | Delta Lake append | exactly-once | exactly-once on S3 or S3A; at-least-once on GCS, Azure and Unity Catalog |
 | Delta Lake upsert | at-least-once | refused |
 | Iceberg append | exactly-once | exactly-once with a REST catalogue on S3; at-least-once on GCS or Azure |
-| PostgreSQL, MongoDB, including upsert | at-least-once | at-least-once (upsert input placed by the sink key) |
+| MongoDB, including upsert | exactly-once (replica set or sharded cluster) | at-least-once (upsert input placed by the sink key) |
+| PostgreSQL, including upsert | at-least-once | at-least-once (upsert input placed by the sink key) |
 | RabbitMQ, IBM MQ, NATS JetStream | at-least-once | at-least-once |
 | Files | at-least-once | refused |
 | WebSocket | best effort | refused |

@@ -1,9 +1,10 @@
 //! Bounded `MongoDB` operation tasks, ordered bulk models, and collection I/O.
 
+use super::exactly_once::prepare_commit_collection;
 use super::{
     clamp_client_timeout, classify_mongo_bulk_failure, debug, harden_mongodb_tls, info,
     is_namespace_exists, validate_existing_timeseries_spec, CollectionKind, ConnectorError,
-    ConnectorTaskOwner, Future, MongoBulkFailure, MongoDbSink, WriteMode,
+    ConnectorTaskOwner, Future, MongoBulkFailure, MongoDbSink, MongoDbSinkMetrics, WriteMode,
 };
 use crate::mongodb::MONGODB_8_WIRE_VERSION;
 
@@ -39,6 +40,16 @@ pub(super) struct BulkCounts {
     pub(super) inserts: u64,
     pub(super) upserts: u64,
     pub(super) deletes: u64,
+}
+
+impl BulkCounts {
+    /// Record one bulk write.
+    pub(super) fn record(&self, metrics: &MongoDbSinkMetrics) {
+        metrics.record_bulk_write();
+        metrics.record_inserts(self.inserts);
+        metrics.record_upserts(self.upserts);
+        metrics.record_deletes(self.deletes);
+    }
 }
 
 pub(super) enum MongoOperationOutcome<T> {
@@ -148,6 +159,33 @@ pub(super) fn cdc_bulk_models(
     (models, counts)
 }
 
+fn is_simple(collation: Option<&mongodb::options::Collation>) -> bool {
+    collation.is_none_or(|collation| collation.locale == "simple")
+}
+
+pub(super) fn has_simple_collation(index: &mongodb::IndexModel) -> bool {
+    let options = index.options.as_ref();
+    is_simple(options.and_then(|options| options.collation.as_ref()))
+}
+
+pub(super) async fn collection_spec(
+    db: &mongodb::Database,
+    name: &str,
+) -> Result<Option<mongodb::results::CollectionSpecification>, ConnectorError> {
+    use futures_util::TryStreamExt;
+
+    let inspect = |error: mongodb::error::Error| {
+        ConnectorError::ConnectionFailed(format!("inspect MongoDB collection '{name}': {error}"))
+    };
+    db.list_collections()
+        .filter(mongodb::bson::doc! { "name": name })
+        .await
+        .map_err(inspect)?
+        .try_next()
+        .await
+        .map_err(inspect)
+}
+
 impl MongoDbSink {
     /// Connects to `MongoDB` and sets up the target collection with write concern.
     pub(super) async fn connect(&mut self) -> Result<(), ConnectorError> {
@@ -210,6 +248,10 @@ impl MongoDbSink {
         if self.shared_by_key {
             self.require_one_document_per_key(&db).await?;
         }
+        if let Some(options) = &self.config.exactly_once {
+            self.require_publishable_target(&hello, &db).await?;
+            prepare_commit_collection(&db, &options.commit_collection).await?;
+        }
 
         let coll_opts = CollectionOptions::builder().write_concern(wc).build();
 
@@ -230,52 +272,23 @@ impl MongoDbSink {
         &self,
         db: &mongodb::Database,
     ) -> Result<(), ConnectorError> {
-        use futures_util::TryStreamExt;
-        use mongodb::bson::{doc, Document};
-
         let WriteMode::Upsert { key_fields } = &self.config.write_mode else {
             return Ok(());
         };
         let collection = &self.config.collection;
-        let inspect = |error: mongodb::error::Error| {
-            ConnectorError::ConnectionFailed(format!(
-                "inspect MongoDB collection '{collection}' for writers on several nodes: {error}"
-            ))
-        };
         let refuse = |reason: String| {
             ConnectorError::SchemaMismatch(format!(
                 "MongoDB collection '{collection}' is written by several cluster nodes but {reason}"
             ))
         };
-        let simple = |collation: Option<&mongodb::options::Collation>| {
-            collation.is_none_or(|collation| collation.locale == "simple")
-        };
-        let spec = db
-            .list_collections()
-            .filter(doc! { "name": collection })
-            .await
-            .map_err(inspect)?
-            .try_next()
-            .await
-            .map_err(inspect)?;
-        if !simple(
-            spec.as_ref()
-                .and_then(|spec| spec.options.collation.as_ref()),
-        ) {
+        if !self.target_has_simple_collation(db).await? {
             return Err(refuse(
                 "its default collation is not simple, so distinct keys can match one document"
                     .into(),
             ));
         }
         let key: std::collections::BTreeSet<&str> = key_fields.iter().map(String::as_str).collect();
-        let indexes: Vec<mongodb::IndexModel> = db
-            .collection::<Document>(collection)
-            .list_indexes()
-            .await
-            .map_err(inspect)?
-            .try_collect()
-            .await
-            .map_err(inspect)?;
+        let indexes = self.target_indexes(db).await?;
         let one_document_per_key = indexes.iter().any(|index| {
             let fields: std::collections::BTreeSet<&str> =
                 index.keys.keys().map(String::as_str).collect();
@@ -284,10 +297,7 @@ impl MongoDbSink {
                 || options.and_then(|options| options.unique) == Some(true);
             let partial =
                 options.is_some_and(|options| options.partial_filter_expression.is_some());
-            fields == key
-                && unique
-                && !partial
-                && simple(options.and_then(|options| options.collation.as_ref()))
+            fields == key && unique && !partial && has_simple_collation(index)
         });
         if one_document_per_key {
             return Ok(());
@@ -298,31 +308,46 @@ impl MongoDbSink {
         )))
     }
 
+    pub(super) async fn target_has_simple_collation(
+        &self,
+        db: &mongodb::Database,
+    ) -> Result<bool, ConnectorError> {
+        let spec = collection_spec(db, &self.config.collection).await?;
+        Ok(is_simple(
+            spec.as_ref()
+                .and_then(|spec| spec.options.collation.as_ref()),
+        ))
+    }
+
+    pub(super) async fn target_indexes(
+        &self,
+        db: &mongodb::Database,
+    ) -> Result<Vec<mongodb::IndexModel>, ConnectorError> {
+        use futures_util::TryStreamExt;
+
+        let collection = &self.config.collection;
+        let inspect = |error: mongodb::error::Error| {
+            ConnectorError::ConnectionFailed(format!(
+                "inspect the indexes of MongoDB collection '{collection}': {error}"
+            ))
+        };
+        db.collection::<mongodb::bson::Document>(collection)
+            .list_indexes()
+            .await
+            .map_err(inspect)?
+            .try_collect()
+            .await
+            .map_err(inspect)
+    }
+
     /// Reject an existing view or time-series collection when standard mode was requested.
     pub(super) async fn validate_standard_collection(
         &self,
         db: &mongodb::Database,
     ) -> Result<(), ConnectorError> {
-        use futures_util::TryStreamExt;
-        use mongodb::bson::doc;
         use mongodb::results::CollectionType;
 
-        let mut collections = db
-            .list_collections()
-            .filter(doc! { "name": &self.config.collection })
-            .await
-            .map_err(|error| {
-                ConnectorError::ConnectionFailed(format!(
-                    "inspect existing MongoDB collection '{}': {error}",
-                    self.config.collection
-                ))
-            })?;
-        if let Some(spec) = collections.try_next().await.map_err(|error| {
-            ConnectorError::ConnectionFailed(format!(
-                "read existing MongoDB collection '{}': {error}",
-                self.config.collection
-            ))
-        })? {
+        if let Some(spec) = collection_spec(db, &self.config.collection).await? {
             if spec.collection_type != CollectionType::Collection {
                 return Err(ConnectorError::ConfigurationError(format!(
                     "MongoDB standard sink target '{}' already exists as {:?}",
@@ -415,28 +440,8 @@ impl MongoDbSink {
         db: &mongodb::Database,
         expected: &super::super::timeseries::TimeSeriesConfig,
     ) -> Result<(), ConnectorError> {
-        use futures_util::TryStreamExt;
-        use mongodb::bson::doc;
-
-        let mut collections = db
-            .list_collections()
-            .filter(doc! { "name": &self.config.collection })
-            .await
-            .map_err(|error| {
-                ConnectorError::ConnectionFailed(format!(
-                    "inspect existing MongoDB collection '{}': {error}",
-                    self.config.collection
-                ))
-            })?;
-        let spec = collections
-            .try_next()
-            .await
-            .map_err(|error| {
-                ConnectorError::ConnectionFailed(format!(
-                    "read existing MongoDB collection '{}': {error}",
-                    self.config.collection
-                ))
-            })?
+        let spec = collection_spec(db, &self.config.collection)
+            .await?
             .ok_or_else(|| {
                 ConnectorError::ConfigurationError(format!(
                     "MongoDB reported NamespaceExists for collection '{}', but its metadata was not returned",
@@ -449,7 +454,7 @@ impl MongoDbSink {
 
     /// Insert/upsert from documents already in BSON (no JSON hop).
     pub(super) async fn execute_row_writes(
-        &self,
+        &mut self,
         writes: Vec<RowWrite>,
         from_changelog: bool,
     ) -> Result<(), ConnectorError> {
@@ -521,12 +526,18 @@ impl MongoDbSink {
             .await
     }
 
+    /// Write `models` in order, or stage them for the checkpoint's publication when the sink is
+    /// exactly-once.
     pub(super) async fn execute_bulk_models(
-        &self,
+        &mut self,
         models: Vec<mongodb::options::WriteModel>,
         counts: BulkCounts,
         context: &str,
     ) -> Result<(), ConnectorError> {
+        if let Some(exactly_once) = &mut self.exactly_once {
+            let staged = &mut exactly_once.staged;
+            return models.into_iter().try_for_each(|write| staged.push(write));
+        }
         if models.is_empty() {
             return Ok(());
         }
@@ -567,10 +578,7 @@ impl MongoDbSink {
                 ));
             }
         }
-        self.metrics.record_bulk_write();
-        self.metrics.record_inserts(counts.inserts);
-        self.metrics.record_upserts(counts.upserts);
-        self.metrics.record_deletes(counts.deletes);
+        counts.record(&self.metrics);
         Ok(())
     }
 }

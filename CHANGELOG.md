@@ -4,6 +4,12 @@
 
 ### Added
 
+- MongoDB sink: exactly-once delivery with every `write.mode`, in embedded and single-node server
+  mode. The documents of a checkpoint are published after it commits, in a transaction that also
+  advances the sink's record in `commit.collection` (default `laminardb_commits`, created when
+  missing). It needs a replica set or a sharded cluster and an ordinary collection, and for
+  `upsert` an index on the key fields and no unique index without them. `epoch.max.bytes` bounds
+  the output of one checkpoint. A cluster still runs the sink at-least-once.
 - MongoDB sink: `DECIMAL`, `DATE`, `BYTEA`, array, struct and map columns, with `write.mode=insert`
   and `write.mode=upsert`, in embedded, single-node server and cluster mode. A decimal is stored
   exactly, so one of more than 34 digits has to be cast. A nested value cannot be an upsert key.

@@ -111,8 +111,8 @@ can repeat its rows in an append sink; see
 | Iceberg append (REST + S3) | EO, ALO, BE | EO, ALO |
 | PostgreSQL | ALO, BE | ALO |
 | PostgreSQL upsert | ALO, BE | ALO |
-| MongoDB | ALO, BE | ALO |
-| MongoDB upsert | ALO, BE | ALO |
+| MongoDB | EO, ALO, BE | ALO |
+| MongoDB upsert | EO, ALO, BE | ALO |
 | Files | ALO, BE | rejected |
 | RabbitMQ | ALO, BE | ALO |
 | IBM MQ | ALO, BE | ALO |
@@ -123,27 +123,27 @@ can repeat its rows in an append sink; see
 
 | Source \ Sink | Kafka | Kafka upsert | Delta Lake append (S3/S3A) | Delta Lake append (Azure) | Delta Lake upsert | Iceberg append (REST + S3) | PostgreSQL | PostgreSQL upsert | MongoDB | MongoDB upsert | Files | RabbitMQ | IBM MQ | NATS JetStream | WebSocket server |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Kafka | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| Kafka (Debezium) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| Kafka | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
+| Kafka (Debezium) | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
 | PostgreSQL CDC | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
-| MongoDB change stream | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| Delta Lake change feed | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| Delta Lake change feed (local table) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| MongoDB change stream | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
+| Delta Lake change feed | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
+| Delta Lake change feed (local table) | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
 | Iceberg (snapshot read) | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
-| Iceberg (append read) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| Iceberg (append read, splits) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| Files | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| Files (object store, splits) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| Iceberg (append read) | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
+| Iceberg (append read, splits) | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
+| Files | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
+| Files (object store, splits) | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
 | RabbitMQ | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
 | IBM MQ | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
 | NATS JetStream | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
-| NATS JetStream (replay) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| NATS JetStream (replay, splits) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| NATS JetStream (replay) | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
+| NATS JetStream (replay, splits) | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
 | WebSocket | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
 | OpenTelemetry | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE | BE |
-| FIX TagValue | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | — |
-| Generator | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
-| Generator (splits) | EO | EO | EO | EO | ALO | EO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | ALO | BE |
+| FIX TagValue | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | — |
+| Generator | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
+| Generator (splits) | EO | EO | EO | EO | ALO | EO | ALO | ALO | EO | EO | ALO | ALO | ALO | ALO | BE |
 
 ### Cluster: strongest guarantee per pair
 
@@ -208,6 +208,7 @@ evidence behind each admitted exactly-once composition and exactly what that evi
 | MongoDB change stream (`changelog`, with the copy, sharded cluster) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/mongodb_exactly_once.rs`: the `changelog` rounds and oracle of the copying row above over a collection sharded by hashed `_id` on two shards, while a quarter of it moves from shard to shard and transactions commit on both. This run does not show whether its copy held a transaction that the change stream repeats. `crates/laminar-connectors/tests/mongodb_integration.rs` forces that case: it copies at the commit time of a transaction that the change stream then delivers again (documents inserted, changed twice, deleted, inserted and deleted, and moved to the other shard), in every output mode, and resumes from every checkpoint through a second mongos: each change arrives once and no later change is skipped (MongoDB 8.0, and 6.0 at-least-once; 7.0 was run by hand). It also checks that the copy stops at an `_id` that two shards hold and after a shard key change. |
 | MongoDB change stream (`insert`, with `change.time.idle.advance` or `event.time.idle.column`) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/mongodb_idle_exactly_once.rs`, on a one-member replica set and on a sharded cluster: a child process writes each insert's id to one local append table and the windows that count them to another, while the parent inserts bursts of documents and waits, so only the source's event-time floor closes a burst's last window. The parent kills the child twice per burst, once with that window open behind a committed checkpoint and once after it is committed. The first table must hold every id once; the second must hold every window once, and together they must count every id once. |
 | MongoDB change stream (`history`, with the copy) → Iceberg append (REST + S3), Kafka | Embedded / single-node | `crates/laminar-db/tests/mongodb_exactly_once.rs`: the `history` rounds and oracle of the Delta Lake row, on a one-member replica set without the step-down, into an Iceberg table on a REST catalogue and S3 (SeaweedFS) and into a Kafka topic read under `read_committed`. The other output modes these sinks take, and pipelines without the copy, rest on the Delta Lake row and the sinks' certification (the Kafka → Iceberg and Kafka → Kafka rows). |
+| MongoDB change stream (`history` and `changelog`, with the copy) → MongoDB | Embedded / single-node | `crates/laminar-db/tests/mongodb_sink_exactly_once.rs`: a child process keeps two copies of a changing collection of 100,000 documents, one with `write.mode=upsert` from a `changelog` source and one with `write.mode=cdc_replay` from a `history` source. On a one-member replica set the parent kills it eight times, four of them inside the initial copy and each while one of the sinks' transactions is open; on a sharded cluster it kills it eight times once it has applied changes of its own. The parent follows the copies through a change stream: a document's version must only grow in the upserted copy, must grow by one in the replayed copy, and nothing may follow its delete; at the end both copies must equal the collection. The same kills at at-least-once apply changes again. `write.mode=insert` runs the `history` rounds and oracle of `crates/laminar-db/tests/mongodb_exactly_once.rs` on a three-member replica set that also holds the output, through one step-down. From a Generator source with rows of 64 KiB, `write.mode=insert` needs several transactions for each checkpoint; four kills, each after a part of a checkpoint is committed, insert every row once. Behind them, `crates/laminar-connectors/tests/mongodb_exactly_once_sink.rs` ends a replaced writer's open transaction, resolves commits with an unknown outcome, continues a checkpoint split over several transactions, splits one that does not fit the server's cache, and publishes across two shards through an election (MongoDB 8.0). Other certified sources rest on this protocol. |
 | NATS JetStream (replay, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/nats_replay_exactly_once.rs`: while ids are published to a stream, a child process forwards them through a stream into a local append table and is killed four times, unsplit and with `splits = 4` over the stream's subject partitions. After every kill the table may hold no id twice; at the end it must hold every acknowledged id once. Other exactly-once sinks rest on their own certification. |
 | Files (local or object-store directory, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/files_exactly_once.rs`: while JSON-lines files of 2,500 ids are written (eight before the first child starts; local files are renamed in whole), a child process forwards them through a stream into a local append table and is killed four times; every written id must be committed once. Runs over a local directory and over an S3 directory unsplit and with `splits = 4` (SeaweedFS). The same test at at-least-once commits ids twice, the first of them inside a file. |
 | Iceberg (append read, with or without splits) → Delta Lake append | Embedded / single-node | `crates/laminar-db/tests/iceberg_exactly_once.rs`: while snapshots of 160,000 ids in 16 data files are appended to a REST-catalogue table on S3 (three before the first child starts), a child process forwards an append read through a stream into a local append table and is killed four times, unsplit and with `read.splits = 4`; every appended id must be committed once. The kills land inside the bootstrap and inside appended snapshots. A second test reads a bootstrap of 160 data files without kills: the first commit must hold only a part of it. The same kill test at at-least-once commits ids twice. Other exactly-once sinks rest on their own certification. |

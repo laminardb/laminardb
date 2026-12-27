@@ -23,10 +23,8 @@ use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures_util::{StreamExt, TryStreamExt};
 use mongodb::bson::{doc, Bson, Decimal128};
-use mongodb::options::{ClientOptions, IndexOptions};
+use mongodb::options::IndexOptions;
 use mongodb::IndexModel;
-use testcontainers::runners::AsyncRunner;
-use testcontainers::GenericImage;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
@@ -42,8 +40,13 @@ use laminar_connectors::mongodb::{
     MongoDbSourceConfig, SourceOutputMode, TimeSeriesConfig, TimeSeriesGranularity, WriteMode,
 };
 use laminar_core::lookup::source::LookupSource;
-use testcontainers::core::ExecCommand;
-use testcontainers::ImageExt;
+use testcontainers::{ContainerAsync, GenericImage};
+
+mod mongodb_fixture;
+
+use mongodb_fixture::{
+    admin_command, mongosh_on_sh1, start_mongo, start_sharded_mongo, step_down_sh1,
+};
 
 fn initial_source_start(config: &ConnectorConfig) -> SourceStart {
     SourceStart::new(
@@ -111,62 +114,6 @@ async fn disable_fail_command(admin: &mongodb::Database) -> i64 {
         .await
         .expect("disable aggregate failpoint");
     failpoint_count(&response)
-}
-
-/// Creates a testcontainers MongoDB 8.0 instance and returns the connection URI.
-async fn start_mongo() -> (testcontainers::ContainerAsync<GenericImage>, String) {
-    let container = GenericImage::new("mongo", "8.0")
-        .with_wait_for(testcontainers::core::WaitFor::message_on_stdout(
-            "Waiting for connections",
-        ))
-        .with_exposed_port(27017.into())
-        // MongoDB 8.0's per-CPU allocator caches break on Linux 6.19 to 7.0.13, where mongod refuses
-        // to start; glibc's rseq registration keeps the caches off on every kernel.
-        .with_env_var("GLIBC_TUNABLES", "glibc.pthread.rseq=1")
-        // Replica set required for change streams.
-        .with_cmd([
-            "mongod",
-            "--replSet",
-            "rs0",
-            "--setParameter",
-            "enableTestCommands=1",
-        ])
-        .start()
-        .await
-        .expect("failed to start MongoDB container");
-
-    let host_port = container.get_host_port_ipv4(27017).await.expect("get port");
-
-    let uri = format!("mongodb://127.0.0.1:{host_port}/?directConnection=true&tls=false");
-
-    // Initialize the replica set.
-    let client_options = ClientOptions::parse(&uri).await.unwrap();
-    let client = mongodb::Client::with_options(client_options).unwrap();
-    let admin = client.database("admin");
-    admin
-        .run_command(doc! { "replSetInitiate": {} })
-        .await
-        .expect("init replica set");
-
-    // Wait until the node actually accepts writes. With directConnection=true
-    // the driver sends writes straight to this node rather than doing its own
-    // primary selection, so `stateStr: PRIMARY` from replSetGetStatus is not
-    // enough — a freshly elected primary briefly rejects writes with
-    // NotWritablePrimary until catch-up completes. `hello.isWritablePrimary`
-    // is the authoritative "ready for writes" signal.
-    let mut writable = false;
-    for _ in 0..40 {
-        if let Ok(hello) = admin.run_command(doc! { "hello": 1 }).await {
-            if hello.get_bool("isWritablePrimary").unwrap_or(false) {
-                writable = true;
-                break;
-            }
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
-    assert!(writable, "replica set did not become writable in time");
-
-    (container, uri)
 }
 
 fn sink_test_schema() -> SchemaRef {
@@ -1127,44 +1074,6 @@ async fn every_cut_inside_a_transaction_of_several_oplog_entries_resumes_at_the_
     assert_every_cut_resumes_at_the_next_change(&uri, database, &emitted).await;
 }
 
-/// The sharded cluster of `tests/docker/mongodb-sharded.sh` on a MongoDB `version`, and the URI of
-/// each mongos.
-async fn start_sharded_mongo(
-    version: &str,
-) -> (testcontainers::ContainerAsync<GenericImage>, [String; 2]) {
-    const MONGOS_PORTS: [u16; 2] = [27401, 27402];
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/docker/mongodb-sharded.sh");
-    let container = GenericImage::new("mongo", version)
-        .with_wait_for(testcontainers::core::WaitFor::message_on_stdout(
-            "sharded cluster ready",
-        ))
-        .with_exposed_port(MONGOS_PORTS[0].into())
-        .with_exposed_port(MONGOS_PORTS[1].into())
-        .with_entrypoint("bash")
-        .with_copy_to("/start.sh", script)
-        .with_env_var("GLIBC_TUNABLES", "glibc.pthread.rseq=1")
-        .with_startup_timeout(Duration::from_secs(120))
-        .with_cmd(["/start.sh".to_string(), MONGOS_PORTS[0].to_string()])
-        .start()
-        .await
-        .expect("failed to start the sharded MongoDB container");
-    let mut uris = Vec::new();
-    for port in MONGOS_PORTS {
-        let host_port = container.get_host_port_ipv4(port).await.expect("get port");
-        uris.push(format!("mongodb://127.0.0.1:{host_port}/?tls=false"));
-    }
-    (container, uris.try_into().expect("two mongos"))
-}
-
-async fn admin_command(client: &mongodb::Client, command: mongodb::bson::Document) {
-    client
-        .database("admin")
-        .run_command(command.clone())
-        .await
-        .unwrap_or_else(|error| panic!("{command}: {error}"));
-}
-
 /// Move the ids from "m" up of `namespace` to `shard`.
 async fn move_upper_ids(client: &mongodb::Client, namespace: &str, shard: &str) {
     admin_command(
@@ -1193,40 +1102,6 @@ async fn sharded_docs(
 
 async fn add_spare_shard(client: &mongodb::Client) {
     admin_command(client, doc! { "addShard": "sh3/127.0.0.1:27041" }).await;
-}
-
-/// Run `script` on shard sh1; returns what it printed.
-async fn mongosh_on_sh1(
-    container: &testcontainers::ContainerAsync<GenericImage>,
-    script: &str,
-) -> String {
-    let mut mongosh = container
-        .exec(ExecCommand::new([
-            "mongosh",
-            "--quiet",
-            "mongodb://127.0.0.1:27021,127.0.0.1:27022,127.0.0.1:27023/?replicaSet=sh1",
-            "--eval",
-            script,
-        ]))
-        .await
-        .expect("run mongosh on sh1");
-    let output = String::from_utf8(mongosh.stdout_to_vec().await.unwrap()).unwrap();
-    assert_eq!(mongosh.exit_code().await.unwrap(), Some(0), "{output}");
-    output
-}
-
-/// Make another member of shard sh1 its primary.
-async fn step_down_sh1(container: &testcontainers::ContainerAsync<GenericImage>) {
-    const STEP_DOWN: &str = r#"
-        const before = db.hello().primary;
-        db.adminCommand({replSetStepDown: 30, secondaryCatchUpPeriodSecs: 20});
-        for (let i = 0; i < 300; i++) {
-            const primary = db.hello().primary;
-            if (primary && primary !== before) quit(0);
-            sleep(100);
-        }
-        quit(1);"#;
-    mongosh_on_sh1(container, STEP_DOWN).await;
 }
 
 /// Every cut between the changes of transactions that span two shards resumes, through the other
@@ -1656,7 +1531,7 @@ async fn a_replacement_that_retypes_the_id_keeps_the_key_of_its_rows() {
 /// The snapshot time from which on a snapshot holds the transaction of `session`, read from the
 /// oplog of sh1, which took part in it.
 async fn commit_timestamp(
-    container: &testcontainers::ContainerAsync<GenericImage>,
+    container: &ContainerAsync<GenericImage>,
     session: &mongodb::ClientSession,
 ) -> String {
     let Some(mongodb::bson::Bson::Binary(id)) = session.id().get("id") else {
@@ -1875,7 +1750,7 @@ fn streamed_rows(mode: SourceOutputMode) -> Vec<String> {
 /// stream repeats that transaction after the copy, together with changes made while the copy ran.
 async fn check_copy_beside_a_transaction(
     session: &mut mongodb::ClientSession,
-    container: &testcontainers::ContainerAsync<GenericImage>,
+    container: &ContainerAsync<GenericImage>,
     uris: &[String; 2],
     mode: SourceOutputMode,
     delivery: DeliveryGuarantee,
