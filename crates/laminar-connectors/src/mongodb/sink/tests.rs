@@ -1,7 +1,14 @@
 use super::*;
-use arrow_array::{Int64Array, StringArray};
+use arrow_array::builder::{BooleanBuilder, Int64Builder, ListBuilder, MapBuilder, StringBuilder};
+use arrow_array::types::Int64Type;
+use arrow_array::{
+    new_null_array, Array as _, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
+    FixedSizeListArray, Float32Array, Int64Array, ListArray, StringArray, StructArray, UInt16Array,
+    UInt32Array,
+};
 use arrow_schema::{Field, Schema};
 use futures_util::FutureExt as _;
+use mongodb::bson::{doc, Bson};
 
 fn test_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -223,17 +230,64 @@ fn mongo_driver_partial_result_is_classified_as_applied() {
     );
 }
 
+fn list_of(item: DataType) -> DataType {
+    DataType::new_list(item, true)
+}
+
+fn map_of(key: DataType, value: DataType) -> DataType {
+    let key = Field::new("keys", key, false);
+    let value = Field::new("values", value, true);
+    let map = Field::new_map("value", "entries", key, value, false, false);
+    map.data_type().clone()
+}
+
+fn counts(cells: &[&[(&str, i64)]]) -> ArrayRef {
+    let mut counts = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+    for cell in cells {
+        for (key, value) in *cell {
+            counts.keys().append_value(key);
+            counts.values().append_value(*value);
+        }
+        counts.append(true).unwrap();
+    }
+    Arc::new(counts.finish())
+}
+
 #[test]
 fn unsupported_arrow_types_fail_schema_validation() {
-    for data_type in [DataType::Binary, DataType::UInt64] {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "value",
-            data_type.clone(),
-            false,
-        )]));
+    let unsupported_field = DataType::Struct(vec![Field::new("n", DataType::UInt64, true)].into());
+    for data_type in [
+        DataType::UInt64,
+        DataType::Time64(TimeUnit::Microsecond),
+        DataType::Decimal128(35, 2),
+        list_of(DataType::Decimal128(38, 9)),
+        list_of(unsupported_field),
+        map_of(DataType::Int64, DataType::Utf8),
+        map_of(DataType::Utf8, DataType::UInt64),
+    ] {
+        let schema = Arc::new(Schema::new(vec![Field::new("value", data_type, false)]));
         let error = MongoDbSink::validate_schema(&schema, &test_config()).unwrap_err();
         assert!(error.to_string().contains("unsupported Arrow type"));
     }
+}
+
+#[test]
+fn nested_values_are_no_upsert_key_and_a_list_is_no_id() {
+    let schema =
+        |name: &str, data_type| Arc::new(Schema::new(vec![Field::new(name, data_type, false)]));
+    let mut upsert = test_config();
+    upsert.write_mode = WriteMode::Upsert {
+        key_fields: vec!["key".into()],
+    };
+    MongoDbSink::validate_schema(&schema("key", DataType::Decimal128(34, 2)), &upsert).unwrap();
+    let error = MongoDbSink::validate_schema(&schema("key", list_of(DataType::Int64)), &upsert)
+        .unwrap_err();
+    assert!(error.to_string().contains("must not be a nested value"));
+
+    let error =
+        MongoDbSink::validate_schema(&schema("_id", list_of(DataType::Int64)), &test_config())
+            .unwrap_err();
+    assert!(error.to_string().contains("must not be a list"));
 }
 
 #[test]
@@ -308,22 +362,23 @@ fn test_sink_contract_cdc_replay() {
 fn batches_to_bson_are_direct_and_working_set_bounded() {
     let batches = vec![test_batch(3)];
     let retained = retained_batch_bytes(&batches[0]);
-    let (docs, byte_estimate) = MongoDbSink::batches_to_bson_docs(
+    let (writes, byte_estimate) = MongoDbSink::batches_to_row_writes(
         &batches,
+        &["id".into()],
+        0,
         retained,
         MAX_SINK_WORKING_SET_BYTES,
         MAX_STANDARD_DOCUMENT_BYTES,
     )
     .unwrap();
-    assert_eq!(docs.len(), 3);
+    assert_eq!(writes.len(), 3);
     assert!(byte_estimate > 0);
-    assert_eq!(docs[0].get_i64("id").unwrap(), 0);
-    assert_eq!(docs[0].get_str("name").unwrap(), "user_0");
+    assert_eq!(writes[2].filter, doc! {"id": 2_i64});
+    assert_eq!(writes[2].document, doc! {"id": 2_i64, "name": "user_2"});
 }
 
 #[test]
 fn arrow_to_bson_maps_scalar_types() {
-    use mongodb::bson::Bson;
     let ts = arrow_array::TimestampMillisecondArray::from(vec![Some(1_700_000_000_000), None]);
     assert!(
         matches!(arrow_value_to_bson(&ts, 0).unwrap(), Bson::DateTime(dt) if dt.timestamp_millis() == 1_700_000_000_000)
@@ -337,6 +392,152 @@ fn arrow_to_bson_maps_scalar_types() {
         arrow_value_to_bson(&StringArray::from(vec!["x"]), 0).unwrap(),
         Bson::String("x".to_string())
     );
+}
+
+#[test]
+fn a_decimal_is_written_exactly_or_not_at_all() {
+    use crate::mongodb::source::decimal_unscaled;
+    let most_digits = 10_i128.pow(34) - 1;
+    for (unscaled, scale) in [
+        (110, 2),
+        (-1, 34),
+        (0, 9),
+        (7, 0),
+        (12, -3),
+        (most_digits, 2),
+        (-most_digits, 34),
+    ] {
+        let column = Decimal128Array::from(vec![unscaled])
+            .with_precision_and_scale(38, scale)
+            .unwrap();
+        let Bson::Decimal128(written) = arrow_value_to_bson(&column, 0).unwrap() else {
+            panic!("a decimal column must become Decimal128");
+        };
+        let read = decimal_unscaled(&written.to_string(), 38, scale);
+        assert_eq!(read, Some(unscaled), "{written}");
+    }
+    let too_long = Decimal128Array::from(vec![most_digits * 10 + 1]);
+    assert!(arrow_value_to_bson(&too_long, 0).is_err());
+}
+
+#[test]
+fn dates_binaries_and_nested_values_become_bson() {
+    let dates = Date32Array::from(vec![-1, 19_675]);
+    assert_eq!(
+        [0, 1].map(|row| arrow_value_to_bson(&dates, row).unwrap()),
+        [-86_400_000, 1_699_920_000_000]
+            .map(|millis| Bson::DateTime(mongodb::bson::DateTime::from_millis(millis)))
+    );
+    let bytes = BinaryArray::from_vec(vec![&[0, 255]]);
+    assert_eq!(
+        arrow_value_to_bson(&bytes, 0).unwrap(),
+        Bson::Binary(mongodb::bson::Binary {
+            subtype: mongodb::bson::spec::BinarySubtype::Generic,
+            bytes: vec![0, 255],
+        })
+    );
+
+    // The second row checks the offsets of every child.
+    let tags = ListArray::from_iter_primitive::<Int64Type, _, _>([
+        Some(vec![Some(9)]),
+        Some(vec![Some(1), None]),
+        None,
+    ]);
+    let row = StructArray::try_from(vec![
+        ("tags", Arc::new(tags) as ArrayRef),
+        (
+            "counts",
+            counts(&[&[("x", 8)], &[("a.b", 2)], &[("a.b", 3)]]),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(
+        arrow_value_to_bson(&row, 1).unwrap(),
+        Bson::Document(doc! {"tags": [1_i64, Bson::Null], "counts": {"a.b": 2_i64}})
+    );
+    assert_eq!(
+        arrow_value_to_bson(&row.slice(2, 1), 0).unwrap(),
+        Bson::Document(doc! {"tags": Bson::Null, "counts": {"a.b": 3_i64}})
+    );
+    assert_eq!(bson_value_count(&row, 1), 6);
+}
+
+#[test]
+fn every_written_type_is_the_one_validators_are_checked_for() {
+    let columns: [(&str, ArrayRef); 12] = [
+        ("null", new_null_array(&DataType::Null, 1)),
+        ("bool", Arc::new(BooleanArray::from(vec![true]))),
+        ("int", Arc::new(UInt16Array::from(vec![1]))),
+        ("long", Arc::new(UInt32Array::from(vec![1]))),
+        ("double", Arc::new(Float32Array::from(vec![1.0]))),
+        ("string", Arc::new(StringArray::from(vec!["a"]))),
+        ("date", Arc::new(Date32Array::from(vec![1]))),
+        ("binData", Arc::new(BinaryArray::from_vec(vec![&[1]]))),
+        (
+            "decimal",
+            Arc::new(
+                Decimal128Array::from(vec![1])
+                    .with_precision_and_scale(34, 2)
+                    .unwrap(),
+            ),
+        ),
+        (
+            "array",
+            Arc::new(FixedSizeListArray::from_iter_primitive::<Int64Type, _, _>(
+                [Some([Some(1), Some(2)])],
+                2,
+            )),
+        ),
+        ("object", Arc::new(StructArray::from(test_batch(1)))),
+        ("object", counts(&[&[("a", 1)]])),
+    ];
+    for (name, column) in columns {
+        assert_eq!(bson_type(column.data_type()), Some(name));
+        let written = match arrow_value_to_bson(&column, 0).unwrap() {
+            Bson::Null => "null",
+            Bson::Boolean(_) => "bool",
+            Bson::Int32(_) => "int",
+            Bson::Int64(_) => "long",
+            Bson::Double(_) => "double",
+            Bson::String(_) => "string",
+            Bson::DateTime(_) => "date",
+            Bson::Binary(_) => "binData",
+            Bson::Decimal128(_) => "decimal",
+            Bson::Array(_) => "array",
+            Bson::Document(_) => "object",
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(written, name);
+    }
+}
+
+#[test]
+fn a_map_with_a_repeated_key_is_refused() {
+    let error = arrow_value_to_bson(&counts(&[&[("a", 1), ("a", 2)]]), 0).unwrap_err();
+    assert!(error.to_string().contains("'a' twice"));
+}
+
+#[test]
+fn rows_that_overfill_the_working_set_go_to_the_next_bulk_write() {
+    let flags = |rows: usize, items: usize| {
+        let mut flags = ListBuilder::new(BooleanBuilder::new());
+        for _ in 0..rows {
+            flags.values().append_n(items, true);
+            flags.append(true);
+        }
+        RecordBatch::try_from_iter([("flags", Arc::new(flags.finish()) as ArrayRef)]).unwrap()
+    };
+    let limit = 200 * std::mem::size_of::<Bson>();
+    let convert = |batches: &[RecordBatch], first_row| {
+        let document_limit = MAX_STANDARD_DOCUMENT_BYTES;
+        MongoDbSink::batches_to_row_writes(batches, &[], first_row, 0, limit, document_limit)
+            .map(|(writes, _)| writes.len())
+    };
+    let batches = [flags(1, 60), flags(3, 60)];
+    assert_eq!(convert(&batches, 0).unwrap(), 2);
+    assert_eq!(convert(&batches, 2).unwrap(), 2);
+    // One row that can never fit fails.
+    assert!(convert(&[flags(1, 201)], 0).is_err());
 }
 
 #[test]
@@ -515,8 +716,10 @@ fn time_series_conversion_enforces_four_mib_document_limit() {
     )
     .unwrap();
     let retained = retained_batch_bytes(&batch);
-    let error = MongoDbSink::batches_to_bson_docs(
+    let error = MongoDbSink::batches_to_row_writes(
         &[batch],
+        &[],
+        0,
         retained,
         usize::MAX,
         MAX_TIMESERIES_DOCUMENT_BYTES,
@@ -877,8 +1080,6 @@ fn cdc_replay_applies_snapshot_copies_and_skips_metadata_events() {
 
 #[test]
 fn cdc_replay_round_trips_canonical_bson_types() {
-    use mongodb::bson::Bson;
-
     let rows = vec![serde_json::json!({
         "database": "app",
         "collection": "users",

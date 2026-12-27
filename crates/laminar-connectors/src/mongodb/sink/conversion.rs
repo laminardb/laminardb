@@ -1,9 +1,17 @@
 //! Arrow, JSON, and BSON conversion with exact working-set accounting.
 
+use std::ops::Range;
+
+use arrow_array::cast::AsArray;
+use arrow_array::temporal_conversions::MILLISECONDS_IN_DAY;
+use arrow_array::types::{Date32Type, Decimal128Type};
+use arrow_array::{Array, ArrayRef, MapArray, OffsetSizeTrait};
+use arrow_schema::{Field, Fields};
+use mongodb::bson::{Bson, Document};
+
 use super::{
-    is_supported_mongodb_arrow_type, ConnectorError, DataType, Duration, RecordBatch, WriteResult,
-    CDC_ROW_OVERHEAD_BYTES, MATERIALIZED_BYTE_CHARGE, MAX_STANDARD_DOCUMENT_BYTES,
-    WRITE_MODEL_OVERHEAD_BYTES,
+    ConnectorError, DataType, Duration, RecordBatch, WriteResult, CDC_ROW_OVERHEAD_BYTES,
+    MATERIALIZED_BYTE_CHARGE, MAX_STANDARD_DOCUMENT_BYTES, WRITE_MODEL_OVERHEAD_BYTES,
 };
 use crate::mongodb::change_event::index_key;
 
@@ -105,10 +113,48 @@ pub(super) fn timestamp_millis(
     Ok(millis)
 }
 
+/// Digits that a BSON Decimal128 holds.
+const DECIMAL128_DIGITS: u8 = 34;
+
+/// The `$jsonSchema` name of the BSON type that `arrow_value_to_bson` writes for a column, or
+/// `None` when it cannot write the column.
+pub(super) fn bson_type(data_type: &DataType) -> Option<&'static str> {
+    let is_written = |field: &Field| bson_type(field.data_type()).is_some();
+    match data_type {
+        DataType::Null => Some("null"),
+        DataType::Boolean => Some("bool"),
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16 => {
+            Some("int")
+        }
+        DataType::Int64 | DataType::UInt32 => Some("long"),
+        DataType::Float32 | DataType::Float64 => Some("double"),
+        DataType::Decimal128(precision, _) if *precision <= DECIMAL128_DIGITS => Some("decimal"),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some("string"),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some("binData"),
+        DataType::Date32 | DataType::Timestamp(..) => Some("date"),
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _)
+            if is_written(item) =>
+        {
+            Some("array")
+        }
+        DataType::Struct(fields) if fields.iter().all(|field| is_written(field)) => Some("object"),
+        DataType::Map(entries, _) => {
+            let DataType::Struct(entry) = entries.data_type() else {
+                return None;
+            };
+            let [key, value] = entry.as_ref() else {
+                return None;
+            };
+            (bson_type(key.data_type()) == Some("string") && is_written(value)).then_some("object")
+        }
+        _ => None,
+    }
+}
+
 /// Convert one Arrow cell straight to BSON for the insert/upsert paths,
 /// skipping the `serde_json::Value` intermediate (and the number string round-trip)
-/// that the CDC path still needs. Integers stay width-faithful and timestamps become
-/// BSON dates; unsupported types are rejected during schema validation.
+/// that the CDC path still needs. Integers stay width-faithful, decimals stay exact, and dates
+/// and timestamps become BSON dates. Schema validation admits the columns that `bson_type` names.
 pub(super) fn arrow_value_to_bson(
     col: &dyn arrow_array::Array,
     row: usize,
@@ -117,14 +163,7 @@ pub(super) fn arrow_value_to_bson(
         BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
         LargeStringArray, StringArray, StringViewArray, UInt16Array, UInt32Array, UInt8Array,
     };
-    use mongodb::bson::Bson;
 
-    if !is_supported_mongodb_arrow_type(col.data_type()) {
-        return Err(ConnectorError::ConfigurationError(format!(
-            "MongoDB sink cannot convert unsupported Arrow type {:?}",
-            col.data_type()
-        )));
-    }
     if col.is_null(row) {
         return Ok(Bson::Null);
     }
@@ -173,9 +212,146 @@ pub(super) fn arrow_value_to_bson(
         DataType::Timestamp(..) => Bson::DateTime(mongodb::bson::DateTime::from_millis(
             timestamp_millis(col, row)?,
         )),
-        _ => unreachable!("unsupported Arrow type rejected before conversion"),
+        DataType::Date32 => Bson::DateTime(mongodb::bson::DateTime::from_millis(
+            i64::from(col.as_primitive::<Date32Type>().value(row)) * MILLISECONDS_IN_DAY,
+        )),
+        DataType::Decimal128(_, scale) => {
+            decimal_to_bson(col.as_primitive::<Decimal128Type>().value(row), *scale)?
+        }
+        DataType::Binary => generic_binary(col.as_binary::<i32>().value(row)),
+        DataType::LargeBinary => generic_binary(col.as_binary::<i64>().value(row)),
+        DataType::BinaryView => generic_binary(col.as_binary_view().value(row)),
+        DataType::Struct(fields) => {
+            Bson::Document(row_to_document(fields, col.as_struct().columns(), row)?)
+        }
+        DataType::Map(..) => map_to_bson(col.as_map(), row)?,
+        other => {
+            let (items, range) = list_items(col, row).ok_or_else(|| {
+                ConnectorError::ConfigurationError(format!(
+                    "MongoDB sink cannot convert unsupported Arrow type {other:?}"
+                ))
+            })?;
+            let mut array = Vec::with_capacity(range.len());
+            for item in range {
+                array.push(arrow_value_to_bson(items, item)?);
+            }
+            Bson::Array(array)
+        }
     };
     Ok(value)
+}
+
+pub(super) fn row_to_document(
+    fields: &Fields,
+    columns: &[ArrayRef],
+    row: usize,
+) -> Result<Document, ConnectorError> {
+    fields
+        .iter()
+        .zip(columns)
+        .map(|(field, column)| Ok((field.name().clone(), arrow_value_to_bson(column, row)?)))
+        .collect()
+}
+
+/// The filter that finds an upsert's document; empty without key fields.
+pub(super) fn upsert_filter(
+    document: &Document,
+    key_fields: &[String],
+) -> Result<Document, ConnectorError> {
+    key_fields
+        .iter()
+        .map(|key| match document.get(key) {
+            Some(value) if *value != Bson::Null => Ok((key.clone(), value.clone())),
+            _ => Err(ConnectorError::ConfigurationError(format!(
+                "MongoDB upsert document requires a non-null key field '{key}'"
+            ))),
+        })
+        .collect()
+}
+
+/// The item column of a list and the range of one cell's items in it, or `None` for a column that
+/// is not a list.
+fn list_items(col: &dyn Array, row: usize) -> Option<(&ArrayRef, Range<usize>)> {
+    match col.data_type() {
+        DataType::List(_) => {
+            let list = col.as_list::<i32>();
+            Some((list.values(), offset_range(list.value_offsets(), row)))
+        }
+        DataType::LargeList(_) => {
+            let list = col.as_list::<i64>();
+            Some((list.values(), offset_range(list.value_offsets(), row)))
+        }
+        DataType::FixedSizeList(..) => {
+            let list = col.as_fixed_size_list();
+            let offsets = [list.value_offset(row), list.value_offset(row + 1)];
+            Some((list.values(), offset_range(&offsets, 0)))
+        }
+        _ => None,
+    }
+}
+
+fn offset_range<O: OffsetSizeTrait>(offsets: &[O], row: usize) -> Range<usize> {
+    offsets[row].as_usize()..offsets[row + 1].as_usize()
+}
+
+fn generic_binary(bytes: &[u8]) -> Bson {
+    Bson::Binary(mongodb::bson::Binary {
+        subtype: mongodb::bson::spec::BinarySubtype::Generic,
+        bytes: bytes.to_vec(),
+    })
+}
+
+/// Fails rather than rounds a value of more digits than BSON holds.
+fn decimal_to_bson(unscaled: i128, scale: i8) -> Result<Bson, ConnectorError> {
+    let text = format!("{unscaled}E{}", -i32::from(scale));
+    text.parse().map(Bson::Decimal128).map_err(|error| {
+        ConnectorError::SchemaMismatch(format!(
+            "MongoDB cannot store decimal {text} exactly: {error}"
+        ))
+    })
+}
+
+fn map_to_bson(map: &MapArray, row: usize) -> Result<Bson, ConnectorError> {
+    let mut document = Document::new();
+    for entry in offset_range(map.value_offsets(), row) {
+        let Bson::String(key) = arrow_value_to_bson(map.keys(), entry)? else {
+            return Err(ConnectorError::SchemaMismatch(
+                "MongoDB sink map keys must be non-null strings".into(),
+            ));
+        };
+        if document.contains_key(&key) {
+            return Err(ConnectorError::SchemaMismatch(format!(
+                "MongoDB sink map holds key '{key}' twice"
+            )));
+        }
+        document.insert(key, arrow_value_to_bson(map.values(), entry)?);
+    }
+    Ok(Bson::Document(document))
+}
+
+/// BSON values that one cell becomes, counted before they are built: a list item of one bit in
+/// Arrow takes a whole `Bson`.
+pub(super) fn bson_value_count(col: &dyn Array, row: usize) -> usize {
+    if col.is_null(row) {
+        return 1;
+    }
+    let count_all = |values: &ArrayRef, range: Range<usize>| -> usize {
+        range.map(|index| bson_value_count(values, index)).sum()
+    };
+    let nested = match col.data_type() {
+        DataType::Struct(_) => col
+            .as_struct()
+            .columns()
+            .iter()
+            .map(|child| bson_value_count(child, row))
+            .sum(),
+        DataType::Map(..) => {
+            let map = col.as_map();
+            count_all(map.values(), offset_range(map.value_offsets(), row))
+        }
+        _ => list_items(col, row).map_or(0, |(items, range)| count_all(items, range)),
+    };
+    1 + nested
 }
 
 pub(super) fn retained_batch_bytes(batch: &RecordBatch) -> usize {

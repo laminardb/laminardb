@@ -1,27 +1,6 @@
 //! Arrow schema, TLS, and existing collection validation.
 
-use super::{ConnectorError, DataType, Duration, NAMESPACE_EXISTS_CODE};
-
-pub(super) fn is_supported_mongodb_arrow_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Null
-            | DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Timestamp(..)
-    )
-}
+use super::{ConnectorError, Duration, NAMESPACE_EXISTS_CODE};
 
 pub(in crate::mongodb) fn harden_mongodb_tls(
     options: &mut mongodb::options::ClientOptions,

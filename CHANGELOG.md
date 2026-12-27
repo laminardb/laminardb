@@ -12,6 +12,11 @@ of 0.47.0, which cannot read all of its state. The state continues.
   sources and sinks that are certified for it, such as Kafka to Kafka or Delta Lake. State, timers
   and the output in the sinks count every row that is not late once. After a failure, a source
   decides again which rows are late, and what a handler writes to another system can repeat.
+- MongoDB sink: `DECIMAL`, `DATE`, `BYTEA`, array, struct and map columns, with `write.mode=insert`
+  and `write.mode=upsert`, in embedded, single-node server and cluster mode. A decimal is stored
+  exactly, so one of more than 34 digits has to be cast. A nested value cannot be an upsert key.
+  Documents that do not fit one working set go out in several bulk writes instead of stopping the
+  sink.
 
 ### Changed
 

@@ -343,6 +343,113 @@ async fn a_cast_string_column_is_written_as_a_bson_string() {
     );
 }
 
+fn decimal(value: &str) -> Bson {
+    Bson::Decimal128(value.parse().unwrap())
+}
+
+fn binary(bytes: &[u8]) -> Bson {
+    Bson::Binary(mongodb::bson::Binary {
+        subtype: mongodb::bson::spec::BinarySubtype::Generic,
+        bytes: bytes.to_vec(),
+    })
+}
+
+/// Decimals, dates, binaries and nested values that SQL derives from a collection reach another
+/// one, as rows and as totals by day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_columns_and_daily_totals_reach_a_mongodb_sink() {
+    let Some(client) = mongo(MONGO_URI).await else {
+        return;
+    };
+    let database = unique("payments");
+    let db_handle = client.database(&database);
+    db_handle.create_collection("payments").await.unwrap();
+    let payments = db_handle.collection::<Document>("payments");
+    let storage = tempfile::tempdir().unwrap();
+    let sink = |name: &str, options: &str| {
+        format!(
+            "CREATE SINK {name}_out FROM {name} INTO \"mongodb-sink\" (\
+             'connection.uri' = '{MONGO_URI}', 'database' = '{database}', \
+             'collection' = '{name}', 'auto.create' = 'true'{options})"
+        )
+    };
+    let statements = [
+        format!(
+            "CREATE SOURCE payments (_id INT, amount DECIMAL(18, 2), at TIMESTAMP NOT NULL, \
+             receipt BYTEA) FROM \"mongodb-cdc\" ('connection.uri' = '{MONGO_URI}', \
+             'database' = '{database}', 'collection' = 'payments', 'output.mode' = 'insert')"
+        ),
+        "CREATE STREAM receipts AS SELECT _id, amount, receipt, make_array(amount) AS parts, \
+         named_struct('day', CAST(at AS DATE)) AS booked FROM payments"
+            .to_string(),
+        "CREATE MATERIALIZED VIEW daily AS SELECT CAST(at AS DATE) AS day, \
+         SUM(amount) AS total FROM payments GROUP BY CAST(at AS DATE)"
+            .to_string(),
+        sink("receipts", ""),
+        sink(
+            "daily",
+            ", 'write.mode' = 'upsert', 'write.mode.key_fields' = 'day'",
+        ),
+    ];
+    let db = open(storage.path()).await;
+    execute_all(&db, &statements).await;
+    db.start().await.expect("start");
+
+    let day = |days: i64| mongodb::bson::DateTime::from_millis(days * 86_400_000);
+    let receipt = binary(&[1, 2, 3]);
+    let payment = |id: i32, amount: &str, days: i64| {
+        let at = mongodb::bson::DateTime::from_millis(days * 86_400_000 + 3_600_000);
+        doc! {"_id": id, "amount": decimal(amount), "at": at, "receipt": receipt.clone()}
+    };
+    payments
+        .insert_many([
+            payment(1, "12345.67", 19_675),
+            payment(2, "0.10", 19_675),
+            payment(3, "-5.00", 19_676),
+        ])
+        .await
+        .unwrap();
+
+    let rows = |collection: &'static str, projection: Document| {
+        let collection = db_handle.collection::<Document>(collection);
+        async move {
+            let sort = doc! {"_id": 1, "day": 1};
+            let found = collection.find(doc! {}).projection(projection).sort(sort);
+            found.await.unwrap().try_collect().await.unwrap()
+        }
+    };
+    let written = |id: i32, amount: &str, days: i64| {
+        doc! {
+            "_id": id, "amount": decimal(amount), "receipt": receipt.clone(),
+            "parts": [decimal(amount)], "booked": {"day": day(days)},
+        }
+    };
+    let expected = [
+        written(1, "12345.67", 19_675),
+        written(2, "0.10", 19_675),
+        written(3, "-5.00", 19_676),
+    ];
+    let receipts: Vec<Document> = eventually(
+        CONVERGE,
+        || rows("receipts", doc! {}),
+        |rows: &Vec<Document>| rows.len() >= expected.len(),
+    )
+    .await;
+    assert_eq!(receipts, expected);
+    let expected = [
+        doc! {"day": day(19_675), "total": decimal("12345.77")},
+        doc! {"day": day(19_676), "total": decimal("-5.00")},
+    ];
+    let totals: Vec<Document> = eventually(
+        CONVERGE,
+        || rows("daily", doc! {"_id": 0}),
+        |rows: &Vec<Document>| rows == &expected,
+    )
+    .await;
+    assert_eq!(totals, expected);
+    db.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn document_and_history_mirrors_apply_puts_and_key_only_deletes_across_restart() {
     let Some(client) = mongo(MONGO_URI).await else {
@@ -1379,11 +1486,7 @@ async fn typed_columns_and_history_reach_postgres_and_delta() {
         ObjectId::new(),
     );
     let at = mongodb::bson::DateTime::from_millis(1_700_000_000_123);
-    let decimal = |value: &str| Bson::Decimal128(value.parse().unwrap());
-    let binary = Bson::Binary(mongodb::bson::Binary {
-        subtype: mongodb::bson::spec::BinarySubtype::Generic,
-        bytes: vec![1, 2, 3],
-    });
+    let binary = binary(&[1, 2, 3]);
 
     let db = open(storage.path()).await;
     execute_all(&db, &statements).await;
@@ -1635,10 +1738,7 @@ async fn snapshot_resume_continues_across_id_types_in_index_order() {
         Bson::String("a".into()),
         Bson::String("b".into()),
         Bson::Document(doc! {"k": 1_i32}),
-        Bson::Binary(mongodb::bson::Binary {
-            subtype: mongodb::bson::spec::BinarySubtype::Generic,
-            bytes: vec![9],
-        }),
+        binary(&[9]),
         Bson::ObjectId(ObjectId::new()),
         Bson::Boolean(true),
         Bson::DateTime(mongodb::bson::DateTime::from_millis(0)),
