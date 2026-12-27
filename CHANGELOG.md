@@ -17,6 +17,8 @@
 - MongoDB lookup tables: a `NumberDecimal` value is read into a `DOUBLE` column, and into an `INT` or
   `BIGINT` column if it is a whole number that fits. It was read as NULL, which failed the fetch in a
   `NOT NULL` column.
+- MongoDB lookup tables: a declared, nullable column can read a field that the collection's
+  `$jsonSchema` validator gives the type `decimal`. Such a table was refused.
 
 ## [0.47.0]
 

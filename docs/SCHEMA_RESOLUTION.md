@@ -127,10 +127,12 @@ MongoDB lookup inference needs a flat, closed `$jsonSchema` with one supported
 non-null BSON type per property. Optional properties become nullable. ObjectId,
 nested fields, heterogeneous unions, open fields and complex predicates require
 an explicit supported projection. Lookup scalars are Int32, Int64, Float64,
-Boolean, Utf8 and LargeUtf8. Explicit projection does not turn a validator into
-a complete document schema. MongoDB sink validators have a narrower provable
-flat policy; complex predicates and opaque CDC replay into a validated target
-are rejected when compatibility cannot be established.
+Boolean, Utf8 and LargeUtf8. A `decimal` property needs a declared, nullable
+column of any of these types except Boolean, so it cannot be the key. Explicit
+projection does not turn a validator into a complete document schema. MongoDB
+sink validators have a narrower provable flat policy; complex predicates and
+opaque CDC replay into a validated target are rejected when compatibility cannot
+be established.
 
 ## Kafka selection and historical writers
 

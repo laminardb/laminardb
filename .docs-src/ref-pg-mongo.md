@@ -378,7 +378,7 @@ Enriches a stream with documents from a MongoDB collection through a lookup join
 #### Prerequisites
 
 - Exactly one `PRIMARY KEY` column, backed by a unique index on that field that is not hidden, not partial and has no collation, or by the `_id` index.
-- Column types `INT`, `BIGINT`, `DOUBLE`, `BOOLEAN` and `VARCHAR` only. Declare the columns, unless the collection has a flat, closed `$jsonSchema` validator to read them from.
+- Column types `INT`, `BIGINT`, `DOUBLE`, `BOOLEAN` and `VARCHAR` only. Declare the columns, unless the collection has a flat, closed `$jsonSchema` validator to read them from. A field that the validator gives the type `decimal` needs a declared, nullable column of any of these types except `BOOLEAN`, so it cannot be the key.
 - A sharded cluster reached through `mongos` is rejected.
 
 | Option | Default | Description |
