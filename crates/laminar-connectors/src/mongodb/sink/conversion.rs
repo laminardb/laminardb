@@ -5,6 +5,7 @@ use super::{
     CDC_ROW_OVERHEAD_BYTES, MATERIALIZED_BYTE_CHARGE, MAX_STANDARD_DOCUMENT_BYTES,
     WRITE_MODEL_OVERHEAD_BYTES,
 };
+use crate::mongodb::change_event::index_key;
 
 /// History-record columns read by `cdc_replay`.
 pub(super) const CDC_REPLAY_FIELDS: [&str; 6] = [
@@ -393,7 +394,11 @@ pub(super) fn validate_cdc_replacement_key(
                 "MongoDB CDC replacement is missing document-key field '{field}'"
             ))
         })?;
-        if actual != expected {
+        // MongoDB lets a change give a key's number another type.
+        if actual != expected
+            && index_key(actual.clone().into_canonical_extjson())
+                != index_key(expected.clone().into_canonical_extjson())
+        {
             return Err(ConnectorError::ConfigurationError(format!(
                 "MongoDB CDC replacement document-key field '{field}' does not match the event"
             )));

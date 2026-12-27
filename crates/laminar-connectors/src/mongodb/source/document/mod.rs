@@ -20,7 +20,7 @@ use mongodb::bson::{RawBsonRef, RawDocument};
 
 use laminar_core::changelog::fields_before_weight;
 
-use super::super::change_event::canonical_document_extjson;
+use super::super::change_event::{canonical_document_extjson, canonical_extjson_value, index_key};
 use super::super::config::SourceOutputMode;
 use super::ConnectorError;
 use crate::connector::SourceMutation;
@@ -412,14 +412,21 @@ fn key_value<'a>(key: &'a RawDocument, name: &str) -> Result<RawBsonRef<'a>, Con
     }
 }
 
+/// `MongoDB` lets a change replace a key's number with an equal one of another type; it is still the
+/// same key.
 fn check_key_unchanged(
     key: &RawDocument,
     document: &RawDocument,
     name: &str,
     expected: RawBsonRef<'_>,
 ) -> Result<(), ConnectorError> {
-    if document.get(name).ok().flatten() == Some(expected) {
-        return Ok(());
+    if let Some(held) = document.get(name).ok().flatten() {
+        if held == expected
+            || index_key(canonical_extjson_value(held)?)
+                == index_key(canonical_extjson_value(expected)?)
+        {
+            return Ok(());
+        }
     }
     Err(ConnectorError::SchemaMismatch(format!(
         "MongoDB document image key field '{name}' differs from document key {}; an in-place key \
@@ -678,7 +685,7 @@ fn integer_unscaled(value: i128, precision: u8, scale: i8) -> Option<i128> {
 
 /// Exact unscaled value of a `Decimal128` string at `scale`, or `None` when that would round,
 /// overflow `precision`, or the value is not finite.
-fn decimal_unscaled(text: &str, precision: u8, scale: i8) -> Option<i128> {
+pub(in crate::mongodb) fn decimal_unscaled(text: &str, precision: u8, scale: i8) -> Option<i128> {
     let (negative, unsigned) = match text.as_bytes().first()? {
         b'-' => (true, &text[1..]),
         b'+' => (false, &text[1..]),
@@ -703,6 +710,9 @@ fn decimal_unscaled(text: &str, precision: u8, scale: i8) -> Option<i128> {
         digits = digits
             .checked_mul(10)?
             .checked_add(i128::from(byte - b'0'))?;
+    }
+    if digits == 0 {
+        return Some(0);
     }
     let shift = exponent
         .checked_sub(i64::try_from(fraction.len()).ok()?)?

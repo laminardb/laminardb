@@ -514,7 +514,9 @@ finds those transactions and skips them in the stream. This adds some rules to t
   snapshot time, which stops the copy. One move of each chunk is safe.
 - Do not remove a shard, change the shard key, or change the collection's indexes or options during
   the copy.
-- The second read keeps about 40 bytes in memory for each document changed during the copy.
+- The second read also looks up documents at *T*, so `minSnapshotHistoryWindowInSeconds` must cover
+  it as well as the copy, restarts included. It keeps about 40 bytes in memory for each document
+  changed during the copy.
 - One case remains: a transaction that wrote to several shards at the snapshot time, but left every
   document it touched as it was before, or only inserted documents and changed their shard key, is
   not found. The table or topic of an append sink then holds its changes although the copy has their

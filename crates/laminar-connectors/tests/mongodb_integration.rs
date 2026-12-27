@@ -14,7 +14,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+use arrow_array::{
+    Array, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray,
+};
+use arrow_cast::display::array_value_to_string;
+use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures_util::{StreamExt, TryStreamExt};
 use mongodb::bson::{doc, Bson, Decimal128};
@@ -36,6 +40,7 @@ use laminar_connectors::mongodb::{
     CollectionKind, FullDocumentMode, MongoDbCdcSource, MongoDbSink, MongoDbSinkConfig,
     MongoDbSourceConfig, SourceOutputMode, TimeSeriesConfig, TimeSeriesGranularity, WriteMode,
 };
+use laminar_core::lookup::source::LookupSource;
 use testcontainers::core::ExecCommand;
 use testcontainers::ImageExt;
 
@@ -287,6 +292,95 @@ async fn lookup_open_requires_a_usable_unique_key_index() {
     MongoLookupSource::open(lookup_config(&uri, database, "_id"))
         .await
         .expect("MongoDB's implicit _id index must be admitted");
+}
+
+/// `$in` finds a document by the value of its key's number, whatever the number's type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_finds_a_key_stored_as_any_type_of_number() {
+    let (_container, uri) = start_mongo().await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let decimal = |text: &str| Bson::Decimal128(text.parse().unwrap());
+    let above_f64 = 9_007_199_254_740_993_i64;
+    for (stored, requested, found) in [
+        (
+            vec![
+                ("int 1", Bson::Int32(1)),
+                ("double 2", Bson::Double(2.0)),
+                ("decimal 3", decimal("3.0")),
+                ("decimal above f64", decimal("9007199254740993")),
+                ("array of 5", vec![5_i64, 6].into()),
+            ],
+            Arc::new(Int64Array::from(vec![1, 2, 3, 3, 4, 5, above_f64])) as arrow_array::ArrayRef,
+            vec![
+                Some("int 1"),
+                Some("double 2"),
+                Some("decimal 3"),
+                Some("decimal 3"),
+                None,
+                None,
+                Some("decimal above f64"),
+            ],
+        ),
+        (
+            vec![
+                ("long 0", Bson::Int64(0)),
+                ("decimal 0.1", decimal("0.1")),
+                ("decimal 0.5", decimal("0.5")),
+                ("decimal infinity", decimal("Infinity")),
+            ],
+            // The double nearest to 0.1 is another number than the decimal.
+            Arc::new(Float64Array::from(vec![0.0, -0.0, 0.1, 0.5, f64::INFINITY])),
+            vec![
+                Some("long 0"),
+                Some("long 0"),
+                None,
+                Some("decimal 0.5"),
+                Some("decimal infinity"),
+            ],
+        ),
+    ] {
+        let key_type = requested.data_type();
+        let mut config = lookup_config(&uri, "test_lookup_number_types", "key");
+        config.collection = key_type.to_string();
+        config.schema = Arc::new(Schema::new(vec![
+            Field::new("key", key_type.clone(), false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        let items = client
+            .database(&config.database)
+            .collection::<mongodb::bson::Document>(&config.collection);
+        items
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "key": 1 })
+                    .options(IndexOptions::builder().unique(true).build())
+                    .build(),
+            )
+            .await
+            .unwrap();
+        items
+            .insert_many(
+                stored
+                    .into_iter()
+                    .map(|(value, key)| doc! { "key": key, "value": value }),
+            )
+            .await
+            .unwrap();
+        let source = MongoLookupSource::open(config).await.unwrap();
+        let keys = RowConverter::new(vec![SortField::new(key_type.clone())])
+            .unwrap()
+            .convert_columns(&[Arc::clone(&requested)])
+            .unwrap();
+        let keys: Vec<&[u8]> = keys.iter().map(|key| key.data()).collect();
+        for projection in [&[][..], &[1]] {
+            let rows = source.query(&keys, &[], projection).await.unwrap();
+            let values: Vec<_> = rows
+                .iter()
+                .map(|row| Some(string_column(row.as_ref()?, "value").value(0)))
+                .collect();
+            assert_eq!(values, found, "{key_type} {projection:?}");
+        }
+    }
 }
 
 // ── Source Tests ──
@@ -1433,6 +1527,20 @@ async fn poll_ids_through(
     assert!(polled.is_ok(), "no row of {last} after {ids:?}");
 }
 
+/// Creates a collection that keeps the pre-images `changelog` needs.
+async fn collection_with_images(
+    db: &mongodb::Database,
+    name: &str,
+) -> mongodb::Collection<mongodb::bson::Document> {
+    db.run_command(doc! {
+        "create": name,
+        "changeStreamPreAndPostImages": { "enabled": true },
+    })
+    .await
+    .unwrap();
+    db.collection(name)
+}
+
 /// The row ids a copying `mode` source emits when the copy's snapshot time is the commit time
 /// of the write before it (`a`), followed by one later write (`b`). Retries on a new collection
 /// when another write moved the snapshot time past `a`.
@@ -1444,13 +1552,7 @@ async fn ids_around_a_write_at_the_snapshot_time(
     let db = client.database("test_snapshot_handoff");
     for attempt in 0..5 {
         let collection = format!("{mode}_{attempt}");
-        db.run_command(doc! {
-            "create": &collection,
-            "changeStreamPreAndPostImages": { "enabled": true },
-        })
-        .await
-        .unwrap();
-        let coll = db.collection::<mongodb::bson::Document>(&collection);
+        let coll = collection_with_images(&db, &collection).await;
         let mut session = client.start_session().await.unwrap();
         coll.insert_one(doc! { "_id": "a", "v": 0_i64 })
             .session(&mut session)
@@ -1503,6 +1605,50 @@ async fn a_write_at_the_snapshot_time_arrives_once_in_every_output_mode() {
             ["a", "b"],
             "output.mode={mode}"
         );
+    }
+}
+
+/// MongoDB lets a replacement change an `_id` to an equal number of another type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_that_retypes_the_id_keeps_the_key_of_its_rows() {
+    let (_container, uri) = start_mongo().await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    let db = client.database("test_retyped_id");
+    for (mode, expected) in [
+        (
+            SourceOutputMode::Document,
+            &["+1 3=1", "+1 3=2", "+1 3=3"][..],
+        ),
+        (
+            SourceOutputMode::Changelog,
+            &["+1 3=1", "-1 3=1", "+1 3=2", "-1 3=2", "+1 3=3"],
+        ),
+    ] {
+        let collection = mode.to_string();
+        let coll = collection_with_images(&db, &collection).await;
+        coll.insert_one(doc! { "_id": 3_i32, "v": 1_i64 })
+            .await
+            .unwrap();
+        let key = [("_id", DataType::Int64)];
+        let config = copying_source_config(&uri, db.name(), &collection, mode, &key);
+        let delivery = DeliveryGuarantee::ExactlyOnce;
+        let cut = fresh_cut(&config, delivery).await;
+
+        coll.replace_one(doc! { "_id": 3 }, doc! { "_id": 3_i64, "v": 2_i64 })
+            .await
+            .unwrap();
+        let retyped = coll.find_one(doc! { "_id": 3 }).await.unwrap().unwrap();
+        assert_eq!(retyped.get("_id"), Some(&Bson::Int64(3)));
+        coll.update_one(doc! { "_id": 3 }, doc! { "$set": { "v": 3_i64 } })
+            .await
+            .unwrap();
+
+        let mut source = start_copy(&config, delivery, resume_from(cut))
+            .await
+            .unwrap();
+        let emitted = emit_rows_through(&mut source, "+1 3=3").await;
+        source.close().await.unwrap();
+        assert_eq!(emitted.rows, expected, "output.mode={mode}");
     }
 }
 
@@ -1596,13 +1742,14 @@ fn describe_rows(batch: &laminar_connectors::connector::SourceBatch) -> Vec<Stri
             .column_by_name(name)
             .map(|column| column.as_any().downcast_ref::<Int64Array>().unwrap())
     };
-    let ids = string_column(records, "_id");
+    let ids = records.column_by_name("_id").unwrap();
     let versions = integers("v").unwrap();
     let weights = integers("__weight");
     (0..records.num_rows())
         .map(|row| {
             let weight = weights.map_or(1, |weights| weights.value(row));
-            format!("{weight:+} {}={}", ids.value(row), versions.value(row))
+            let id = array_value_to_string(ids, row).unwrap();
+            format!("{weight:+} {id}={}", versions.value(row))
         })
         .collect()
 }
@@ -1702,8 +1849,16 @@ fn streamed_rows(mode: SourceOutputMode) -> Vec<String> {
             .map(|(operation, key)| format!("{operation} {key}"))
             .into();
         }
-        SourceOutputMode::Document => &["+1 moved=3", "+1 later=3", "+1 later2=3", "+1 z=4"],
+        SourceOutputMode::Document => &[
+            "+1 kept=1",
+            "+1 moved=3",
+            "+1 later=3",
+            "+1 later2=3",
+            "+1 z=4",
+        ],
         SourceOutputMode::Changelog => &[
+            "-1 kept=0",
+            "+1 kept=1",
             "-1 moved=1",
             "+1 moved=3",
             "+1 later=3",
@@ -1787,6 +1942,14 @@ async fn check_copy_beside_a_transaction(
         coll.replace_one(
             doc! { "_id": 8, "r": 8 },
             doc! { "_id": decimal_eight(), "r": 8, "v": 1_i64 },
+        )
+        .await
+        .unwrap();
+    } else if mode != SourceOutputMode::Insert {
+        // An equal number of another type is the same shard key too.
+        coll.update_one(
+            doc! { "_id": "kept", "r": 2 },
+            doc! { "$set": { "r": 2_i64, "v": 1_i64 } },
         )
         .await
         .unwrap();
@@ -2660,6 +2823,21 @@ async fn sink_cdc_replay() {
         .await
         .unwrap();
     sink.flush().await.unwrap();
+    let key = |id: Bson| {
+        Bson::from(doc! { "_id": id })
+            .into_canonical_extjson()
+            .to_string()
+    };
+    let (old, new) = (key(3_i32.into()), key(3_i64.into()));
+    sink.write_batch(&history(&[
+        ("insert", &old, Some(&old)),
+        ("replace", &old, Some(&new)),
+        // No such document: the replacement inserts it.
+        ("replace", &key(4_i32.into()), Some(&key(4_i64.into()))),
+    ]))
+    .await
+    .unwrap();
+    sink.flush().await.unwrap();
 
     let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
     let coll = client
@@ -2667,20 +2845,19 @@ async fn sink_cdc_replay() {
         .collection::<mongodb::bson::Document>("replay_out");
     let remaining: Vec<_> = coll
         .find(doc! {})
+        .sort(doc! { "_id": 1 })
         .await
         .unwrap()
         .try_collect()
         .await
         .unwrap();
     assert_eq!(
-        remaining.len(),
-        1,
-        "expected 1 document after insert+delete"
-    );
-    assert_eq!(
-        remaining[0].get_i64("val").unwrap(),
-        1,
-        "Int64 survives replay as Int64"
+        remaining,
+        [
+            doc! { "_id": 3_i64 },
+            doc! { "_id": 4_i64 },
+            doc! { "_id": "c2", "val": 1_i64 },
+        ]
     );
 
     sink.close().await.unwrap();

@@ -66,6 +66,7 @@ use checkpoint::{
 };
 use cluster_time_floor::ClusterTimeFloor;
 use decoding::decode_change;
+pub(super) use document::decimal_unscaled;
 use document::{DocumentProjection, DocumentRow, ProjectionOptions};
 use history::{history_batch, HistoryIdentity};
 use reader::{run_change_stream_reader, MongoResumePosition, ReaderStart, READER_SHUTDOWN_TIMEOUT};

@@ -283,7 +283,7 @@ Removed keys fail with a reason: `batch.size`, `max.buffered.events`, `max.await
 - A mongos returns a change only once every shard has reached its time, so a shard without writes can delay changes until its next no-op write, every 10 s by default (`periodicNoopIntervalSecs`).
 - Network errors, elections and resumable server errors retry with bounded backoff. Authentication failures, rejected resume tokens, missing images and rejected options stop the source with a specific error.
 - An event larger than 16 MiB, or one larger than `max.buffered.bytes`, fails the source; `$changeStreamSplitLargeEvent` is not supported.
-- The initial copy reads in `_id` order at snapshot time T and must finish within the server's `minSnapshotHistoryWindowInSeconds`; otherwise the source fails and the targets must be emptied. A restart during the copy resumes after the last checkpointed `_id`. Every output mode streams from just after T, so each write arrives once, apart from the two kinds of transaction on a sharded collection named under Delivery. Use new or empty targets.
+- The initial copy reads in `_id` order at snapshot time T and must finish within the server's `minSnapshotHistoryWindowInSeconds`, on a sharded collection together with the second read that follows it; otherwise the source fails and the targets must be emptied. A restart during the copy resumes after the last checkpointed `_id`. Every output mode streams from just after T, so each write arrives once, apart from the two kinds of transaction on a sharded collection named under Delivery. Use new or empty targets.
 - In a cluster a new source starts at the latest change when its first owner opens it, or copies the collection first with `snapshot.mode = 'initial'`. When the node copying it fails, another continues after the last checkpointed `_id` at the same snapshot time, within the same `minSnapshotHistoryWindowInSeconds`.
 - A source added to a running cluster needs `snapshot.mode = 'never'` and starts at the position recorded when the topology change was sealed; that position must still be in the oplog.
 - Metrics: `mongodb_cdc_events_received_total`, `mongodb_cdc_bytes_received_total`, `mongodb_cdc_batches_produced_total`, `mongodb_cdc_inserts_total`, `mongodb_cdc_updates_total`, `mongodb_cdc_replaces_total`, `mongodb_cdc_deletes_total`, `mongodb_cdc_lifecycle_events_total`, `mongodb_cdc_metadata_events_skipped_total`, `mongodb_cdc_reconnects_total`, `mongodb_cdc_errors_total`, `mongodb_cdc_snapshot_documents_total`, `mongodb_cdc_snapshot_in_progress`.
@@ -397,6 +397,9 @@ Other connector keys are rejected.
 #### Production notes
 
 - One fetch takes at most 4,096 keys and 4 MiB of key bytes, sends at most an 8 MiB command, returns at most 64 MiB and runs for at most 25 s on the server.
+- Number keys match by value, whatever type of number the document stores, `NumberDecimal` included. An array never matches.
+- A `NumberDecimal` value is read into `DOUBLE` as the nearest double, into `INT` or `BIGINT` if it is a whole number that fits, and into `VARCHAR` as text.
+- A missing field, or a `NumberDecimal` that the column cannot hold, is NULL; in a `NOT NULL` column it fails the fetch.
 - A source error holds the stream back rather than dropping rows.
 - The cache holds at most `cache.memory` bytes (64 MiB unless set); with `cache.ttl` set, entries expire after that many seconds, otherwise they stay until evicted.
 
