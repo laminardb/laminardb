@@ -149,6 +149,7 @@ fn integers_and_decimals_are_exact_or_rejected() {
     assert_eq!(decimal_unscaled("1.2E+3", 10, 2), Some(120_000));
     assert_eq!(decimal_unscaled("-0.50", 10, 2), Some(-50));
     assert_eq!(decimal_unscaled("1.230", 10, 2), Some(123));
+    assert_eq!(decimal_unscaled("0E-50", 10, 2), Some(0));
     assert_eq!(decimal_unscaled("Infinity", 10, 2), None);
 }
 

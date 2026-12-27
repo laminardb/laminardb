@@ -38,6 +38,8 @@ use laminar_core::lookup::KeyAligner;
 
 #[cfg(feature = "mongodb-cdc")]
 use super::change_event::index_key;
+#[cfg(feature = "mongodb-cdc")]
+use super::source::decimal_unscaled;
 
 #[cfg(feature = "mongodb-cdc")]
 const LOOKUP_SERVER_TIMEOUT: Duration = Duration::from_secs(25);
@@ -633,7 +635,7 @@ fn lookup_key(key: Bson) -> String {
     index_key(key.into_canonical_extjson())
 }
 
-/// Extract an integer-valued BSON field as `i64` (Int32/Int64/Double).
+/// Extract a number as `i64`. A `Double` is truncated; a `Decimal128` must be a whole number.
 #[cfg(feature = "mongodb-cdc")]
 fn bson_as_i64(b: Option<&Bson>) -> Option<i64> {
     match b? {
@@ -641,11 +643,12 @@ fn bson_as_i64(b: Option<&Bson>) -> Option<i64> {
         Bson::Int64(v) => Some(*v),
         #[allow(clippy::cast_possible_truncation)]
         Bson::Double(v) => Some(*v as i64),
+        Bson::Decimal128(v) => i64::try_from(decimal_unscaled(&v.to_string(), 19, 0)?).ok(),
         _ => None,
     }
 }
 
-/// Extract a float-valued BSON field as `f64` (Double/Int32/Int64).
+/// Extract a number as the nearest `f64`.
 #[cfg(feature = "mongodb-cdc")]
 fn bson_as_f64(b: Option<&Bson>) -> Option<f64> {
     match b? {
@@ -653,6 +656,12 @@ fn bson_as_f64(b: Option<&Bson>) -> Option<f64> {
         Bson::Int32(v) => Some(f64::from(*v)),
         #[allow(clippy::cast_precision_loss)]
         Bson::Int64(v) => Some(*v as f64),
+        Bson::Decimal128(v) => {
+            let text = v.to_string();
+            let value: f64 = text.parse().ok()?;
+            // A finite decimal above the range of `f64` parses as infinity.
+            (!value.is_infinite() || text.ends_with("Infinity")).then_some(value)
+        }
         _ => None,
     }
 }

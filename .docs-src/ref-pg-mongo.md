@@ -398,6 +398,8 @@ Other connector keys are rejected.
 
 - One fetch takes at most 4,096 keys and 4 MiB of key bytes, sends at most an 8 MiB command, returns at most 64 MiB and runs for at most 25 s on the server.
 - Number keys match by value, whatever type of number the document stores, `NumberDecimal` included. An array never matches.
+- A `NumberDecimal` value is read into `DOUBLE` as the nearest double, into `INT` or `BIGINT` if it is a whole number that fits, and into `VARCHAR` as text.
+- A missing field, or a `NumberDecimal` that the column cannot hold, is NULL; in a `NOT NULL` column it fails the fetch.
 - A source error holds the stream back rather than dropping rows.
 - The cache holds at most `cache.memory` bytes (64 MiB unless set); with `cache.ttl` set, entries expire after that many seconds, otherwise they stay until evicted.
 

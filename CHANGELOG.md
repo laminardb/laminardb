@@ -7,11 +7,16 @@
 - MongoDB CDC: a `document` or `changelog` source no longer stops when a change gives the number in
   an `_id` or shard key field another type, such as `3` to `NumberLong(3)`, if the key column can
   store both.
+- MongoDB CDC: a `DECIMAL` column takes a `NumberDecimal` zero with any exponent. `0E-50` stopped the
+  source.
 - MongoDB sink: `write.mode=cdc_replay` no longer stops when a change gives a key number another
   type, such as `3` to `NumberLong(3)`.
 - MongoDB lookup tables: a number key that a document stores as `NumberDecimal`, or in an array, no
   longer fails the fetch, which was then retried without end. The decimal is found; the array is no
   match. A `-0.0` key finds a stored `0`.
+- MongoDB lookup tables: a `NumberDecimal` value is read into a `DOUBLE` column, and into an `INT` or
+  `BIGINT` column if it is a whole number that fits. It was read as NULL, which failed the fetch in a
+  `NOT NULL` column.
 
 ## [0.47.0]
 

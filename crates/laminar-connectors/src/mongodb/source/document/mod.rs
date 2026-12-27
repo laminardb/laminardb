@@ -685,7 +685,7 @@ fn integer_unscaled(value: i128, precision: u8, scale: i8) -> Option<i128> {
 
 /// Exact unscaled value of a `Decimal128` string at `scale`, or `None` when that would round,
 /// overflow `precision`, or the value is not finite.
-fn decimal_unscaled(text: &str, precision: u8, scale: i8) -> Option<i128> {
+pub(in crate::mongodb) fn decimal_unscaled(text: &str, precision: u8, scale: i8) -> Option<i128> {
     let (negative, unsigned) = match text.as_bytes().first()? {
         b'-' => (true, &text[1..]),
         b'+' => (false, &text[1..]),
@@ -710,6 +710,9 @@ fn decimal_unscaled(text: &str, precision: u8, scale: i8) -> Option<i128> {
         digits = digits
             .checked_mul(10)?
             .checked_add(i128::from(byte - b'0'))?;
+    }
+    if digits == 0 {
+        return Some(0);
     }
     let shift = exponent
         .checked_sub(i64::try_from(fraction.len()).ok()?)?

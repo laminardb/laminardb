@@ -1,5 +1,5 @@
 use super::*;
-use arrow_array::{Int64Array, StringArray};
+use arrow_array::{ArrayRef, Float64Array, Int32Array, Int64Array, StringArray};
 use arrow_schema::{Field, Schema};
 use mongodb::options::{Collation, IndexOptions};
 
@@ -30,6 +30,63 @@ fn bson_numeric_coercion() {
     assert_eq!(bson_as_f64(Some(&Bson::Int64(5))), Some(5.0));
     assert_eq!(bson_as_i64(Some(&Bson::String("x".into()))), None);
     assert_eq!(bson_as_i64(None), None);
+}
+
+#[test]
+fn a_decimal_value_is_read_into_every_column_type_that_can_hold_it() {
+    let two_to_63 = 2_f64.powi(63);
+    let (texts, ints, bigints, doubles): (Vec<_>, Vec<_>, Vec<_>, Vec<_>) = [
+        ("-7.00", Some(-7), Some(-7), Some(-7.0)),
+        ("0E-50", Some(0), Some(0), Some(0.0)),
+        ("19.99", None, None, Some(19.99)),
+        (
+            "9007199254740993",
+            None,
+            Some(9_007_199_254_740_993),
+            Some(9_007_199_254_740_992.0),
+        ),
+        (
+            "-9223372036854775808",
+            None,
+            Some(i64::MIN),
+            Some(-two_to_63),
+        ),
+        ("9223372036854775807", None, Some(i64::MAX), Some(two_to_63)),
+        ("9223372036854775808", None, None, Some(two_to_63)),
+        ("1E+400", None, None, None),
+        ("-Infinity", None, None, Some(f64::NEG_INFINITY)),
+        ("NaN", None, None, Some(f64::NAN)),
+    ]
+    .into_iter()
+    .collect();
+    let docs: Vec<Document> = texts
+        .iter()
+        .map(|text| {
+            let value = Bson::Decimal128(text.parse().unwrap());
+            doc! { "int": &value, "bigint": &value, "double": &value, "varchar": &value }
+        })
+        .collect();
+    let expected = RecordBatch::try_from_iter([
+        ("int", Arc::new(Int32Array::from(ints)) as ArrayRef),
+        ("bigint", Arc::new(Int64Array::from(bigints))),
+        ("double", Arc::new(Float64Array::from(doubles))),
+        ("varchar", Arc::new(StringArray::from(texts))),
+    ])
+    .unwrap();
+    let batch = MongoLookupSource::docs_to_batch(&expected.schema(), &docs).unwrap();
+    assert_eq!(batch, expected);
+}
+
+#[test]
+fn a_decimal_value_that_a_not_null_column_cannot_hold_fails_the_fetch() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "count",
+        DataType::Int64,
+        false,
+    )]));
+    let docs = [doc! { "count": Bson::Decimal128("19.99".parse().unwrap()) }];
+    let error = MongoLookupSource::docs_to_batch(&schema, &docs).unwrap_err();
+    assert!(error.to_string().contains("'count'"), "{error}");
 }
 
 #[test]
