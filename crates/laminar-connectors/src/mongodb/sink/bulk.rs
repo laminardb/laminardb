@@ -1,13 +1,18 @@
 //! Bounded `MongoDB` operation tasks, ordered bulk models, and collection I/O.
 
 use super::{
-    checked_converted_total, clamp_client_timeout, classify_mongo_bulk_failure, debug,
-    encoded_document_size, ensure_working_set, harden_mongodb_tls, info, is_namespace_exists,
-    validate_existing_timeseries_spec, CollectionKind, ConnectorError, ConnectorTaskOwner, Future,
-    MongoBulkFailure, MongoDbSink, WriteMode, MAX_SINK_WORKING_SET_BYTES,
-    MAX_STANDARD_DOCUMENT_BYTES,
+    clamp_client_timeout, classify_mongo_bulk_failure, debug, harden_mongodb_tls, info,
+    is_namespace_exists, validate_existing_timeseries_spec, CollectionKind, ConnectorError,
+    ConnectorTaskOwner, Future, MongoBulkFailure, MongoDbSink, WriteMode,
 };
 use crate::mongodb::MONGODB_8_WIRE_VERSION;
+
+/// One insert, upsert or delete by key.
+#[derive(Debug)]
+pub(super) struct RowWrite {
+    pub(super) filter: mongodb::bson::Document,
+    pub(super) document: mongodb::bson::Document,
+}
 
 #[derive(Debug)]
 pub(super) enum CdcWrite {
@@ -442,17 +447,12 @@ impl MongoDbSink {
         validate_existing_timeseries_spec(&spec, expected)
     }
 
-    /// Writes JSON value documents to `MongoDB` using the configured write mode.
-    ///
-    /// Accepts `serde_json::Value` directly (no intermediate string round-trip).
     /// Insert/upsert from documents already in BSON (no JSON hop).
-    pub(super) async fn write_bson_docs(
+    pub(super) async fn execute_row_writes(
         &self,
-        docs: Vec<mongodb::bson::Document>,
+        writes: Vec<RowWrite>,
         from_changelog: bool,
-        encoded_bytes: u64,
     ) -> Result<(), ConnectorError> {
-        use mongodb::bson::Document;
         use mongodb::options::{DeleteOneModel, InsertOneModel, ReplaceOneModel, WriteModel};
 
         let collection = self
@@ -460,69 +460,34 @@ impl MongoDbSink {
             .as_ref()
             .ok_or_else(|| ConnectorError::Internal("collection not initialized".to_string()))?;
         let namespace = collection.namespace();
-        let mut models = Vec::with_capacity(docs.len());
+        let mut models = Vec::with_capacity(writes.len());
         let mut counts = BulkCounts::default();
-        let mut model_bytes = encoded_bytes;
-
-        match &self.config.write_mode {
-            WriteMode::Upsert { key_fields } => {
-                for document in &docs {
-                    for key in key_fields {
-                        match document.get(key) {
-                            Some(value) if *value != mongodb::bson::Bson::Null => {}
-                            _ => {
-                                return Err(ConnectorError::ConfigurationError(format!(
-                                    "MongoDB upsert document requires a non-null key field '{key}'"
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-            WriteMode::Insert | WriteMode::CdcReplay => {}
-        }
 
         match &self.config.write_mode {
             WriteMode::Insert => {
-                counts.inserts = docs.len() as u64;
-                models.extend(docs.into_iter().map(|document| {
+                counts.inserts = writes.len() as u64;
+                models.extend(writes.into_iter().map(|write| {
                     WriteModel::InsertOne(
                         InsertOneModel::builder()
                             .namespace(namespace.clone())
-                            .document(document)
+                            .document(write.document)
                             .build(),
                     )
                 }));
             }
 
-            WriteMode::Upsert { ref key_fields } => {
-                for mut bson_doc in docs {
+            WriteMode::Upsert { .. } => {
+                for RowWrite {
+                    filter,
+                    mut document,
+                } in writes
+                {
                     // Only a collapsed changelog carries a synthesized `_op` (U/D): route D to a
                     // delete. A plain upsert keeps its columns verbatim (a user `_op` is not a delete).
-                    let is_delete = from_changelog && matches!(bson_doc.get_str("_op"), Ok("D"));
+                    let is_delete = from_changelog && matches!(document.get_str("_op"), Ok("D"));
                     if from_changelog {
-                        bson_doc.remove("_op");
+                        document.remove("_op");
                     }
-                    let mut filter = Document::new();
-                    for key in key_fields {
-                        let value = bson_doc.get(key).ok_or_else(|| {
-                            ConnectorError::ConfigurationError(format!(
-                                "MongoDB upsert document is missing key field '{key}'"
-                            ))
-                        })?;
-                        filter.insert(key, value.clone());
-                    }
-                    let filter_bytes = encoded_document_size(
-                        &filter,
-                        MAX_STANDARD_DOCUMENT_BYTES,
-                        "MongoDB upsert filter",
-                    )?;
-                    model_bytes = checked_converted_total(
-                        model_bytes,
-                        filter_bytes,
-                        usize::MAX,
-                        "MongoDB sink bulk",
-                    )?;
                     if is_delete {
                         models.push(WriteModel::DeleteOne(
                             DeleteOneModel::builder()
@@ -536,20 +501,12 @@ impl MongoDbSink {
                             ReplaceOneModel::builder()
                                 .namespace(namespace.clone())
                                 .filter(filter)
-                                .replacement(bson_doc)
+                                .replacement(document)
                                 .upsert(true)
                                 .build(),
                         ));
                         counts.upserts = counts.upserts.saturating_add(1);
                     }
-                    ensure_working_set(
-                        0,
-                        model_bytes,
-                        models.len(),
-                        0,
-                        MAX_SINK_WORKING_SET_BYTES,
-                        "MongoDB sink bulk",
-                    )?;
                 }
             }
 
@@ -561,8 +518,7 @@ impl MongoDbSink {
         }
 
         self.execute_bulk_models(models, counts, "MongoDB sink bulk_write")
-            .await?;
-        Ok(())
+            .await
     }
 
     pub(super) async fn execute_bulk_models(

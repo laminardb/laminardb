@@ -1,9 +1,10 @@
 //! Query-derived BSON writers and bounded collection validator checks.
 
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::SchemaRef;
 use mongodb::bson::Document;
 use std::sync::Arc;
 
+use super::conversion::bson_type;
 use super::{MongoDbSink, WriteMode};
 use crate::config::ConnectorConfig;
 use crate::error::ConnectorError;
@@ -239,20 +240,6 @@ fn validate_validator(
     Ok(())
 }
 
-fn bson_type(data_type: &DataType) -> Option<&'static str> {
-    match data_type {
-        DataType::Boolean => Some("bool"),
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16 => {
-            Some("int")
-        }
-        DataType::Int64 | DataType::UInt32 => Some("long"),
-        DataType::Float32 | DataType::Float64 => Some("double"),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some("string"),
-        DataType::Timestamp(..) => Some("date"),
-        _ => None,
-    }
-}
-
 fn unsupported() -> ConnectorError {
     ConnectorError::FeatureUnsupported("MongoDB validator cannot be proved by this BSON writer: supported policies are flat bsonType/properties/required/additionalProperties; complex predicates, nested validators and opaque CDC replay require a separately compatible destination".into())
 }
@@ -260,7 +247,7 @@ fn unsupported() -> ConnectorError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::{Field, Schema};
+    use arrow_schema::{DataType, Field, Schema};
     use mongodb::bson::doc;
 
     #[test]
@@ -282,5 +269,9 @@ mod tests {
             Field::new("label", DataType::Utf8View, true),
         ]));
         validate_validator(&cast, &validator, false).unwrap();
+        let null = |name| Arc::new(Schema::new(vec![Field::new(name, DataType::Null, true)]));
+        let optional = doc! {"$jsonSchema":{"properties": validator.get_document("$jsonSchema").unwrap().get_document("properties").unwrap().clone()}};
+        validate_validator(&null("label"), &optional, false).unwrap();
+        assert!(validate_validator(&null("id"), &optional, false).is_err());
     }
 }

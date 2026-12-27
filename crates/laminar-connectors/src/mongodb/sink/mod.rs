@@ -59,15 +59,16 @@ mod validation;
 
 #[cfg(test)]
 use bulk::{await_mongo_sink_operation, MongoOperationOutcome};
-use bulk::{cdc_bulk_models, CdcWrite};
+use bulk::{cdc_bulk_models, CdcWrite, RowWrite};
 use conversion::{
-    account_bson_document, accumulate_write_result, arrow_value_to_bson, cdc_row_value,
+    account_bson_document, accumulate_write_result, bson_type, bson_value_count, cdc_row_value,
     checked_converted_total, clamp_client_timeout, encoded_document_size, ensure_working_set,
     json_to_bson, json_to_bson_document, mongo_partial_batch_error, requires_preflush,
-    retained_batch_bytes, validate_cdc_document_key, validate_cdc_replacement_key,
+    retained_batch_bytes, row_to_document, upsert_filter, validate_cdc_document_key,
+    validate_cdc_replacement_key,
 };
 #[cfg(test)]
-use conversion::{timestamp_millis, working_set_charge};
+use conversion::{arrow_value_to_bson, timestamp_millis, working_set_charge};
 #[cfg(test)]
 use failure::{
     classify_mongo_bulk_facts, mongo_bulk_failure_facts, MongoBulkDisposition,
@@ -77,9 +78,7 @@ use failure::{classify_mongo_bulk_failure, MongoBulkFailure};
 pub(super) use validation::harden_mongodb_tls;
 #[cfg(test)]
 use validation::is_namespace_exists_code;
-use validation::{
-    is_namespace_exists, is_supported_mongodb_arrow_type, validate_existing_timeseries_spec,
-};
+use validation::{is_namespace_exists, validate_existing_timeseries_spec};
 
 /// Writes Arrow record batches to a `MongoDB` collection.
 ///
@@ -224,6 +223,31 @@ impl MongoDbSink {
         Ok(())
     }
 
+    fn validate_upsert_keys(
+        schema: &SchemaRef,
+        key_fields: &[String],
+    ) -> Result<(), ConnectorError> {
+        for key in key_fields {
+            let field = schema.field_with_name(key).map_err(|_| {
+                ConnectorError::ConfigurationError(format!(
+                    "upsert key field '{key}' is not present in MongoDB sink schema"
+                ))
+            })?;
+            // An equality filter on a list also matches the items of other lists.
+            if field.data_type().is_nested() {
+                return Err(ConnectorError::ConfigurationError(format!(
+                    "upsert key field '{key}' must not be a nested value"
+                )));
+            }
+            if field.is_nullable() {
+                return Err(ConnectorError::ConfigurationError(format!(
+                    "upsert key field '{key}' must be non-nullable"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_schema(
         schema: &SchemaRef,
         config: &MongoDbSinkConfig,
@@ -242,33 +266,23 @@ impl MongoDbSink {
                     field.name()
                 )));
             }
-            if !is_supported_mongodb_arrow_type(field.data_type()) {
+            let Some(bson_type) = bson_type(field.data_type()) else {
                 return Err(ConnectorError::ConfigurationError(format!(
-                    "MongoDB sink field '{}' has unsupported Arrow type {:?}",
+                    "MongoDB sink field '{}' has unsupported Arrow type {:?}; cast it in the \
+                     query (a DECIMAL may have at most 34 digits)",
                     field.name(),
                     field.data_type()
                 )));
+            };
+            if bson_type == "array" && field.name() == "_id" {
+                return Err(ConnectorError::ConfigurationError(
+                    "MongoDB sink field '_id' must not be a list".into(),
+                ));
             }
         }
 
         match &config.write_mode {
-            WriteMode::Upsert { key_fields } => {
-                for key in key_fields {
-                    match schema.field_with_name(key) {
-                        Ok(field) if !field.is_nullable() => {}
-                        Ok(_) => {
-                            return Err(ConnectorError::ConfigurationError(format!(
-                                "upsert key field '{key}' must be non-nullable"
-                            )));
-                        }
-                        Err(_) => {
-                            return Err(ConnectorError::ConfigurationError(format!(
-                                "upsert key field '{key}' is not present in MongoDB sink schema"
-                            )));
-                        }
-                    }
-                }
-            }
+            WriteMode::Upsert { key_fields } => Self::validate_upsert_keys(schema, key_fields)?,
             WriteMode::CdcReplay => {
                 for field in conversion::CDC_REPLAY_FIELDS {
                     match schema.field_with_name(field) {
@@ -437,44 +451,102 @@ impl MongoDbSink {
     }
 
     /// Arrow batches → BSON documents directly (no `serde_json::Value` hop), for the
-    /// insert/upsert paths. Returns `(docs, byte_estimate)`.
-    fn batches_to_bson_docs(
+    /// insert/upsert paths. Starts at `first_row` and stops before the row that would overfill
+    /// the working set, or fails if that is the first one. Returns `(writes, byte_estimate)`.
+    fn batches_to_row_writes(
         batches: &[RecordBatch],
+        key_fields: &[String],
+        first_row: usize,
         retained_bytes: usize,
         working_set_limit: usize,
         document_limit: usize,
-    ) -> Result<(Vec<mongodb::bson::Document>, u64), ConnectorError> {
-        let row_count = batches.iter().map(RecordBatch::num_rows).sum();
-        let mut docs = Vec::with_capacity(row_count);
-        let mut bytes: u64 = 0;
-        for batch in batches {
-            let schema = batch.schema();
-            for row in 0..batch.num_rows() {
-                let mut doc = mongodb::bson::Document::new();
-                for (col_idx, field) in schema.fields().iter().enumerate() {
-                    let value = arrow_value_to_bson(batch.column(col_idx), row)?;
-                    doc.insert(field.name().clone(), value);
-                }
-                let document_bytes =
-                    encoded_document_size(&doc, document_limit, "MongoDB sink document")?;
-                bytes = checked_converted_total(
-                    bytes,
-                    document_bytes,
-                    usize::MAX,
-                    "MongoDB sink flush",
-                )?;
-                ensure_working_set(
+    ) -> Result<(Vec<RowWrite>, u64), ConnectorError> {
+        let mut writes = Vec::new();
+        let mut encoded_bytes: u64 = 0;
+        let mut value_bytes = 0_usize;
+        let rows = batches
+            .iter()
+            .flat_map(|batch| (0..batch.num_rows()).map(move |row| (batch, row)));
+        for (batch, row) in rows.skip(first_row) {
+            let columns = batch.columns();
+            let values: usize = columns.iter().map(|col| bson_value_count(col, row)).sum();
+            value_bytes += values * std::mem::size_of::<mongodb::bson::Bson>();
+            let fits = |encoded_bytes| {
+                let checked = ensure_working_set(
                     retained_bytes,
-                    bytes,
-                    docs.len().saturating_add(1),
-                    0,
+                    encoded_bytes,
+                    writes.len() + 1,
+                    value_bytes,
                     working_set_limit,
                     "MongoDB sink flush",
-                )?;
-                docs.push(doc);
+                );
+                match checked {
+                    Err(error) if writes.is_empty() => Err(error),
+                    checked => Ok(checked.is_ok()),
+                }
+            };
+            if !fits(encoded_bytes)? {
+                break;
             }
+            let document = row_to_document(batch.schema_ref().fields(), columns, row)?;
+            let filter = upsert_filter(&document, key_fields)?;
+            let document_bytes =
+                encoded_document_size(&document, document_limit, "MongoDB sink document")?;
+            let mut with_row = checked_converted_total(
+                encoded_bytes,
+                document_bytes,
+                usize::MAX,
+                "MongoDB sink flush",
+            )?;
+            if !filter.is_empty() {
+                account_bson_document(&mut with_row, &filter, usize::MAX, "MongoDB upsert filter")?;
+            }
+            if !fits(with_row)? {
+                break;
+            }
+            encoded_bytes = with_row;
+            writes.push(RowWrite { filter, document });
         }
-        Ok((docs, bytes))
+        Ok((writes, encoded_bytes))
+    }
+
+    /// Writes the pending insert or upsert rows, in several bulk writes if their documents do
+    /// not fit the working set at once.
+    async fn write_pending_rows(
+        &self,
+        pending: &mut Vec<RecordBatch>,
+    ) -> Result<WriteResult, ConnectorError> {
+        let from_changelog = Self::collapse_changelog_buffer_for_upsert(&self.config, pending)?;
+        let key_fields = match &self.config.write_mode {
+            WriteMode::Upsert { key_fields } => key_fields.as_slice(),
+            WriteMode::Insert | WriteMode::CdcReplay => &[],
+        };
+        let document_limit = match &self.config.collection_kind {
+            CollectionKind::TimeSeries(_) => MAX_TIMESERIES_DOCUMENT_BYTES,
+            CollectionKind::Standard => MAX_STANDARD_DOCUMENT_BYTES,
+        };
+        let retained_bytes = pending.iter().fold(0_usize, |total, batch| {
+            total.saturating_add(retained_batch_bytes(batch))
+        });
+        let rows: usize = pending.iter().map(RecordBatch::num_rows).sum();
+        let mut written = WriteResult::new(0, 0);
+        while written.records_written < rows {
+            let (writes, bytes) = Self::batches_to_row_writes(
+                pending,
+                key_fields,
+                written.records_written,
+                retained_bytes,
+                MAX_SINK_WORKING_SET_BYTES,
+                document_limit,
+            )
+            .map_err(|error| mongo_partial_batch_error(&written, error))?;
+            let flushed = WriteResult::new(writes.len(), bytes);
+            self.execute_row_writes(writes, from_changelog)
+                .await
+                .map_err(|error| mongo_partial_batch_error(&written, error))?;
+            accumulate_write_result(&mut written, &flushed);
+        }
+        Ok(written)
     }
 
     /// Internal flush that returns a [`WriteResult`] with actual counts.
@@ -512,65 +584,39 @@ impl MongoDbSink {
         // Drain before any await. A timeout makes the bulk-write outcome unknown, retires this
         // connector generation, and replays from the last durable engine checkpoint.
         let (mut pending, retained_bytes) = self.take_buffer();
-        let write_result: Result<(usize, u64), ConnectorError> =
-            if matches!(self.config.write_mode, WriteMode::CdcReplay) {
-                let target = format!("{}.{}", self.config.database, self.config.collection);
-                let source = self
-                    .config
-                    .replay_source_namespace
-                    .as_deref()
-                    .unwrap_or(&target);
-                match Self::batches_to_cdc_writes(
-                    &pending,
-                    retained_bytes,
-                    MAX_SINK_WORKING_SET_BYTES,
-                    source,
-                ) {
-                    Ok((writes, bytes)) => {
-                        let count = writes.len();
-                        pending.clear();
-                        self.execute_cdc_writes(writes)
-                            .await
-                            .map(|()| (count, bytes))
-                    }
-                    Err(error) => Err(error),
+        let written = if matches!(self.config.write_mode, WriteMode::CdcReplay) {
+            let target = format!("{}.{}", self.config.database, self.config.collection);
+            let source = self
+                .config
+                .replay_source_namespace
+                .as_deref()
+                .unwrap_or(&target);
+            match Self::batches_to_cdc_writes(
+                &pending,
+                retained_bytes,
+                MAX_SINK_WORKING_SET_BYTES,
+                source,
+            ) {
+                Ok((writes, bytes)) => {
+                    let count = writes.len();
+                    pending.clear();
+                    self.execute_cdc_writes(writes)
+                        .await
+                        .map(|()| WriteResult::new(count, bytes))
                 }
-            } else {
-                match Self::collapse_changelog_buffer_for_upsert(&self.config, &mut pending)
-                    .and_then(|collapsed| {
-                        let retained_bytes = pending.iter().fold(0_usize, |total, batch| {
-                            total.saturating_add(retained_batch_bytes(batch))
-                        });
-                        Self::batches_to_bson_docs(
-                            &pending,
-                            retained_bytes,
-                            MAX_SINK_WORKING_SET_BYTES,
-                            if matches!(&self.config.collection_kind, CollectionKind::TimeSeries(_))
-                            {
-                                MAX_TIMESERIES_DOCUMENT_BYTES
-                            } else {
-                                MAX_STANDARD_DOCUMENT_BYTES
-                            },
-                        )
-                        .map(|(docs, bytes)| (docs, collapsed, bytes))
-                    }) {
-                    Ok((docs, collapsed, bytes)) => {
-                        let count = docs.len();
-                        pending.clear();
-                        self.write_bson_docs(docs, collapsed, bytes)
-                            .await
-                            .map(|()| (count, bytes))
-                    }
-                    Err(error) => Err(error),
-                }
-            };
+                Err(error) => Err(error),
+            }
+        } else {
+            self.write_pending_rows(&mut pending).await
+        };
 
         pending.clear();
         self.buffer = pending;
 
-        let (doc_count, byte_estimate) = write_result?;
-        self.metrics.record_flush(doc_count as u64, byte_estimate);
-        Ok(WriteResult::new(doc_count, byte_estimate))
+        let written = written?;
+        self.metrics
+            .record_flush(written.records_written as u64, written.bytes_written);
+        Ok(written)
     }
 
     /// Collapse a Z-set changelog buffer (an incremental MV: rows carry `__weight`) into a single

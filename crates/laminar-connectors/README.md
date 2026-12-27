@@ -138,10 +138,11 @@ again.
 
 The source needs MongoDB 6.0+ (tested with 8.0) as a replica set or a
 [sharded cluster](#sharded-clusters); a MongoDB sink needs 8.0+ and is untested on sharded
-clusters. The sink writes boolean, integer, floating-point, string and `TIMESTAMP` columns; it
-rejects other input types, such as `DECIMAL`, `DATE`, `BYTEA`, unsigned 64-bit integers and
-nested values, at startup. `document` mode and `full.document.mode=required` need pre/post-images
-on the source collection:
+clusters. The sink writes boolean, integer, floating-point, `DECIMAL`, string, `BYTEA`, `DATE` and
+`TIMESTAMP` columns, and arrays, structs and maps with text keys. It rejects other input types, such
+as `TIME`, unsigned 64-bit integers and a `DECIMAL` of more than 34 digits, at startup.
+
+`document` mode and `full.document.mode=required` need pre/post-images on the source collection:
 
 ```javascript
 db.runCommand({ collMod: "users", changeStreamPreAndPostImages: { enabled: true } })

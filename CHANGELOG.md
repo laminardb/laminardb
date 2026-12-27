@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- MongoDB sink: `DECIMAL`, `DATE`, `BYTEA`, array, struct and map columns, with `write.mode=insert`
+  and `write.mode=upsert`, in embedded, single-node server and cluster mode. A decimal is stored
+  exactly, so one of more than 34 digits has to be cast. A nested value cannot be an upsert key.
+  Documents that do not fit one working set go out in several bulk writes instead of stopping the
+  sink.
+
 ### Fixed
 
 - MongoDB CDC: a `document` or `changelog` source no longer stops when a change gives the number in
