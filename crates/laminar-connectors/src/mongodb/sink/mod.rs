@@ -292,7 +292,12 @@ impl MongoDbSink {
         }
 
         match &config.write_mode {
-            WriteMode::Upsert { key_fields } => Self::validate_upsert_keys(schema, key_fields)?,
+            WriteMode::Upsert { key_fields } => {
+                Self::validate_upsert_keys(schema, key_fields)?;
+                if config.exactly_once.is_some() {
+                    exactly_once::require_id_as_whole_key(schema, key_fields)?;
+                }
+            }
             WriteMode::CdcReplay => {
                 for field in conversion::CDC_REPLAY_FIELDS {
                     match schema.field_with_name(field) {

@@ -26,8 +26,8 @@ use futures_util::TryStreamExt;
 use laminar_db::DeliveryGuarantee;
 use mongodb::bson::{doc, Document};
 use mongodb::change_stream::event::{ChangeStreamEvent, OperationType};
+use mongodb::change_stream::ChangeStream;
 use mongodb::Client;
-use parking_lot::Mutex;
 
 #[path = "common/killed_pipeline.rs"]
 #[allow(dead_code)]
@@ -52,6 +52,8 @@ const CHILD_DELIVERY: &str = "LAMINAR_MONGODB_SINK_DELIVERY";
 /// The name by which the server knows the sinks' connections.
 const SINK_APP: &str = "laminardb-exact-sink";
 const COPIES: [&str; 2] = ["upserted", "replayed"];
+/// The collection beside the copies whose first document ends their change stream.
+const END: &str = "end";
 const KILLS: u32 = 8;
 /// Documents in the collection before the first generation starts: a copy of several commits.
 const SEED: i64 = 100_000;
@@ -114,59 +116,48 @@ fn statements(uri: &str, database: &str, copies: &str) -> Vec<String> {
     ]
 }
 
-/// What the copies' change stream has shown.
-#[derive(Default)]
-struct Applied {
-    changes: AtomicU64,
-    /// Changes that repeat or take back an earlier one.
-    repeated: Mutex<Vec<String>>,
-}
-
-impl Applied {
-    /// Follow the collections of `copies` until an error, such as the end of the test.
-    async fn follow(
-        self: Arc<Self>,
-        mut stream: mongodb::change_stream::ChangeStream<ChangeStreamEvent<Document>>,
-    ) {
-        // Each document's version in a copy, or `None` once it is deleted.
-        let mut current = BTreeMap::<(String, i64), Option<i64>>::new();
-        while let Ok(Some(event)) = stream.try_next().await {
-            let copy = event.ns.and_then(|namespace| namespace.coll);
-            let Some(copy) = copy.filter(|copy| COPIES.contains(&copy.as_str())) else {
-                continue;
-            };
-            let key = event.document_key.expect("document key");
-            let id = key.get_i64("_id").expect("_id");
-            let next = match event.operation_type {
-                OperationType::Delete => None,
-                OperationType::Update => {
-                    let update = event.update_description.expect("update");
-                    Some(version(&update.updated_fields))
-                }
-                _ => Some(version(&event.full_document.expect("full document"))),
-            };
-            let previous = current.insert((copy.clone(), id), next);
-            let is_next = match (previous, next) {
-                (None, Some(_)) => true,
-                (None | Some(None), _) => false,
-                (Some(Some(_)), None) => true,
-                (Some(Some(before)), Some(after)) if copy == "replayed" => after == before + 1,
-                (Some(Some(before)), Some(after)) => after > before,
-            };
-            if !is_next {
-                let change = format!("{copy} {id}: {previous:?} -> {next:?}");
-                self.repeated.lock().push(change);
-            }
-            self.changes.fetch_add(1, Ordering::AcqRel);
+/// Follow the copies until a document reaches `END`, counting their changes in `applied`. Returns
+/// the changes that repeat or take back an earlier one.
+async fn follow_copies(
+    mut stream: ChangeStream<ChangeStreamEvent<Document>>,
+    applied: Arc<AtomicU64>,
+) -> Vec<String> {
+    let mut repeated = Vec::new();
+    // Each document's version in a copy, or `None` once it is deleted.
+    let mut current = BTreeMap::<(String, i64), Option<i64>>::new();
+    loop {
+        let event = stream.try_next().await.expect("change stream");
+        let event = event.expect("an open change stream");
+        let copy = event.ns.and_then(|namespace| namespace.coll);
+        let copy = copy.expect("collection");
+        if copy == END {
+            return repeated;
         }
-    }
-
-    fn changes(&self) -> u64 {
-        self.changes.load(Ordering::Acquire)
-    }
-
-    fn repeated(&self) -> Vec<String> {
-        self.repeated.lock().clone()
+        if !COPIES.contains(&copy.as_str()) {
+            continue;
+        }
+        let key = event.document_key.expect("document key");
+        let id = key.get_i64("_id").expect("_id");
+        let next = match event.operation_type {
+            OperationType::Delete => None,
+            OperationType::Update => {
+                let update = event.update_description.expect("update");
+                Some(version(&update.updated_fields))
+            }
+            _ => Some(version(&event.full_document.expect("full document"))),
+        };
+        let previous = current.insert((copy.clone(), id), next);
+        let is_next = match (previous, next) {
+            (None, Some(_)) => true,
+            (None | Some(None), _) => false,
+            (Some(Some(_)), None) => true,
+            (Some(Some(before)), Some(after)) if copy == "replayed" => after == before + 1,
+            (Some(Some(before)), Some(after)) => after > before,
+        };
+        if !is_next {
+            repeated.push(format!("{copy} {id}: {previous:?} -> {next:?}"));
+        }
+        applied.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -190,7 +181,7 @@ async fn open_transactions(client: &Client) -> usize {
 /// generation started after the last kill and how many kills left a transaction open.
 async fn kill_while_applying(
     client: &Client,
-    applied: &Applied,
+    applied: &AtomicU64,
     inside_transactions: bool,
     spawn: impl Fn() -> ChildPipeline,
 ) -> (ChildPipeline, u32) {
@@ -201,7 +192,7 @@ async fn kill_while_applying(
         if kill == KILLS / 2 {
             seen = seen.max(2 * SEED.unsigned_abs());
         }
-        while applied.changes() <= seen {
+        while applied.load(Ordering::Acquire) <= seen {
             child.assert_running();
             assert!(Instant::now() < deadline, "generation {kill} did nothing");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -213,7 +204,7 @@ async fn kill_while_applying(
         left_open += u32::from(open_transactions(client).await > 0);
         // What this generation has applied reaches the change stream first.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        seen = applied.changes();
+        seen = applied.load(Ordering::Acquire);
         eprintln!("kill {kill}: {seen} changes applied, {left_open} transactions left open");
         child = spawn();
     }
@@ -240,9 +231,9 @@ async fn repeated_changes(
             shard_by_hashed_id(&client, &copies, copy).await;
         }
     }
-    let applied = Arc::new(Applied::default());
+    let applied = Arc::new(AtomicU64::new(0));
     let stream = output.watch().await.expect("change stream");
-    let follower = tokio::spawn(Arc::clone(&applied).follow(stream));
+    let follower = tokio::spawn(follow_copies(stream, Arc::clone(&applied)));
     seed(&docs, SEED).await;
     let stop = Arc::new(AtomicBool::new(false));
     let writer = tokio::spawn(write(
@@ -273,15 +264,18 @@ async fn repeated_changes(
         }
     }
     child.kill();
+    // The server can still finish a commit that it had received.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    follower.abort();
+    let end = output.collection::<Document>(END);
+    end.insert_one(doc! {}).await.expect("end");
+    let followed = tokio::time::timeout(CATCH_UP, follower).await;
+    let repeated = followed.expect("the end of the changes").expect("follower");
     let _ = client.database(&database).drop().await;
     let _ = output.drop().await;
-    let repeated = applied.repeated();
     eprintln!(
         "{delivery} MongoDB copies: {KILLS} kills ({left_open} left a transaction open), {rounds} \
          write rounds, {} changes applied, {} of them again",
-        applied.changes(),
+        applied.load(Ordering::Acquire),
         repeated.len()
     );
     Some((repeated, left_open))
@@ -359,9 +353,13 @@ async fn kills_between_the_transactions_of_a_checkpoint_insert_every_row_once() 
         }
         child = spawn();
     }
-    while checkpoint("committed").await < split {
+    // Rows of a later checkpoint show a gap if the end of a split one is missing.
+    while checkpoint("committed").await <= split {
         child.assert_running();
-        assert!(Instant::now() < deadline, "{split:?} was not completed");
+        assert!(
+            Instant::now() < deadline,
+            "no checkpoint committed after {split:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     child.kill();

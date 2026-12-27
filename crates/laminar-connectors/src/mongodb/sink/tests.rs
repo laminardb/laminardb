@@ -382,6 +382,29 @@ fn an_exactly_once_sink_commits_with_the_checkpoint_on_one_node_only() {
 }
 
 #[test]
+fn exactly_once_upserts_write_an_id_only_as_the_whole_key() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Int64, false),
+        Field::new("email", DataType::Utf8, false),
+    ]));
+    let validate = |key_fields: &[&str], exactly_once: Option<ExactlyOnceConfig>| {
+        let mut config = test_config();
+        config.write_mode = WriteMode::Upsert {
+            key_fields: key_fields.iter().map(ToString::to_string).collect(),
+        };
+        config.exactly_once = exactly_once;
+        MongoDbSink::validate_schema(&schema, &config)
+    };
+    for key_fields in [&["email"][..], &["email", "_id"]] {
+        let refused = validate(key_fields, Some(ExactlyOnceConfig::default()));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("cannot write '_id'"), "{refused}");
+        validate(key_fields, None).unwrap();
+    }
+    validate(&["_id"], Some(ExactlyOnceConfig::default())).unwrap();
+}
+
+#[test]
 fn batches_to_bson_are_direct_and_working_set_bounded() {
     let batches = vec![test_batch(3)];
     let retained = retained_batch_bytes(&batches[0]);

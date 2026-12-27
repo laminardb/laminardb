@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use arrow_schema::Schema;
 use mongodb::bson::Document;
 use mongodb::{IndexModel, Namespace};
 
@@ -31,6 +32,23 @@ impl ExactlyOnce {
             publisher: parking_lot::Mutex::new(None),
         })
     }
+}
+
+/// Refuse an `_id` column that is not the whole upsert key. Publishing only the last write of each
+/// key could change a document's `_id` or give two documents the same one; MongoDB refuses both.
+pub(super) fn require_id_as_whole_key(
+    schema: &Schema,
+    key_fields: &[String],
+) -> Result<(), ConnectorError> {
+    if key_fields == ["_id"] || schema.field_with_name("_id").is_err() {
+        return Ok(());
+    }
+    Err(ConnectorError::ConfigurationError(format!(
+        "exactly-once MongoDB upserts by {key_fields:?} cannot write '_id': a checkpoint publishes \
+         only the last write of each key, so MongoDB could refuse an '_id' that changed or that \
+         another document still has; make '_id' the only key field or remove that column from the \
+         input"
+    )))
 }
 
 impl MongoDbSink {
@@ -87,7 +105,7 @@ impl MongoDbSink {
             Some(index) => Err(refuse(format!(
                 "cannot keep the unique index {} valid: a checkpoint publishes only the last \
                  write of each key, so two keys can hold one indexed value for a moment; drop the \
-                 index or add the key fields {key_fields:?} to it",
+                 index, or recreate it with the key fields {key_fields:?} and the simple collation",
                 index.keys
             ))),
         }
@@ -140,7 +158,7 @@ fn finds_by_key(index: &IndexModel, key: &BTreeSet<&str>) -> bool {
 }
 
 /// Whether `index` can refuse a write because of a document with another key. The index on `_id` is
-/// left out: MongoDB requires it, and a document keeps its `_id`.
+/// left out: upserts write an `_id` only as their whole key.
 fn spans_keys(index: &IndexModel, key: &BTreeSet<&str>) -> bool {
     let fields: BTreeSet<&str> = index.keys.keys().map(String::as_str).collect();
     let options = index.options.as_ref();

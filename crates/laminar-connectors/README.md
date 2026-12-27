@@ -1647,9 +1647,10 @@ cluster runs the sink at-least-once only.
   `commit.collection`; `insert` also lets the sink create it. A user may end its own sessions. When
   the pipeline restarts under another user that lacks `killAnySession`, it waits for the server to
   abort the open transaction, one minute by default (`transactionLifetimeLimitSeconds`).
-- An upsert target with a unique index that lacks a key field is refused. Two keys can pass one
-  indexed value between them within a checkpoint, and publishing only each key's last write could
-  break the index after the checkpoint has committed.
+- An upsert target with a unique index that lacks a key field, or whose collation is not simple, is
+  refused. Two keys can pass one indexed value between them within a checkpoint, and publishing only
+  each key's last write could break the index after the checkpoint has committed. For the same
+  reason the input may have an `_id` column only when `_id` is the only key field.
 - A marker whose collection was dropped, replaced or resharded stops the sink, because rows
   published earlier may be missing.
 

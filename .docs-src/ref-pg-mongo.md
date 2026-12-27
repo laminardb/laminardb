@@ -359,7 +359,9 @@ Both options are rejected under a weaker guarantee. Exactly-once also needs:
 
 - a replica set or a sharded cluster, because a standalone server has no transactions;
 - an ordinary target collection: not a time series and not capped;
-- for `upsert`, a simple default collation, an index that starts with the key fields (simple collation, no partial filter, not hidden), and every unique index except the one on `_id` to contain all key fields.
+- for `upsert`, a simple default collation and an index that starts with the key fields (simple collation, no partial filter, not hidden);
+- for `upsert`, all key fields and the simple collation in every unique index except the one on `_id`;
+- for `upsert`, no `_id` column in the input unless `_id` is the only key field.
 
 In production:
 
