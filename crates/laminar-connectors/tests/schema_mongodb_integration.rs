@@ -4,9 +4,15 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::builder::{Int64Builder, MapBuilder, StringBuilder};
+use arrow_array::types::Int32Type;
+use arrow_array::{
+    ArrayRef, BinaryArray, Date32Array, Decimal128Array, Float64Array, Int64Array, ListArray,
+    RecordBatch, StringArray, StructArray,
+};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema};
+use futures_util::TryStreamExt as _;
 use laminar_connectors::config::{encode_arrow_schema_ipc, ConnectorConfig};
 use laminar_connectors::registry::ConnectorRegistry;
 use laminar_connectors::schema::resolution::SchemaOrigin;
@@ -218,6 +224,96 @@ async fn sink_maps_reordered_query_and_rejects_validator_drift_before_flush() {
             .await
             .unwrap(),
         1
+    );
+}
+
+/// One changelog row per `(price in cents, level, weight)`.
+fn typed_changes(changes: &[(i128, i32, i64)]) -> RecordBatch {
+    let prices = Decimal128Array::from_iter_values(changes.iter().map(|change| change.0));
+    let days: ArrayRef = Arc::new(Date32Array::from(vec![19_675; changes.len()]));
+    let raw = BinaryArray::from_vec(vec![&[0, 255]; changes.len()]);
+    let levels = ListArray::from_iter_primitive::<Int32Type, _, _>(
+        changes.iter().map(|change| Some([Some(change.1), None])),
+    );
+    let detail = StructArray::try_from(vec![("day", Arc::clone(&days))]).unwrap();
+    let mut counts = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+    for change in changes {
+        counts.keys().append_value("a.b");
+        counts.values().append_value(i64::from(change.1));
+        counts.append(true).unwrap();
+    }
+    let weights = Int64Array::from_iter_values(changes.iter().map(|change| change.2));
+    let columns: [(&str, ArrayRef); 7] = [
+        (
+            "price",
+            Arc::new(prices.with_precision_and_scale(34, 2).unwrap()),
+        ),
+        ("day", days),
+        ("raw", Arc::new(raw)),
+        ("levels", Arc::new(levels)),
+        ("detail", Arc::new(detail)),
+        ("counts", Arc::new(counts.finish())),
+        ("__weight", Arc::new(weights)),
+    ];
+    RecordBatch::try_from_iter(columns).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires LAMINAR_SCHEMA_TEST_MONGO"]
+async fn sink_writes_exact_decimals_dates_binaries_and_nested_values() {
+    let database = database().await;
+    let name = "schema_writer_types";
+    let collection = database.collection::<mongodb::bson::Document>(name);
+    let _ = collection.drop().await;
+    database
+        .create_collection(name)
+        .validator(doc! {"$jsonSchema": {"bsonType": "object", "properties": {
+            "price": {"bsonType": "decimal"}, "day": {"bsonType": "date"},
+            "raw": {"bsonType": "binData"}, "levels": {"bsonType": "array"},
+            "detail": {"bsonType": "object"}, "counts": {"bsonType": "object"},
+        }}})
+        .await
+        .unwrap();
+
+    let listed = typed_changes(&[(110, 1, 1), (220, 1, 1)]);
+    let registry = registry();
+    let mut config = config("mongodb-sink", name);
+    config.set("write.mode", "upsert");
+    config.set("write.mode.key_fields", "price");
+    config.set("_arrow_schema", encode_arrow_schema_ipc(&listed.schema()));
+    let binding = registry
+        .resolve_sink_schema(&config, listed.schema())
+        .await
+        .unwrap();
+    config.set_schema_binding(binding).unwrap();
+    let mut sink = registry.create_sink(&config, None).unwrap();
+    sink.open(&config).await.unwrap();
+    sink.write_batch(&listed).await.unwrap();
+    sink.flush().await.unwrap();
+    assert_eq!(collection.count_documents(doc! {}).await.unwrap(), 2);
+
+    let changed = typed_changes(&[(110, 1, -1), (110, 7, 1), (220, 1, -1)]);
+    sink.write_batch(&changed).await.unwrap();
+    sink.flush().await.unwrap();
+    let documents: Vec<_> = collection
+        .find(doc! {})
+        .projection(doc! {"_id": 0})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let day = mongodb::bson::DateTime::from_millis(1_699_920_000_000);
+    let raw = mongodb::bson::Binary {
+        subtype: mongodb::bson::spec::BinarySubtype::Generic,
+        bytes: vec![0, 255],
+    };
+    assert_eq!(
+        documents,
+        [doc! {
+            "price": "1.10".parse::<mongodb::bson::Decimal128>().unwrap(), "day": day, "raw": raw,
+            "levels": [7, Bson::Null], "detail": {"day": day}, "counts": {"a.b": 7_i64},
+        }]
     );
 }
 

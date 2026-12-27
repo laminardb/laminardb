@@ -311,11 +311,13 @@ Writes a stream to one MongoDB collection: `CREATE SINK users_copy FROM users_hi
 
 #### Prerequisites
 
-- MongoDB 8.0 or later: every flush is one ordered client-level `bulkWrite`.
+- MongoDB 8.0 or later, for the client-level `bulkWrite`.
 - A standard collection must exist unless `auto.create = 'true'`. A time series collection is created with the configured options when missing; an existing one must have the same options.
 - A collection validator must be a flat `$jsonSchema` (`bsonType`, `properties`, `required`, `additionalProperties`) that the input provably satisfies; other validators are rejected.
 - `cdc_replay` input must be MongoDB CDC `history` records, with no `_op` or `__weight` column.
-- Input types: `BOOLEAN`, integers up to `BIGINT` (unsigned up to 32 bits), `REAL`, `DOUBLE`, strings, `TIMESTAMP` (stored as a BSON date in milliseconds) and nulls. `DECIMAL`, `DATE`, `BYTEA` and nested types are rejected.
+- Input types: `BOOLEAN`, integers up to `BIGINT` (unsigned up to 32 bits), `REAL`, `DOUBLE`, strings, `DECIMAL` (exact, as `NumberDecimal`), `TIMESTAMP` (a BSON date in milliseconds), `DATE` (a BSON date at 00:00 UTC), `BYTEA` (generic binary), arrays, structs and maps with text keys (both as documents), and nulls. `TIME`, `INTERVAL` and unsigned 64-bit integers are rejected, also inside a nested value.
+- A `DECIMAL` may have at most 34 digits, the most that BSON holds. A bare `DECIMAL` has 38 and `SUM` adds 10, so cast a wider value, for example `CAST(total AS DECIMAL(34, 2))`.
+- A nested value cannot be an `upsert` key, and `_id` cannot be an array.
 
 #### Connection and writes
 
@@ -347,7 +349,7 @@ Every other `timeseries.*` key requires `timeseries.time_field`. `batch.size` an
 #### Production notes
 
 - Writes use write concern `majority` with journaling; this is not configurable.
-- Fixed limits: 16 MiB of buffered rows, a 64 MiB working set per flush, 16 MiB per document (4 MiB for time series collections) and 1,000 documents per flush.
+- Fixed limits: 16 MiB of buffered rows, a 64 MiB working set per bulk write, 16 MiB per document (4 MiB for time series collections) and 1,000 documents per flush. A flush is one ordered bulk write; `insert` and `upsert` documents that do not fit one working set go out in several. A row whose nested values hold more than about 400,000 numbers does not fit at all and stops the sink.
 - A flush that exceeds `sink.write.timeout.ms` has an unknown outcome: the writer is retired and the pipeline replays from the last checkpoint. A `bulkWrite` already sent by a crashed process can still complete on the server after the restarted process writes.
 - MongoDB writes are not transactional. In a cluster, a write sent shortly before a node's lease expired can land after its successor's write of the same key and leave the older value until that key's next change.
 - In a cluster an `upsert` target shared by several nodes needs a simple default collation and a unique index on exactly the key fields with the simple collation and no partial filter (`_id` alone qualifies). Key fields with microsecond or nanosecond timestamps are rejected; cast them to milliseconds. The input must produce each key on one node at a time (otherwise LDB-5035).

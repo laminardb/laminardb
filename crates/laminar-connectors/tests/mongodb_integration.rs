@@ -14,8 +14,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow_array::builder::{BooleanBuilder, ListBuilder};
 use arrow_array::{
-    Array, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray,
+    Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray,
 };
 use arrow_cast::display::array_value_to_string;
 use arrow_row::{RowConverter, SortField};
@@ -2219,6 +2220,53 @@ async fn sink_upsert() {
     assert_eq!(count, 2);
 
     sink.close().await.unwrap();
+}
+
+/// A list of booleans takes a bit per item in Arrow and a whole BSON value in a document.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_too_large_for_one_bulk_write_are_written_in_several() {
+    let (_container, uri) = start_mongo().await;
+    let items = 150_000;
+    let mut flags = ListBuilder::new(BooleanBuilder::new());
+    for _ in 0..6 {
+        flags.values().append_n(items, true);
+        flags.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        (
+            "_id",
+            Arc::new(Int64Array::from_iter_values(0..6)) as ArrayRef,
+        ),
+        ("flags", Arc::new(flags.finish()) as ArrayRef),
+    ])
+    .unwrap();
+
+    let mut config = MongoDbSinkConfig::new(&uri, "test_sink_split", "out");
+    config.auto_create = true;
+    let registry = prometheus::Registry::new();
+    let mut sink = MongoDbSink::new(batch.schema(), config, Some(&registry));
+    sink.open(&ConnectorConfig::new("mongodb-sink"))
+        .await
+        .unwrap();
+    sink.write_batch(&batch).await.unwrap();
+    sink.flush().await.unwrap();
+    sink.close().await.unwrap();
+
+    let whole = mongodb::Client::with_uri_str(&uri)
+        .await
+        .unwrap()
+        .database("test_sink_split")
+        .collection::<mongodb::bson::Document>("out")
+        .count_documents(doc! {"flags": {"$size": i64::try_from(items).unwrap()}})
+        .await
+        .unwrap();
+    assert_eq!(whole, 6);
+    let bulk_writes = registry
+        .gather()
+        .iter()
+        .find(|family| family.name() == "mongodb_sink_bulk_writes_total")
+        .map(|family| family.get_metric()[0].get_counter().value());
+    assert!(bulk_writes > Some(1.0), "{bulk_writes:?}");
 }
 
 /// A Z-set (`__weight`) changelog from an incremental MV is collapsed per key before the upsert:
