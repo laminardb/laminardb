@@ -517,11 +517,11 @@ criterion_group!(
     benches,
     native_one_row_end_to_end,
     native_batch_end_to_end,
-    native_idle_named_outputs,
     native_handler_only,
     native_operator_routing,
     native_operator_timers,
     native_operator_checkpoint,
-    python_end_to_end
+    python_end_to_end,
+    native_idle_named_outputs,
 );
 criterion_main!(benches);
