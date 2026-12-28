@@ -15,6 +15,8 @@ use crate::error::ConnectorError;
 const MARKER_VERSION: u32 = 1;
 /// Initial number of trailing records scanned for the newest marker; doubled until found.
 const INITIAL_SCAN_WINDOW: i64 = 64;
+/// How long an advisory read waits for a record; twice as long as the broker holds an empty fetch.
+const QUIET: Duration = Duration::from_secs(1);
 
 /// The value of one marker record.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -164,7 +166,7 @@ pub(super) fn read_newest_marker(
     let mut window = INITIAL_SCAN_WINDOW;
     loop {
         let start = high.saturating_sub(window).max(low);
-        if let Some(marker) = scan_marker(&committed, location, start, high, deadline)? {
+        if let Some(marker) = scan_marker(&committed, location, start, high, read, deadline)? {
             return Ok(Some(marker));
         }
         if start == low {
@@ -200,11 +202,18 @@ fn wait_for_stable_offset(
     }
 }
 
+/// The newest marker in `start..end`.
+///
+/// Redpanda gives no reader the record that begins a transaction. When one is the last below the
+/// stable offset, the reader stops in front of it and no end of the partition is reported until the
+/// transaction that holds the stable offset ends. That one can belong to a sink that is about to
+/// fence it, but reads its own cursor first, so an advisory read ends once the log is quiet.
 fn scan_marker(
     consumer: &BaseConsumer,
     location: &MarkerLocation,
     start: i64,
     end: i64,
+    read: MarkerRead,
     deadline: std::time::Instant,
 ) -> Result<Option<CommitMarker>, ConnectorError> {
     if start >= end {
@@ -218,10 +227,25 @@ fn scan_marker(
         .assign(&assignment)
         .map_err(|error| marker_error(location, "assign", &error))?;
     let mut newest = None;
+    let mut is_quiet = false;
     loop {
-        let Some(message) = consumer.poll(remaining(deadline)?) else {
+        let left = remaining(deadline)?;
+        let wait = match read {
+            MarkerRead::Authoritative => left,
+            MarkerRead::Advisory => left.min(QUIET),
+        };
+        let Some(message) = consumer.poll(wait) else {
+            if read == MarkerRead::Advisory {
+                if is_quiet {
+                    return Ok(newest);
+                }
+                // The leader answers in order, so a slow one answers the pending fetch first.
+                watermarks(consumer, location, "stable offset lookup", deadline)?;
+                is_quiet = true;
+            }
             continue;
         };
+        is_quiet = false;
         match message {
             Ok(message) => {
                 if message.key() == Some(location.key.as_bytes()) {

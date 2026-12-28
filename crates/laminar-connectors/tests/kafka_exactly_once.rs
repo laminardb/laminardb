@@ -440,6 +440,16 @@ fn open_transaction(
     namespace: &CoordinatedCommitNamespace,
     keys: &[&str],
 ) -> BaseProducer {
+    let producer = transactional_producer(topics, namespace);
+    producer.begin_transaction().unwrap();
+    for key in keys {
+        send(&producer, &topics.output, key);
+    }
+    producer
+}
+
+/// A producer that has fenced the committer of `namespace`.
+fn transactional_producer(topics: &Topics, namespace: &CoordinatedCommitNamespace) -> BaseProducer {
     let producer: BaseProducer = ClientConfig::new()
         .set("bootstrap.servers", &topics.brokers)
         .set(
@@ -449,20 +459,59 @@ fn open_transaction(
         .create()
         .unwrap();
     producer.init_transactions(Duration::from_secs(10)).unwrap();
-    producer.begin_transaction().unwrap();
-    for key in keys {
-        producer
-            .send(
-                BaseRecord::to(&topics.output)
-                    .partition(0)
-                    .key(*key)
-                    .payload("x"),
-            )
-            .map_err(|(error, _)| error)
-            .unwrap();
-    }
-    producer.flush(Duration::from_secs(10)).unwrap();
     producer
+}
+
+fn send(producer: &BaseProducer, topic: &str, key: &str) {
+    producer
+        .send(BaseRecord::to(topic).partition(0).key(key).payload("x"))
+        .map_err(|(error, _)| error)
+        .unwrap();
+    producer.flush(Duration::from_secs(10)).unwrap();
+}
+
+/// Sinks may share a commit topic, so a crash can leave the transaction of one committed behind the
+/// open one of another. Each sink reads its cursor before any of them fences.
+#[tokio::test]
+async fn a_cursor_is_read_while_another_sinks_transaction_is_open() {
+    let brokers = brokers_or_skip!();
+    let topics = Topics::create(&brokers).await;
+    let orders = namespace("orders");
+    let mut crashed = topics.sink().await;
+    let descriptor = stage(&mut crashed, 1, &[1]).await;
+    let commit = batch(&orders, None, 1, vec![(1, 1, descriptor)]);
+    engine_commit(&crashed, &orders, commit).await.unwrap();
+    drop(crashed);
+
+    let sink = topics.sink().await;
+    let committer = sink.as_coordinated_committer().unwrap();
+    let others =
+        ["payments", "refunds"].map(|sink_id| transactional_producer(&topics, &namespace(sink_id)));
+    // Where the broker orders the two begin records decides whether the committed view ends in one
+    // that no reader is given. Most rounds do.
+    for round in 0..6 {
+        let together = std::sync::Barrier::new(others.len());
+        std::thread::scope(|scope| {
+            for producer in &others {
+                scope.spawn(|| {
+                    producer.begin_transaction().unwrap();
+                    together.wait();
+                    send(producer, &topics.commits, "another sink");
+                });
+            }
+        });
+        let [committed, open] = &others;
+        committed
+            .commit_transaction(Duration::from_secs(10))
+            .unwrap();
+        let read =
+            tokio::time::timeout(Duration::from_secs(8), committer.committed_cursor(&orders));
+        let read = read
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: no answer in 8 s"));
+        assert_eq!(read.unwrap(), cursor(1, 1));
+        open.abort_transaction(Duration::from_secs(10)).unwrap();
+    }
 }
 
 /// Drive one commit the way the engine does: read the cursor, then commit.

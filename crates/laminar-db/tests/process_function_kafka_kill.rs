@@ -487,8 +487,7 @@ fn write_rows(topic: &str, stop: &AtomicBool) -> i64 {
             );
         }
         written += ROWS_PER_WRITE;
-        producer.poll(Duration::ZERO);
-        std::thread::sleep(WRITE_INTERVAL);
+        producer.poll(WRITE_INTERVAL);
     }
     for partition in 0..i64::from(PARTITIONS) {
         send(partition, CLOSING_ACCOUNT, 0, FIRST_EVENT_MS + DAY_MS);
