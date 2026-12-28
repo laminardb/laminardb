@@ -32,7 +32,7 @@ impl MongoDbSink {
     }
 
     pub(super) async fn execute_cdc_writes(
-        &self,
+        &mut self,
         writes: Vec<CdcWrite>,
     ) -> Result<(), ConnectorError> {
         let collection = self

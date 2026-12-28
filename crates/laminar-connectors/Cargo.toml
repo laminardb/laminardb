@@ -163,7 +163,7 @@ kafka-zstd = ["kafka", "rdkafka/zstd"]
 postgres-cdc = ["dep:tokio-postgres", "dep:pgwire-replication", "dep:deadpool-postgres", "dep:arrow-row", "dep:tokio-postgres-rustls", "dep:tokio-rustls", "dep:webpki-roots"]
 postgres-sink = ["dep:tokio-postgres", "dep:postgres-types", "dep:deadpool-postgres", "dep:pgpq", "dep:futures-util", "dep:tokio-postgres-rustls", "dep:tokio-rustls", "dep:webpki-roots", "changelog-collapse"]
 # MongoDB CDC source and sink
-mongodb-cdc = ["dep:mongodb", "dep:tokio-stream", "dep:futures-util", "dep:arrow-row", "changelog-collapse"]
+mongodb-cdc = ["dep:mongodb", "dep:tokio-stream", "dep:futures-util", "dep:arrow-row", "dep:zstd", "changelog-collapse"]
 # Sink-agnostic Z-set/CDC changelog collapse for upsert sinks (pure Arrow, just
 # pulls arrow-row). Kept separate from delta-lake so the helper compiles and
 # tests without the deltalake stack, and so Iceberg MOR can opt in independently.

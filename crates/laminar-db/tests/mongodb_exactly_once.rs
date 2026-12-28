@@ -1,5 +1,5 @@
-//! Exactly-once delivery from a MongoDB change stream into Delta Lake, Iceberg and Kafka append
-//! sinks across process kills. The parent seeds a collection and keeps writing to it (inserts,
+//! Exactly-once delivery from a MongoDB change stream into Delta Lake, Iceberg, Kafka and MongoDB
+//! append sinks across process kills. The parent seeds a collection and keeps writing to it (inserts,
 //! `$inc` updates, deletes and multi-document transactions) while a child process (this test
 //! binary, re-executed) runs an exactly-once pipeline that copies the collection, follows its
 //! change stream and forwards every change through a stream into an append table or topic. The
@@ -47,12 +47,15 @@ mod iceberg_table;
 mod killed_pipeline;
 #[path = "common/mongodb.rs"]
 mod mongodb_fixture;
+#[path = "common/mongodb_writer.rs"]
+mod mongodb_writer;
 #[path = "common/sharded_mongodb.rs"]
 mod sharded_mongodb;
 
 use delta_table::query_table;
 use killed_pipeline::{kill_after_progress, location, run_until_killed, ChildPipeline};
-use mongodb_fixture::{collection_with_images, mongo, unique, MONGO_RS3_URI, MONGO_URI};
+use mongodb_fixture::{mongo, unique, MONGO_RS3_URI, MONGO_URI};
+use mongodb_writer::{collection_versions, new_collection, seed, write, Acknowledged};
 use sharded_mongodb::{shard_by_hashed_id, MONGO_SHARDED_URI};
 
 const CHILD_DIR: &str = "LAMINAR_MONGODB_EXACT_DIR";
@@ -73,7 +76,6 @@ const SHARDED_SEED: i64 = 200;
 const WRITER_MONGOS_URI: &str = "mongodb://127.0.0.1:27401/?tls=false";
 /// Between chunk moves.
 const MOVE_INTERVAL: Duration = Duration::from_millis(500);
-const WRITE_INTERVAL: Duration = Duration::from_millis(2);
 const CATCH_UP: Duration = Duration::from_secs(180);
 /// What the history stream forwards of each row.
 const HISTORY_COLUMNS: &str = "operation, document_key, full_document";
@@ -157,6 +159,7 @@ enum Output {
     IcebergHistory(String),
     #[cfg(feature = "kafka")]
     KafkaHistory(HistoryTopic),
+    MongoDbHistory(HistoryCollection),
 }
 
 impl Output {
@@ -188,6 +191,11 @@ impl Output {
                  FORMAT JSON",
                 topic.brokers, topic.name, topic.commits
             ),
+            Self::MongoDbHistory(history) => format!(
+                "\"mongodb-sink\" ('connection.uri' = '{}', 'database' = '{}', \
+                 'collection' = 'history', 'auto.create' = 'true')",
+                history.uri, history.database
+            ),
         }
     }
 }
@@ -213,6 +221,13 @@ impl HistoryTopic {
     }
 }
 
+/// Collection `history` of an output database.
+struct HistoryCollection {
+    uri: &'static str,
+    client: Client,
+    database: String,
+}
+
 /// Child role: run the pipeline until the parent kills this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn exact_child_pipeline() {
@@ -229,153 +244,6 @@ async fn exact_child_pipeline() {
         laminar_db::DeliveryGuarantee::ExactlyOnce,
     )
     .await;
-}
-
-/// A new collection `docs` with pre- and post-images.
-async fn new_collection(client: &Client, database: &str) -> Collection<Document> {
-    let db = client.database(database);
-    collection_with_images(&db, "docs").await;
-    db.collection("docs")
-}
-
-/// Ids whose insert or delete the server acknowledged, with the version an acknowledged delete
-/// removed.
-type Acknowledged = BTreeMap<i64, Option<i64>>;
-
-/// Insert the documents `0..count` at version 0.
-async fn seed(docs: &Collection<Document>, count: i64) {
-    for start in (0..count).step_by(10_000) {
-        docs.insert_many(
-            (start..count.min(start + 10_000)).map(|id| doc! { "_id": id, "v": 0_i64 }),
-        )
-        // In order, a mongos would send each run of ids on one shard by itself.
-        .ordered(false)
-        .await
-        .expect("seed");
-    }
-}
-
-/// Two `$inc`s of one document, an insert and an update of a new document, and a delete, if
-/// `deleted` is given, in one transaction; returns the version of the document it deleted.
-async fn transaction(
-    client: &Client,
-    docs: &Collection<Document>,
-    updated: i64,
-    inserted: i64,
-    deleted: Option<i64>,
-) -> mongodb::error::Result<Option<i64>> {
-    let mut session = client.start_session().await?;
-    session.start_transaction().await?;
-    let increment = doc! { "$inc": { "v": 1_i64 } };
-    for id in [updated, updated] {
-        docs.update_one(doc! { "_id": id }, increment.clone())
-            .session(&mut session)
-            .await?;
-    }
-    docs.insert_one(doc! { "_id": inserted, "v": 0_i64 })
-        .session(&mut session)
-        .await?;
-    docs.update_one(doc! { "_id": inserted }, increment)
-        .session(&mut session)
-        .await?;
-    let removed = match deleted {
-        Some(id) => {
-            docs.find_one_and_delete(doc! { "_id": id })
-                .session(&mut session)
-                .await?
-        }
-        None => None,
-    };
-    session.commit_transaction().await?;
-    Ok(removed.as_ref().map(version))
-}
-
-/// Cycle an insert of a new id from `seeded` up, an update of any id written so far, a delete of an
-/// id the writer inserted, and a transaction, until `stop`; deletes wait for `deleting`, so no
-/// document lives and dies before the copy's snapshot time. Returns the rounds written and the
-/// acknowledged ids. A write may fail across a primary election or a chunk move, and the oracle
-/// reads the collection for it; a new id is never tried twice, since a failed insert may still have
-/// been applied.
-async fn write(
-    client: Client,
-    docs: Collection<Document>,
-    seeded: i64,
-    deleting: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-) -> (u64, Acknowledged) {
-    let mut next_id = seeded;
-    let (mut round, mut failed) = (0_u64, 0_u64);
-    let mut acknowledged = Acknowledged::new();
-    while !stop.load(Ordering::Acquire) {
-        tokio::time::sleep(WRITE_INTERVAL).await;
-        let step = i64::try_from(round).expect("round");
-        let any = step * 7919 % next_id;
-        let inserted_before = seeded + step * 31 % (next_id - seeded + 1);
-        let deleted = deleting.load(Ordering::Acquire).then_some(inserted_before);
-        let written = match (round % 4, deleted) {
-            (0, _) => {
-                let id = next_id;
-                next_id += 1;
-                docs.insert_one(doc! { "_id": id, "v": 0_i64 })
-                    .await
-                    .map(|_| {
-                        acknowledged.insert(id, None);
-                    })
-            }
-            (1, _) => docs
-                .update_one(doc! { "_id": any }, doc! { "$inc": { "v": 1_i64 } })
-                .await
-                .map(drop),
-            (2, Some(id)) => docs
-                .find_one_and_delete(doc! { "_id": id })
-                .await
-                .map(|removed| {
-                    if let Some(document) = removed {
-                        acknowledged.insert(id, Some(version(&document)));
-                    }
-                }),
-            (2, None) => Ok(()),
-            _ => {
-                let id = next_id;
-                next_id += 1;
-                transaction(&client, &docs, any, id, deleted)
-                    .await
-                    .map(|removed| {
-                        acknowledged.insert(id, None);
-                        if let (Some(id), Some(version)) = (deleted, removed) {
-                            acknowledged.insert(id, Some(version));
-                        }
-                    })
-            }
-        };
-        if let Err(error) = written {
-            failed += 1;
-            eprintln!("write in round {round} failed: {error}");
-        }
-        round += 1;
-    }
-    assert!(
-        failed * 10 <= round,
-        "{failed} of {round} write rounds failed"
-    );
-    (round, acknowledged)
-}
-
-fn version(document: &Document) -> i64 {
-    document.get_i64("v").expect("v")
-}
-
-/// The version `v` of every document in the collection.
-async fn collection_versions(docs: &Collection<Document>) -> BTreeMap<i64, i64> {
-    docs.find(doc! {})
-        .await
-        .expect("find")
-        .try_collect::<Vec<_>>()
-        .await
-        .expect("read the collection")
-        .into_iter()
-        .map(|document| (document.get_i64("_id").expect("_id"), version(&document)))
-        .collect()
 }
 
 fn strings(column: &ArrayRef) -> Vec<Option<String>> {
@@ -439,6 +307,21 @@ impl Committed {
                         text("operation").expect("operation"),
                         text("document_key").expect("document key"),
                         text("full_document"),
+                    );
+                }
+            }
+            Output::MongoDbHistory(history) => {
+                let rows = history.client.database(&history.database);
+                let mut rows = rows
+                    .collection::<Document>("history")
+                    .find(doc! {})
+                    .await
+                    .expect("read the history");
+                while let Some(row) = rows.try_next().await.expect("history row") {
+                    committed.add_history_row(
+                        row.get_str("operation").expect("operation"),
+                        row.get_str("document_key").expect("document key"),
+                        row.get_str("full_document").ok(),
                     );
                 }
             }
@@ -912,6 +795,23 @@ async fn process_kills_commit_every_history_change_to_kafka_once() {
     };
     let output = Output::KafkaHistory(HistoryTopic::create(brokers).await);
     process_kills_commit_every_change_once(Deployment::SingleMember, output).await;
+}
+
+/// The election is the output's too.
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_and_an_election_commit_every_history_change_to_mongodb_once() {
+    let uri = Deployment::ReplicaSet.uri();
+    let Some(client) = mongo(uri).await else {
+        return;
+    };
+    let database = unique("exact_output");
+    let output = Output::MongoDbHistory(HistoryCollection {
+        uri,
+        client: client.clone(),
+        database: database.clone(),
+    });
+    process_kills_commit_every_change_once(Deployment::ReplicaSet, output).await;
+    let _ = client.database(&database).drop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

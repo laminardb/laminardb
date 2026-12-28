@@ -1,32 +1,29 @@
 //! Exactly-once epoch staging: records routed during an epoch, and the versioned compressed
 //! descriptor that carries them through the checkpoint to the designated committer.
 //!
-//! Descriptor layout: `b"LDBK"`, format version, codec (1 = zstd) and the little-endian
-//! uncompressed length, followed by the compressed body. The body holds the target topic, the
-//! partition count records were routed with, the record count, then per record its partition and
-//! length-prefixed key and value (`-1` for NULL).
+//! The descriptor's body holds the target topic, the partition count records were routed with, the
+//! record count, then per record its partition and length-prefixed key and value (`-1` for NULL).
 
 use std::sync::Arc;
 
 use super::exact_commit::KafkaExactCommitter;
 use super::keys::KeyBuffer;
-use crate::connector::{
-    ConnectorTaskOwner, DeliveryGuarantee, WriteResult, MAX_COORDINATED_COMMIT_PAYLOAD_BYTES,
-};
+use crate::connector::staged_output::{StagedOutputFormat, StagedOutputReader, MAX_EPOCH_BYTES};
+use crate::connector::{ConnectorTaskOwner, DeliveryGuarantee, WriteResult};
 use crate::error::ConnectorError;
-use crate::kafka::sink_config::{KafkaSinkConfig, MAX_EPOCH_BYTES};
+use crate::kafka::sink_config::KafkaSinkConfig;
 
 const MAGIC: &[u8; 4] = b"LDBK";
 const FORMAT_VERSION: u8 = 1;
-const CODEC_ZSTD: u8 = 1;
-const HEADER_LEN: usize = MAGIC.len() + 2 + 4;
-const ZSTD_LEVEL: i32 = 3;
 /// Bytes one staged record adds to the body besides its key and value.
 const RECORD_FRAMING: usize = 12;
-/// Decompression bound for any participant's descriptor: the largest epoch plus the topic
-/// header. It is a protocol constant so a committer never rejects a descriptor that another
-/// participant, configured differently, durably staged.
-const MAX_BODY_BYTES: usize = MAX_EPOCH_BYTES + 2 + u16::MAX as usize + 8;
+const FORMAT: StagedOutputFormat = StagedOutputFormat {
+    connector: "Kafka",
+    magic: MAGIC,
+    version: FORMAT_VERSION,
+    // The largest epoch behind the topic header.
+    max_body_bytes: MAX_EPOCH_BYTES + 2 + u16::MAX as usize + 8,
+};
 
 /// One routed record held until its checkpoint commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,11 +84,7 @@ impl StagedEpoch {
         }
         let encoded = self.encoded_bytes.saturating_add(record + RECORD_FRAMING);
         if encoded > self.max_bytes {
-            return Err(ConnectorError::WriteError(format!(
-                "exactly-once Kafka epoch output exceeds epoch.max.bytes ({}); checkpoint more \
-                 often or raise the bound (output bytes per second x checkpoint interval)",
-                self.max_bytes
-            )));
+            return Err(FORMAT.epoch_too_large(self.max_bytes));
         }
         self.encoded_bytes = encoded;
         let key = key.map(|key| self.append(key));
@@ -118,11 +111,7 @@ impl StagedEpoch {
         partition_count: i32,
     ) -> Result<Vec<u8>, ConnectorError> {
         let mut body = Vec::with_capacity(self.data.len() + self.records.len() * 12 + 64);
-        let topic_len = u16::try_from(topic.len()).map_err(|_| {
-            ConnectorError::ConfigurationError("Kafka topic name exceeds 65535 bytes".into())
-        })?;
-        body.extend_from_slice(&topic_len.to_le_bytes());
-        body.extend_from_slice(topic.as_bytes());
+        FORMAT.push_text(&mut body, "topic", topic)?;
         body.extend_from_slice(&partition_count.to_le_bytes());
         let count = u32::try_from(self.records.len())
             .map_err(|_| ConnectorError::WriteError("too many staged Kafka records".into()))?;
@@ -142,26 +131,7 @@ impl StagedEpoch {
                 }
             }
         }
-        let raw_len = u32::try_from(body.len())
-            .map_err(|_| ConnectorError::WriteError("staged Kafka epoch exceeds 4 GiB".into()))?;
-        let compressed = zstd::bulk::compress(&body, ZSTD_LEVEL).map_err(|error| {
-            ConnectorError::Internal(format!("compress Kafka epoch descriptor: {error}"))
-        })?;
-        let mut descriptor = Vec::with_capacity(HEADER_LEN + compressed.len());
-        descriptor.extend_from_slice(MAGIC);
-        descriptor.push(FORMAT_VERSION);
-        descriptor.push(CODEC_ZSTD);
-        descriptor.extend_from_slice(&raw_len.to_le_bytes());
-        descriptor.extend_from_slice(&compressed);
-        if descriptor.len() > MAX_COORDINATED_COMMIT_PAYLOAD_BYTES {
-            return Err(ConnectorError::WriteError(format!(
-                "exactly-once Kafka epoch compresses to {} bytes, above the {} byte checkpoint \
-                 descriptor limit; checkpoint more often",
-                descriptor.len(),
-                MAX_COORDINATED_COMMIT_PAYLOAD_BYTES
-            )));
-        }
-        Ok(descriptor)
+        FORMAT.encode(&body)
     }
 }
 
@@ -183,65 +153,35 @@ pub(super) struct OutputRecord {
 impl StagedOutput {
     /// Decode a descriptor read back from checkpoint storage, rejecting any malformed input.
     pub(super) fn decode(descriptor: &[u8]) -> Result<Self, ConnectorError> {
-        let corrupt = |reason: &str| {
-            ConnectorError::TransactionError(format!(
-                "Kafka exactly-once descriptor is invalid: {reason}"
-            ))
-        };
-        let header = descriptor
-            .get(..HEADER_LEN)
-            .ok_or_else(|| corrupt("truncated header"))?;
-        if &header[..4] != MAGIC {
-            return Err(corrupt("bad magic"));
-        }
-        if header[4] != FORMAT_VERSION || header[5] != CODEC_ZSTD {
-            return Err(corrupt("unsupported format version or codec"));
-        }
-        let raw_len = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
-        if raw_len > MAX_BODY_BYTES {
-            return Err(corrupt("uncompressed size exceeds the protocol bound"));
-        }
-        let body = zstd::bulk::decompress(&descriptor[HEADER_LEN..], raw_len)
-            .map_err(|_| corrupt("compressed body does not decode"))?;
-        if body.len() != raw_len {
-            return Err(corrupt("uncompressed size mismatch"));
-        }
-        let mut reader = Reader {
-            bytes: &body,
-            position: 0,
-        };
-        let topic_len = usize::from(u16::from_le_bytes(reader.array()?));
-        let topic = std::str::from_utf8(reader.take(topic_len)?)
-            .map_err(|_| corrupt("topic is not UTF-8"))?
-            .to_owned();
+        let body = FORMAT.decode(descriptor)?;
+        let mut reader = FORMAT.reader(&body);
+        let topic = reader.text("topic")?.to_owned();
         let partition_count = i32::from_le_bytes(reader.array()?);
         if partition_count <= 0 {
-            return Err(corrupt("partition count is not positive"));
+            return Err(FORMAT.invalid("partition count is not positive"));
         }
         let count = u32::from_le_bytes(reader.array()?) as usize;
         // Each record occupies at least 12 bytes, which bounds the allocation by the body size.
         if count > body.len() / 12 {
-            return Err(corrupt("record count exceeds the body"));
+            return Err(FORMAT.invalid("record count exceeds the body"));
         }
         let mut records = Vec::with_capacity(count);
         for _ in 0..count {
             let partition = i32::from_le_bytes(reader.array()?);
             if !(0..partition_count).contains(&partition) {
-                return Err(corrupt(
-                    "record partition is outside the routed partition count",
-                ));
+                return Err(
+                    FORMAT.invalid("record partition is outside the routed partition count")
+                );
             }
-            let key = reader.optional_field()?;
-            let value = reader.optional_field()?;
+            let key = optional_field(&mut reader)?;
+            let value = optional_field(&mut reader)?;
             records.push(OutputRecord {
                 partition,
                 key,
                 value,
             });
         }
-        if reader.position != body.len() {
-            return Err(corrupt("trailing bytes"));
-        }
+        reader.finish()?;
         Ok(Self {
             topic,
             partition_count,
@@ -250,44 +190,12 @@ impl StagedOutput {
     }
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Result<&'a [u8], ConnectorError> {
-        let end = self
-            .position
-            .checked_add(len)
-            .filter(|end| *end <= self.bytes.len());
-        let end = end.ok_or_else(|| {
-            ConnectorError::TransactionError(
-                "Kafka exactly-once descriptor is invalid: truncated body".into(),
-            )
-        })?;
-        let slice = &self.bytes[self.position..end];
-        self.position = end;
-        Ok(slice)
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ConnectorError> {
-        let mut array = [0_u8; N];
-        array.copy_from_slice(self.take(N)?);
-        Ok(array)
-    }
-
-    fn optional_field(&mut self) -> Result<Option<Vec<u8>>, ConnectorError> {
-        match i32::from_le_bytes(self.array()?) {
-            -1 => Ok(None),
-            len => {
-                let len = usize::try_from(len).map_err(|_| {
-                    ConnectorError::TransactionError(
-                        "Kafka exactly-once descriptor is invalid: negative field length".into(),
-                    )
-                })?;
-                Ok(Some(self.take(len)?.to_vec()))
-            }
+fn optional_field(reader: &mut StagedOutputReader<'_>) -> Result<Option<Vec<u8>>, ConnectorError> {
+    match i32::from_le_bytes(reader.array()?) {
+        -1 => Ok(None),
+        len => {
+            let len = usize::try_from(len).map_err(|_| FORMAT.invalid("negative field length"))?;
+            Ok(Some(reader.take(len)?.to_vec()))
         }
     }
 }
@@ -400,13 +308,28 @@ mod tests {
         assert_eq!(decoded.records.len(), records);
     }
 
+    /// A checkpoint written by an earlier release must stay publishable.
+    #[test]
+    fn a_descriptor_of_an_earlier_release_decodes() {
+        let mut descriptor = b"LDBK\x01\x01\x2d\0\0\0\x28\xb5\x2f\xfd\x20\x2d\x69\x01\0".to_vec();
+        descriptor.extend_from_slice(b"\x03\0out\x03\0\0\0\x02\0\0\0");
+        descriptor.extend_from_slice(b"\x02\0\0\0\x03\0\0\0key\x05\0\0\0value");
+        descriptor.extend_from_slice(b"\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff");
+
+        let mut stage = StagedEpoch::new(1024, 1024);
+        stage.push(2, Some(b"key"), Some(b"value")).unwrap();
+        stage.push(0, None, None).unwrap();
+        let staged = StagedOutput::decode(&stage.encode("out", 3).unwrap()).unwrap();
+        assert_eq!(StagedOutput::decode(&descriptor).unwrap(), staged);
+    }
+
     #[test]
     fn malformed_descriptors_are_rejected() {
         let mut stage = StagedEpoch::new(1024, 1024);
         stage.push(0, Some(b"k"), Some(b"v")).unwrap();
         let descriptor = stage.encode("t", 1).unwrap();
 
-        for truncated in [3, HEADER_LEN, descriptor.len() - 1] {
+        for truncated in [3, 10, descriptor.len() - 1] {
             assert!(StagedOutput::decode(&descriptor[..truncated]).is_err());
         }
         let mut wrong_version = descriptor.clone();

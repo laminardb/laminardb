@@ -453,12 +453,13 @@ before any connector I/O, and never downgrades it silently.
 
 Exactly-once is admitted when the source is Kafka, NATS JetStream in replay mode, MongoDB (a replica
 set, or a sharded cluster from version 8.0), a Delta Lake change feed, an Iceberg append read, files
-or the generator, and the sink is Kafka, Delta Lake in append mode or Iceberg. The changes of a
-MongoDB `changelog` or a Delta Lake change feed carry retractions, so an exactly-once pipeline
-writes them only to Delta Lake or a Kafka upsert topic. In a cluster, a files source, an Iceberg
-append read or the generator need `splits` (or `read.splits`), Delta Lake writes to S3 or S3A,
-Iceberg uses a REST catalogue on S3, and a Kafka sink needs `partition.count`. The FIX source is
-exactly-once on one node. [Delivery guarantees](docs/DELIVERY_GUARANTEES.md) has the full matrix,
+or the generator, and the sink is Kafka, Delta Lake in append mode, Iceberg or MongoDB. The changes
+of a MongoDB `changelog` or a Delta Lake change feed carry retractions, so an exactly-once pipeline
+writes them only to Delta Lake, a Kafka upsert topic or a MongoDB collection with
+`write.mode = 'upsert'`. In a cluster, a files source, an Iceberg append read or the generator need
+`splits` (or `read.splits`), Delta Lake writes to S3 or S3A, Iceberg uses a REST catalogue on S3,
+and a Kafka sink needs `partition.count`. The FIX source and the MongoDB sink are exactly-once on
+one node. [Delivery guarantees](docs/DELIVERY_GUARANTEES.md) has the full matrix,
 generated from the admission code, and the test evidence behind each exactly-once composition.
 
 ## Deployment modes
