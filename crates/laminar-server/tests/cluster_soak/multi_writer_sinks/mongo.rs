@@ -4,16 +4,17 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::TryStreamExt as _;
 use mongodb::bson::{doc, Bson, Document};
-use mongodb::Client;
+use mongodb::{Client, Collection};
 
 use super::{block_on, setting, Destination, Observed, Oracle};
 
 const URI: &str = "LAMINAR_SOAK_MONGODB_URI";
-pub(super) const DATABASE: &str = "laminar_soak";
+const DATABASE: &str = "laminar_soak";
 
 pub(crate) struct MongoDb {
     /// Names the connection URI, which can carry credentials, so the nodes get only this reference.
@@ -34,14 +35,14 @@ impl MongoDb {
         }
     }
 
-    pub(super) fn uri(&self) -> String {
-        self.uri.clone()
-    }
-
     pub(super) async fn client(&self) -> Client {
         Client::with_uri_str(&self.uri)
             .await
             .expect("connect to MongoDB")
+    }
+
+    pub(super) async fn collection(&self, name: &str) -> Collection<Document> {
+        self.client().await.database(DATABASE).collection(name)
     }
 
     /// The properties of a MongoDB sink that upserts into `collection` by `key`.
@@ -60,10 +61,8 @@ collection = "{collection}"
     /// Create a unique index on `field` of `collection`, which an upsert sink shared by key needs.
     pub(crate) fn create_unique_index(&self, collection: &str, field: &str) {
         block_on(async {
-            self.client()
+            self.collection(collection)
                 .await
-                .database(DATABASE)
-                .collection::<Document>(collection)
                 .create_index(
                     mongodb::IndexModel::builder()
                         .keys(doc! { field: 1 })
@@ -81,10 +80,8 @@ collection = "{collection}"
 
     /// The documents of `collection`, in `field` order.
     pub(crate) async fn documents(&self, collection: &str, field: &str) -> Vec<Document> {
-        self.client()
+        self.collection(collection)
             .await
-            .database(DATABASE)
-            .collection::<Document>(collection)
             .find(doc! {})
             .sort(doc! { field: 1 })
             .await
@@ -150,23 +147,20 @@ collection = "{collection}"
     fn spawn_oracle(&self, collection: &str) -> Oracle {
         let (uri, collection) = (self.uri.clone(), collection.to_owned());
         Oracle::spawn(move |observed, stop| {
-            block_on(snapshot_loop(&uri, &collection, observed, &stop));
+            block_on(snapshot_loop(uri, collection, observed, stop));
         })
     }
 }
 
-pub(super) async fn snapshot_loop(
-    uri: &str,
-    collection: &str,
-    observed: Observed,
-    stop: &AtomicBool,
-) {
+async fn snapshot_loop(uri: String, collection: String, observed: Observed, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
-        let Ok(client) = Client::with_uri_str(uri).await else {
+        let Ok(client) = Client::with_uri_str(&uri).await else {
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
         };
-        let collection = client.database(DATABASE).collection::<Document>(collection);
+        let collection = client
+            .database(DATABASE)
+            .collection::<Document>(&collection);
         while !stop.load(Ordering::Acquire) {
             let pipeline = [doc! { "$group": { "_id": "$id", "n": { "$sum": 1 } } }];
             let Ok(cursor) = collection.aggregate(pipeline).await else {

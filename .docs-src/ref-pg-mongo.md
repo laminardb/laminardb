@@ -348,7 +348,7 @@ Every other `timeseries.*` key requires `timeseries.time_field`. `batch.size` an
 
 #### Exactly-once {#mongodb-sink-exactly-once}
 
-Under exactly-once delivery the documents of a checkpoint wait inside the checkpoint. They reach the collection after it commits, in a transaction that also advances the sink's record in `commit.collection`. Each change is applied once, whatever fails, and readers see it one checkpoint later. In a cluster the leader publishes the documents of every node. A checkpoint of more than 16 MiB, or more than the server's cache can hold, takes several transactions, so readers can see a part of it first.
+Under exactly-once delivery the documents of a checkpoint wait inside the checkpoint. They reach the collection after it commits, in a transaction that also advances the sink's record in `commit.collection`. Every write of the checkpoint is applied once, whatever fails, and readers see it one checkpoint later. `upsert` keeps only the last write of each key in a checkpoint, so readers and change streams do not see the ones before it. In a cluster the leader publishes the documents of every node. A checkpoint of more than 16 MiB, or more than the server's cache can hold, takes several transactions, so readers can see a part of it first.
 
 | Option | Default | Description |
 |---|---|---|

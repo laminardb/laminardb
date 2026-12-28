@@ -3,20 +3,19 @@
 //! documents per id, as for the at-least-once leg.
 //!
 //! A second sink upserts how many ids each bucket holds and their sum, which the node that owns the
-//! bucket stages. Both only grow, so its change stream would show an older value written over a
-//! newer one, and at the end they must equal the produced ids.
+//! bucket stages. Both only grow, so its change stream, read once they equal the produced ids, would
+//! show an older value written over a newer one.
 //!
 //! The last paused-leader round freezes the leader while its transaction is open, so its successor
 //! has to end that transaction before it can publish the same checkpoint.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::TryStreamExt as _;
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{doc, Document, Timestamp};
 
-use super::mongo::{snapshot_loop, unsigned, MongoDb, DATABASE};
+use super::mongo::{unsigned, MongoDb};
 use super::{block_on, Destination, Oracle, PauseGate};
 use crate::kill_rejoin::EVENTS_INGESTED;
 use crate::mongodb_source::SOURCE_URI;
@@ -34,13 +33,51 @@ const TOTALS_DEADLINE: Duration = Duration::from_secs(60);
 
 pub(super) struct MongoDbExactlyOnce {
     mongo: MongoDb,
+    /// The server's time before the totals had any document.
+    started_at: Timestamp,
 }
 
 impl MongoDbExactlyOnce {
     pub(super) fn from_environment() -> Self {
         Self {
             mongo: MongoDb::at(SOURCE_URI),
+            started_at: admin_command(doc! { "ping": 1 })
+                .get_timestamp("operationTime")
+                .expect("a replica set reports its time"),
         }
+    }
+
+    /// Read every change of the totals, fail when a bucket got an older value, and return the
+    /// value that each bucket got last.
+    async fn last_totals(&self, collection: &str) -> Vec<[u64; 3]> {
+        let totals = self.mongo.collection(&totals(collection)).await;
+        let end = totals
+            .insert_one(doc! {})
+            .await
+            .expect("mark the end of the totals")
+            .inserted_id;
+        let mut changes = totals
+            .watch()
+            .start_at_operation_time(self.started_at)
+            .await
+            .expect("watch the totals");
+        let mut newest = BTreeMap::new();
+        loop {
+            let change = changes.try_next().await.expect("read the totals' changes");
+            let document = change
+                .and_then(|change| change.full_document)
+                .expect("the totals are only inserted and replaced");
+            if document.get("_id") == Some(&end) {
+                break;
+            }
+            let row @ [bucket, n, total] = bucket_total(&document);
+            let previous = newest.insert(bucket, row);
+            assert!(
+                previous.is_none_or(|[_, old_n, old_total]| old_n <= n && old_total <= total),
+                "bucket {bucket} went back from {previous:?} to {row:?}"
+            );
+        }
+        newest.into_values().collect()
     }
 }
 
@@ -112,16 +149,7 @@ connector = "{connector}"
     }
 
     fn spawn_oracle(&self, collection: &str) -> Oracle {
-        let (uri, collection) = (self.mongo.uri(), collection.to_owned());
-        let totals = totals(&collection);
-        Oracle::spawn(move |observed, stop| {
-            block_on(async {
-                tokio::join!(
-                    watch_totals(&totals, &stop),
-                    snapshot_loop(&uri, &collection, observed, &stop),
-                );
-            });
-        })
+        self.mongo.spawn_oracle(collection)
     }
 
     fn verify(&self, collection: &str, produced: u64) {
@@ -141,6 +169,18 @@ connector = "{connector}"
             converged,
             "the totals are {found:?} instead of {expected:?}"
         );
+        assert_eq!(block_on(self.last_totals(collection)), expected);
+
+        // The oracle stops once it has seen every id, so it can miss a row published again later.
+        let rows = block_on(async {
+            let rows = self.mongo.collection(collection).await;
+            rows.count_documents(doc! {}).await
+        });
+        assert_eq!(
+            rows.expect("count the rows"),
+            produced,
+            "rows were added twice"
+        );
     }
 }
 
@@ -149,41 +189,13 @@ fn bucket_total(document: &Document) -> [u64; 3] {
     ["bucket", "n", "total"].map(|field| unsigned(document.get(field)))
 }
 
-/// Follow every change of the totals until `stop`, and fail when a bucket gets an older value.
-async fn watch_totals(collection: &str, stop: &AtomicBool) {
-    let client = MongoDb::at(SOURCE_URI).client().await;
-    let totals = client.database(DATABASE).collection::<Document>(collection);
-    let mut changes = totals
-        .watch()
-        .max_await_time(Duration::from_millis(500))
-        .await
-        .expect("watch the totals");
-    let mut newest = BTreeMap::new();
-    while !stop.load(Ordering::Acquire) {
-        let change = changes
-            .next_if_any()
-            .await
-            .expect("read the totals' changes");
-        let Some(document) = change.and_then(|change| change.full_document) else {
-            continue;
-        };
-        let [bucket, n, total] = bucket_total(&document);
-        let previous = newest.insert(bucket, [n, total]);
-        assert!(
-            previous.is_none_or(|[old_n, old_total]| old_n <= n && old_total <= total),
-            "bucket {bucket} went back from {previous:?} to {:?}",
-            [n, total]
-        );
-    }
-}
-
 async fn admin() -> mongodb::Database {
     MongoDb::at(SOURCE_URI).client().await.database("admin")
 }
 
-fn admin_command(command: Document) {
+fn admin_command(command: Document) -> Document {
     block_on(async { admin().await.run_command(command).await })
-        .expect("the replica set runs with enableTestCommands=1");
+        .expect("run an admin command (failpoints need enableTestCommands=1)")
 }
 
 /// A transaction keeps the limit it started with.
