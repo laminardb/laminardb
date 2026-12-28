@@ -793,12 +793,15 @@ async fn a_drain_takes_no_input_above_a_quarter_of_the_free_budget_and_no_cut_ab
             (waiting, false, true),
             (waiting - 1, false, false),
         ] {
-            operator.waiting_room = waiting + free;
+            operator.set_free_managed_state(free);
             assert_eq!(operator.wants_input(), takes_input, "{free}");
             assert_eq!(operator.checkpoint_drain_pending(), !may_cut, "{free}");
             let is_charged_in_full = operator.keyed_bytes() == state + waiting;
             assert_eq!(is_charged_in_full, may_cut, "{free}");
         }
+        // Charging a part of the rows does not make the budget larger.
+        operator.set_free_managed_state(waiting);
+        assert_eq!(operator.waiting_room, 2 * waiting - 1);
         // Outside a drain nothing makes the rows leave before a cut.
         operator.set_execution_mode(GraphExecutionMode::Normal);
         assert_eq!(operator.keyed_bytes(), state + waiting);
@@ -806,6 +809,26 @@ async fn a_drain_takes_no_input_above_a_quarter_of_the_free_budget_and_no_cut_ab
         let output = counts(&subject.drain(Vec::new(), 5_500).await);
         assert_eq!(counts_of(&output, "late").len(), 7, "{}", subject.runtime);
         assert_eq!(subject.operator.waiting_bytes, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_with_rows_below_half_of_the_free_budget_ends_during_a_catch_up() {
+    let binding = ticking_descriptor(ProcessFunctionLimits {
+        max_timer_callbacks_per_step: 1,
+        ..ProcessFunctionLimits::default()
+    });
+    for mut subject in Subject::each(binding, SECOND_US).await {
+        catching_up_beside_an_idle_key(&mut subject).await;
+        let row = vec![input_batch(&[("late", 0, 5_600_000)])];
+        assert!(subject.drain(row, 5_500).await.is_empty());
+        let waiting = subject.operator.waiting_bytes;
+        subject.operator.waiting_room = 3 * waiting;
+        let ticks = event_times(&subject.drain(Vec::new(), 5_500).await);
+        assert_eq!(ticks, [SECOND_US], "{}", subject.runtime);
+        assert_eq!(subject.operator.waiting_bytes, waiting);
+        // The graph steps the operator again when input still waits for it.
+        assert!(subject.operator.deferred_work_is_runnable());
     }
 }
 

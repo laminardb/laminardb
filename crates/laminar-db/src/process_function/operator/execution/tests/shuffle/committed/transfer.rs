@@ -471,4 +471,9 @@ async fn rows_behind_due_timers_move_between_running_nodes() {
     transfer.rotate(&pair.nodes).await;
     published.extend(progress(&mut graphs, 116).await.concat());
     assert_rows_followed_their_timers(&published);
+    // Rows that left a node no longer hold back its output.
+    for graph in &graphs {
+        let output = graph.stream_frontier("activity").unwrap();
+        assert_eq!(output.watermark, Some(116));
+    }
 }

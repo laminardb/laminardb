@@ -300,17 +300,24 @@ impl ProcessFunctionOperator {
         };
         let mut output = StepOutput::new(&self.descriptor);
         let result = (|| {
-            if !remote.is_pending() {
+            let was_idle = !remote.is_pending();
+            if was_idle {
                 remote.begin_rows(self, rows, frontier)?;
             }
             remote.apply_completed(self, &mut output)?;
-            if !remote.is_pending() {
+            // With another call always in flight, a drain would last as long as the catch-up.
+            let starts_due_work = was_idle || !self.draining || self.must_apply_rows_before_cut();
+            if starts_due_work && !remote.is_pending() {
                 // Between two calls for timers, or a long catch-up keeps ready rows waiting.
                 let rows = self.release_waiting_rows()?;
                 remote.begin_rows(self, rows, frontier)?;
             }
             remote.run_rows(self, &client)?;
-            remote.run_timers(self, &client)
+            if starts_due_work {
+                remote.run_timers(self, &client)
+            } else {
+                Ok(())
+            }
         })();
         self.remote = Some(remote);
         result?;

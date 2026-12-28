@@ -3520,7 +3520,7 @@ impl OperatorGraph {
         }
     }
 
-    /// Tell process functions how much state a checkpoint pass may leave waiting.
+    /// Tell each process function its share of the free state bytes in a checkpoint pass.
     fn share_free_managed_state(&mut self, mode: GraphExecutionMode) {
         if !mode.is_checkpoint_pass() {
             return;
@@ -3530,12 +3530,15 @@ impl OperatorGraph {
             .iter()
             .filter(|node| !node.removed && node.operator.process_state_size().is_some())
             .count();
+        if functions == 0 {
+            return;
+        }
         let free_state_bytes = self
             .max_managed_state_bytes
             .saturating_sub(self.managed_state_accounted_bytes());
         for node in &mut self.nodes {
             node.operator
-                .set_free_managed_state(free_state_bytes / functions.max(1));
+                .set_free_managed_state(free_state_bytes / functions);
         }
     }
 

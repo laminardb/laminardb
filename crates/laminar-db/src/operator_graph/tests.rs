@@ -2408,7 +2408,6 @@ async fn an_operator_placed_while_output_is_held_joins_the_held_mode() {
 #[tokio::test]
 async fn process_functions_share_the_free_state_bytes_of_a_checkpoint_pass() {
     let mut graph = OperatorGraph::new(SessionContext::new());
-    graph.set_max_managed_state_bytes(100);
     for live in [40, 25] {
         let accounted = ManagedStateAccountingProbe {
             accounting: ManagedStateAccountingSnapshot {
@@ -2429,10 +2428,12 @@ async fn process_functions_share_the_free_state_bytes_of_a_checkpoint_pass() {
         );
         pass
     });
-    for (mode, free_state_bytes) in [
-        (GraphExecutionMode::Normal, None),
-        (GraphExecutionMode::CheckpointDrain, Some(17)),
+    for (mode, budget, free_state_bytes) in [
+        (GraphExecutionMode::Normal, 100, None),
+        (GraphExecutionMode::CheckpointDrain, 100, Some(17)),
+        (GraphExecutionMode::CheckpointDrain, 85, Some(10)),
     ] {
+        graph.set_max_managed_state_bytes(budget);
         graph
             .execute_checkpoint_pass(mode, i64::MIN, None)
             .await

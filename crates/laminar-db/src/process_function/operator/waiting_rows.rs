@@ -17,11 +17,11 @@ use crate::error::DbError;
 /// The queue entry of a row, and its share of the columns that a checkpoint frame holds.
 pub(super) const WAITING_ROW_CHARGE: usize = 48;
 
-/// The part of the free state budget that rows may take before a drain works them off.
-pub(super) const DEFERRED_PART: usize = 4;
+/// Rows may take the free state budget divided by this before a drain works them off.
+const DEFERRED_DIVISOR: usize = 4;
 
-/// The part that a cut may hold, which leaves the state room to grow.
-const CUT_PART: usize = 2;
+/// A cut may hold the budget divided by this, which leaves the state room to grow.
+const CUT_DIVISOR: usize = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct WaitingRow {
@@ -111,20 +111,20 @@ impl ProcessFunctionOperator {
     /// Whether a checkpoint's drain leaves due work for later, so that a long catch-up does not use
     /// up its time. Every checkpoint of the catch-up can add rows, so there is a limit.
     pub(super) fn defers_due_work(&self) -> bool {
-        self.draining && self.waiting_bytes <= self.waiting_room / DEFERRED_PART
+        self.draining && self.waiting_bytes <= self.waiting_room / DEFERRED_DIVISOR
     }
 
     /// Whether the drain must apply waiting rows before the cut. One more step of rows can take them
     /// above any limit.
     pub(super) fn must_apply_rows_before_cut(&self) -> bool {
-        self.draining && self.waiting_bytes > self.waiting_room / CUT_PART && self.has_due_work()
+        self.draining && self.waiting_bytes > self.waiting_room / CUT_DIVISOR && self.has_due_work()
     }
 
     /// What waiting rows count against the state budget. Rows that the drain applies before the cut
     /// are work in hand, like those of any other step.
     pub(super) fn charged_waiting_bytes(&self) -> usize {
         if self.must_apply_rows_before_cut() {
-            self.waiting_room / CUT_PART
+            self.waiting_room / CUT_DIVISOR
         } else {
             self.waiting_bytes
         }
