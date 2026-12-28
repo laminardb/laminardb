@@ -1,11 +1,14 @@
 //! Bounded `MongoDB` operation tasks, ordered bulk models, and collection I/O.
 
+use mongodb::results::CollectionSpecification;
+
 use super::exactly_once::prepare_commit_collection;
 use super::{
     clamp_client_timeout, classify_mongo_bulk_failure, debug, harden_mongodb_tls, info,
     is_namespace_exists, validate_existing_timeseries_spec, CollectionKind, ConnectorError,
     ConnectorTaskOwner, Future, MongoBulkFailure, MongoDbSink, MongoDbSinkMetrics, WriteMode,
 };
+use crate::mongodb::schema_metadata::collection_entry;
 use crate::mongodb::MONGODB_8_WIRE_VERSION;
 
 /// One insert, upsert or delete by key.
@@ -168,24 +171,6 @@ pub(super) fn has_simple_collation(index: &mongodb::IndexModel) -> bool {
     is_simple(options.and_then(|options| options.collation.as_ref()))
 }
 
-pub(super) async fn collection_spec(
-    db: &mongodb::Database,
-    name: &str,
-) -> Result<Option<mongodb::results::CollectionSpecification>, ConnectorError> {
-    use futures_util::TryStreamExt;
-
-    let inspect = |error: mongodb::error::Error| {
-        ConnectorError::ConnectionFailed(format!("inspect MongoDB collection '{name}': {error}"))
-    };
-    db.list_collections()
-        .filter(mongodb::bson::doc! { "name": name })
-        .await
-        .map_err(inspect)?
-        .try_next()
-        .await
-        .map_err(inspect)
-}
-
 impl MongoDbSink {
     /// Connects to `MongoDB` and sets up the target collection with write concern.
     pub(super) async fn connect(&mut self) -> Result<(), ConnectorError> {
@@ -312,7 +297,7 @@ impl MongoDbSink {
         &self,
         db: &mongodb::Database,
     ) -> Result<bool, ConnectorError> {
-        let spec = collection_spec(db, &self.config.collection).await?;
+        let spec = collection_entry::<CollectionSpecification>(db, &self.config.collection).await?;
         Ok(is_simple(
             spec.as_ref()
                 .and_then(|spec| spec.options.collation.as_ref()),
@@ -347,7 +332,9 @@ impl MongoDbSink {
     ) -> Result<(), ConnectorError> {
         use mongodb::results::CollectionType;
 
-        if let Some(spec) = collection_spec(db, &self.config.collection).await? {
+        if let Some(spec) =
+            collection_entry::<CollectionSpecification>(db, &self.config.collection).await?
+        {
             if spec.collection_type != CollectionType::Collection {
                 return Err(ConnectorError::ConfigurationError(format!(
                     "MongoDB standard sink target '{}' already exists as {:?}",
@@ -440,7 +427,7 @@ impl MongoDbSink {
         db: &mongodb::Database,
         expected: &super::super::timeseries::TimeSeriesConfig,
     ) -> Result<(), ConnectorError> {
-        let spec = collection_spec(db, &self.config.collection)
+        let spec = collection_entry::<CollectionSpecification>(db, &self.config.collection)
             .await?
             .ok_or_else(|| {
                 ConnectorError::ConfigurationError(format!(

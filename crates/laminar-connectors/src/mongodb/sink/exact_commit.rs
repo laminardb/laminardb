@@ -12,12 +12,12 @@ use async_trait::async_trait;
 use mongodb::bson::{doc, Bson, Uuid};
 use mongodb::error::{ErrorKind, TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT};
 use mongodb::options::{ReadConcern, ReadPreference, ReturnDocument, SelectionCriteria};
-use mongodb::results::CollectionType;
+use mongodb::results::{CollectionSpecification, CollectionType};
 use mongodb::{Client, ClientSession, Collection, Namespace};
 use tokio::time::Instant;
 use tracing::warn;
 
-use super::bulk::{await_mongo_sink_operation, collection_spec, MongoOperationOutcome};
+use super::bulk::{await_mongo_sink_operation, MongoOperationOutcome};
 use super::commit_marker::CommitMarker;
 use super::exactly_once::ExactlyOnce;
 use super::staged_epoch::StagedWrites;
@@ -27,6 +27,7 @@ use crate::connector::{
     CoordinatedCommitNamespace, CoordinatedCommitter,
 };
 use crate::error::ConnectorError;
+use crate::mongodb::schema_metadata::collection_entry;
 use crate::retry::Backoff;
 
 /// BSON tried in one transaction. A server refuses less when its cache is small.
@@ -515,7 +516,7 @@ fn replaced(commits: &Collection<CommitMarker>) -> ConnectorError {
 }
 
 async fn target_uuid(client: &Client, target: &Namespace) -> Result<Uuid, ConnectorError> {
-    collection_spec(&client.database(&target.db), &target.coll)
+    collection_entry::<CollectionSpecification>(&client.database(&target.db), &target.coll)
         .await?
         .filter(|spec| spec.collection_type == CollectionType::Collection)
         .and_then(|spec| spec.info.uuid?.to_uuid().ok())

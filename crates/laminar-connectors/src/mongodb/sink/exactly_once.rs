@@ -7,11 +7,12 @@ use arrow_schema::Schema;
 use mongodb::bson::Document;
 use mongodb::{IndexModel, Namespace};
 
-use super::bulk::{collection_spec, has_simple_collation};
+use super::bulk::has_simple_collation;
 use super::exact_commit::Publisher;
 use super::is_namespace_exists;
 use super::staged_epoch::StagedEpoch;
 use super::{ConnectorError, MongoDbSink, MongoDbSinkConfig, WriteMode};
+use crate::mongodb::schema_metadata::collection_entry;
 
 pub(super) struct ExactlyOnce {
     pub(super) commit_collection: String,
@@ -128,9 +129,9 @@ pub(super) async fn prepare_commit_collection(
 }
 
 async fn require_transactional(db: &mongodb::Database, name: &str) -> Result<(), ConnectorError> {
-    use mongodb::results::CollectionType;
+    use mongodb::results::{CollectionSpecification, CollectionType};
 
-    let spec = collection_spec(db, name).await?;
+    let spec = collection_entry::<CollectionSpecification>(db, name).await?;
     let is_transactional = spec.is_none_or(|spec| {
         spec.collection_type == CollectionType::Collection && spec.options.capped != Some(true)
     });

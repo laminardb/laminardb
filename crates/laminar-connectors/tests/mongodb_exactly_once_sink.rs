@@ -370,6 +370,21 @@ async fn a_commit_whose_outcome_is_unknown_is_resolved() {
     assert_eq!(committed(&sink, &namespace).await, Some(cursor(3, 1)));
 }
 
+/// The check of the target before a checkpoint commits meets the old primary of an election.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_is_prepared_across_an_election() {
+    let (_container, uri) = start_mongo().await;
+    let target = Target::new(&uri, "eo_prepare").await;
+    let mut sink = target.sink("app", &rows(0..10, "a"), &[]).await;
+    let not_primary = doc! { "errorCode": 10107 };
+    target
+        .fail("app", "listCollections", doc! { "times": 1 }, not_primary)
+        .await;
+    let batch = staged_commit(&mut sink, &namespace(), 1, &[rows(0..10, "a")]).await;
+    publish(&sink, &batch).await.unwrap();
+    assert_eq!(occurrences(&target).await, once(0..10));
+}
+
 /// 24 MiB of rows, more than one transaction takes, as eight batches.
 fn large_epoch() -> Vec<RecordBatch> {
     let text = "x".repeat(MIB / 2);
