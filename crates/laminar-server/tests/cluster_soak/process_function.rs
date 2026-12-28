@@ -116,7 +116,7 @@ def handle(call):
     for row, (account, id, at_us) in enumerate(zip(
             call.key_indices.to_pylist(), call.rows.column("id").to_pylist(),
             call.rows.column("ts").cast(pa.int64()).to_pylist())):
-        if HAS_SIDE_OUTPUTS and id % 50 == 7:
+        if HAS_SIDE_OUTPUTS and id >= FIRST_ROWS and id % 50 == 7:
             errors.append(RecordError(row, "refused"))
             continue
         if HAS_SIDE_OUTPUTS and id % 10 == 3:
@@ -147,11 +147,7 @@ def _publish(accounts, totals, ticked, times, activations=None):
     return ActivationRows(pa.record_batch([accounts, totals, ticked, times], schema=OUTPUT), activations)
 "#;
 
-/// What the handler does with a row, besides adding it, when it has side outputs.
-fn is_refused(id: i64) -> bool {
-    id % 50 == 7
-}
-
+/// Whether a handler that has side outputs also writes the row to its samples.
 fn is_sample(id: i64) -> bool {
     id % 10 == 3
 }
@@ -216,7 +212,9 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     } else {
         "False"
     };
-    let handler = format!("{HANDLER}\nHAS_SIDE_OUTPUTS = {has_side_outputs}\n");
+    let first_rows = topics.first_rows();
+    let handler =
+        format!("{HANDLER}\nHAS_SIDE_OUTPUTS = {has_side_outputs}\nFIRST_ROWS = {first_rows}\n");
     let manifest = write_handler(dir.path(), &handler, &topics);
     let mut workers = start_workers(&manifest);
     let mut nodes = cluster_nodes(
@@ -730,6 +728,17 @@ impl Topics {
         self.delivery == JoinDelivery::ExactlyOnce
     }
 
+    /// One row of each account on each partition, all with the same time.
+    fn first_rows(&self) -> i64 {
+        ACCOUNTS * i64::from(self.input_partitions)
+    }
+
+    /// Whether the handler refuses the row. It takes the first rows, because a refused one sets no
+    /// timer, and an account would start to tick with a later row of that partition.
+    fn refuses(&self, id: i64) -> bool {
+        self.has_side_outputs() && id >= self.first_rows() && id % 50 == 7
+    }
+
     fn samples(&self) -> String {
         format!("{}-samples", self.output)
     }
@@ -745,7 +754,7 @@ impl Topics {
             .filter(|&id| is_sample(id))
             .map(|id| ("sample".to_owned(), id));
         let refused = (0..written.rows)
-            .filter(|&id| is_refused(id))
+            .filter(|&id| self.refuses(id))
             .map(|id| ("row_error".to_owned(), id));
         let late = (0..LATE_ROWS).map(|id| ("late_row".to_owned(), id));
         let mut dead_letters = refused.chain(late).collect::<Vec<_>>();
@@ -924,7 +933,7 @@ impl AccountWriter {
         let (is_silent, partitions) = (Arc::clone(&silent), topics.input_partitions);
         let (brokers, input) = (topics.brokers.clone(), topics.input.clone());
         let started_ms = Utc::now().timestamp_millis();
-        let first_rows = ACCOUNTS * i64::from(partitions);
+        let first_rows = topics.first_rows();
         let burst = first_rows.unsigned_abs();
         let rows = InputProducer::spawn(brokers, input, burst, rps, move |id| {
             let id = i64::try_from(id).expect("a row id fits i64");
@@ -980,8 +989,7 @@ impl AccountWriter {
             .map(|partition| (partition, CLOSING_ACCOUNT.to_owned(), row.clone()));
         self.topics.send_input(&closing.collect::<Vec<_>>());
         let mut totals = BTreeMap::new();
-        let refuses = self.topics.has_side_outputs();
-        for id in (0..rows).filter(|&id| !(refuses && is_refused(id))) {
+        for id in (0..rows).filter(|&id| !self.topics.refuses(id)) {
             *totals.entry(account_of(id)).or_default() += ONE_ROW + id;
         }
         Written {
