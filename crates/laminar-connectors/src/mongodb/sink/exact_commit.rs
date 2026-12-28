@@ -52,6 +52,18 @@ impl MongoDbSink {
         let commits = database.collection(&exactly_once.commit_collection);
         Ok((exactly_once, commits))
     }
+
+    /// The collection whose identity every checkpoint of this sink was checked against.
+    fn bound_collection_uuid(&self) -> Result<Uuid, ConnectorError> {
+        self.binding
+            .as_ref()
+            .and_then(|binding| binding.value.as_ref())
+            .and_then(|native| native.identity.get("collection_uuid"))
+            .and_then(|uuid| Uuid::parse_str(uuid).ok())
+            .ok_or_else(|| {
+                ConnectorError::Internal("open MongoDB sink has no bound collection UUID".into())
+            })
+    }
 }
 
 #[async_trait]
@@ -70,11 +82,15 @@ impl CoordinatedCommitter for MongoDbSink {
         let publisher = exactly_once.publisher.lock().take();
         let publisher = publisher.filter(|publisher| publisher.precedes(&batch));
         let target = Namespace::new(&self.config.database, &self.config.collection);
+        let bound_uuid = self.bound_collection_uuid()?;
         let metrics = self.metrics.clone();
         let publication = async move {
             let mut publisher = match publisher {
                 Some(publisher) => publisher,
-                None => Publisher::take_over(commits, target, metrics, &batch, deadline).await?,
+                None => {
+                    Publisher::take_over(commits, target, bound_uuid, metrics, &batch, deadline)
+                        .await?
+                }
             };
             publisher.publish(&batch, deadline).await?;
             Ok(publisher)
@@ -127,6 +143,7 @@ impl Publisher {
     async fn take_over(
         commits: Collection<CommitMarker>,
         target: Namespace,
+        bound_uuid: Uuid,
         metrics: MongoDbSinkMetrics,
         batch: &CoordinatedCommitBatch,
         deadline: Instant,
@@ -142,7 +159,7 @@ impl Publisher {
         }
         .ok_or_else(|| ConnectorError::Internal("MongoDB session id is not a UUID".into()))?;
         let marker = match read_marker(&commits, &batch.namespace.external_key()).await? {
-            None => create_marker(&commits, &target, session_id, batch).await?,
+            None => create_marker(&commits, &target, bound_uuid, session_id, batch).await?,
             Some(found) => {
                 claim_marker(&commits, &target, found, session_id, batch, deadline).await?
             }
@@ -429,10 +446,12 @@ async fn read_marker(
         .map_err(|error| marker_error("read", &error))
 }
 
-/// The first marker of a namespace, with `session` as its writer.
+/// The first marker of a namespace, with `session` as its writer. It names the collection that the
+/// checkpoint was prepared for, so the transaction refuses one recreated since.
 async fn create_marker(
     commits: &Collection<CommitMarker>,
     target: &Namespace,
+    bound_uuid: Uuid,
     session: Uuid,
     batch: &CoordinatedCommitBatch,
 ) -> Result<CommitMarker, ConnectorError> {
@@ -440,7 +459,7 @@ async fn create_marker(
     let marker = CommitMarker {
         namespace_key: batch.namespace.external_key(),
         target: target.to_string(),
-        target_uuid: target_uuid(commits.client(), target).await?,
+        target_uuid: bound_uuid,
         session,
         committed: None,
         publishing: None,

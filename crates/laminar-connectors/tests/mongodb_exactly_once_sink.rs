@@ -651,6 +651,15 @@ async fn a_replaced_target_stops_publication() {
         database.create_collection("out").await.unwrap();
     };
     let input = rows(0..3, "a");
+
+    // Before the first publication, when there is no marker yet.
+    let mut sink = target.sink("new", &input, &[]).await;
+    let first = staged_commit(&mut sink, &namespace(), 1, std::slice::from_ref(&input)).await;
+    recreate().await;
+    let refused = publish(&sink, &first).await.unwrap_err().to_string();
+    assert!(refused.contains("recreated"), "{refused}");
+    assert_eq!(target.count().await, 0);
+
     let namespace = namespace();
     let mut sink = target.sink("app", &input, &[]).await;
     let successor = target.sink("successor", &input, &[]).await;
