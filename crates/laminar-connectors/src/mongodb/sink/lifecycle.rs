@@ -14,15 +14,7 @@ impl SinkConnector for MongoDbSink {
     }
 
     fn contract(&self, config: &ConnectorConfig) -> Result<SinkContract, ConnectorError> {
-        let (cfg, schema, _) = if config.properties().is_empty() {
-            (
-                self.config.clone(),
-                Arc::clone(&self.schema),
-                self.write_timeout,
-            )
-        } else {
-            Self::decode_connector_config(config)?
-        };
+        let (cfg, schema) = self.config_for(config)?;
         cfg.validate()?;
         Self::validate_schema(&schema, &cfg)?;
         // `cdc_replay` interprets immutable history records itself; it consumes no engine
@@ -39,22 +31,28 @@ impl SinkConnector for MongoDbSink {
         } else {
             SinkConsistency::DurableAtLeastOnce
         };
-        Ok(SinkContract::new(consistency, topology, input_mode))
+        let contract = SinkContract::new(consistency, topology, input_mode);
+        Ok(
+            if cfg.exactly_once.is_some() && topology != SinkTopology::Singleton {
+                contract.with_cluster_exact_delivery_certification()
+            } else {
+                contract
+            },
+        )
     }
 
     fn destination_key(
         &self,
         config: &ConnectorConfig,
     ) -> Result<Option<Vec<String>>, ConnectorError> {
-        let cfg = if config.properties().is_empty() {
-            self.config.clone()
-        } else {
-            Self::decode_connector_config(config)?.0
-        };
-        Ok(match cfg.write_mode {
-            WriteMode::Upsert { key_fields } => Some(key_fields),
-            WriteMode::Insert | WriteMode::CdcReplay => None,
-        })
+        let (cfg, schema) = self.config_for(config)?;
+        match cfg.write_mode {
+            WriteMode::Upsert { key_fields } => {
+                Self::require_exact_upsert_keys(&schema, &key_fields)?;
+                Ok(Some(key_fields))
+            }
+            WriteMode::Insert | WriteMode::CdcReplay => Ok(None),
+        }
     }
 
     fn share_destination_by_key(&mut self, _writer: crate::connector::DestinationWriter) {
@@ -82,9 +80,6 @@ impl SinkConnector for MongoDbSink {
             Self::validate_schema(&self.schema, &self.config)?;
         } else {
             self.apply_connector_config(config)?;
-        }
-        if self.shared_by_key {
-            Self::require_exact_upsert_keys(&self.schema, &self.config)?;
         }
         let mut current =
             super::schema_resolution::resolve(config, &self.config, self.schema.clone()).await?;

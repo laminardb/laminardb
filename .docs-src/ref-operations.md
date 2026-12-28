@@ -163,7 +163,8 @@ and source positions of everything else.
   `expected_parent_version`. The cluster pauses at a checkpoint and returns a receipt;
   `GET /api/v1/cluster/topology/operations/{id}` follows it through `planned`, `preparing`,
   `quiescing`, `cut_prepared`, `committed`, `activating` and `active`. A new Kafka source needs
-  `'startup.mode' = 'earliest'` or `'latest'`.
+  `'startup.mode' = 'earliest'` or `'latest'`. Adding or replacing a Delta Lake, Iceberg, PostgreSQL
+  or MongoDB sink is refused with `LDB-6066`: declare it before the cluster first starts.
 - **After a cluster migration** the owner map stays frozen until the new topology is active and has
   committed its own checkpoint. Do not scale while `GET /api/v1/cluster/topology` reports
   `live_migration`.
@@ -292,7 +293,7 @@ and sink can honour it, and refuses the pipeline if one cannot. It never downgra
 | Delta Lake append | exactly-once | exactly-once on S3 or S3A; at-least-once on GCS, Azure and Unity Catalog |
 | Delta Lake upsert | at-least-once | refused |
 | Iceberg append | exactly-once | exactly-once with a REST catalogue on S3; at-least-once on GCS or Azure |
-| MongoDB, including upsert | exactly-once (replica set or sharded cluster) | at-least-once (upsert input placed by the sink key) |
+| MongoDB, including upsert | exactly-once (replica set or sharded cluster) | exactly-once (replica set or sharded cluster; upsert input placed by the sink key) |
 | PostgreSQL, including upsert | at-least-once | at-least-once (upsert input placed by the sink key) |
 | RabbitMQ, IBM MQ, NATS JetStream | at-least-once | at-least-once |
 | Files | at-least-once | refused |

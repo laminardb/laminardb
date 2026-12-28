@@ -1,13 +1,13 @@
-//! Three-node at-least-once soaks for sinks that every node writes to: RabbitMQ, IBM MQ,
-//! PostgreSQL append, MongoDB insert, and NATS JetStream, and an exactly-once soak for Kafka. A
+//! Three-node at-least-once soaks for sinks that every node writes to: RabbitMQ, IBM MQ, PostgreSQL
+//! append, MongoDB insert, and NATS JetStream, and exactly-once soaks for Kafka and MongoDB. A
 //! Kafka source feeds a projection, every node writes its share of the rows to one destination, and
-//! the observed leader and each follower are hard-killed while paused inside a checkpoint, after the
-//! sinks flushed. An independent oracle reads the destination: every Kafka-acknowledged id must
+//! the observed leader and each follower are hard-killed while paused inside a checkpoint, after
+//! the sinks flushed. An independent oracle reads the destination: every Kafka-acknowledged id must
 //! arrive, no other id may, and duplicates are reported. Every node must write before the first
 //! kill and again after it rejoins, so a run in which a single node does all the writing fails.
-//! Exactly-once then freezes the leader with `SIGSTOP`, once before the committed index and once
-//! before the sink's external commit, resumes it after a successor commits, and allows no
-//! duplicate.
+//! Exactly-once then freezes the leader with `SIGSTOP`, before the committed index, before the
+//! sink's external commit, and for MongoDB inside an open transaction, resumes it after a successor
+//! commits, and allows no duplicate.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
@@ -29,6 +29,10 @@
 //!   --features cluster,aws,kafka --test cluster_soak \
 //!   multi_writer_sinks::three_node_kafka_exactly_once_sink_kill9_soak -- --ignored --exact \
 //!   --nocapture
+//! cargo test --profile soak -p laminar-server --no-default-features \
+//!   --features cluster,aws,kafka,mongodb-cdc --test cluster_soak \
+//!   multi_writer_sinks::three_node_mongodb_exactly_once_sink_kill9_soak -- --ignored --exact \
+//!   --nocapture
 //! ```
 //!
 //! All read the shared `LAMINAR_SOAK_CHECKPOINT_URL`, `LAMINAR_SOAK_S3_*`,
@@ -48,7 +52,9 @@
 //!   (default `laminar`), and `LAMINAR_SOAK_POSTGRES_PASSWORD`.
 //! - MongoDB: `LAMINAR_SOAK_MONGODB_URI` (the compose service is
 //!   `mongodb://127.0.0.1:27217/?directConnection=true&tls=false`; the sink enables TLS unless the
-//!   URI disables it).
+//!   URI disables it). Exactly-once writes to the replica set in `LAMINAR_SOAK_MONGODB_SOURCE_URI`
+//!   (the compose service is `mongodb://127.0.0.1:27317/?directConnection=true&tls=false`), which
+//!   must run with `enableTestCommands=1`.
 //! - NATS JetStream: `LAMINAR_SOAK_NATS_URL` (default `nats://127.0.0.1:14222`).
 //!
 //! The sink DDL carries each password, and the MongoDB URI, as a `${VAR}` reference that each node
@@ -59,6 +65,8 @@ pub(crate) mod ibmmq;
 pub(crate) mod kafka;
 #[cfg(feature = "mongodb-cdc")]
 pub(crate) mod mongo;
+#[cfg(feature = "mongodb-cdc")]
+pub(crate) mod mongo_exactly_once;
 #[cfg(feature = "nats")]
 pub(crate) mod nats;
 #[cfg(feature = "postgres-sink")]
@@ -90,7 +98,8 @@ use super::{
 };
 
 const SINK: &str = "sink_out";
-/// The checkpoint-committable sink the migration exercise adds.
+/// The checkpoint-committable Kafka sink the migration exercise adds. A running cluster takes no
+/// new sink into a table or collection, whose schema has to be read first.
 const ADDED_SINK: &str = "sink_added";
 
 #[test]
@@ -126,6 +135,23 @@ fn three_node_mongodb_sink_kill9_soak() {
 #[cfg(feature = "nats")]
 fn three_node_nats_sink_kill9_soak() {
     run_three_node_sink_kill9_soak(&nats::Nats::from_environment());
+}
+
+#[test]
+#[ignore = "spawns 3 real laminardb processes with Kafka, S3, and a MongoDB replica set, exactly-once"]
+#[cfg(feature = "mongodb-cdc")]
+fn three_node_mongodb_exactly_once_sink_kill9_soak() {
+    run_three_node_sink_kill9_soak(&mongo_exactly_once::MongoDbExactlyOnce::from_environment());
+}
+
+#[test]
+#[ignore = "spawns 3 real laminardb processes with Kafka, S3, and a MongoDB replica set, exactly-once, and migrates the topology"]
+#[cfg(feature = "mongodb-cdc")]
+fn three_node_mongodb_exactly_once_sink_topology_migration_soak() {
+    run_three_node_sink_soak(
+        &mongo_exactly_once::MongoDbExactlyOnce::from_environment(),
+        Exercise::TopologyMigration,
+    );
 }
 
 #[test]
@@ -184,9 +210,13 @@ pub(crate) trait Destination {
     /// The `[sink.properties]` entries that target `name`.
     fn sink_properties(&self, name: &str) -> String;
 
-    /// The `INTO` clause of a `CREATE SINK` that targets `name`, for a sink a topology migration
-    /// adds; destinations that run no migration exercise have none.
-    fn sink_into_sql(&self, _name: &str) -> Option<String> {
+    /// Pipelines and sinks that run beside the sink that writes `name`.
+    fn extra_workload(&self, _name: &str) -> String {
+        String::new()
+    }
+
+    /// Where exactly-once freezes the leader besides the gates that every sink has.
+    fn extra_pause_gate(&self) -> Option<PauseGate> {
         None
     }
 
@@ -196,6 +226,9 @@ pub(crate) trait Destination {
     fn delete(&self, name: &str);
 
     fn spawn_oracle(&self, name: &str) -> Oracle;
+
+    /// Check what the [extra workload](Self::extra_workload) made of the ids `0..produced`.
+    fn verify(&self, _name: &str, _produced: u64) {}
 }
 
 pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -478,9 +511,10 @@ name = "{SINK}"
 pipeline = "sink_forwarded"
 connector = "{connector}"
 {format}[sink.properties]
-{properties}"#,
+{properties}{extra}"#,
         connector = destination.connector(),
         properties = destination.sink_properties(name),
+        extra = destination.extra_workload(name),
     )
 }
 
@@ -550,11 +584,9 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
     let kills = match exercise {
         Exercise::TopologyMigration => {
             let topic = format!("{name}-added");
-            destination.create(&topic);
-            let mut oracle = destination.spawn_oracle(&topic);
-            let into = destination
-                .sink_into_sql(&topic)
-                .expect("the migration exercise adds a sink of its destination's kind");
+            let added = kafka::KafkaExactlyOnce::from_environment();
+            added.create(&topic);
+            let mut oracle = added.spawn_oracle(&topic);
             let cut = migrate_topology(
                 &mut nodes,
                 &mut || {
@@ -562,15 +594,11 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
                     oracle.assert_running();
                 },
                 &settings,
-                &into,
+                &added.sink_into_sql(&topic),
             );
             let first_id = producer.enqueued();
             latest = checkpoints_after_cut(&mut nodes, &settings, cut);
-            added_sink = Some(AddedSink {
-                topic,
-                oracle,
-                first_id,
-            });
+            added_sink = Some(AddedSink { oracle, first_id });
             0
         }
         Exercise::Faults => {
@@ -588,7 +616,8 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
             // Pausing signals the process, which only Unix does, at gates only debug builds
             // compile.
             if exactly_once && cfg!(unix) && cfg!(debug_assertions) {
-                for gate in [PauseGate::CommittedIndex, PauseGate::SinkCommit(SINK)] {
+                let gates = [PauseGate::CommittedIndex, PauseGate::SinkCommit(SINK)];
+                for gate in gates.into_iter().chain(destination.extra_pause_gate()) {
                     latest = pause_round(
                         &mut nodes,
                         &mut || producer.assert_running(),
@@ -624,17 +653,13 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
     let produced = producer.stop();
     let observed = wait_for_delivery(oracle, 0..produced, settings.recovery_ceiling);
     let duplicates = assert_produced_ids_only(&observed, produced, exactly_once);
+    destination.verify(&name, produced);
     eprintln!(
         "soak: {} sink across {NODES} nodes: produced={produced} lost=0 duplicates={duplicates} \
          kills={kills} (followers {killed_followers:?})",
         destination.connector(),
     );
-    if let Some(AddedSink {
-        topic,
-        oracle,
-        first_id,
-    }) = added_sink
-    {
+    if let Some(AddedSink { oracle, first_id }) = added_sink {
         // The added sink reads the source from the migration cut, which precedes activation, so
         // every id enqueued after activation must reach it.
         let observed = wait_for_delivery(oracle, first_id..produced, settings.recovery_ceiling);
@@ -643,7 +668,6 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
             "soak: {ADDED_SINK} added by the migration holds ids {first_id}..{produced} \
              duplicates={duplicates}"
         );
-        destination.delete(&topic);
     }
     drop(nodes);
     destination.delete(&name);
@@ -651,7 +675,6 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
 
 /// A checkpoint-committable sink the migration exercise adds, and the ids it must hold.
 struct AddedSink {
-    topic: String,
     oracle: Oracle,
     /// The first id enqueued once the migration was active; it and every later id must arrive.
     first_id: u64,

@@ -92,8 +92,8 @@ tables/materialised views and unsupported distributed SQL remain rejected.
 Cluster exactly-once still requires Kafka, split generator, Delta Lake change feed, NATS
 JetStream replay, MongoDB change stream (on a replica set, or on a sharded cluster from MongoDB 8.0), split
 object-store files or split Iceberg append input and the certified direct S3/S3A append Delta sink, REST-catalogue/direct-S3
-append Iceberg sink, or a Kafka sink with `partition.count` set. Schema discovery alone cannot
-certify any composition.
+append Iceberg sink, a Kafka sink with `partition.count` set, or a MongoDB sink with
+`write.mode=insert` or `upsert`. Schema discovery alone cannot certify any composition.
 
 ## Reader, query and writer fields
 

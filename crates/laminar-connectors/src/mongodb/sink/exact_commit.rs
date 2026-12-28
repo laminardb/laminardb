@@ -209,7 +209,7 @@ impl Publisher {
             let writes = staged.fitting(published, transaction_bytes);
             let advanced = self.marker.advanced(batch, writes.end, staged.len());
             let failure = match self
-                .transact(&staged, writes.clone(), &advanced, deadline)
+                .transact(&mut staged, writes.clone(), &advanced, deadline)
                 .await
             {
                 Ok(()) => {
@@ -234,7 +234,7 @@ impl Publisher {
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
-                failure => return Err(failure.into_error(batch.target.checkpoint_id, &staged)),
+                failure => return Err(failure.into_error(batch.target.checkpoint_id, &mut staged)),
             }
         }
     }
@@ -242,7 +242,7 @@ impl Publisher {
     /// Commit `writes` and the `advanced` marker in one transaction.
     async fn transact(
         &mut self,
-        staged: &StagedWrites,
+        staged: &mut StagedWrites<'_>,
         writes: Range<usize>,
         advanced: &CommitMarker,
         deadline: Instant,
@@ -311,7 +311,7 @@ impl Publisher {
         Ok(())
     }
 
-    fn record(&self, staged: &StagedWrites, writes: Range<usize>) {
+    fn record(&self, staged: &StagedWrites<'_>, writes: Range<usize>) {
         if writes.is_empty() {
             return;
         }
@@ -381,7 +381,7 @@ impl TransactionFailure {
         }
     }
 
-    fn into_error(self, checkpoint_id: u64, staged: &StagedWrites) -> ConnectorError {
+    fn into_error(self, checkpoint_id: u64, staged: &mut StagedWrites<'_>) -> ConnectorError {
         match self {
             Self::Final(error) => error,
             Self::Transient(detail) => ConnectorError::TransactionError(format!(

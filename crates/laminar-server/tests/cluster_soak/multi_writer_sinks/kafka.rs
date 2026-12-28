@@ -29,6 +29,16 @@ impl KafkaExactlyOnce {
             brokers: setting("LAMINAR_SOAK_KAFKA_SOURCE_BROKERS", None),
         }
     }
+
+    /// The `INTO` clause of a `CREATE SINK` that targets `topic`.
+    pub(super) fn sink_into_sql(&self, topic: &str) -> String {
+        format!(
+            "INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}', \
+             'commit.topic' = '{commits}', 'partition.count' = '{OUTPUT_PARTITIONS}')",
+            brokers = self.brokers,
+            commits = commit_topic(topic),
+        )
+    }
 }
 
 pub(crate) fn commit_topic(topic: &str) -> String {
@@ -76,15 +86,6 @@ topic = "{topic}"
             brokers = self.brokers,
             exactly_once = exactly_once_properties(topic),
         )
-    }
-
-    fn sink_into_sql(&self, topic: &str) -> Option<String> {
-        Some(format!(
-            "INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}', \
-             'commit.topic' = '{commits}', 'partition.count' = '{OUTPUT_PARTITIONS}')",
-            brokers = self.brokers,
-            commits = commit_topic(topic),
-        ))
     }
 
     fn create(&self, topic: &str) {

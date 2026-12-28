@@ -134,11 +134,13 @@ pub trait SinkConnector: Send {
     ///
     /// `None` (the default) means rows are appended, not applied by key. A configuration whose
     /// contract is [`SinkTopology::KeyPartitioned`](super::SinkTopology::KeyPartitioned) must
-    /// return its key.
+    /// return its key. A cluster asks for it to check that each key is produced on one node at a
+    /// time.
     ///
     /// # Errors
     ///
-    /// Returns an error when the configuration itself is invalid.
+    /// Returns an error when the configuration itself is invalid, or when the destination keeps a
+    /// key less exactly than the input does, so that keys from different nodes can share a row.
     fn destination_key(
         &self,
         _config: &ConnectorConfig,

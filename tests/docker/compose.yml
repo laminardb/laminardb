@@ -120,15 +120,17 @@ services:
       timeout: 5s
       retries: 30
 
-  # A one-member replica set for the MongoDB CDC source, since change streams need a replica set.
-  # The member advertises 127.0.0.1 on its published port, which resolves inside the container and
-  # from the host alike.
+  # A one-member replica set for the MongoDB CDC source, since change streams need a replica set, and
+  # for the exactly-once MongoDB sink, which needs transactions. The member advertises 127.0.0.1 on
+  # its published port, which resolves inside the container and from the host alike. The sink soak
+  # stalls a transaction with a failpoint, which needs the test commands.
   mongodb-rs:
     image: mongo:8.0
     container_name: laminardb-mongodb-rs
     environment:
       GLIBC_TUNABLES: glibc.pthread.rseq=1
-    command: ["mongod", "--replSet", "rs0", "--port", "27317", "--bind_ip_all"]
+    command: ["mongod", "--replSet", "rs0", "--port", "27317", "--bind_ip_all",
+              "--setParameter", "enableTestCommands=1"]
     ports:
       - "127.0.0.1:27317:27317"
     healthcheck:
