@@ -1,4 +1,5 @@
 use super::*;
+use crate::mongodb::ExactlyOnceConfig;
 use arrow_array::builder::{BooleanBuilder, Int64Builder, ListBuilder, MapBuilder, StringBuilder};
 use arrow_array::types::Int64Type;
 use arrow_array::{
@@ -356,6 +357,51 @@ fn test_sink_contract_cdc_replay() {
         SinkInputMode::AppendOnly,
         "history records are immutable data; replay applies them itself"
     );
+}
+
+#[test]
+fn an_exactly_once_sink_commits_with_the_checkpoint_on_one_node_only() {
+    let history = super::super::mongodb_history_schema();
+    let upsert = WriteMode::Upsert {
+        key_fields: vec!["id".to_string()],
+    };
+    for (write_mode, schema) in [
+        (WriteMode::Insert, test_schema()),
+        (upsert, test_schema()),
+        (WriteMode::CdcReplay, history),
+    ] {
+        let mut config = test_config();
+        config.write_mode = write_mode;
+        config.exactly_once = Some(ExactlyOnceConfig::default());
+        let sink = MongoDbSink::new(schema, config, None);
+        let contract = sink.contract(&ConnectorConfig::new("mongodb")).unwrap();
+        assert_eq!(contract.consistency, SinkConsistency::CheckpointCommittable);
+        assert!(!contract.is_cluster_exact_delivery_certified());
+        assert!(sink.as_coordinated_committer().is_some());
+    }
+}
+
+#[test]
+fn exactly_once_upserts_write_an_id_only_as_the_whole_key() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Int64, false),
+        Field::new("email", DataType::Utf8, false),
+    ]));
+    let validate = |key_fields: &[&str], exactly_once: Option<ExactlyOnceConfig>| {
+        let mut config = test_config();
+        config.write_mode = WriteMode::Upsert {
+            key_fields: key_fields.iter().map(ToString::to_string).collect(),
+        };
+        config.exactly_once = exactly_once;
+        MongoDbSink::validate_schema(&schema, &config)
+    };
+    for key_fields in [&["email"][..], &["email", "_id"]] {
+        let refused = validate(key_fields, Some(ExactlyOnceConfig::default()));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("cannot write '_id'"), "{refused}");
+        validate(key_fields, None).unwrap();
+    }
+    validate(&["_id"], Some(ExactlyOnceConfig::default())).unwrap();
 }
 
 #[test]

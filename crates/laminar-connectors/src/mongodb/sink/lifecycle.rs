@@ -2,8 +2,9 @@
 
 use super::{
     async_trait, info, Arc, ConnectorConfig, ConnectorError, ConnectorState, ConnectorTaskTracker,
-    Duration, MongoDbSink, RecordBatch, SchemaRef, SinkConnector, SinkConsistency, SinkContract,
-    SinkInputMode, SinkTopology, WriteMode, WriteResult, MAX_BUFFERED_RETAINED_BYTES,
+    CoordinatedCommitter, Duration, MongoDbSink, RecordBatch, SchemaRef, SinkConnector,
+    SinkConsistency, SinkContract, SinkInputMode, SinkTopology, WriteMode, WriteResult,
+    MAX_BUFFERED_RETAINED_BYTES,
 };
 
 #[async_trait]
@@ -33,11 +34,12 @@ impl SinkConnector for MongoDbSink {
                 (SinkTopology::KeyPartitioned, SinkInputMode::FullChangelog)
             }
         };
-        Ok(SinkContract::new(
-            SinkConsistency::DurableAtLeastOnce,
-            topology,
-            input_mode,
-        ))
+        let consistency = if cfg.exactly_once.is_some() {
+            SinkConsistency::CheckpointCommittable
+        } else {
+            SinkConsistency::DurableAtLeastOnce
+        };
+        Ok(SinkContract::new(consistency, topology, input_mode))
     }
 
     fn destination_key(
@@ -127,6 +129,47 @@ impl SinkConnector for MongoDbSink {
             .await
     }
 
+    async fn begin_epoch(&mut self, _epoch: u64) -> Result<(), ConnectorError> {
+        let staged = self.exactly_once.as_ref();
+        if staged.is_some_and(|exactly_once| !exactly_once.staged.is_empty())
+            || !self.buffer.is_empty()
+        {
+            return Err(ConnectorError::InvalidState {
+                expected: "the previous exactly-once epoch to be prepared or rolled back".into(),
+                actual: "MongoDB output remains".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks the target here, where a refusal still fails the checkpoint instead of its
+    /// publication.
+    async fn pre_commit(&mut self, _epoch: u64) -> Result<Option<Vec<u8>>, ConnectorError> {
+        self.flush().await?;
+        if self.exactly_once.is_none() {
+            return Ok(None);
+        }
+        self.require_unchanged_target().await?;
+        let staged = self.exactly_once.as_mut();
+        staged.map_or(Ok(None), |exactly_once| {
+            exactly_once.staged.take_descriptor()
+        })
+    }
+
+    async fn rollback_epoch(&mut self, _epoch: u64) -> Result<(), ConnectorError> {
+        drop(self.take_buffer());
+        if let Some(exactly_once) = &mut self.exactly_once {
+            exactly_once.staged.clear();
+        }
+        Ok(())
+    }
+
+    fn as_coordinated_committer(&self) -> Option<&dyn CoordinatedCommitter> {
+        self.exactly_once
+            .is_some()
+            .then_some(self as &dyn CoordinatedCommitter)
+    }
+
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -154,7 +197,8 @@ impl SinkConnector for MongoDbSink {
             return Ok(());
         }
 
-        let flush_result = if self.state == ConnectorState::Running && !self.buffer.is_empty() {
+        let writes_on_close = self.state == ConnectorState::Running && self.exactly_once.is_none();
+        let flush_result = if writes_on_close && !self.buffer.is_empty() {
             self.flush_inner().await.map(|_| ())
         } else {
             drop(self.take_buffer());

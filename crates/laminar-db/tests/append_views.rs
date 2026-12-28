@@ -67,6 +67,22 @@ async fn first_column(db: &LaminarDB, sql: &str) -> Vec<i64> {
     values
 }
 
+/// Waits until `sql` returns `expected`, because a pushed row reaches its view some cycles later.
+async fn wait_for_first_column(db: &LaminarDB, sql: &str, expected: &[i64]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let values = first_column(db, sql).await;
+        if values == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{sql}: expected {expected:?}, got {values:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn restart(db: &Arc<LaminarDB>) {
     assert!(
         db.checkpoint().await.unwrap().success,
@@ -113,9 +129,8 @@ async fn an_event_time_log_survives_restart_and_expires_rows_behind_its_horizon(
     db.start().await.unwrap();
     let source = db.source_untyped("trades").unwrap();
     source.push_arrow(trades(&[1, 2], &[1_000, 2_000])).unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let sql = "SELECT id FROM recent";
-    assert_eq!(first_column(&db, sql).await, [1, 2]);
+    wait_for_first_column(&db, sql, &[1, 2]).await;
     assert!(db.checkpoint().await.unwrap().success);
     assert_eq!(
         first_column(&db, sql).await,
@@ -126,8 +141,7 @@ async fn an_event_time_log_survives_restart_and_expires_rows_behind_its_horizon(
 
     // Watermark 19 s sets the horizon at 9 s.
     source.push_arrow(trades(&[3], &[20_000])).unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(first_column(&db, sql).await, [3]);
+    wait_for_first_column(&db, sql, &[3]).await;
 
     restart(&db).await;
     assert_eq!(first_column(&db, sql).await, [3]);
@@ -149,8 +163,7 @@ async fn an_event_time_log_survives_restart_and_expires_rows_behind_its_horizon(
         .unwrap()
         .push_arrow(trades(&[4], &[21_000]))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(first_column(&db, sql).await, [3, 4]);
+    wait_for_first_column(&db, sql, &[3, 4]).await;
     db.shutdown().await.unwrap();
 }
 
@@ -167,13 +180,12 @@ async fn a_row_capped_log_keeps_the_latest_rows_across_restart() {
     .unwrap();
     db.start().await.unwrap();
     let source = db.source_untyped("events").unwrap();
+    let sql = "SELECT k FROM tail";
     source.push_arrow(events(&[1, 2])).unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_first_column(&db, sql, &[1, 2]).await;
     assert!(db.checkpoint().await.unwrap().success);
     source.push_arrow(events(&[3, 4])).unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let sql = "SELECT k FROM tail";
-    assert_eq!(first_column(&db, sql).await, [2, 3, 4]);
+    wait_for_first_column(&db, sql, &[2, 3, 4]).await;
 
     restart(&db).await;
     assert_eq!(first_column(&db, sql).await, [2, 3, 4]);
@@ -181,8 +193,7 @@ async fn a_row_capped_log_keeps_the_latest_rows_across_restart() {
         .unwrap()
         .push_arrow(events(&[5, 6, 7]))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(first_column(&db, sql).await, [5, 6, 7]);
+    wait_for_first_column(&db, sql, &[5, 6, 7]).await;
     db.shutdown().await.unwrap();
 }
 
@@ -348,9 +359,8 @@ async fn a_windowed_view_keeps_windows_by_their_window_column() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     source.push_arrow(trades(&[4], &[10_000])).unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
     let sql = "SELECT n FROM per_second";
-    assert_eq!(first_column(&db, sql).await, [1, 2]);
+    wait_for_first_column(&db, sql, &[1, 2]).await;
 
     restart(&db).await;
     assert_eq!(first_column(&db, sql).await, [1, 2]);
@@ -360,8 +370,7 @@ async fn a_windowed_view_keeps_windows_by_their_window_column() {
         .unwrap()
         .push_arrow(trades(&[5, 6], &[late, late + 5_000]))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(first_column(&db, sql).await, [1]);
+    wait_for_first_column(&db, sql, &[1]).await;
     db.shutdown().await.unwrap();
 }
 

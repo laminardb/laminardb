@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use futures_util::TryStreamExt;
 use mongodb::bson::{doc, Bson, Document};
 
 use super::CollectionKind;
@@ -43,7 +44,7 @@ pub(super) async fn collection(
     name: &str,
     kind: &CollectionKind,
 ) -> Result<Option<CollectionMetadata>, ConnectorError> {
-    let Some(entry) = collection_entry(database, name).await? else {
+    let Some(entry) = collection_entry::<Document>(database, name).await? else {
         return Ok(None);
     };
     let (uuid, bucket_name) = match (kind, entry.get_str("type")) {
@@ -52,7 +53,7 @@ pub(super) async fn collection(
             // INVARIANT: the logical time-series view has no UUID; its bucket UUID
             // fences recreation while the logical options retain the writer contract.
             let bucket_name = format!("system.buckets.{name}");
-            let bucket = collection_entry(database, &bucket_name)
+            let bucket = collection_entry::<Document>(database, &bucket_name)
                 .await?
                 .ok_or_else(|| {
                     ConnectorError::SchemaMismatch(
@@ -115,36 +116,23 @@ pub(super) async fn collection(
     Ok(Some(CollectionMetadata { native, validator }))
 }
 
-async fn collection_entry(
+/// Uses the driver's own listing because, unlike `run_command`, it is retried after an election.
+pub(super) async fn collection_entry<T: serde::de::DeserializeOwned>(
     database: &mongodb::Database,
     name: &str,
-) -> Result<Option<Document>, ConnectorError> {
-    let result = database
-        .run_command(
-            doc! {"listCollections": 1, "filter": {"name": name}, "cursor": {"batchSize": 1}},
-        )
+) -> Result<Option<T>, ConnectorError> {
+    let inspect = |error: mongodb::error::Error| {
+        ConnectorError::ConnectionFailed(format!("inspect MongoDB collection '{name}': {error}"))
+    };
+    database
+        .list_collections()
+        .filter(doc! { "name": name })
         .await
-        .map_err(|_| {
-            ConnectorError::ConnectionFailed(
-                "MongoDB listCollections requires metadata authorization".into(),
-            )
-        })?;
-    let entries = result
-        .get_document("cursor")
-        .and_then(|cursor| cursor.get_array("firstBatch"))
-        .map_err(|_| {
-            ConnectorError::SchemaMismatch("MongoDB collection metadata is malformed".into())
-        })?;
-    entries
-        .first()
-        .map(|entry| {
-            entry.as_document().cloned().ok_or_else(|| {
-                ConnectorError::SchemaMismatch(
-                    "MongoDB collection metadata is not a document".into(),
-                )
-            })
-        })
-        .transpose()
+        .map_err(inspect)?
+        .with_type()
+        .try_next()
+        .await
+        .map_err(inspect)
 }
 
 fn collection_uuid(entry: &Document) -> Result<uuid::Uuid, ConnectorError> {

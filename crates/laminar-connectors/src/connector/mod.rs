@@ -9,6 +9,8 @@ mod sink;
 mod source;
 mod source_batch;
 pub(crate) mod split_ownership;
+#[cfg(any(feature = "kafka", feature = "mongodb-cdc"))]
+pub(crate) mod staged_output;
 mod task_tracking;
 
 pub use contracts::{

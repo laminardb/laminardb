@@ -23,6 +23,14 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Process functions: `ProcessHarness.take_output` returns the rows of a named output and the dead
   letters in a unit test, and `GET /api/v1/process-functions` lists the streams of these outputs in
   `side_outputs`.
+- MongoDB sink: exactly-once delivery with every `write.mode`, in embedded and single-node server
+  mode. The documents of a checkpoint are published after it commits, in a transaction that also
+  advances the sink's record in `commit.collection` (default `laminardb_commits`, created when
+  missing). A checkpoint of more than 16 MiB, or more than the server's cache can hold, takes
+  several transactions, so readers can see a part of it first. The sink needs a replica set or a
+  sharded cluster and an ordinary collection, and for `upsert` an index on the key fields and no
+  unique index without them, other than the one on `_id`. `epoch.max.bytes` bounds the output of
+  one checkpoint. A cluster still runs the sink at-least-once.
 - MongoDB sink: `DECIMAL`, `DATE`, `BYTEA`, array, struct and map columns, with `write.mode=insert`
   and `write.mode=upsert`, in embedded, single-node server and cluster mode. A decimal is stored
   exactly, so one of more than 34 digits has to be cast. A nested value cannot be an upsert key.
@@ -57,6 +65,8 @@ of 0.47.0, which cannot read all of its state. The state continues.
   source.
 - MongoDB sink: `write.mode=cdc_replay` no longer stops when a change gives a key number another
   type, such as `3` to `NumberLong(3)`.
+- MongoDB sink: a write no longer fails when a new primary is elected while the sink checks the
+  target collection.
 - MongoDB lookup tables: a number key that a document stores as `NumberDecimal`, or in an array, no
   longer fails the fetch, which was then retried without end. The decimal is found; the array is no
   match. A `-0.0` key finds a stored `0`.

@@ -10,6 +10,7 @@ use arrow_schema::DataType;
 use rdkafka::ClientConfig;
 
 use crate::config::ConnectorConfig;
+use crate::connector::staged_output::{validate_epoch_max_bytes, DEFAULT_EPOCH_MAX_BYTES};
 use crate::connector::DeliveryGuarantee;
 use crate::error::ConnectorError;
 use crate::kafka::config::{CompatibilityLevel, SaslMechanism, SecurityProtocol, SrAuth};
@@ -19,9 +20,6 @@ use crate::serde::Format;
 const MAX_DELIVERY_TIMEOUT: Duration = Duration::from_secs(300);
 /// Kafka's default broker `transaction.max.timeout.ms`.
 const MAX_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(900);
-const DEFAULT_EPOCH_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Largest `epoch.max.bytes`; also the protocol bound on any staged descriptor's body.
-pub(crate) const MAX_EPOCH_BYTES: usize = 256 * 1024 * 1024;
 
 /// Configuration for the Kafka Sink Connector.
 ///
@@ -510,11 +508,7 @@ impl KafkaSinkConfig {
                 MAX_TRANSACTION_TIMEOUT.as_millis()
             )));
         }
-        if self.epoch_max_bytes == 0 || self.epoch_max_bytes > MAX_EPOCH_BYTES {
-            return Err(ConnectorError::ConfigurationError(format!(
-                "epoch.max.bytes must be in 1..={MAX_EPOCH_BYTES}"
-            )));
-        }
+        validate_epoch_max_bytes(self.epoch_max_bytes)?;
         self.message_max_bytes()?;
         Ok(())
     }

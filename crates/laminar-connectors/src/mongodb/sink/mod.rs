@@ -21,8 +21,8 @@ use tracing::{debug, info};
 use crate::changelog::collapse_changelog;
 use crate::config::{ConnectorConfig, ConnectorState};
 use crate::connector::{
-    ConnectorTaskOwner, ConnectorTaskTracker, SinkConnector, SinkConsistency, SinkContract,
-    SinkInputMode, SinkTopology, WriteResult,
+    ConnectorTaskOwner, ConnectorTaskTracker, CoordinatedCommitter, SinkConnector, SinkConsistency,
+    SinkContract, SinkInputMode, SinkTopology, WriteResult,
 };
 use crate::error::ConnectorError;
 use laminar_core::changelog::WEIGHT_COLUMN;
@@ -51,10 +51,14 @@ const NAMESPACE_EXISTS_CODE: i32 = 48;
 
 mod bulk;
 mod cdc;
+mod commit_marker;
 pub(super) mod conversion;
+mod exact_commit;
+mod exactly_once;
 mod failure;
 mod lifecycle;
 mod schema_resolution;
+mod staged_epoch;
 mod validation;
 
 #[cfg(test)]
@@ -69,6 +73,7 @@ use conversion::{
 };
 #[cfg(test)]
 use conversion::{arrow_value_to_bson, timestamp_millis, working_set_charge};
+use exactly_once::ExactlyOnce;
 #[cfg(test)]
 use failure::{
     classify_mongo_bulk_facts, mongo_bulk_failure_facts, MongoBulkDisposition,
@@ -102,6 +107,8 @@ pub struct MongoDbSink {
     collection: Option<mongodb::Collection<mongodb::bson::Document>>,
     /// Writers on other cluster nodes upsert other keys of the collection at the same time.
     shared_by_key: bool,
+    /// Present when writes wait for their checkpoint to commit.
+    exactly_once: Option<ExactlyOnce>,
 }
 
 impl MongoDbSink {
@@ -113,6 +120,8 @@ impl MongoDbSink {
         registry: Option<&prometheus::Registry>,
     ) -> Self {
         let (task_owner, task_tracker) = ConnectorTaskOwner::new();
+        let metrics = MongoDbSinkMetrics::new(registry);
+        let exactly_once = ExactlyOnce::new(&config);
         Self {
             config,
             schema,
@@ -122,12 +131,13 @@ impl MongoDbSink {
             buffered_rows: 0,
             buffered_retained_bytes: 0,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
-            metrics: MongoDbSinkMetrics::new(registry),
+            metrics,
             task_owner,
             task_tracker,
             client: None,
             collection: None,
             shared_by_key: false,
+            exactly_once,
         }
     }
 
@@ -282,7 +292,12 @@ impl MongoDbSink {
         }
 
         match &config.write_mode {
-            WriteMode::Upsert { key_fields } => Self::validate_upsert_keys(schema, key_fields)?,
+            WriteMode::Upsert { key_fields } => {
+                Self::validate_upsert_keys(schema, key_fields)?;
+                if config.exactly_once.is_some() {
+                    exactly_once::require_id_as_whole_key(schema, key_fields)?;
+                }
+            }
             WriteMode::CdcReplay => {
                 for field in conversion::CDC_REPLAY_FIELDS {
                     match schema.field_with_name(field) {
@@ -363,6 +378,7 @@ impl MongoDbSink {
 
     fn apply_connector_config(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
         let (sink_config, schema, write_timeout) = Self::decode_connector_config(config)?;
+        self.exactly_once = ExactlyOnce::new(&sink_config);
         self.config = sink_config;
         self.schema = schema;
         self.write_timeout = write_timeout;
@@ -513,13 +529,13 @@ impl MongoDbSink {
     /// Writes the pending insert or upsert rows, in several bulk writes if their documents do
     /// not fit the working set at once.
     async fn write_pending_rows(
-        &self,
+        &mut self,
         pending: &mut Vec<RecordBatch>,
     ) -> Result<WriteResult, ConnectorError> {
         let from_changelog = Self::collapse_changelog_buffer_for_upsert(&self.config, pending)?;
         let key_fields = match &self.config.write_mode {
-            WriteMode::Upsert { key_fields } => key_fields.as_slice(),
-            WriteMode::Insert | WriteMode::CdcReplay => &[],
+            WriteMode::Upsert { key_fields } => key_fields.clone(),
+            WriteMode::Insert | WriteMode::CdcReplay => Vec::new(),
         };
         let document_limit = match &self.config.collection_kind {
             CollectionKind::TimeSeries(_) => MAX_TIMESERIES_DOCUMENT_BYTES,
@@ -533,30 +549,32 @@ impl MongoDbSink {
         while written.records_written < rows {
             let (writes, bytes) = Self::batches_to_row_writes(
                 pending,
-                key_fields,
+                &key_fields,
                 written.records_written,
                 retained_bytes,
                 MAX_SINK_WORKING_SET_BYTES,
                 document_limit,
             )
-            .map_err(|error| mongo_partial_batch_error(&written, error))?;
+            .map_err(|error| self.partial_batch_error(&written, error))?;
             let flushed = WriteResult::new(writes.len(), bytes);
             self.execute_row_writes(writes, from_changelog)
                 .await
-                .map_err(|error| mongo_partial_batch_error(&written, error))?;
+                .map_err(|error| self.partial_batch_error(&written, error))?;
             accumulate_write_result(&mut written, &flushed);
         }
         Ok(written)
     }
 
-    /// Internal flush that returns a [`WriteResult`] with actual counts.
-    ///
-    /// Both `write_batch` (on auto-flush) and `flush` delegate here.
-    async fn flush_inner(&mut self) -> Result<WriteResult, ConnectorError> {
-        if self.buffer.is_empty() {
-            return Ok(WriteResult::new(0, 0));
+    /// `error` after `written` records, which a failed epoch of an exactly-once sink discards.
+    fn partial_batch_error(&self, written: &WriteResult, error: ConnectorError) -> ConnectorError {
+        if self.exactly_once.is_some() {
+            return error;
         }
+        mongo_partial_batch_error(written, error)
+    }
 
+    /// Fails if the target's identity or validator changed since the sink opened.
+    async fn require_unchanged_target(&mut self) -> Result<(), ConnectorError> {
         if let Some(expected) = &self.binding {
             let client = self.client.as_ref().ok_or_else(|| {
                 ConnectorError::ConnectionFailed("MongoDB activated client is absent".into())
@@ -580,6 +598,20 @@ impl MongoDbSink {
                 return Err(ConnectorError::SchemaMismatch("MongoDB collection identity or validator drifted before flush; restart with a migrated contract".into()));
             }
             self.binding = Some(current);
+        }
+        Ok(())
+    }
+
+    /// Internal flush that returns a [`WriteResult`] with actual counts.
+    ///
+    /// Both `write_batch` (on auto-flush) and `flush` delegate here.
+    async fn flush_inner(&mut self) -> Result<WriteResult, ConnectorError> {
+        if self.buffer.is_empty() {
+            return Ok(WriteResult::new(0, 0));
+        }
+        // An exactly-once sink checks once per checkpoint instead, before it commits.
+        if self.exactly_once.is_none() {
+            self.require_unchanged_target().await?;
         }
         // Drain before any await. A timeout makes the bulk-write outcome unknown, retires this
         // connector generation, and replays from the last durable engine checkpoint.
@@ -614,8 +646,11 @@ impl MongoDbSink {
         self.buffer = pending;
 
         let written = written?;
-        self.metrics
-            .record_flush(written.records_written as u64, written.bytes_written);
+        // The committer records what an exactly-once sink publishes.
+        if self.exactly_once.is_none() {
+            self.metrics
+                .record_flush(written.records_written as u64, written.bytes_written);
+        }
         Ok(written)
     }
 
@@ -691,7 +726,7 @@ impl MongoDbSink {
                 let flushed = self
                     .flush_inner()
                     .await
-                    .map_err(|error| mongo_partial_batch_error(&result, error))?;
+                    .map_err(|error| self.partial_batch_error(&result, error))?;
                 accumulate_write_result(&mut result, &flushed);
             }
 
@@ -701,7 +736,7 @@ impl MongoDbSink {
                 let flushed = self
                     .flush_inner()
                     .await
-                    .map_err(|error| mongo_partial_batch_error(&result, error))?;
+                    .map_err(|error| self.partial_batch_error(&result, error))?;
                 accumulate_write_result(&mut result, &flushed);
             }
         }
