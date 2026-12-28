@@ -23,7 +23,8 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Process functions: a checkpoint saves the rows that wait for due timers of their keys, in place of
   running those timers first. A long timer catch-up on a key with new rows no longer skips
   checkpoints (`timer_catch_up`), or makes a cluster recover. 0.47.0 reads the state that this release
-  writes, except while such rows wait: to go back to it, stop the pipeline when no catch-up runs.
+  writes, except while such rows wait: to go back to it, let a checkpoint complete after the catch-up
+  before you stop the pipeline.
 
 ### Removed
 

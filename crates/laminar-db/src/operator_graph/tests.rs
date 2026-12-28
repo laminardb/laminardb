@@ -2379,6 +2379,10 @@ impl GraphOperator for ExecutionModeProbe {
         self.0.lock().mode = Some(mode);
     }
 
+    fn process_state_size(&self) -> Option<crate::process_function::KeyedStateSize> {
+        Some(crate::process_function::KeyedStateSize::default())
+    }
+
     fn set_free_managed_state(&mut self, bytes: usize) {
         self.0.lock().free_state_bytes = Some(bytes);
     }
@@ -2402,7 +2406,7 @@ async fn an_operator_placed_while_output_is_held_joins_the_held_mode() {
 
 #[cfg(feature = "cluster")]
 #[tokio::test]
-async fn a_checkpoint_pass_starts_with_the_state_bytes_that_no_operator_uses() {
+async fn process_functions_share_the_free_state_bytes_of_a_checkpoint_pass() {
     let mut graph = OperatorGraph::new(SessionContext::new());
     graph.set_max_managed_state_bytes(100);
     for live in [40, 25] {
@@ -2416,18 +2420,27 @@ async fn a_checkpoint_pass_starts_with_the_state_bytes_that_no_operator_uses() {
         };
         graph.place_prepared_operator_node(&format!("state_{live}"), Box::new(accounted), 1);
     }
-    let pass = Arc::new(parking_lot::Mutex::new(InstalledPass::default()));
-    graph.place_prepared_operator_node("probe", Box::new(ExecutionModeProbe(Arc::clone(&pass))), 1);
+    let passes = ["first", "second"].map(|name| {
+        let pass = Arc::new(parking_lot::Mutex::new(InstalledPass::default()));
+        graph.place_prepared_operator_node(
+            name,
+            Box::new(ExecutionModeProbe(Arc::clone(&pass))),
+            1,
+        );
+        pass
+    });
     for (mode, free_state_bytes) in [
         (GraphExecutionMode::Normal, None),
-        (GraphExecutionMode::CheckpointDrain, Some(35)),
+        (GraphExecutionMode::CheckpointDrain, Some(17)),
     ] {
         graph
             .execute_checkpoint_pass(mode, i64::MIN, None)
             .await
             .unwrap();
-        assert!(pass.lock().mode == Some(mode));
-        assert_eq!(pass.lock().free_state_bytes, free_state_bytes);
+        for pass in &passes {
+            assert!(pass.lock().mode == Some(mode));
+            assert_eq!(pass.lock().free_state_bytes, free_state_bytes);
+        }
     }
 }
 

@@ -12,9 +12,9 @@ use self::open_call::{OpenCall, OpenKey, StepRows};
 pub(crate) use self::record_errors::DroppedInputCounters;
 use self::record_errors::SKIP_WARNING_INTERVAL;
 use self::step_output::StepOutput;
-use self::timers::{DueWork, KeyTimers};
+use self::timers::{DueTimer, KeyTimers};
 use self::vnode_frame::VnodeFrameCodec;
-use self::waiting_rows::WAITING_ROW_CHARGE;
+use self::waiting_rows::{ArrivalWatermarks, ReadyKey, WAITING_ROW_CHARGE};
 use super::schema::null_row_bytes;
 use super::{NativeProcessFunction, ProcessFunctionDescriptor, ProcessHandler, ProcessRuntime};
 use crate::error::DbError;
@@ -57,7 +57,9 @@ pub(crate) struct ProcessFunctionOperator {
     output_time_index: usize,
     vnode_count: NonZeroU32,
     vnodes: Vec<VnodeKeys>,
-    due: BTreeSet<DueWork>,
+    due: BTreeSet<DueTimer>,
+    ready_keys: BTreeSet<ReadyKey>,
+    arrivals: ArrivalWatermarks,
     backlog: InputBacklog,
     /// A checkpoint is draining this operator.
     draining: bool,
@@ -69,8 +71,8 @@ pub(crate) struct ProcessFunctionOperator {
     state_bytes: usize,
     waiting_bytes: usize,
     waiting_row_overhead: usize,
-    /// What waiting rows may take before a checkpoint's drain works them off.
-    max_waiting_bytes: usize,
+    /// This function's share of the state budget that waiting rows and new state can use.
+    waiting_room: usize,
     key_count: usize,
     timer_count: usize,
     graph_budget: usize,
@@ -157,6 +159,8 @@ impl ProcessFunctionOperator {
             vnode_count,
             vnodes: (0..count).map(|_| VnodeKeys::default()).collect(),
             due: BTreeSet::new(),
+            ready_keys: BTreeSet::new(),
+            arrivals: ArrivalWatermarks::default(),
             backlog: InputBacklog::default(),
             draining: false,
             has_applied_rows: false,
@@ -165,7 +169,7 @@ impl ProcessFunctionOperator {
             watermark_us: i64::MIN,
             state_bytes: 0,
             waiting_bytes: 0,
-            max_waiting_bytes: usize::MAX,
+            waiting_room: usize::MAX,
             key_count: 0,
             timer_count: 0,
             graph_budget: usize::MAX,

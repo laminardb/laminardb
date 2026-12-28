@@ -170,7 +170,7 @@ after that timer.
 - A timer callback may set a timer only later than its own time. A periodic timer therefore fires
   once for every period that the watermark passes. After a long gap in event time, sources pause
   until those callbacks have run. Checkpoints go on in that time, until the rows that they keep take
-  a quarter of the managed-state budget that the pipeline leaves free. A checkpoint then waits for
+  a quarter of the function's share of the free managed-state budget. A checkpoint then waits for
   the callbacks, and if they outlast its timeout, the pipeline restarts from the previous one. Keep
   `event_time_max_future_skew` above zero: zero lets a single row with a wrong, far-future time start
   a catch-up that hardly ends.

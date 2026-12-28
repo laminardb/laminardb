@@ -518,8 +518,8 @@ pub(crate) trait GraphOperator: Send {
     /// aborted drain cannot leave an operator in drain behaviour.
     fn set_execution_mode(&mut self, _mode: GraphExecutionMode) {}
 
-    /// Install the retained-state bytes that no operator of the pipeline uses when a checkpoint pass
-    /// begins.
+    /// Install a process function's share of the retained-state bytes that no operator uses. The
+    /// graph calls this in every checkpoint pass.
     fn set_free_managed_state(&mut self, _bytes: usize) {}
 
     /// Whether the operator owes a deferred snapshot that a settle pass must emit before the cut.
@@ -3515,14 +3515,27 @@ impl OperatorGraph {
             return;
         }
         self.last_execution_mode = mode;
+        for node in &mut self.nodes {
+            node.operator.set_execution_mode(mode);
+        }
+    }
+
+    /// Tell process functions how much state a checkpoint pass may leave waiting.
+    fn share_free_managed_state(&mut self, mode: GraphExecutionMode) {
+        if !mode.is_checkpoint_pass() {
+            return;
+        }
+        let functions = self
+            .nodes
+            .iter()
+            .filter(|node| !node.removed && node.operator.process_state_size().is_some())
+            .count();
         let free_state_bytes = self
             .max_managed_state_bytes
             .saturating_sub(self.managed_state_accounted_bytes());
         for node in &mut self.nodes {
-            node.operator.set_execution_mode(mode);
-            if mode.is_checkpoint_pass() {
-                node.operator.set_free_managed_state(free_state_bytes);
-            }
+            node.operator
+                .set_free_managed_state(free_state_bytes / functions.max(1));
         }
     }
 
@@ -3594,6 +3607,8 @@ impl OperatorGraph {
             self.apply_pending_vnode_transition()?;
             self.last_execution_assignment_version = execution_assignment_version;
         }
+
+        self.share_free_managed_state(mode);
 
         if self.topo_dirty {
             self.compute_topo_order()?;

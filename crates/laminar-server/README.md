@@ -431,7 +431,8 @@ topology changes keep working meanwhile. One submitted while a node rejoins is r
 then be retried. 0.46.0 is the first release that checks the protocol, so the upgrade to it, and to
 any release whose changelog says that the protocol changed, needs a full stop: stop every node, then
 start them all on the new version. They continue from the last committed checkpoint. A node that
-speaks another protocol waits for peers and does not become healthy.
+speaks another protocol waits for peers and does not become healthy. A cluster that runs a process
+function also needs a full stop for the upgrade from 0.47.0, although the protocol is the same.
 
 After a [topology migration](../../README.md#change-a-running-clusters-topology) commits, the
 complete owner map stays frozen until the new topology is Active **and** has committed its own

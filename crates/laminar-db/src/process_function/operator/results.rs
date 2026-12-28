@@ -162,7 +162,8 @@ impl ProcessFunctionOperator {
             staged.timer_count = staged.timer_count - before.timers.len() + timers.len();
         }
         let limits = &self.descriptor.limits;
-        let graph_budget = self.graph_budget.saturating_sub(self.waiting_bytes);
+        let waiting_bytes = self.charged_waiting_bytes();
+        let graph_budget = self.graph_budget.saturating_sub(waiting_bytes);
         if staged.state_bytes > limits.max_state_bytes.min(graph_budget)
             || staged.key_count > limits.max_keys
             || staged.timer_count > limits.max_timers

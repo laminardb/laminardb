@@ -7,7 +7,7 @@ use arrow::buffer::ScalarBuffer;
 use arrow::row::Rows;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use super::timers::DueWork;
+use super::timers::DueTimer;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::process_function::{DueTimers, KeyedRows, ProcessCall};
@@ -90,8 +90,8 @@ impl ProcessFunctionOperator {
     }
 
     /// `timers` holds at most one timer of each key.
-    pub(super) fn open_timers(&self, timers: Vec<DueWork>) -> Result<OpenCall, DbError> {
-        let names = StringArray::from_iter_values(timers.iter().map(|timer| &timer.timer_name));
+    pub(super) fn open_timers(&self, timers: Vec<DueTimer>) -> Result<OpenCall, DbError> {
+        let names = StringArray::from_iter_values(timers.iter().map(|timer| &timer.name));
         let firing_times = timers
             .iter()
             .map(|timer| timer.at_us)
@@ -99,7 +99,7 @@ impl ProcessFunctionOperator {
         let mut keys = Vec::with_capacity(timers.len());
         for timer in timers {
             let open = self.open_key(timer.key);
-            if self.key_state(&open).timers.get(&timer.timer_name) != Some(&timer.at_us) {
+            if self.key_state(&open).timers.get(&timer.name) != Some(&timer.at_us) {
                 return Err(DbError::StatefulOperatorPartialApply(
                     "process timer index disagrees with managed state".into(),
                 ));

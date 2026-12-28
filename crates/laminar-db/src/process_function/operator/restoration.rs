@@ -4,10 +4,10 @@ use laminar_core::state::PARTITIONING_ABI_VERSION;
 use rustc_hash::FxHashMap;
 
 use super::keyed_state::{charged_bytes, VnodeKeys};
-use super::timers::timer_work;
+use super::timers::due_timers;
 use super::vnode_frame::DecodedKeys;
-use super::waiting_rows::waiting_work;
-use super::{DueWork, OperatorFrame, ProcessFunctionOperator};
+use super::waiting_rows::{ready_key, ArrivalWatermarks, ReadyKey};
+use super::{DueTimer, OperatorFrame, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::process_function::STATE_CODEC_VERSION;
 
@@ -20,7 +20,9 @@ pub(super) const MAX_OPERATOR_FRAME_BYTES: usize = MAX_LOCAL_METADATA_FRAME_BYTE
 
 pub(super) struct RestoredVnode {
     pub(super) keys: VnodeKeys,
-    pub(super) due: BTreeSet<DueWork>,
+    pub(super) due: BTreeSet<DueTimer>,
+    pub(super) ready_keys: BTreeSet<ReadyKey>,
+    pub(super) arrivals: ArrivalWatermarks,
     pub(super) timer_count: usize,
     pub(super) state_bytes: usize,
     pub(super) waiting_bytes: usize,
@@ -105,13 +107,11 @@ impl ProcessFunctionOperator {
         Ok(())
     }
 
-    /// Decode a vnode for an operator that continues from `watermark_us`.
     pub(super) fn decode_vnode(
         &self,
         vnode: u32,
         bytes: &[u8],
         available_bytes: usize,
-        watermark_us: i64,
     ) -> Result<RestoredVnode, DbError> {
         let DecodedKeys { state, waiting } =
             self.frame_codec().decode(vnode, bytes, available_bytes)?;
@@ -121,6 +121,9 @@ impl ProcessFunctionOperator {
             ));
         }
         let mut restored = RestoredVnode {
+            arrivals: ArrivalWatermarks::of(&waiting),
+            waiting_bytes: self.waiting_charge(&waiting),
+            ready_keys: BTreeSet::new(),
             keys: VnodeKeys {
                 state: FxHashMap::with_capacity_and_hasher(state.len(), rustc_hash::FxBuildHasher),
                 waiting,
@@ -128,13 +131,11 @@ impl ProcessFunctionOperator {
             due: BTreeSet::new(),
             timer_count: 0,
             state_bytes: 0,
-            waiting_bytes: 0,
         };
         for (key, state) in state {
             let has_state = !state.is_empty();
-            if self.vnode_for(&key) != vnode as usize
-                || !(has_state || restored.keys.waiting.contains_key(&key))
-            {
+            let rows = restored.keys.waiting.get(&key);
+            if self.vnode_for(&key) != vnode as usize || !(has_state || rows.is_some()) {
                 return Err(DbError::Checkpoint(
                     "process vnode holds an empty key or a key of another vnode".into(),
                 ));
@@ -150,17 +151,13 @@ impl ProcessFunctionOperator {
             }
             restored.state_bytes += charged_bytes(&key, &state.value, &state.timers);
             restored.timer_count += state.timers.len();
-            restored.due.extend(timer_work(&key, &state.timers));
+            restored.due.extend(due_timers(&key, &state.timers));
+            let ready = rows.and_then(|rows| ready_key(&key, rows, &state.timers));
+            restored.ready_keys.extend(ready);
             if has_state {
                 restored.keys.state.insert(key, state);
             }
         }
-        let waiting = restored.keys.waiting.iter();
-        restored.due.extend(waiting.filter_map(|(key, rows)| {
-            let first = rows.front()?;
-            Some(waiting_work(key, first.behind_us, watermark_us))
-        }));
-        restored.waiting_bytes = self.waiting_charge(&restored.keys.waiting);
         if restored.state_bytes.saturating_add(restored.waiting_bytes) > available_bytes {
             return Err(DbError::Checkpoint(
                 "process restored state and rows exceed the state budget".into(),

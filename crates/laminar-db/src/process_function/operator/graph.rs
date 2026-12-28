@@ -2,7 +2,6 @@ use super::open_call::StepRows;
 use super::restoration::MAX_OPERATOR_FRAME_BYTES;
 use super::results::halt_unless_recoverable;
 use super::step_output::StepOutput;
-use super::waiting_rows::WAITING_BUDGET_DIVISOR;
 use super::{KeyedStateSize, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator::capability::{OperatorCapability, OperatorImplementation};
@@ -254,9 +253,10 @@ impl GraphOperator for ProcessFunctionOperator {
         !self.has_unfinished_step() && !self.due_work_goes_first()
     }
 
-    /// Due timers and the rows that wait for them are part of the state, so a cut may leave them.
+    /// Due timers and the rows that wait for them are part of the state, so a cut may leave them
+    /// unless the rows are too many.
     fn checkpoint_drain_pending(&self) -> bool {
-        self.has_unfinished_step()
+        self.has_unfinished_step() || self.must_apply_rows_before_cut()
     }
 
     fn set_execution_mode(&mut self, mode: GraphExecutionMode) {
@@ -264,7 +264,7 @@ impl GraphOperator for ProcessFunctionOperator {
     }
 
     fn set_free_managed_state(&mut self, bytes: usize) {
-        self.max_waiting_bytes = self.waiting_bytes.saturating_add(bytes) / WAITING_BUDGET_DIVISOR;
+        self.waiting_room = self.charged_waiting_bytes().saturating_add(bytes);
     }
 
     fn advances_frontier_without_input(&self) -> bool {
@@ -416,12 +416,14 @@ impl GraphOperator for ProcessFunctionOperator {
         let available_bytes = self.graph_budget.saturating_sub(self.keyed_bytes());
         #[cfg(feature = "cluster")]
         let available_bytes = available_bytes.saturating_sub(self.cluster_retained_bytes());
-        let restored = self.decode_vnode(vnode, bytes, available_bytes, self.watermark_us)?;
+        let restored = self.decode_vnode(vnode, bytes, available_bytes)?;
         let state_bytes = self.state_bytes + restored.state_bytes;
         let key_count = self.key_count + restored.keys.state.len();
         let timer_count = self.timer_count + restored.timer_count;
         self.check_restored_limits(state_bytes, key_count, timer_count)?;
         self.due.extend(restored.due);
+        self.ready_keys.extend(restored.ready_keys);
+        self.arrivals.add_all(restored.arrivals);
         self.vnodes[vnode as usize] = restored.keys;
         self.state_bytes = state_bytes;
         self.waiting_bytes += restored.waiting_bytes;
@@ -461,9 +463,10 @@ impl ProcessFunctionOperator {
         (self.watermark_us != i64::MIN).then(|| self.watermark_us.div_euclid(1_000))
     }
 
-    /// What the function keeps for its keys: state, timers and waiting rows.
+    /// What state, timers and waiting rows count against the state budget.
     pub(super) fn keyed_bytes(&self) -> usize {
-        self.state_bytes.saturating_add(self.waiting_bytes)
+        self.state_bytes
+            .saturating_add(self.charged_waiting_bytes())
     }
 
     /// Whether input the graph handed over is not applied yet, or a call has not returned.
@@ -520,7 +523,7 @@ impl ProcessFunctionOperator {
             None
         } else if let Some(arrived) = self.on_time_rows(input)? {
             self.has_applied_rows = true;
-            self.keep_rows_behind_timers(arrived)?
+            self.keep_blocked_rows(arrived)?
         } else {
             self.release_waiting_rows()?
         };

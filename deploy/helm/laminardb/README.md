@@ -237,7 +237,8 @@ State, source positions and exactly-once sinks continue from the last committed 
 Nodes of different versions work together while they speak the same cluster protocol. The upgrade to
 0.46.0, and to any later release whose changelog says that the protocol changed, needs a full stop
 instead: in a rolling update the first replaced pod could not join the old ones, would fail its
-startup probe and block the rollout, while the old pods keep running.
+startup probe and block the rollout, while the old pods keep running. A cluster that runs a process
+function also needs a full stop for the upgrade from 0.47.0.
 
 1. Stop every pod: run `helm upgrade` with the values you run now and `--set replicaCount=0`.
 2. Wait until all pods are gone. They exit with an error, because no node is left to take their

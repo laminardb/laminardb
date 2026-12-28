@@ -246,6 +246,8 @@ fn state_image(operator: &ProcessFunctionOperator) -> String {
         state,
         waiting.collect::<Vec<_>>(),
         &operator.due,
+        &operator.ready_keys,
+        &operator.arrivals,
         operator.state_bytes,
         operator.waiting_bytes,
         operator.key_count,
