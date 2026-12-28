@@ -54,6 +54,8 @@ const SINK_APP: &str = "laminardb-exact-sink";
 const COPIES: [&str; 2] = ["upserted", "replayed"];
 /// The collection beside the copies whose first document ends their change stream.
 const END: &str = "end";
+/// The collection beside the copies that holds the commit markers.
+const COMMITS: &str = "laminardb_commits";
 const KILLS: u32 = 8;
 /// Documents in the collection before the first generation starts: a copy of several commits.
 const SEED: i64 = 100_000;
@@ -264,8 +266,10 @@ async fn repeated_changes(
         }
     }
     child.kill();
-    // The server can still finish a commit that it had received.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // A sink transaction first replaces its commit marker, which must be unchanged. So the delete
+    // waits for an open transaction, and a later one finds no marker and cannot commit.
+    let markers = output.collection::<Document>(COMMITS);
+    markers.delete_many(doc! {}).await.expect("commit markers");
     let end = output.collection::<Document>(END);
     end.insert_one(doc! {}).await.expect("end");
     let followed = tokio::time::timeout(CATCH_UP, follower).await;
@@ -328,41 +332,38 @@ async fn kills_between_the_transactions_of_a_checkpoint_insert_every_row_once() 
     ];
     let dir = tempfile::tempdir().expect("dir");
     let spawn = || spawn_child(dir.path(), &statements, DeliveryGuarantee::ExactlyOnce);
-    let markers = output.collection::<Document>("laminardb_commits");
-    let checkpoint = async |field: &str| {
+    let markers = output.collection::<Document>(COMMITS);
+    let split_checkpoint = async || {
         let marker = markers.find_one(doc! {}).await.expect("commit marker")?;
-        let cursor = marker.get_document(field).ok()?;
+        let cursor = marker.get_document("publishing").ok()?;
         Some(cursor.get_i64("checkpoint_id").expect("checkpoint_id"))
     };
 
     let mut child = spawn();
     let (mut kills, mut split) = (0, None);
     let deadline = Instant::now() + Duration::from_secs(120);
-    while kills < 4 {
-        while checkpoint("publishing").await <= split {
+    loop {
+        while split_checkpoint().await <= split {
             child.assert_running();
-            assert!(Instant::now() < deadline, "{kills} checkpoints were split");
+            assert!(
+                Instant::now() < deadline,
+                "{kills} kills, no checkpoint is split after {split:?}"
+            );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         child.kill();
+        // Rows of a later checkpoint show a gap if the end of a split one is missing.
+        if kills == 4 {
+            break;
+        }
         // The transaction that was open can still have completed the checkpoint.
-        if let Some(checkpoint) = checkpoint("publishing").await {
+        if let Some(checkpoint) = split_checkpoint().await {
             split = Some(checkpoint);
             kills += 1;
             eprintln!("kill {kills}: a part of checkpoint {checkpoint} is published");
         }
         child = spawn();
     }
-    // Rows of a later checkpoint show a gap if the end of a split one is missing.
-    while checkpoint("committed").await <= split {
-        child.assert_running();
-        assert!(
-            Instant::now() < deadline,
-            "no checkpoint committed after {split:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    child.kill();
 
     let target = output.collection::<Document>("out");
     let found = target.find(doc! {}).projection(doc! { "seq": 1 }).await;
