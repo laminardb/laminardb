@@ -2347,7 +2347,14 @@ async fn held_output_stages_one_certified_snapshot_at_the_next_checkpoint() {
 }
 
 #[cfg(feature = "cluster")]
-struct ExecutionModeProbe(Arc<parking_lot::Mutex<Option<GraphExecutionMode>>>);
+#[derive(Default)]
+struct InstalledPass {
+    mode: Option<GraphExecutionMode>,
+    free_state_bytes: Option<usize>,
+}
+
+#[cfg(feature = "cluster")]
+struct ExecutionModeProbe(Arc<parking_lot::Mutex<InstalledPass>>);
 
 #[cfg(feature = "cluster")]
 #[async_trait::async_trait]
@@ -2369,7 +2376,15 @@ impl GraphOperator for ExecutionModeProbe {
     }
 
     fn set_execution_mode(&mut self, mode: GraphExecutionMode) {
-        *self.0.lock() = Some(mode);
+        self.0.lock().mode = Some(mode);
+    }
+
+    fn process_state_size(&self) -> Option<crate::process_function::KeyedStateSize> {
+        Some(crate::process_function::KeyedStateSize::default())
+    }
+
+    fn set_free_managed_state(&mut self, bytes: usize) {
+        self.0.lock().free_state_bytes = Some(bytes);
     }
 }
 
@@ -2384,9 +2399,50 @@ async fn an_operator_placed_while_output_is_held_joins_the_held_mode() {
         .execute_cycle(&FxHashMap::default(), i64::MIN, None)
         .await
         .unwrap();
-    let mode = Arc::new(parking_lot::Mutex::new(None));
-    graph.place_prepared_operator_node("probe", Box::new(ExecutionModeProbe(Arc::clone(&mode))), 1);
-    assert!(*mode.lock() == Some(GraphExecutionMode::OutputHeld));
+    let pass = Arc::new(parking_lot::Mutex::new(InstalledPass::default()));
+    graph.place_prepared_operator_node("probe", Box::new(ExecutionModeProbe(Arc::clone(&pass))), 1);
+    assert!(pass.lock().mode == Some(GraphExecutionMode::OutputHeld));
+}
+
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn process_functions_share_the_free_state_bytes_of_a_checkpoint_pass() {
+    let mut graph = OperatorGraph::new(SessionContext::new());
+    for live in [40, 25] {
+        let accounted = ManagedStateAccountingProbe {
+            accounting: ManagedStateAccountingSnapshot {
+                live,
+                prepared: 0,
+                retired: 0,
+            },
+            samples: Arc::default(),
+        };
+        graph.place_prepared_operator_node(&format!("state_{live}"), Box::new(accounted), 1);
+    }
+    let passes = ["first", "second"].map(|name| {
+        let pass = Arc::new(parking_lot::Mutex::new(InstalledPass::default()));
+        graph.place_prepared_operator_node(
+            name,
+            Box::new(ExecutionModeProbe(Arc::clone(&pass))),
+            1,
+        );
+        pass
+    });
+    for (mode, budget, free_state_bytes) in [
+        (GraphExecutionMode::Normal, 100, None),
+        (GraphExecutionMode::CheckpointDrain, 100, Some(17)),
+        (GraphExecutionMode::CheckpointDrain, 85, Some(10)),
+    ] {
+        graph.set_max_managed_state_bytes(budget);
+        graph
+            .execute_checkpoint_pass(mode, i64::MIN, None)
+            .await
+            .unwrap();
+        for pass in &passes {
+            assert!(pass.lock().mode == Some(mode));
+            assert_eq!(pass.lock().free_state_bytes, free_state_bytes);
+        }
+    }
 }
 
 /// With nothing else pending, a checkpoint drain runs no pass: the queued peer backlog stays as

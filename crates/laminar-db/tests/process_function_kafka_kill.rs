@@ -1,9 +1,11 @@
-//! A native process function at-least-once between two Kafka topics, across process kills.
+//! A native process function over a Kafka topic, across process kills.
 //!
 //! The parent produces rows into an input topic of several partitions while a child process (this
 //! test binary, re-executed) sums them per account, and it kills the child without warning several
 //! times. A total counts its rows as well as their ids, and a timer publishes the last total of each
 //! account: it must hold every produced row once, although rows are replayed after a kill.
+//! At-least-once into a Kafka topic, output rows may repeat. Exactly-once, into a Kafka topic and
+//! into a Delta table, each may be committed once only.
 //!
 //! It skips when no broker answers at `127.0.0.1:19092`, unless `LAMINAR_REQUIRE_REDPANDA=1` is set.
 //! `tests/docker/compose.yml` provides one (start `redpanda` with its own `-p` project name).
@@ -12,7 +14,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "delta-lake")]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,11 +34,14 @@ use laminar_db::process_function::{
 };
 use laminar_db::{DbError, DeliveryGuarantee};
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::error::KafkaError;
 use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
-use rdkafka::{Message, Offset, TopicPartitionList};
 
+#[cfg(feature = "delta-lake")]
+#[path = "common/delta_table.rs"]
+mod delta_table;
+#[allow(dead_code)]
+#[path = "common/exactly_once_topics.rs"]
+mod exactly_once_topics;
 #[allow(dead_code)]
 #[path = "common/kafka.rs"]
 mod kafka;
@@ -42,18 +49,20 @@ mod kafka;
 #[path = "common/killed_pipeline.rs"]
 mod killed_pipeline;
 
-use kafka::{create_topic, delete_topic, kafka_test_brokers, KAFKA_BROKERS};
+use exactly_once_topics::{create_topics, read_topic, PARTITIONS};
+use kafka::{delete_topic, kafka_test_brokers, KAFKA_BROKERS};
 use killed_pipeline::{execute, kill_after_progress, open, start_until_killed, ChildPipeline};
 
 const CHILD_DIR: &str = "LAMINAR_PROCESS_KAFKA_DIR";
 const CHILD_INPUT: &str = "LAMINAR_PROCESS_KAFKA_INPUT";
-const CHILD_OUTPUT: &str = "LAMINAR_PROCESS_KAFKA_OUTPUT";
+const CHILD_SINK: &str = "LAMINAR_PROCESS_KAFKA_SINK";
+const CHILD_DELIVERY: &str = "LAMINAR_PROCESS_KAFKA_DELIVERY";
 const KILLS: u64 = 4;
-const PARTITIONS: i32 = 3;
 const ACCOUNTS: i64 = 8;
 const ROWS_PER_WRITE: i64 = 100;
 const WRITE_INTERVAL: Duration = Duration::from_millis(20);
 const CATCH_UP: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A total holds its number of rows above this bit and the sum of their ids below it.
 const ROW_COUNT: i64 = 1 << 40;
@@ -169,14 +178,16 @@ fn publish(
 /// Child role: run the pipeline until the parent kills this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn process_function_child_pipeline() {
-    let (Some(dir), Ok(input), Ok(output)) = (
-        std::env::var_os(CHILD_DIR).map(PathBuf::from),
+    let (Some(dir), Ok(input), Ok(sink), Ok(delivery)) = (
+        std::env::var_os(CHILD_DIR),
         std::env::var(CHILD_INPUT),
-        std::env::var(CHILD_OUTPUT),
+        std::env::var(CHILD_SINK),
+        std::env::var(CHILD_DELIVERY),
     ) else {
         return;
     };
-    let db = open(&dir, DeliveryGuarantee::AtLeastOnce).await;
+    let delivery = delivery.parse().expect("delivery guarantee");
+    let db = open(Path::new(&dir), delivery).await;
     let source = format!(
         "CREATE SOURCE events (account VARCHAR NOT NULL, id BIGINT NOT NULL, \
          ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
@@ -187,68 +198,122 @@ async fn process_function_child_pipeline() {
     db.register_native_process_function("totals", "events", descriptor(), Arc::new(AccountTotals))
         .await
         .expect("register the process function");
-    let sink = format!(
-        "CREATE SINK out FROM totals INTO KAFKA \
-         ('bootstrap.servers' = '{KAFKA_BROKERS}', 'topic' = '{output}') FORMAT JSON"
-    );
     execute(&db, &sink).await;
     start_until_killed(&db).await;
 }
 
-struct Topics {
-    input: String,
-    output: String,
+/// The total of an account after one more of its rows, or the one that it closed at.
+struct PublishedTotal {
+    account: String,
+    total: i64,
+    closed: bool,
 }
 
-impl Topics {
-    async fn create() -> Self {
-        let run = uuid::Uuid::new_v4();
-        let topics = Self {
-            input: format!("process-kill-in-{run}"),
-            output: format!("process-kill-out-{run}"),
-        };
-        create_topic(KAFKA_BROKERS, &topics.input, PARTITIONS).await;
-        create_topic(KAFKA_BROKERS, &topics.output, 1).await;
-        topics
+enum Output {
+    /// A topic, and the commit topic of an exactly-once sink.
+    Topic {
+        name: String,
+        commits: Option<String>,
+    },
+    #[cfg(feature = "delta-lake")]
+    Table(PathBuf),
+}
+
+impl Output {
+    fn sink(&self) -> String {
+        match self {
+            Self::Topic { name, commits } => {
+                let commits = commits
+                    .as_ref()
+                    .map(|topic| format!(", 'commit.topic' = '{topic}'"))
+                    .unwrap_or_default();
+                format!(
+                    "CREATE SINK out FROM totals INTO KAFKA \
+                     ('bootstrap.servers' = '{KAFKA_BROKERS}', 'topic' = '{name}'{commits}) \
+                     FORMAT JSON"
+                )
+            }
+            #[cfg(feature = "delta-lake")]
+            Self::Table(path) => format!(
+                "CREATE SINK out FROM totals INTO \"delta-lake\" ('table.path' = '{}', \
+                 'write.mode' = 'append', 'auto.create' = 'true')",
+                killed_pipeline::location(path)
+            ),
+        }
     }
 
-    async fn delete(self) {
-        delete_topic(KAFKA_BROKERS, &self.input).await;
-        delete_topic(KAFKA_BROKERS, &self.output).await;
+    /// Everything that is published so far.
+    async fn totals(&self) -> Vec<PublishedTotal> {
+        match self {
+            Self::Topic { name, .. } => read_topic(KAFKA_BROKERS, name, "read_committed")
+                .into_iter()
+                .map(|(_, value)| {
+                    let row: serde_json::Value =
+                        serde_json::from_str(&value.expect("an output row")).expect("JSON row");
+                    PublishedTotal {
+                        account: row["account"].as_str().expect("account").to_owned(),
+                        total: row["total"].as_i64().expect("total"),
+                        closed: row["closed"].as_bool().expect("closed"),
+                    }
+                })
+                .collect(),
+            #[cfg(feature = "delta-lake")]
+            Self::Table(path) => {
+                let query = "SELECT arrow_cast(account, 'Utf8'), total, closed FROM t";
+                delta_table::query_table(path, query)
+                    .await
+                    .iter()
+                    .flat_map(|rows| {
+                        let accounts = rows.column(0).as_string::<i32>().iter();
+                        let totals = rows.column(1).as_primitive::<Int64Type>().values();
+                        let closed = rows.column(2).as_boolean().values();
+                        accounts
+                            .zip(totals)
+                            .zip(closed)
+                            .map(|((account, &total), closed)| PublishedTotal {
+                                account: account.expect("account").to_owned(),
+                                total,
+                                closed,
+                            })
+                    })
+                    .collect()
+            }
+        }
     }
 
-    fn spawn_child(&self, dir: &Path) -> ChildPipeline {
-        ChildPipeline::spawn(
-            "process_function_child_pipeline",
-            &[
-                (CHILD_DIR, dir.as_os_str()),
-                (CHILD_INPUT, OsStr::new(&self.input)),
-                (CHILD_OUTPUT, OsStr::new(&self.output)),
-            ],
-        )
-    }
-
-    fn output_reader(&self) -> BaseConsumer {
-        let reader: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", KAFKA_BROKERS)
-            .set("group.id", &self.output)
-            .set("enable.auto.commit", "false")
-            .set("enable.partition.eof", "true")
-            .create()
-            .expect("output reader");
-        let mut assignment = TopicPartitionList::new();
-        assignment
-            .add_partition_offset(&self.output, 0, Offset::Beginning)
-            .expect("output offset");
-        reader.assign(&assignment).expect("assign the output");
-        reader
-    }
-
-    fn published_rows(&self, reader: &BaseConsumer) -> u64 {
-        let (first, next) = reader
-            .fetch_watermarks(&self.output, 0, Duration::from_secs(10))
-            .expect("output offsets");
-        u64::try_from(next - first).expect("offsets in order")
+    /// Wait until each account closed at its total over ids `0..written`, then return all that the
+    /// pipeline published before `child` was killed.
+    async fn totals_once_closed(
+        &self,
+        written: i64,
+        mut child: ChildPipeline,
+    ) -> Vec<PublishedTotal> {
+        let expected = expected_totals(written);
+        let deadline = Instant::now() + CATCH_UP;
+        loop {
+            child.assert_running();
+            let totals = self.totals().await;
+            let open = expected
+                .iter()
+                .filter(|&(account, &total)| {
+                    !totals.iter().any(|published| {
+                        published.closed
+                            && published.total == total
+                            && published.account == *account
+                    })
+                })
+                .collect::<Vec<_>>();
+            if open.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "accounts never closed at these totals: {open:?}"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        child.kill();
+        self.totals().await
     }
 }
 
@@ -304,62 +369,159 @@ fn expected_totals(written: i64) -> BTreeMap<String, i64> {
     totals
 }
 
-/// Read the output until each account closed at its expected total; returns how often the children
-/// published a row's addition, which is once per row and again for each replay of it.
-fn read_until_closed(reader: &BaseConsumer, mut open: BTreeMap<String, i64>) -> i64 {
-    let mut additions = 0;
-    let deadline = Instant::now() + CATCH_UP;
-    while !open.is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "accounts never closed at these totals: {open:?}"
-        );
-        let message = match reader.poll(Duration::from_millis(200)) {
-            None | Some(Err(KafkaError::PartitionEOF(_))) => continue,
-            Some(message) => message.expect("read the output"),
-        };
-        let row: serde_json::Value =
-            serde_json::from_slice(message.payload().expect("an output row")).expect("JSON row");
-        let account = row["account"].as_str().expect("account");
-        if !row["closed"].as_bool().expect("closed") {
-            additions += i64::from(account != CLOSING_ACCOUNT);
-        } else if open.get(account).copied() == row["total"].as_i64() {
-            open.remove(account);
-        }
-    }
-    additions
+/// The additions of a row to a total: one for each row, and again for each replay of it.
+fn additions(totals: &[PublishedTotal]) -> i64 {
+    let additions = totals
+        .iter()
+        .filter(|published| !published.closed && published.account != CLOSING_ACCOUNT);
+    i64::try_from(additions.count()).expect("row count")
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn process_kills_lose_no_row_and_add_none_twice() {
-    if std::env::var_os(CHILD_DIR).is_some() {
-        return;
+fn assert_published_once(totals: &[PublishedTotal], written: i64) {
+    for (account, last) in expected_totals(written) {
+        let sorted = |closed: bool| {
+            let mut of_account = totals
+                .iter()
+                .filter(|published| published.account == account && published.closed == closed)
+                .map(|published| published.total)
+                .collect::<Vec<_>>();
+            of_account.sort_unstable();
+            of_account
+        };
+        let additions = sorted(false);
+        let row_counts = additions.iter().map(|total| total / ROW_COUNT);
+        assert!(
+            row_counts.eq(1..=last / ROW_COUNT),
+            "{account} did not publish each of its rows once"
+        );
+        let closed = sorted(true);
+        assert!(
+            closed.windows(2).all(|pair| pair[0] < pair[1]),
+            "{account} closed twice at one total"
+        );
+        assert_eq!(closed.last(), Some(&last), "{account}");
     }
-    if kafka_test_brokers().is_none() {
-        return;
-    }
-    let dir = tempfile::tempdir().expect("dir");
-    let topics = Topics::create().await;
-    let reader = topics.output_reader();
+}
+
+/// Kill the pipeline while it reads rows that are being produced, then return how many were, and
+/// all that it published.
+async fn totals_across_kills(
+    dir: &Path,
+    input: &str,
+    output: &Output,
+    delivery: DeliveryGuarantee,
+) -> (i64, Vec<PublishedTotal>) {
     let stop = Arc::new(AtomicBool::new(false));
     let writer = {
-        let (input, stop) = (topics.input.clone(), Arc::clone(&stop));
+        let (input, stop) = (input.to_owned(), Arc::clone(&stop));
         tokio::task::spawn_blocking(move || write_rows(&input, &stop))
     };
-    let mut child = kill_after_progress(
+    let (sink, delivery) = (output.sink(), delivery.to_string());
+    let child = kill_after_progress(
         KILLS,
-        || topics.spawn_child(dir.path()),
-        async || topics.published_rows(&reader),
+        || {
+            ChildPipeline::spawn(
+                "process_function_child_pipeline",
+                &[
+                    (CHILD_DIR, dir.as_os_str()),
+                    (CHILD_INPUT, OsStr::new(input)),
+                    (CHILD_SINK, OsStr::new(&sink)),
+                    (CHILD_DELIVERY, OsStr::new(&delivery)),
+                ],
+            )
+        },
+        async || output.totals().await.len() as u64,
         async || (),
     )
     .await;
     stop.store(true, Ordering::Release);
     let written = writer.await.expect("writer");
+    let totals = output.totals_once_closed(written, child).await;
+    eprintln!(
+        "{delivery} process function kill run: {KILLS} kills, {written} rows, {} published",
+        additions(&totals)
+    );
+    (written, totals)
+}
 
-    let replayed = read_until_closed(&reader, expected_totals(written)) - written;
-    child.assert_running();
-    child.kill();
-    eprintln!("process function kill run: {KILLS} kills, {written} rows, {replayed} replayed");
-    assert!(replayed > 0, "no kill fell between two checkpoints");
+/// The names of the topics of one run.
+struct Topics {
+    input: String,
+    output: String,
+    commits: String,
+}
+
+impl Topics {
+    /// `None` when the test may be skipped.
+    async fn create() -> Option<Self> {
+        if std::env::var_os(CHILD_DIR).is_some() {
+            return None;
+        }
+        let brokers = kafka_test_brokers()?;
+        let run = uuid::Uuid::new_v4();
+        let [input, output, commits] =
+            ["in", "out", "commits"].map(|role| format!("process-kill-{role}-{run}"));
+        create_topics(brokers, &[&input, &output], &commits).await;
+        Some(Self {
+            input,
+            output,
+            commits,
+        })
+    }
+
+    async fn delete(self) {
+        for topic in [&self.input, &self.output, &self.commits] {
+            delete_topic(KAFKA_BROKERS, topic).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_lose_no_row_and_add_none_twice() {
+    let Some(topics) = Topics::create().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let output = Output::Topic {
+        name: topics.output.clone(),
+        commits: None,
+    };
+    let delivery = DeliveryGuarantee::AtLeastOnce;
+    let (written, totals) = totals_across_kills(dir.path(), &topics.input, &output, delivery).await;
+    assert!(
+        additions(&totals) > written,
+        "no kill fell between two checkpoints"
+    );
+    topics.delete().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_publish_every_row_exactly_once_to_a_topic() {
+    let Some(topics) = Topics::create().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let output = Output::Topic {
+        name: topics.output.clone(),
+        commits: Some(topics.commits.clone()),
+    };
+    let delivery = DeliveryGuarantee::ExactlyOnce;
+    let (written, totals) = totals_across_kills(dir.path(), &topics.input, &output, delivery).await;
+    assert_published_once(&totals, written);
+    topics.delete().await;
+}
+
+#[cfg(feature = "delta-lake")]
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_commit_every_row_exactly_once_to_a_table() {
+    let Some(topics) = Topics::create().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let output = Output::Table(dir.path().join("output"));
+    let storage = dir.path().join("storage");
+    let delivery = DeliveryGuarantee::ExactlyOnce;
+    let (written, totals) = totals_across_kills(&storage, &topics.input, &output, delivery).await;
+    assert_published_once(&totals, written);
     topics.delete().await;
 }

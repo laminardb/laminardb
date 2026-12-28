@@ -397,32 +397,83 @@ async fn a_rescale_continues_from_the_lowest_donor_frontier() {
 
 #[tokio::test]
 async fn timers_due_at_a_committed_cut_fire_once_on_their_new_owners() {
-    let mut binding = descriptor();
-    binding.limits.max_timer_callbacks_per_step = 1;
-    let native = || ProcessHandler::Native(Arc::new(AccountActivity));
+    let binding = one_timer_per_step();
+    let handler = ProcessHandler::Native(Arc::new(AccountActivity));
     let pair = Pair::new().await;
-    let mut original = populated(&pair, binding.clone(), native()).await;
+    let mut original = populated(&pair, binding.clone(), handler.clone()).await;
     let mut fired = totals(&reach(&mut original, 115).await);
     assert_eq!(fired.len(), 2, "each node still has a due timer");
     let cut = SharedCut::persist(&pair, &mut original).await;
-    for node in &pair.nodes {
-        node.controller.fence_process_lease();
-    }
-    drop(original);
-
-    let owners = [7, 9, 8, 9];
-    let target = target_fence(8, owners);
-    let nodes = target_nodes(&pair, &target, owners).await;
-    cut.publish_target([7, 8, 7, 8], &target, owners).await;
-    let mut graphs = Vec::new();
-    for node in &nodes {
-        let recovered = cut.recover(node).await.unwrap();
-        graphs.push(restore_graph(node, &recovered, binding.clone(), native()).unwrap());
-    }
+    let (_nodes, mut graphs) =
+        restore_on_new_owners(&pair, &cut, original, &binding, &handler).await;
     for output in progress(&mut graphs, 115).await {
         fired.extend(totals(&output));
     }
     fired.sort_unstable();
     assert_eq!(fired, [7, 11, 13, 17]);
     assert!(progress(&mut graphs, 120).await.iter().all(Vec::is_empty));
+}
+
+/// Two running nodes whose drain keeps a row of most accounts behind a due timer, and what they
+/// published before.
+async fn rows_behind_due_timers(pair: &Pair) -> (Vec<OperatorGraph>, Vec<RecordBatch>) {
+    let handler = ProcessHandler::Native(Arc::new(AccountActivity));
+    let mut graphs = bound_graphs(pair, &one_timer_per_step(), &handler);
+    let mut published = leave_timers_due(&mut graphs, row_of_each_account(100_000)).await;
+    let rows = source_rows(row_of_each_account(116_000));
+    let mut taken = run_cycle(&mut graphs[0], &rows, 116).await.unwrap();
+    published.extend(taken.remove("activity").unwrap_or_default());
+    published.extend(drain(&mut graphs, 116).await);
+    let applied = activity_rows(&published);
+    let applied = applied.iter().filter(|row| row.1 == "running").count();
+    assert!(applied < ACCOUNTS / 2, "{applied}");
+    (graphs, published)
+}
+
+/// Every account fired its timer and then took the row behind it, each once.
+fn assert_rows_followed_their_timers(published: &[RecordBatch]) {
+    let mut accounts = std::collections::BTreeMap::<String, Vec<(String, i64)>>::new();
+    for (account, kind, total, ..) in activity_rows(published) {
+        accounts.entry(account).or_default().push((kind, total));
+    }
+    assert_eq!(accounts.len(), ACCOUNTS);
+    let expected = [("inactive".to_owned(), 1), ("running".to_owned(), 2)];
+    for (account, rows) in accounts {
+        assert_eq!(rows, expected, "{account}");
+    }
+}
+
+#[tokio::test]
+async fn rows_behind_due_timers_are_restored_to_the_new_owners_of_their_keys() {
+    let pair = Pair::new().await;
+    let (mut original, mut published) = rows_behind_due_timers(&pair).await;
+    let cut = SharedCut::persist(&pair, &mut original).await;
+    let handler = ProcessHandler::Native(Arc::new(AccountActivity));
+    let (_nodes, mut graphs) =
+        restore_on_new_owners(&pair, &cut, original, &one_timer_per_step(), &handler).await;
+    published.extend(progress(&mut graphs, 116).await.concat());
+    assert_rows_followed_their_timers(&published);
+}
+
+#[tokio::test]
+async fn rows_behind_due_timers_move_between_running_nodes() {
+    let pair = Pair::new().await;
+    let (mut graphs, mut published) = rows_behind_due_timers(&pair).await;
+    let cut = SharedCut::persist(&pair, &mut graphs).await;
+    let owners = [8, 7, 8, 7];
+    let target = target_fence(8, owners);
+    cut.publish_target([7, 8, 7, 8], &target, owners).await;
+    let transfer = LiveTransfer::new(&cut, &target, owners);
+    for ((node, graph), acquired) in pair.nodes.iter().zip(&mut graphs).zip([[1, 3], [0, 2]]) {
+        let frames = cut.handoff(node, &acquired).await;
+        transfer.stage(node, graph, Some(node.binding.clone()), frames);
+    }
+    transfer.rotate(&pair.nodes).await;
+    published.extend(progress(&mut graphs, 116).await.concat());
+    assert_rows_followed_their_timers(&published);
+    // Rows that left a node no longer hold back its output.
+    for graph in &graphs {
+        let output = graph.stream_frontier("activity").unwrap();
+        assert_eq!(output.watermark, Some(116));
+    }
 }

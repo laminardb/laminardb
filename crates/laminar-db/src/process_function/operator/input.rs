@@ -131,15 +131,20 @@ impl ProcessFunctionOperator {
         if rows.num_rows() == 0 {
             return Ok(None);
         }
-        self.step_rows(rows).map(Some)
+        self.step_rows(rows, self.watermark_us).map(Some)
     }
 
     /// Rows of a valid batch with the columns that their calls need.
-    pub(super) fn step_rows(&self, rows: RecordBatch) -> Result<StepRows, DbError> {
+    pub(super) fn step_rows(
+        &self,
+        rows: RecordBatch,
+        watermark_us: i64,
+    ) -> Result<StepRows, DbError> {
         Ok(StepRows {
             keys: self.encode_keys(&rows)?,
             event_times: self.event_times(&rows).values().clone(),
             rows,
+            watermark_us,
         })
     }
 
@@ -173,10 +178,10 @@ impl ProcessFunctionOperator {
         self.process_earlier_work()
     }
 
-    /// Continue with due timers, a step that waits, or the next step of a large delivery. The
-    /// graph may be holding newer input back, so its current frontier must not be applied here.
+    /// Continue with due work, a step that waits, or the next step of a large delivery. The graph
+    /// may be holding newer input back, so its current frontier must not be applied here.
     pub(super) fn process_earlier_work(&mut self) -> Result<Vec<RecordBatch>, DbError> {
-        if self.backlog.is_empty() || self.step_pending() || self.timers_go_first() {
+        if self.backlog.is_empty() || self.step_pending() || self.due_work_goes_first() {
             return self.process_step(&[], self.installed_frontier());
         }
         let step = self.backlog.next_step(&self.descriptor.limits)?;
@@ -198,6 +203,6 @@ impl ProcessFunctionOperator {
     }
 }
 
-fn input_error(error: &ArrowError) -> DbError {
+pub(super) fn input_error(error: &ArrowError) -> DbError {
     DbError::PipelineTerminal(format!("process function input: {error}"))
 }

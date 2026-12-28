@@ -15,7 +15,11 @@ mod transfer;
 use store::SharedCut;
 
 fn source_batch(rows: &[(&str, i64, i64)]) -> rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>> {
-    rustc_hash::FxHashMap::from_iter([(Arc::from("events"), vec![input_batch(rows)])])
+    source_rows(input_batch(rows))
+}
+
+fn source_rows(rows: RecordBatch) -> rustc_hash::FxHashMap<Arc<str>, Vec<RecordBatch>> {
+    rustc_hash::FxHashMap::from_iter([(Arc::from("events"), vec![rows])])
 }
 
 async fn progress(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<Vec<RecordBatch>> {
@@ -46,10 +50,13 @@ async fn progress(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<Vec<Recor
     .unwrap()
 }
 
-fn captured_watermark_us(graph: &mut OperatorGraph) -> i64 {
+fn captured_metadata(graph: &mut OperatorGraph) -> serde_json::Value {
     let (whole, _) = materialize(graph.capture_state(u64::MAX).unwrap());
-    let metadata: serde_json::Value = serde_json::from_slice(&whole[0].1).unwrap();
-    metadata["watermark_us"].as_i64().unwrap()
+    serde_json::from_slice(&whole[0].1).unwrap()
+}
+
+fn captured_watermark_us(graph: &mut OperatorGraph) -> i64 {
+    captured_metadata(graph)["watermark_us"].as_i64().unwrap()
 }
 
 /// Run each node only until it has taken the watermark, so timers that it made due may be left.
@@ -76,13 +83,38 @@ async fn reach(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<RecordBatch>
     .unwrap()
 }
 
-async fn populated(
+/// Drain two nodes as a checkpoint does, until the second has the watermark of the first, and so the
+/// rows that were sent before it.
+async fn drain(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<RecordBatch> {
+    tokio::time::timeout(DEADLINE, async {
+        let mut output = Vec::new();
+        loop {
+            for graph in graphs.iter_mut() {
+                let mut emitted = graph
+                    .execute_checkpoint_pass(GraphExecutionMode::CheckpointDrain, watermark, None)
+                    .await
+                    .unwrap();
+                output.extend(emitted.remove("activity").unwrap_or_default());
+            }
+            if graphs.iter().all(OperatorGraph::checkpoint_is_quiescent) {
+                let metadata = captured_metadata(&mut graphs[1]);
+                if metadata["shuffle"]["peers"][0][1]["watermark"] == watermark {
+                    return output;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn bound_graphs(
     pair: &Pair,
-    binding: ProcessFunctionDescriptor,
-    handler: ProcessHandler,
+    binding: &ProcessFunctionDescriptor,
+    handler: &ProcessHandler,
 ) -> Vec<OperatorGraph> {
-    let mut graphs = pair
-        .nodes
+    pair.nodes
         .iter()
         .map(|fixture| {
             fixture
@@ -90,7 +122,15 @@ async fn populated(
                 .bind_startup_assignment(&fixture.binding, &fixture.controller)
                 .unwrap()
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+async fn populated(
+    pair: &Pair,
+    binding: ProcessFunctionDescriptor,
+    handler: ProcessHandler,
+) -> Vec<OperatorGraph> {
+    let mut graphs = bound_graphs(pair, &binding, &handler);
     let keys = [key_for(0), key_for(1), key_for(2), key_for(3)];
     run_cycle(
         &mut graphs[0],
@@ -116,6 +156,36 @@ async fn populated(
         4
     );
     graphs
+}
+
+const ACCOUNTS: usize = 40;
+
+/// The `amount` 1 for every account. The first timer of an account is due at 110 ms.
+fn row_of_each_account(at_us: i64) -> RecordBatch {
+    let accounts = (0..ACCOUNTS).map(|account| format!("account-{account}"));
+    let accounts = accounts.collect::<Vec<_>>();
+    let rows = accounts.iter().map(|account| (account.as_str(), 1, at_us));
+    input_batch(&rows.collect::<Vec<_>>())
+}
+
+fn one_timer_per_step() -> ProcessFunctionDescriptor {
+    let mut binding = descriptor();
+    binding.limits.max_timer_callbacks_per_step = 1;
+    binding
+}
+
+/// Give every row's account a timer, and stop as soon as those are due. A node that fires one timer
+/// in a step leaves most of them. Returns what the nodes published for due timers.
+async fn leave_timers_due(graphs: &mut [OperatorGraph], rows: RecordBatch) -> Vec<RecordBatch> {
+    let expected = rows.num_rows();
+    run_cycle(&mut graphs[0], &source_rows(rows), 105)
+        .await
+        .unwrap();
+    assert_eq!(
+        totals(&progress(graphs, 105).await.concat()).len(),
+        expected
+    );
+    reach(graphs, 115).await
 }
 
 fn target_fence(version: u64, owners: [u64; 4]) -> CheckpointAssignmentFence {
@@ -161,6 +231,32 @@ async fn target_nodes(
         }
     }
     nodes
+}
+
+/// Lose the nodes of `graphs`, and restore their cut on the owners 7, 9, 8 and 9. The graphs use the
+/// nodes.
+async fn restore_on_new_owners(
+    pair: &Pair,
+    cut: &SharedCut,
+    graphs: Vec<OperatorGraph>,
+    binding: &ProcessFunctionDescriptor,
+    handler: &ProcessHandler,
+) -> (Vec<Fixture>, Vec<OperatorGraph>) {
+    for node in &pair.nodes {
+        node.controller.fence_process_lease();
+    }
+    drop(graphs);
+
+    let owners = [7, 9, 8, 9];
+    let fence = target_fence(8, owners);
+    let nodes = target_nodes(pair, &fence, owners).await;
+    cut.publish_target([7, 8, 7, 8], &fence, owners).await;
+    let mut restored = Vec::new();
+    for node in &nodes {
+        let recovered = cut.recover(node).await.unwrap();
+        restored.push(restore_graph(node, &recovered, binding.clone(), handler.clone()).unwrap());
+    }
+    (nodes, restored)
 }
 
 fn restore_graph(

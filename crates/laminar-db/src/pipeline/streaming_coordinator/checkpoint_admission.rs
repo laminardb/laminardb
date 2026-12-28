@@ -2,9 +2,9 @@
 
 use super::{
     BarrierOutcome, CheckpointAdmission, CheckpointAssignmentAdmission, CheckpointAttempt,
-    CheckpointBarrier, CheckpointCleanupOwner, CheckpointControlOutcome, CheckpointDrain,
-    CoordinatorRunState, Duration, FxHashMap, Instant, Ordering, PipelineCallback,
-    StreamingCoordinator, CHECKPOINT_RETRY_BASE, CHECKPOINT_RETRY_MAX,
+    CheckpointBarrier, CheckpointCleanupOwner, CheckpointControlOutcome, CoordinatorRunState,
+    Duration, FxHashMap, Instant, Ordering, PipelineCallback, StreamingCoordinator,
+    CHECKPOINT_RETRY_BASE, CHECKPOINT_RETRY_MAX,
 };
 
 impl StreamingCoordinator {
@@ -462,19 +462,13 @@ impl StreamingCoordinator {
             return;
         }
         let attempt_deadline = admission.deadline;
-        let undrained = match callback
+        if let Err(error) = callback
             .drain_checkpoint_edges_until(attempt_deadline)
             .await
         {
-            Ok(CheckpointDrain::Complete { .. }) => None,
-            Ok(CheckpointDrain::GaveWay(reason)) => Some(BarrierOutcome::Skipped(reason)),
-            Err(error) => {
-                tracing::error!(%error, "source-less checkpoint graph drain failed");
-                self.advance_checkpoint_cadence();
-                Some(BarrierOutcome::Failed)
-            }
-        };
-        if let Some(outcome) = undrained {
+            tracing::error!(%error, "source-less checkpoint graph drain failed");
+            self.advance_checkpoint_cadence();
+            let outcome = BarrierOutcome::Failed;
             if let Err(error) = self
                 .handle_source_less_checkpoint_outcome(callback, admission, attempt, outcome)
                 .await

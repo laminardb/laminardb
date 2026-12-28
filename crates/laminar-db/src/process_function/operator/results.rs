@@ -30,7 +30,7 @@ struct StagedChanges {
     state: Option<Rows>,
     output: Option<RecordBatch>,
     output_size: BatchBudget,
-    live_bytes: usize,
+    state_bytes: usize,
     key_count: usize,
     timer_count: usize,
     skipped: Option<SkippedRecords>,
@@ -72,7 +72,7 @@ impl ProcessFunctionOperator {
             state,
             output: changes.output.map(|output| output.rows),
             output_size,
-            live_bytes: self.live_bytes,
+            state_bytes: self.state_bytes,
             key_count: self.key_count,
             timer_count: self.timer_count,
             skipped,
@@ -154,7 +154,7 @@ impl ProcessFunctionOperator {
             let value = value.unwrap_or(&before.value);
             let timers = change.timers.as_ref().unwrap_or(&before.timers);
             let is_kept = !value.is_empty() || !timers.is_empty();
-            staged.live_bytes = staged.live_bytes
+            staged.state_bytes = staged.state_bytes
                 - charged_bytes(&open.key, &before.value, &before.timers)
                 + charged_bytes(&open.key, value, timers);
             staged.key_count =
@@ -162,7 +162,9 @@ impl ProcessFunctionOperator {
             staged.timer_count = staged.timer_count - before.timers.len() + timers.len();
         }
         let limits = &self.descriptor.limits;
-        if staged.live_bytes > limits.max_state_bytes.min(self.graph_budget)
+        let waiting_bytes = self.charged_waiting_bytes();
+        let graph_budget = self.graph_budget.saturating_sub(waiting_bytes);
+        if staged.state_bytes > limits.max_state_bytes.min(graph_budget)
             || staged.key_count > limits.max_keys
             || staged.timer_count > limits.max_timers
         {
@@ -185,7 +187,7 @@ impl ProcessFunctionOperator {
         output: &mut StepOutput,
     ) -> Result<(), DbError> {
         output.append_call(staged.output, staged.output_size)?;
-        self.live_bytes = staged.live_bytes;
+        self.state_bytes = staged.state_bytes;
         self.key_count = staged.key_count;
         self.timer_count = staged.timer_count;
         if let Some(skipped) = &staged.skipped {
@@ -196,7 +198,7 @@ impl ProcessFunctionOperator {
                 self.index_timers(&open, timers);
             }
             let value = self.changed_value(&change, staged.state.as_ref());
-            let mut entry = match self.state[open.vnode].entry(open.key) {
+            let mut entry = match self.vnodes[open.vnode].state.entry(open.key) {
                 Entry::Occupied(entry) => entry,
                 Entry::Vacant(entry) => entry.insert_entry(KeyState::default()),
             };

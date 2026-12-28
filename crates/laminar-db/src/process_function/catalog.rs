@@ -85,7 +85,7 @@ mod tests {
     use laminar_core::cluster::discovery::NodeId;
     use std::sync::Arc;
 
-    async fn database(delivery: DeliveryGuarantee) -> Arc<LaminarDB> {
+    async fn database() -> Arc<LaminarDB> {
         let (_, membership) = tokio::sync::watch::channel(Vec::new());
         let controller = Arc::new(ClusterController::new(
             NodeId(7),
@@ -103,33 +103,15 @@ mod tests {
         LaminarDB::builder()
             .cluster_controller(controller)
             .cluster_checkpoint_object_store(Arc::new(object_store::memory::InMemory::new()))
-            .delivery_guarantee(delivery)
+            .delivery_guarantee(DeliveryGuarantee::AtLeastOnce)
             .build()
             .await
             .unwrap()
     }
 
     #[tokio::test]
-    async fn cluster_process_registration_requires_at_least_once() {
-        let db = database(DeliveryGuarantee::ExactlyOnce).await;
-        assert!(db
-            .register_native_process_function(
-                "activity",
-                "events",
-                descriptor(),
-                Arc::new(AccountActivity)
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("delivery"));
-        assert!(db.process_functions().is_empty());
-        db.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn a_catalog_definition_must_match_the_registered_state_contract() {
-        let db = database(DeliveryGuarantee::AtLeastOnce).await;
+        let db = database().await;
         db.register_native_process_function(
             "activity",
             "events",

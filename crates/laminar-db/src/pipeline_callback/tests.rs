@@ -2256,68 +2256,6 @@ async fn reserve_attempt_uses_durable_order_after_unannounced_leader_crash() {
 }
 
 #[cfg(feature = "cluster")]
-struct TimerCatchUpOperator;
-
-#[cfg(feature = "cluster")]
-#[async_trait::async_trait]
-impl crate::operator_graph::GraphOperator for TimerCatchUpOperator {
-    fn cluster_capability(&self) -> crate::operator::capability::OperatorCapability {
-        crate::operator::capability::OperatorCapability::test_probe()
-    }
-
-    async fn process(
-        &mut self,
-        _inputs: &[Vec<RecordBatch>],
-        _watermarks: &[i64],
-    ) -> Result<Vec<RecordBatch>, DbError> {
-        Ok(Vec::new())
-    }
-
-    fn drain_waits_for_timers(&self) -> bool {
-        true
-    }
-
-    fn checkpoint_drain_pending(&self) -> bool {
-        true
-    }
-
-    /// Lets the drain sleep between passes, which moves a paused clock.
-    fn deferred_work_is_runnable(&self) -> bool {
-        false
-    }
-
-    fn checkpoint(&mut self) -> Result<Option<crate::operator_graph::OperatorCheckpoint>, DbError> {
-        Ok(None)
-    }
-}
-
-#[cfg(feature = "cluster")]
-#[tokio::test(start_paused = true)]
-async fn a_drain_gives_way_to_a_timer_catch_up_only_outside_a_cluster() {
-    const TIMEOUT: Duration = Duration::from_secs(10);
-    let mut callback = empty_callback_fixture();
-    callback
-        .graph
-        .push_test_node("catch-up", Box::new(TimerCatchUpOperator));
-
-    let started = tokio::time::Instant::now();
-    let drain = callback
-        .drain_checkpoint_edges_until(started + TIMEOUT)
-        .await
-        .unwrap();
-    assert_eq!(drain, CheckpointDrain::GaveWay(SkipReason::TimerCatchUp));
-    assert!(started.elapsed() >= TIMEOUT / 2 && started.elapsed() < TIMEOUT);
-    assert!(callback.checkpoint_fault.lock().is_none());
-
-    callback.cluster_controller = Some(local_controller());
-    let error = callback
-        .drain_checkpoint_edges_until(tokio::time::Instant::now() + TIMEOUT)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("exhausted"), "{error}");
-}
-
-#[cfg(feature = "cluster")]
 #[tokio::test]
 async fn expired_process_lease_rejects_checkpoint_graph_drain() {
     let controller = local_controller();
@@ -2491,7 +2429,10 @@ async fn handoff_graph_drain_consumes_snapshotable_aligned_replay_and_reports_ac
     );
 
     let active = callback
-        .drain_cluster_cut_until(tokio::time::Instant::now() + Duration::from_secs(1), true)
+        .drain_checkpoint_edges_until_mode(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            true,
+        )
         .await
         .expect("handoff drain must execute retained aligned replay");
 
@@ -2500,7 +2441,10 @@ async fn handoff_graph_drain_consumes_snapshotable_aligned_replay_and_reports_ac
     assert!(!aligned_replay_pending.load(std::sync::atomic::Ordering::Acquire));
     assert!(callback.graph.handoff_is_quiescent());
     assert!(!callback
-        .drain_cluster_cut_until(tokio::time::Instant::now() + Duration::from_secs(1), true)
+        .drain_checkpoint_edges_until_mode(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            true
+        )
         .await
         .unwrap());
 }
@@ -2513,7 +2457,10 @@ async fn handoff_drain_applies_the_queue_then_settles_owed_output_once() {
     let state = DeferringDrainState::install(&mut callback, 3, false);
 
     callback
-        .drain_cluster_cut_until(tokio::time::Instant::now() + Duration::from_secs(1), true)
+        .drain_checkpoint_edges_until_mode(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            true,
+        )
         .await
         .expect("handoff drain must settle its owed snapshot");
 
@@ -2587,7 +2534,7 @@ async fn handoff_graph_drain_deadline_bounds_rotation_fence_wait() {
     let held_writer = rotation_fence.write_owned().await;
 
     let error = callback
-        .drain_cluster_cut_until(
+        .drain_checkpoint_edges_until_mode(
             tokio::time::Instant::now() + Duration::from_millis(20),
             true,
         )

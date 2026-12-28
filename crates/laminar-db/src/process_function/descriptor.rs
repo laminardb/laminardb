@@ -204,8 +204,9 @@ impl ProcessFunctionDescriptor {
     }
 }
 
-/// Digest of the manifests of a deployment's process functions, by output name. The nodes of a
-/// cluster compare it, because they must all run the same handlers with the same limits.
+/// Digest of the manifests of a deployment's process functions, by output name, and of the state
+/// format. The nodes of a cluster compare it, because they must all run the same handlers with the
+/// same limits and read the state that any of them wrote.
 ///
 /// # Errors
 /// Rejects a descriptor that has no valid manifest.
@@ -217,6 +218,6 @@ pub fn manifests_sha256<'a>(
         .into_iter()
         .map(|(output_name, descriptor)| Ok((output_name, Manifest::from_descriptor(descriptor)?)))
         .collect::<Result<BTreeMap<_, _>, DbError>>()?;
-    canonical_json_sha256(&manifests)
+    canonical_json_sha256(&(super::WAITING_ROWS_CODEC_VERSION, manifests))
         .map_err(|error| DbError::InvalidOperation(format!("encode process manifests: {error}")))
 }

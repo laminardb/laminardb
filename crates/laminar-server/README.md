@@ -62,7 +62,8 @@ shows the common ones.
 `[[process_function]]` configures a Python function and its source. With `handler_file` the server
 runs the function's worker and restarts it; with `endpoint` it uses one that you run beside it, on a
 Unix socket. Best-effort delivery, on a single node only, accepts any append-only source;
-at-least-once needs a replayable connector source and durable checkpoints. In a cluster every node
+at-least-once needs a replayable connector source and durable checkpoints, and exactly-once also a
+source and sinks that are certified for it. In a cluster every node
 runs its own worker for the keys it owns and needs the same section, manifest and handler file. See
 the Python worker package for
 [running the worker](../../python/laminardb_process/README.md#running-the-worker) and
@@ -430,7 +431,8 @@ topology changes keep working meanwhile. One submitted while a node rejoins is r
 then be retried. 0.46.0 is the first release that checks the protocol, so the upgrade to it, and to
 any release whose changelog says that the protocol changed, needs a full stop: stop every node, then
 start them all on the new version. They continue from the last committed checkpoint. A node that
-speaks another protocol waits for peers and does not become healthy.
+speaks another protocol waits for peers and does not become healthy. A cluster that runs a process
+function also needs a full stop for the upgrade from 0.47.0, although the protocol is the same.
 
 After a [topology migration](../../README.md#change-a-running-clusters-topology) commits, the
 complete owner map stays frozen until the new topology is Active **and** has committed its own

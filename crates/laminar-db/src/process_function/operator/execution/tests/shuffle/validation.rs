@@ -318,7 +318,7 @@ async fn due_timers_fire_before_queued_peer_rows() {
 }
 
 #[tokio::test]
-async fn a_drain_applies_queued_peer_rows_after_the_due_timers_of_their_keys_alone() {
+async fn a_drain_keeps_queued_peer_rows_behind_the_due_timers_of_their_keys() {
     let pair = Pair::new().await;
     let mut operator = pair.operator(0);
     operator
@@ -347,27 +347,29 @@ async fn a_drain_applies_queued_peer_rows_after_the_due_timers_of_their_keys_alo
         drained.extend(step.unwrap());
         tokio::task::yield_now().await;
     }
-    let kinds = activity_rows(&drained)
-        .into_iter()
-        .map(|row| (row.0 == waiting, row.1))
-        .collect::<Vec<_>>();
-    let expected = [
-        (true, "running"),
-        (false, "running"),
-        (true, "inactive"),
-        (true, "running"),
-    ];
+    let kinds = |output: &[RecordBatch]| {
+        activity_rows(output)
+            .into_iter()
+            .map(|row| (row.0 == waiting, row.1))
+            .collect::<Vec<_>>()
+    };
+    let expected = [(true, "running"), (false, "running")];
     assert_eq!(
-        kinds,
+        kinds(&drained),
         expected.map(|(waits, kind)| (waits, kind.to_string()))
     );
     assert!(operator.checkpoint().is_ok());
-    assert!(operator.checkpoint_vnodes(&[0, 2], 4, u64::MAX).is_ok());
+    let frames = operator.checkpoint_vnodes(&[0, 2], 4, u64::MAX);
+    assert_eq!(frames.unwrap().unwrap().len(), 2);
 
     operator.set_execution_mode(GraphExecutionMode::Normal);
-    let rest = activity_rows(&drain_local(&mut operator, 140).await);
-    assert_eq!(rest.len(), 2, "{rest:?}");
-    assert!(rest.iter().all(|row| row.1 == "inactive"), "{rest:?}");
+    let rest = kinds(&drain_local(&mut operator, 140).await);
+    let of_waiting = rest.iter().filter(|row| row.0).map(|row| row.1.as_str());
+    assert_eq!(
+        of_waiting.collect::<Vec<_>>(),
+        ["inactive", "running", "inactive"]
+    );
+    assert_eq!(rest.len(), 4, "{rest:?}");
 }
 
 #[tokio::test]

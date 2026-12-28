@@ -39,8 +39,10 @@ impl ConnectorPipelineCallback {
             "checkpoint distributed shuffle fixed-point flush started"
         );
         loop {
-            let local_activity = self.drain_cluster_cut_until(deadline, true).await.map_err(
-                |error| match error {
+            let local_activity = self
+                .drain_checkpoint_edges_until_mode(deadline, true)
+                .await
+                .map_err(|error| match error {
                     crate::pipeline::CycleError::Halt(reason) => DbError::PipelineTerminal(
                         format!("shuffle flush wave {wave} graph drain halted: {reason}"),
                     ),
@@ -48,8 +50,7 @@ impl ConnectorPipelineCallback {
                     | crate::pipeline::CycleError::Recovery(reason) => DbError::Checkpoint(
                         format!("shuffle flush wave {wave} graph drain failed: {reason}"),
                     ),
-                },
-            )?;
+                })?;
             let watermark = self.effective_pipeline_watermark();
             let aligned = self
                 .graph

@@ -5,8 +5,10 @@ use std::sync::Arc;
 use arrow::array::{new_null_array, RecordBatch};
 use arrow::row::{RowConverter, RowParser, Rows, SortField};
 use arrow_schema::{ArrowError, SchemaRef};
+use rustc_hash::FxHashMap;
 
 use super::timers::KeyTimers;
+use super::waiting_rows::VnodeWaitingRows;
 use crate::error::DbError;
 
 /// Map entries of a key, and its share of the columns that a checkpoint frame holds.
@@ -36,18 +38,32 @@ impl KeyState {
     }
 }
 
-/// Converts between the state columns of a call or a frame and the value kept for each key.
-pub(super) struct StateCodec {
+/// What the operator keeps for the keys of one vnode.
+#[derive(Debug, Default)]
+pub(super) struct VnodeKeys {
+    pub(super) state: FxHashMap<Vec<u8>, KeyState>,
+    pub(super) waiting: VnodeWaitingRows,
+}
+
+impl VnodeKeys {
+    pub(super) fn is_empty(&self) -> bool {
+        self.state.is_empty() && self.waiting.is_empty()
+    }
+}
+
+/// Converts between columns and the rows that the operator keeps for each key, which are in Arrow's
+/// row format.
+pub(super) struct RowCodec {
     schema: SchemaRef,
     converter: RowConverter,
     parser: RowParser,
     null_row: Vec<u8>,
 }
 
-impl StateCodec {
+impl RowCodec {
     pub(super) fn new(schema: SchemaRef) -> Result<Self, DbError> {
         let unsupported =
-            |error: ArrowError| DbError::Unsupported(format!("process state schema: {error}"));
+            |error: ArrowError| DbError::Unsupported(format!("process schema: {error}"));
         let fields = schema
             .fields()
             .iter()
@@ -77,7 +93,7 @@ impl StateCodec {
         &self.schema
     }
 
-    /// One row for each key's value; nulls for an empty one.
+    /// One row for each value; nulls for an empty one.
     pub(super) fn columns<'a>(
         &self,
         values: impl Iterator<Item = &'a [u8]>,
@@ -93,11 +109,11 @@ impl StateCodec {
         RecordBatch::try_new(Arc::clone(&self.schema), columns)
     }
 
-    pub(super) fn encode(&self, state: &RecordBatch) -> Result<Rows, ArrowError> {
-        self.converter.convert_columns(state.columns())
+    pub(super) fn encode(&self, rows: &RecordBatch) -> Result<Rows, ArrowError> {
+        self.converter.convert_columns(rows.columns())
     }
 
-    /// The value to keep for an encoded row: empty when every column is null.
+    /// The value to keep for an encoded row of state: empty when every column is null.
     pub(super) fn value<'a>(&self, row: &'a [u8]) -> &'a [u8] {
         if row == self.null_row {
             &[]

@@ -75,20 +75,8 @@ async fn qualify_committed_replay(
     let expected = Callback::by_key(observed.callbacks.lock().clone());
     assert_eq!(expected.len(), 12);
     observed.callbacks.lock().clear();
-    for node in &pair.nodes {
-        node.controller.fence_process_lease();
-    }
-    drop(original);
-
-    let owners = [7, 9, 8, 9];
-    let fence = target_fence(8, owners);
-    let nodes = target_nodes(&pair, &fence, owners).await;
-    cut.publish_target([7, 8, 7, 8], &fence, owners).await;
-    let mut graphs = Vec::new();
-    for node in &nodes {
-        let recovered = cut.recover(node).await.unwrap();
-        graphs.push(restore_graph(node, &recovered, binding.clone(), handler.clone()).unwrap());
-    }
+    let (_nodes, mut graphs) =
+        restore_on_new_owners(&pair, &cut, original, &binding, &handler).await;
     progress(&mut graphs, 105).await;
     let recovered_output = replay_input(&mut graphs, 1).await;
     let mut expected_rows = activity_rows(&reference_output);

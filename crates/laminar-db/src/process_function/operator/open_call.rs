@@ -17,6 +17,8 @@ pub(super) struct StepRows {
     pub(super) rows: RecordBatch,
     pub(super) keys: Rows,
     pub(super) event_times: ScalarBuffer<i64>,
+    /// The watermark that the rows arrived behind.
+    pub(super) watermark_us: i64,
 }
 
 /// A call whose result is not applied yet.
@@ -25,6 +27,7 @@ pub(super) struct OpenCall {
     /// The key of each state row.
     pub(super) keys: Vec<OpenKey>,
     pub(super) event_times: ScalarBuffer<i64>,
+    pub(super) watermark_us: i64,
 }
 
 pub(super) struct OpenKey {
@@ -82,6 +85,7 @@ impl ProcessFunctionOperator {
             }),
             keys,
             event_times: step.event_times.slice(range.start, range.len()),
+            watermark_us: step.watermark_us,
         })
     }
 
@@ -116,6 +120,7 @@ impl ProcessFunctionOperator {
             }),
             keys,
             event_times: firing_times,
+            watermark_us: self.watermark_us,
         })
     }
 

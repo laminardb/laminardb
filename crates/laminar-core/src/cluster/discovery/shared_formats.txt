@@ -98,6 +98,7 @@ laminar-db/src/operator_graph/mod.rs STATE_FRAME_ABI_VERSION = 9
 laminar-db/src/process_function/descriptor.rs MANIFEST_VERSION = 2
 laminar-db/src/process_function/descriptor.rs PROTOCOL_VERSION = 2
 laminar-db/src/process_function/mod.rs STATE_CODEC_VERSION = 4
+laminar-db/src/process_function/mod.rs WAITING_ROWS_CODEC_VERSION = 5
 laminar-db/src/subscription/cluster/segment.rs SEGMENT_MAGIC = b"LDBSUB01"
 laminar-db/src/table_store/mod.rs REFERENCE_TABLE_CHECKPOINT_VERSION = 2
 laminar-db/src/temporal_join_state/mod.rs FORMAT_VERSION = 3

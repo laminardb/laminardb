@@ -2,8 +2,7 @@
 
 use super::{
     AlignedCheckpointContext, BarrierOutcome, CheckpointAttempt, CheckpointBarrier,
-    CheckpointCleanupOwner, CheckpointDrain, CycleError, PipelineCallback, SourceCheckpoint,
-    StreamingCoordinator,
+    CheckpointCleanupOwner, CycleError, PipelineCallback, SourceCheckpoint, StreamingCoordinator,
 };
 
 impl StreamingCoordinator {
@@ -74,10 +73,10 @@ impl StreamingCoordinator {
                 .pending_barrier
                 .attempt_deadline(self.config.checkpoint_timeout);
             self.pending_barrier.clear();
-            let drain = callback
+            if let Err(error) = callback
                 .drain_checkpoint_edges_until(attempt_deadline)
-                .await;
-            if let Err(error) = drain {
+                .await
+            {
                 let error = match error {
                     CycleError::Halt(error) => CycleError::Halt(error),
                     CycleError::Fatal(error) | CycleError::Recovery(error) => {
@@ -102,14 +101,6 @@ impl StreamingCoordinator {
                     });
                 }
                 return Err(error);
-            }
-            if let Ok(CheckpointDrain::GaveWay(reason)) = drain {
-                let outcome = BarrierOutcome::Skipped(reason);
-                self.handle_aligned_checkpoint_outcome(callback, outcome, context, &fan_out)
-                    .await
-                    .map_err(CycleError::Recovery)?;
-                self.release_source_barrier_attempt(attempt);
-                return Ok(());
             }
             tracing::info!(
                 checkpoint_id = attempt.checkpoint_id,

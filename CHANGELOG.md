@@ -2,13 +2,34 @@
 
 ## [Unreleased]
 
+Upgrading a cluster: nodes can be replaced one at a time, unless the cluster runs a process function.
+Then stop every node first, as for a new handler: a node of this release does not start beside nodes
+of 0.47.0, which cannot read all of its state. The state continues.
+
 ### Added
 
+- Process functions: exactly-once delivery in embedded, single-node server and cluster mode, with the
+  sources and sinks that are certified for it, such as Kafka to Kafka or Delta Lake. State, timers
+  and the output in the sinks count every row that is not late once. After a failure, a source
+  decides again which rows are late, and what a handler writes to another system can repeat.
 - MongoDB sink: `DECIMAL`, `DATE`, `BYTEA`, array, struct and map columns, with `write.mode=insert`
   and `write.mode=upsert`, in embedded, single-node server and cluster mode. A decimal is stored
   exactly, so one of more than 34 digits has to be cast. A nested value cannot be an upsert key.
   Documents that do not fit one working set go out in several bulk writes instead of stopping the
   sink.
+
+### Changed
+
+- Process functions: a checkpoint saves the rows that wait for due timers of their keys, in place of
+  running those timers first. A long timer catch-up on a key with new rows no longer skips
+  checkpoints (`timer_catch_up`), or makes a cluster recover. 0.47.0 reads the state that this release
+  writes, except while such rows wait: to go back to it, let a checkpoint complete after the catch-up
+  before you stop the pipeline.
+
+### Removed
+
+- Rust: `pipeline::CheckpointDrain` and `SkipReason::TimerCatchUp`.
+  `PipelineCallback::drain_checkpoint_edges_until` returns `()`.
 
 ### Fixed
 

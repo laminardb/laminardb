@@ -112,6 +112,12 @@ impl RemoteExecution {
         !self.completed_rx.is_empty()
     }
 
+    /// The watermark that the rows of the current step arrived behind.
+    pub(super) fn rows_watermark_us(&self) -> Option<i64> {
+        let phase = self.rows.as_ref()?;
+        phase.lanes.first().map(|lane| lane.rows.watermark_us)
+    }
+
     fn begin_rows(
         &mut self,
         operator: &ProcessFunctionOperator,
@@ -254,6 +260,7 @@ impl ProcessFunctionOperator {
         if lane_count < 2 {
             return Ok(vec![lane(rows)]);
         }
+        let watermark_us = rows.watermark_us;
         let mut row_indices = vec![Vec::new(); lane_count];
         for (row, key) in (0_u32..).zip(&rows.keys) {
             // The high bits, because a node owns vnodes by the low ones.
@@ -267,7 +274,7 @@ impl ProcessFunctionOperator {
             .map(|indices| {
                 let rows = take_record_batch(&rows.rows, &UInt32Array::from(indices))
                     .map_err(|error| DbError::Pipeline(format!("split process input: {error}")))?;
-                self.step_rows(rows).map(lane)
+                self.step_rows(rows, watermark_us).map(lane)
             })
             .collect()
     }
@@ -293,15 +300,24 @@ impl ProcessFunctionOperator {
         };
         let mut output = StepOutput::new(&self.descriptor);
         let result = (|| {
-            if !remote.is_pending() && self.rows_behind_timers.is_none() {
+            let was_idle = !remote.is_pending();
+            if was_idle {
                 remote.begin_rows(self, rows, frontier)?;
             }
             remote.apply_completed(self, &mut output)?;
-            if let Some(released) = self.release_rows_behind_timers() {
-                remote.begin_rows(self, Some(released.rows), released.frontier)?;
+            // With another call always in flight, a drain would last as long as the catch-up.
+            let starts_due_work = was_idle || !self.draining || self.must_apply_rows_before_cut();
+            if starts_due_work && !remote.is_pending() {
+                // Between two calls for timers, or a long catch-up keeps ready rows waiting.
+                let rows = self.release_waiting_rows()?;
+                remote.begin_rows(self, rows, frontier)?;
             }
             remote.run_rows(self, &client)?;
-            remote.run_timers(self, &client)
+            if starts_due_work {
+                remote.run_timers(self, &client)
+            } else {
+                Ok(())
+            }
         })();
         self.remote = Some(remote);
         result?;
