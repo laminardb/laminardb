@@ -45,16 +45,26 @@ class Reply(_message.Message):
     def __init__(self, changes: _Optional[_Union[Changes, _Mapping]] = ..., failure: _Optional[str] = ...) -> None: ...
 
 class Changes(_message.Message):
-    __slots__ = ("output", "state", "timers", "errors")
+    __slots__ = ("output", "state", "timers", "errors", "named_outputs")
     OUTPUT_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     TIMERS_FIELD_NUMBER: _ClassVar[int]
     ERRORS_FIELD_NUMBER: _ClassVar[int]
+    NAMED_OUTPUTS_FIELD_NUMBER: _ClassVar[int]
     output: ActivationRows
     state: ActivationRows
     timers: _containers.RepeatedCompositeFieldContainer[TimerChange]
     errors: _containers.RepeatedCompositeFieldContainer[RecordError]
-    def __init__(self, output: _Optional[_Union[ActivationRows, _Mapping]] = ..., state: _Optional[_Union[ActivationRows, _Mapping]] = ..., timers: _Optional[_Iterable[_Union[TimerChange, _Mapping]]] = ..., errors: _Optional[_Iterable[_Union[RecordError, _Mapping]]] = ...) -> None: ...
+    named_outputs: _containers.RepeatedCompositeFieldContainer[NamedOutput]
+    def __init__(self, output: _Optional[_Union[ActivationRows, _Mapping]] = ..., state: _Optional[_Union[ActivationRows, _Mapping]] = ..., timers: _Optional[_Iterable[_Union[TimerChange, _Mapping]]] = ..., errors: _Optional[_Iterable[_Union[RecordError, _Mapping]]] = ..., named_outputs: _Optional[_Iterable[_Union[NamedOutput, _Mapping]]] = ...) -> None: ...
+
+class NamedOutput(_message.Message):
+    __slots__ = ("name", "rows")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    ROWS_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    rows: ActivationRows
+    def __init__(self, name: _Optional[str] = ..., rows: _Optional[_Union[ActivationRows, _Mapping]] = ...) -> None: ...
 
 class ActivationRows(_message.Message):
     __slots__ = ("arrow_ipc", "activations")

@@ -1,54 +1,75 @@
 //! Process bindings are sealed as typed stream DDL; code is supplied by the deployment.
 
+use super::named_outputs::OutputStream;
 use super::ProcessFunctionRegistration;
 use crate::db::DbState;
 use crate::{DbError, DdlInfo, ExecuteResult, LaminarDB};
 
 impl ProcessFunctionRegistration {
-    /// The definition binds only what the stored state depends on, so that a new handler version
-    /// can start over a sealed catalog.
-    fn catalog_ddl(&self) -> Result<String, DbError> {
+    /// The statement that defines one of the function's streams. It binds only what the stored state
+    /// and the output depend on, so that a new handler version can start over a sealed catalog.
+    fn stream_ddl(&self, output: &OutputStream) -> Result<String, DbError> {
+        let definition = if output.name == self.output_name {
+            format!(
+                "laminar_process('{}', '{}')",
+                self.source_name,
+                self.descriptor.state_contract_sha256()?
+            )
+        } else {
+            format!(
+                "laminar_process_output('{}', '{}')",
+                self.output_name,
+                output.contract_sha256()?
+            )
+        };
         Ok(format!(
-            "CREATE STREAM {} AS SELECT * FROM laminar_process('{}', '{}')",
-            self.output_name,
-            self.source_name,
-            self.descriptor.state_contract_sha256()?,
+            "CREATE STREAM {} AS SELECT * FROM {definition}",
+            output.name
         ))
     }
 }
 
 impl LaminarDB {
-    /// Return the canonical invocation DDL for a registered cluster process binding.
-    /// Include this statement after its source and before its consumers in
-    /// [`Self::execute_cluster_bootstrap_batch`]. Every node must register the same handler before
-    /// it bootstraps or replays that catalog: nodes with different handlers refuse to exchange
-    /// rows. After every node has stopped, all of them may register a new handler version over the
-    /// same state. SQL never loads code.
+    /// Return the canonical DDL of a registered cluster process binding: a statement for the main
+    /// output, then one for each other output. Include all of them in
+    /// [`Self::execute_cluster_bootstrap_batch`], after the source and before their consumers.
+    /// Every node must register the same handler before it bootstraps or replays that catalog: nodes
+    /// with different handlers refuse to exchange rows. After every node has stopped, all of them
+    /// may register a new handler version over the same state and outputs. SQL never loads code.
     ///
     /// # Errors
     /// Rejects an unknown binding.
     #[cfg(feature = "cluster")]
-    pub fn process_function_bootstrap_sql(&self, output_name: &str) -> Result<String, DbError> {
-        self.connector_manager
-            .lock()
+    pub fn process_function_bootstrap_sql(
+        &self,
+        output_name: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let manager = self.connector_manager.lock();
+        let registration = manager
             .process_functions()
             .get(output_name)
-            .ok_or_else(|| DbError::InvalidOperation("process binding does not exist".into()))?
-            .catalog_ddl()
+            .ok_or_else(|| DbError::InvalidOperation("process binding does not exist".into()))?;
+        let outputs = registration.output_streams();
+        outputs
+            .map(|output| registration.stream_ddl(&output))
+            .collect()
     }
 
     pub(crate) fn create_bound_process_stream(
         &self,
         sql: &str,
-        output_name: &str,
+        stream: &str,
     ) -> Result<Option<ExecuteResult>, DbError> {
-        let registration = self
-            .connector_manager
-            .lock()
-            .process_functions()
-            .get(output_name)
-            .cloned();
-        let Some(registration) = registration else {
+        let registered = {
+            let manager = self.connector_manager.lock();
+            let mut functions = manager.process_functions().values();
+            functions.find_map(|function| {
+                let mut outputs = function.output_streams();
+                let output = outputs.find(|output| output.name == stream)?;
+                Some((function.clone(), output))
+            })
+        };
+        let Some((registration, output)) = registered else {
             return Ok(None);
         };
         if !self.is_cluster_runtime() || DbState::load(&self.state) != DbState::Created {
@@ -57,18 +78,19 @@ impl LaminarDB {
             ));
         }
         if crate::pipeline_identity::canonical_sql(sql)
-            != crate::pipeline_identity::canonical_sql(&registration.catalog_ddl()?)
+            != crate::pipeline_identity::canonical_sql(&registration.stream_ddl(&output)?)
         {
             return Err(DbError::Unsupported(format!(
-                "process function '{output_name}' differs from the catalog of the cluster in its \
-                 source, function id, `pipeline_state_id`, schemas, key, event-time columns \
-                 or state format; such a change needs a new checkpoint location"
+                "process function '{}' differs from the catalog of the cluster in its source, \
+                 function id, `pipeline_state_id`, schemas, key, event-time columns or state \
+                 format; such a change needs a new checkpoint location",
+                registration.output_name
             )));
         }
-        self.install_process_function(&registration)?;
+        self.publish_process_function(&registration, &[output])?;
         Ok(Some(ExecuteResult::Ddl(DdlInfo {
             statement_type: "CREATE STREAM".into(),
-            object_name: output_name.into(),
+            object_name: stream.into(),
             #[cfg(feature = "cluster")]
             topology_operation: None,
             applied: true,
@@ -79,6 +101,7 @@ impl LaminarDB {
 #[cfg(all(test, feature = "cluster"))]
 mod tests {
     use super::*;
+    use crate::process_function::named_output_tests::{triage_descriptor, Triage};
     use crate::process_function::tests::{descriptor, AccountActivity};
     use laminar_connectors::connector::DeliveryGuarantee;
     use laminar_core::cluster::control::{ClusterController, InMemoryKv};
@@ -110,6 +133,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_output_has_a_definition_that_binds_its_schema() {
+        let db = database().await;
+        db.register_native_process_function(
+            "activity",
+            "events",
+            triage_descriptor(),
+            Arc::new(Triage),
+        )
+        .await
+        .unwrap();
+        let statements = db.process_function_bootstrap_sql("activity").unwrap();
+        let [_, alerts, dead_letters] = &statements[..] else {
+            panic!("a definition for each output: {statements:?}");
+        };
+        let schema_sha256 = alerts.rsplit('\'').nth(1).unwrap();
+        let other_schema = alerts.replace(schema_sha256, &"0".repeat(64));
+        for changed in [&other_schema, dead_letters] {
+            let error = db
+                .create_bound_process_stream(changed, "activity_alerts")
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("differs from the catalog"),
+                "{error}"
+            );
+        }
+        let error = db
+            .register_native_process_function(
+                "activity_alerts",
+                "events",
+                descriptor(),
+                Arc::new(AccountActivity),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("already publishes 'activity_alerts'"),
+            "{error}"
+        );
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_catalog_definition_must_match_the_registered_state_contract() {
         let db = database().await;
         db.register_native_process_function(
@@ -120,7 +187,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let ddl = db.process_function_bootstrap_sql("activity").unwrap();
+        let [ddl] = db
+            .process_function_bootstrap_sql("activity")
+            .unwrap()
+            .try_into()
+            .unwrap();
         assert_eq!(laminar_sql::parse_streaming_sql(&ddl).unwrap().len(), 1);
         for changed in [
             format!("{ddl} WHERE amount > 0"),

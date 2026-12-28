@@ -12,6 +12,17 @@ of 0.47.0, which cannot read all of its state. The state continues.
   sources and sinks that are certified for it, such as Kafka to Kafka or Delta Lake. State, timers
   and the output in the sinks count every row that is not late once. After a failure, a source
   decides again which rows are late, and what a handler writes to another system can repeat.
+- Process functions: outputs besides the main one, in every mode. `named_outputs` in the manifest
+  declares up to 16 of them, each with its own schema. A handler returns their rows in
+  `Changes.named_outputs`, and each is a stream that a sink, a view or a query reads: the named output
+  `alerts` of the output `totals` is the stream `totals_alerts`.
+- Process functions: dead letters. With `record_error_policy = "dead_letter"` the rows and timers that
+  a handler reports a `RecordError` for go to the stream `<output>_dead_letter`, with the input
+  columns, the handler's message and the time. `late_row_policy = "dead_letter"` sends late rows there too. See
+  [the guide](python/laminardb_process/README.md#dead-letters).
+- Process functions: `ProcessHarness.take_output` returns the rows of a named output and the dead
+  letters in a unit test, and `GET /api/v1/process-functions` lists the streams of these outputs in
+  `side_outputs`.
 - MongoDB sink: `DECIMAL`, `DATE`, `BYTEA`, array, struct and map columns, with `write.mode=insert`
   and `write.mode=upsert`, in embedded, single-node server and cluster mode. A decimal is stored
   exactly, so one of more than 34 digits has to be cast. A nested value cannot be an upsert key.
@@ -25,6 +36,12 @@ of 0.47.0, which cannot read all of its state. The state continues.
   checkpoints (`timer_catch_up`), or makes a cluster recover. 0.47.0 reads the state that this release
   writes, except while such rows wait: to go back to it, let a checkpoint complete after the catch-up
   before you stop the pipeline.
+- Process functions: a manifest with named outputs or dead letters has version 3, which 0.47.0 does
+  not read. Every other manifest keeps version 2 and its digest, and the worker protocol is the same.
+  To add or remove an output, start the pipeline with a new checkpoint location.
+- Process functions, in Rust: `ProcessFunctionDescriptor` has `named_outputs` and `late_row_policy`,
+  `ProcessChanges` has `named_outputs`, and `ProcessFunctionInfo` has `side_output_names`.
+  `LaminarDB::process_function_bootstrap_sql` returns a statement for each output.
 
 ### Removed
 

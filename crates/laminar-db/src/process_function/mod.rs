@@ -22,7 +22,9 @@ use crate::error::DbError;
 mod batch_budget;
 mod call;
 mod catalog;
+mod dead_letter;
 mod descriptor;
+mod named_outputs;
 mod operator;
 mod registration;
 #[cfg(feature = "process-remote")]
@@ -38,20 +40,25 @@ mod channel_replay_tests;
 #[cfg(test)]
 mod each_activation;
 #[cfg(test)]
+pub(crate) mod named_output_tests;
+#[cfg(test)]
 mod replay_tests;
 
 #[cfg(feature = "benchmark-internals")]
 pub mod benchmark;
 
 pub use call::{
-    ActivationRows, DueTimers, KeyedRows, ProcessCall, ProcessChanges, RecordError, TimerChange,
-    TimerOperation,
+    ActivationRows, DueTimers, KeyedRows, NamedOutputRows, ProcessCall, ProcessChanges,
+    RecordError, TimerChange, TimerOperation,
 };
+pub use dead_letter::DEAD_LETTER_OUTPUT;
+pub(crate) use dead_letter::{DeadLetterOperator, DeadLetters};
 #[cfg(feature = "cluster")]
 pub use descriptor::manifests_sha256;
 pub use descriptor::MANIFEST_VERSION;
+pub use named_outputs::NamedOutput;
 pub(crate) use operator::{DroppedInputCounters, KeyedStateSize, ProcessFunctionOperator};
-pub(crate) use schema::canonical_fields;
+pub(crate) use schema::{canonical_fields, CanonicalField};
 
 pub(crate) const STATE_CODEC_VERSION: u32 = 4;
 /// The codec of a vnode frame that holds waiting rows. Releases before it cannot read such a frame.
@@ -81,6 +88,19 @@ pub enum RecordErrorPolicy {
     /// Drop the row, or the timer that fired, and count it. State, timers and output stay as they
     /// were.
     Skip,
+    /// Do the same, and write the row or the timer to the [`DEAD_LETTER_OUTPUT`].
+    DeadLetter,
+}
+
+/// What happens to a row that is older than the watermark, which the function never gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LateRowPolicy {
+    /// Drop and count it.
+    #[default]
+    Drop,
+    /// Do the same, and write it to the [`DEAD_LETTER_OUTPUT`].
+    DeadLetter,
 }
 
 /// Immutable, versioned binding for one process function.
@@ -105,6 +125,8 @@ pub struct ProcessFunctionDescriptor {
     pub event_time_column: String,
     /// UTC microsecond output timestamp column; output may not precede its activation.
     pub output_event_time_column: String,
+    /// Outputs that the handler can write besides the main one.
+    pub named_outputs: Vec<NamedOutput>,
     /// Columns of the state that the engine keeps for each key, all nullable. A key has state while
     /// one of them is not null.
     pub state_schema: SchemaRef,
@@ -114,6 +136,8 @@ pub struct ProcessFunctionDescriptor {
     pub limits: ProcessFunctionLimits,
     /// What a record error does.
     pub record_error_policy: RecordErrorPolicy,
+    /// What happens to a late row.
+    pub late_row_policy: LateRowPolicy,
 }
 
 /// Per-function bounds, enforced before accepting a handler response.
@@ -133,10 +157,11 @@ pub struct ProcessFunctionLimits {
     /// Maximum Arrow input bytes applied in one graph step. A larger delivery takes several
     /// steps; one row above this limit is an error.
     pub max_input_bytes: usize,
-    /// Maximum output rows returned by one handler call. Size it for `max_batch_rows`
-    /// activations.
+    /// Maximum rows returned by one handler call, over all its outputs. Size it for
+    /// `max_batch_rows` activations.
     pub max_output_rows: usize,
-    /// Maximum Arrow output bytes returned by one handler call. A slice counts its own rows.
+    /// Maximum Arrow bytes returned by one handler call, over all its outputs. A slice counts its
+    /// own rows.
     pub max_output_bytes: usize,
     /// Maximum timer callbacks in one graph step.
     pub max_timer_callbacks_per_step: usize,
@@ -187,8 +212,10 @@ pub(crate) enum ProcessHandler {
 /// Registered function and its input/output stream binding.
 #[derive(Clone, Debug)]
 pub struct ProcessFunctionInfo {
-    /// Output stream name.
+    /// Stream of the main output.
     pub output_name: String,
+    /// Streams of the named outputs, then that of the dead letters if the function writes them.
+    pub side_output_names: Vec<String>,
     /// Input source name.
     pub source_name: String,
     /// Validated immutable descriptor.

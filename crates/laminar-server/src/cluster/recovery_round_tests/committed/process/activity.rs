@@ -50,6 +50,8 @@ pub(in super::super) fn descriptor() -> ProcessFunctionDescriptor {
             ..ProcessFunctionLimits::default()
         },
         record_error_policy: laminar_db::process_function::RecordErrorPolicy::Fail,
+        late_row_policy: laminar_db::process_function::LateRowPolicy::Drop,
+        named_outputs: Vec::new(),
     }
 }
 

@@ -6,13 +6,15 @@ use axum::extract::State;
 use axum::Json;
 use serde::Serialize;
 
-use laminar_db::process_function::{ProcessRuntime, MANIFEST_VERSION};
+use laminar_db::process_function::ProcessRuntime;
 
 use super::state::AppState;
 
 #[derive(Serialize)]
 pub(super) struct ProcessFunctionResponse {
     output: String,
+    /// The streams of the function's named outputs and dead letters.
+    side_outputs: Vec<String>,
     source: String,
     function_id: String,
     pipeline_state_id: String,
@@ -31,6 +33,7 @@ pub(super) async fn list_process_functions(
         .process_functions()
         .into_iter()
         .map(|binding| {
+            let descriptor_version = binding.descriptor.manifest_version();
             let (runtime, handler_function) = match binding.descriptor.runtime {
                 ProcessRuntime::NativeRust => ("native_rust", None),
                 ProcessRuntime::RemoteRust => ("remote_rust", None),
@@ -40,10 +43,11 @@ pub(super) async fn list_process_functions(
             };
             ProcessFunctionResponse {
                 output: binding.output_name,
+                side_outputs: binding.side_output_names,
                 source: binding.source_name,
                 function_id: binding.descriptor.function_id,
                 pipeline_state_id: binding.descriptor.pipeline_state_id,
-                descriptor_version: MANIFEST_VERSION,
+                descriptor_version,
                 implementation_digest: binding.descriptor.implementation_digest,
                 runtime,
                 handler_function,

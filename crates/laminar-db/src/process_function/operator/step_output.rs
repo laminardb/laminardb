@@ -6,41 +6,58 @@ use arrow::datatypes::SchemaRef;
 
 use crate::error::DbError;
 use crate::process_function::batch_budget::BatchBudget;
-use crate::process_function::ProcessFunctionDescriptor;
+use crate::process_function::ProcessFunctionLimits;
 
-/// Collects the output of the calls that finish in one pass over the operator. A merged batch stays
-/// within the limits of one call.
+/// Collects the output of the calls that finish in one pass over the operator.
 pub(super) struct StepOutput {
+    pub(super) main: MergedRows,
+    /// The declared named outputs, in the order of the descriptor.
+    pub(super) named: Vec<MergedRows>,
+    /// Set if the function writes dead letters.
+    pub(super) dead_letters: Option<MergedRows>,
+}
+
+impl StepOutput {
+    /// Append dead letters, which do not count against the limits of a call: a record that fails
+    /// must not stop the pipeline for its size.
+    pub(super) fn append_dead_letters(&mut self, letters: RecordBatch) -> Result<(), DbError> {
+        let output = self.dead_letters.as_mut().ok_or_else(|| {
+            DbError::PipelineTerminal("the process function has no dead-letter output".into())
+        })?;
+        let size = output.group_size.measure(&letters);
+        output.append(letters, size)
+    }
+}
+
+/// Rows of one output. A merged batch stays within the limits of one call, unless a single batch of
+/// dead letters is over them.
+pub(super) struct MergedRows {
     schema: SchemaRef,
     merged: Vec<RecordBatch>,
     group: Vec<RecordBatch>,
     group_size: BatchBudget,
 }
 
-impl StepOutput {
-    pub(super) fn new(descriptor: &ProcessFunctionDescriptor) -> Self {
+impl MergedRows {
+    pub(super) fn new(schema: SchemaRef, limits: &ProcessFunctionLimits) -> Self {
         Self {
-            schema: descriptor.output_schema.clone(),
+            schema,
             merged: Vec::new(),
             group: Vec::new(),
-            group_size: BatchBudget::call_output(&descriptor.limits),
+            group_size: BatchBudget::call_output(limits),
         }
     }
 
-    /// Append the output of one call, which `size` was charged for.
-    pub(super) fn append_call(
-        &mut self,
-        output: Option<RecordBatch>,
-        size: BatchBudget,
-    ) -> Result<(), DbError> {
-        let Some(output) = output.filter(|output| output.num_rows() != 0) else {
+    /// Append rows of one call, which `size` was charged for.
+    pub(super) fn append(&mut self, rows: RecordBatch, size: BatchBudget) -> Result<(), DbError> {
+        if rows.num_rows() == 0 {
             return Ok(());
-        };
+        }
         if !self.group_size.try_absorb(&size) {
             self.merge_group()?;
             self.group_size = size;
         }
-        self.group.push(output);
+        self.group.push(rows);
         Ok(())
     }
 

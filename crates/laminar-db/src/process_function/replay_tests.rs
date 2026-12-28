@@ -17,11 +17,12 @@ use laminar_connectors::error::ConnectorError;
 use laminar_connectors::registry::ConnectorRegistry;
 
 use super::each_activation::{Activation, EachActivation, Proposal};
+use super::named_output_tests::{alerts, letters, subscribe, Letter};
 use super::tests::{
     descriptor, input_batch, received_rows, rename_state, wait_for_fault, wait_until, SlowTicks,
     TICK_US,
 };
-use super::ProcessFunctionDescriptor;
+use super::{LateRowPolicy, ProcessFunctionDescriptor};
 use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::{DbError, LaminarDB};
 
@@ -414,22 +415,25 @@ async fn a_changed_handler_continues_the_committed_state() {
         factor: 2,
     });
 
-    let refused = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
-    let mut other_state = upgraded.clone();
-    other_state.state_schema = rename_state(&other_state.state_schema);
-    refused
-        .register_native_process_function(
-            "activity",
-            "events",
-            other_state,
-            Arc::clone(&handler) as _,
-        )
-        .await
-        .unwrap();
-    let error = refused.start().await.unwrap_err();
-    assert!(error.to_string().contains("identity"), "{error}");
-    let _ = refused.shutdown().await;
-    drop(refused);
+    let other_state = ProcessFunctionDescriptor {
+        state_schema: rename_state(&upgraded.state_schema),
+        ..upgraded.clone()
+    };
+    let other_output = ProcessFunctionDescriptor {
+        named_outputs: vec![alerts()],
+        ..upgraded.clone()
+    };
+    for changed in [other_state, other_output] {
+        let refused = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
+        let handler = Arc::clone(&handler) as _;
+        refused
+            .register_native_process_function("activity", "events", changed, handler)
+            .await
+            .unwrap();
+        let error = refused.start().await.unwrap_err();
+        assert!(error.to_string().contains("identity"), "{error}");
+        let _ = refused.shutdown().await;
+    }
 
     let second = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
     second
@@ -444,6 +448,47 @@ async fn a_changed_handler_continues_the_committed_state() {
     probe.available.store(2, Ordering::Release);
     assert_eq!(next_total(&mut portal).await, 160);
     second.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_covers_late_rows_once_their_dead_letters_are_published() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut probe = Probe::new(SourceConsistency::Replayable);
+    // A batch of late rows alone moves the source's cursor as well.
+    Arc::get_mut(&mut probe).unwrap().batches[1] = input_batch(&[("a", 50, 1_000)]);
+    let start = async || {
+        let db = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
+        let binding = ProcessFunctionDescriptor {
+            late_row_policy: LateRowPolicy::DeadLetter,
+            ..binding()
+        };
+        let handler = Arc::new(Sum {
+            probe: Arc::clone(&probe),
+            factor: 1,
+        });
+        db.register_native_process_function("activity", "events", binding, handler)
+            .await
+            .unwrap();
+        db.start().await.unwrap();
+        db
+    };
+    let first = start().await;
+    let mut activity = subscribe(&first, "activity").await;
+    let mut dead_letters = subscribe(&first, "activity_dead_letter").await;
+    probe.available.store(1, Ordering::Release);
+    assert_eq!(next_total(&mut activity).await, 60);
+    probe.available.store(2, Ordering::Release);
+    let late = letters(&received_rows(&mut dead_letters, 1).await);
+    assert_eq!(late, [Letter::late_row("a", 50, 1_000)]);
+    assert!(first.checkpoint().await.unwrap().success);
+    first.shutdown().await.unwrap();
+    drop((activity, dead_letters, first));
+
+    let second = start().await;
+    assert!(second.checkpoint().await.unwrap().success);
+    second.shutdown().await.unwrap();
+    assert_eq!(probe.starts.lock().as_slice(), &[0, 2]);
+    assert_eq!(probe.amounts.lock().as_slice(), &[60]);
 }
 
 /// Batches of which the second makes `ticks` timers of key `a` due, one after the other.

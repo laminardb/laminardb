@@ -115,17 +115,12 @@ impl LaminarDB {
         )
         .await?;
         for registration in self.connector_manager.lock().process_functions().values() {
-            if self
-                .catalog
-                .get_stream_entry(&registration.output_name)
-                .is_none()
-            {
-                continue;
-            }
-            resolved.schemas.insert(
-                registration.output_name.clone(),
-                Arc::clone(&registration.descriptor.output_schema),
-            );
+            let streams = registration.output_streams();
+            let in_catalog =
+                streams.filter(|stream| self.catalog.get_stream_entry(&stream.name).is_some());
+            resolved
+                .schemas
+                .extend(in_catalog.map(|stream| (stream.name, stream.schema)));
         }
         let mut connectors = BTreeMap::new();
         let mut source_input_modes = BTreeMap::new();

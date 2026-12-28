@@ -12,7 +12,7 @@ from .calls import (
     RecordError,
     TimerChange,
 )
-from .function import Limits, ProcessFunction
+from .function import Limits, NamedOutput, ProcessFunction
 
 __all__ = [
     "ActivationRows",
@@ -20,6 +20,7 @@ __all__ = [
     "DueTimers",
     "KeyedRows",
     "Limits",
+    "NamedOutput",
     "ProcessFunction",
     "RecordError",
     "TimerChange",

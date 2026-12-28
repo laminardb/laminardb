@@ -1698,7 +1698,7 @@ impl PipelineCallback for MockCallback {
     }
 
     fn filter_late_rows(
-        &self,
+        &mut self,
         _source_name: &str,
         batch: &RecordBatch,
     ) -> Result<Option<RecordBatch>, CycleError> {
@@ -11686,7 +11686,7 @@ impl PipelineCallback for HeadroomCallback {
             .reconcile_source_input_channels(source_name, input_channels)
     }
     fn filter_late_rows(
-        &self,
+        &mut self,
         s: &str,
         b: &RecordBatch,
     ) -> Result<Option<RecordBatch>, CycleError> {

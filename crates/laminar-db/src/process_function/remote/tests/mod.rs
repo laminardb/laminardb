@@ -20,9 +20,9 @@ use super::{manifest_sha256, max_message_bytes, RemoteProcessClient, RustReferen
 use crate::error::DbError;
 use crate::process_function::each_activation::{Activation, EachActivation, Proposal};
 use crate::process_function::{
-    ActivationRows, DueTimers, KeyedRows, NativeProcessFunction, ProcessCall, ProcessChanges,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
-    TimerChange, TimerOperation,
+    ActivationRows, DueTimers, KeyedRows, LateRowPolicy, NamedOutput, NativeProcessFunction,
+    ProcessCall, ProcessChanges, ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime,
+    RecordErrorPolicy, TimerChange, TimerOperation,
 };
 
 mod python;
@@ -63,6 +63,12 @@ fn descriptor() -> ProcessFunctionDescriptor {
         timer_names: vec!["flush".into()],
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Skip,
+        late_row_policy: LateRowPolicy::Drop,
+        named_outputs: vec![NamedOutput {
+            name: "unchanged".into(),
+            schema: numbered("total"),
+            event_time_column: "ts".into(),
+        }],
     }
 }
 
@@ -121,11 +127,17 @@ impl EachActivation for Accumulate {
         ];
         let row = RecordBatch::try_new(numbered("total"), columns).unwrap();
         let at_us = activation.event_time_us + 100;
+        let (output, named_output) = if amount == 0 {
+            (Vec::new(), vec![("unchanged", row)])
+        } else {
+            (vec![row; 2], Vec::new())
+        };
         Ok(Proposal {
-            output: vec![row; if amount == 0 { 0 } else { 2 }],
+            output,
+            named_output,
             state: Some(Some(total)),
             timers: vec![("flush", TimerOperation::Set { at_us })],
-            error: None,
+            ..Proposal::default()
         })
     }
 }
@@ -149,6 +161,11 @@ async fn assert_accumulates(client: &RemoteProcessClient) {
     let changes = client.invoke(&call).await.unwrap();
     let output = [(0, 3), (0, 3), (3, 7), (3, 7)].map(|(row, total)| (row, Some(total)));
     assert_eq!(numbers(changes.output.as_ref(), 1), output);
+    let [unchanged] = &changes.named_outputs[..] else {
+        panic!("one named output: {:?}", changes.named_outputs);
+    };
+    assert_eq!(unchanged.name, "unchanged");
+    assert_eq!(numbers(Some(&unchanged.rows), 1), [(1, Some(10))]);
     let state = [(0, 3), (1, 10), (3, 7)].map(|(row, total)| (row, Some(total)));
     assert_eq!(numbers(changes.state.as_ref(), 0), state);
     let set = |activation| TimerChange {
@@ -348,8 +365,11 @@ fn a_message_holds_everything_that_the_limits_allow() {
         max_batch_rows: 4,
         ..ProcessFunctionLimits::default()
     };
+    let with_named_output = max_message_bytes(&descriptor);
+    descriptor.named_outputs.clear();
     // Nine bytes for the null of an integer in each of the four rows.
     assert_eq!(max_message_bytes(&descriptor), 1_084_672 + 36);
+    assert_eq!(with_named_output, 1_084_672 + 36 + 512 * 1_024);
     descriptor.limits.max_state_bytes = usize::MAX;
     assert_eq!(max_message_bytes(&descriptor), i32::MAX as usize);
 }

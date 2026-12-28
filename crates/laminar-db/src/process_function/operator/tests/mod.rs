@@ -1,5 +1,7 @@
 //! One operator behaves the same with a native handler and with a worker.
 
+mod named_outputs;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,10 +13,12 @@ use super::{DroppedInputCounters, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator_graph::{GraphExecutionMode, GraphOperator, InputFrontier, OperatorCheckpoint};
 use crate::process_function::each_activation::{Activation, EachActivation, Proposal};
+use crate::process_function::named_output_tests::alerts;
 use crate::process_function::tests::{activity_rows, descriptor, input_batch, output_row, totals};
 use crate::process_function::{
-    ActivationRows, NativeProcessFunction, ProcessCall, ProcessChanges, ProcessFunctionDescriptor,
-    ProcessFunctionLimits, RecordError, RecordErrorPolicy, TimerChange, TimerOperation,
+    ActivationRows, NamedOutputRows, NativeProcessFunction, ProcessCall, ProcessChanges,
+    ProcessFunctionDescriptor, ProcessFunctionLimits, RecordError, RecordErrorPolicy, TimerChange,
+    TimerOperation, DEAD_LETTER_OUTPUT,
 };
 
 const SECOND_US: i64 = 1_000_000;
@@ -46,7 +50,7 @@ impl EachActivation for Ticking {
                 .map(|at_us| ("tick", TimerOperation::Set { at_us }))
                 .into_iter()
                 .collect(),
-            error: None,
+            ..Proposal::default()
         })
     }
 }
@@ -76,16 +80,20 @@ struct Subject {
     operator: ProcessFunctionOperator,
     dropped: DroppedInputCounters,
     published_ms: i64,
+    /// What the operator wrote to each named output, then to the dead letters.
+    side_output: Vec<Vec<RecordBatch>>,
 }
 
 impl Subject {
     fn new(runtime: &'static str, mut operator: ProcessFunctionOperator) -> Self {
         let dropped = count_dropped_input(&mut operator);
+        let output_count = operator.descriptor.side_outputs("").count();
         Self {
             runtime,
             operator,
             dropped,
             published_ms: i64::MIN,
+            side_output: vec![Vec::new(); output_count],
         }
     }
 
@@ -100,6 +108,10 @@ impl Subject {
             .operator
             .process_with_frontiers(&[batches], &[frontier])
             .await?;
+        let side_output = self.operator.take_side_output();
+        for (rows, more) in self.side_output.iter_mut().zip(side_output) {
+            rows.extend(more);
+        }
         let published_us = self.published_ms.saturating_mul(1_000);
         let is_on_time = event_times(&output).iter().all(|at| *at >= published_us);
         assert!(is_on_time, "{}: behind {published_us}", self.runtime);
@@ -912,7 +924,7 @@ impl EachActivation for Fussy {
             output: vec![output],
             state: Some(Some(total)),
             timers: vec![("tick", TimerOperation::Set { at_us: SECOND_US })],
-            error: None,
+            ..Proposal::default()
         })
     }
 }
@@ -1048,6 +1060,20 @@ fn malformed_changes() -> Vec<(&'static str, ProcessChanges)> {
         ..ProcessChanges::default()
     };
     let amounts = input_batch(&[("a", 1, 0)]).project(&[1]).unwrap();
+    let alert = |at_us| ("alerts", input_batch(&[("a", 1, at_us)]));
+    let named = |outputs: Vec<(&str, RecordBatch)>, output: Option<ActivationRows>| {
+        let outputs = outputs.into_iter();
+        ProcessChanges {
+            output,
+            named_outputs: outputs
+                .map(|(name, rows)| NamedOutputRows {
+                    name: name.into(),
+                    rows: ActivationRows::new(rows, vec![0]),
+                })
+                .collect(),
+            ..ProcessChanges::default()
+        }
+    };
     vec![
         ("2 state rows for 3 activations", state(states(2), None)),
         ("0 state rows for 3 activations", state(states(0), None)),
@@ -1059,8 +1085,8 @@ fn malformed_changes() -> Vec<(&'static str, ProcessChanges)> {
         ("state for activation 1", state(states(2), Some(vec![1, 1]))),
         ("state for activation 3", state(states(1), Some(vec![3]))),
         (
-            "state with column Field { \"amount\": Int64 }",
-            state(amounts, Some(vec![0])),
+            "state rows with column Field { \"amount\": Int64 }",
+            state(amounts.clone(), Some(vec![0])),
         ),
         ("output for activation 1", output(0, vec![2, 1])),
         (
@@ -1069,6 +1095,29 @@ fn malformed_changes() -> Vec<(&'static str, ProcessChanges)> {
         ),
         ("before the time of its activation", output(-1, vec![0])),
         ("output budget exceeded", output(0, vec![0; 5])),
+        (
+            "output budget exceeded",
+            named(vec![alert(0)], output(0, vec![0; 4]).output),
+        ),
+        (
+            "before the time of its activation",
+            named(vec![alert(-1)], None),
+        ),
+        (
+            "alerts rows with column Field { \"amount\": Int64 }",
+            named(vec![("alerts", amounts)], None),
+        ),
+        (
+            "output 'alerts' twice",
+            named(vec![alert(0), alert(0)], None),
+        ),
+        (
+            "output 'dead_letter' twice, or did not declare it",
+            named(
+                vec![(DEAD_LETTER_OUTPUT, input_batch(&[("a", 1, 0)]))],
+                None,
+            ),
+        ),
         (
             "timers for activation 0",
             timers(&[(1, "tick"), (0, "tick")]),
@@ -1082,10 +1131,13 @@ fn malformed_changes() -> Vec<(&'static str, ProcessChanges)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_result_stops_the_pipeline_without_applying_any_of_it() {
-    let binding = ticking_descriptor(ProcessFunctionLimits {
-        max_output_rows: 4,
-        ..ProcessFunctionLimits::default()
-    });
+    let binding = ProcessFunctionDescriptor {
+        named_outputs: vec![alerts()],
+        ..ticking_descriptor(ProcessFunctionLimits {
+            max_output_rows: 4,
+            ..ProcessFunctionLimits::default()
+        })
+    };
     let rows = [("a", 1, 0), ("b", 1, 0), ("a", 1, 0)];
     for (reason, changes) in malformed_changes() {
         let handler = Arc::new(Proposing(changes));

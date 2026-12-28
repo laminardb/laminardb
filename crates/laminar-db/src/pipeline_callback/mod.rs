@@ -4,6 +4,7 @@
 mod backpressure;
 mod checkpoint_publication;
 mod checkpoint_tail;
+mod late_rows;
 mod state_capture;
 
 #[cfg(feature = "cluster")]
@@ -30,7 +31,7 @@ use laminar_core::checkpoint::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::db::{filter_late_rows, SourceWatermarkState};
+use crate::db::SourceWatermarkState;
 use crate::error::DbError;
 #[cfg(feature = "cluster")]
 use crate::operator_graph::ShuffleAlignmentOutcome;
@@ -51,24 +52,6 @@ enum SinkFilterDispatch {
     Compiled(Arc<dyn PhysicalExpr>),
     Rejected,
     None,
-}
-
-/// Bridges the coordinator to the rest of the database (sinks, watermarks, checkpoints).
-// Throttled WARN so silent watermark drops are diagnosable.
-fn warn_late_drops(source: &str, column: &str, watermark_ms: i64, dropped: usize) {
-    static THROTTLE: crate::log_throttle::LogThrottle =
-        crate::log_throttle::LogThrottle::every(Duration::from_secs(10));
-    if !THROTTLE.allow() {
-        return;
-    }
-    tracing::warn!(
-        source,
-        time_column = column,
-        watermark_ms,
-        dropped,
-        "dropping rows older than the event-time watermark; a future-dated \
-         timestamp can advance the watermark and starve the stream"
-    );
 }
 
 async fn await_sink_publication_until<T>(
@@ -963,6 +946,7 @@ impl FollowerTailState {
     }
 }
 
+/// Bridges the coordinator to the rest of the database (sinks, watermarks, checkpoints).
 #[allow(clippy::struct_excessive_bools)] // config/state flags, not a state machine
 pub(crate) struct ConnectorPipelineCallback {
     pub(crate) graph: crate::operator_graph::OperatorGraph,
@@ -5082,59 +5066,11 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
     }
 
     fn filter_late_rows(
-        &self,
+        &mut self,
         source_name: &str,
         batch: &RecordBatch,
     ) -> Result<Option<RecordBatch>, crate::pipeline::CycleError> {
-        if let Some(wm_state) = self.watermark_states.get(source_name) {
-            // Processing-time watermarks are wall-clock; filtering would drop every real row.
-            if wm_state.generator.is_processing_time() {
-                return Ok(Some(batch.clone()));
-            }
-            // The source frontier closes its own windows and join input. The pipeline frontier
-            // is also a floor because an idle source may resume after the other inputs advanced.
-            let current_wm = wm_state.generator.current_watermark().max(
-                self.pipeline_watermark
-                    .load(std::sync::atomic::Ordering::Acquire),
-            );
-            #[cfg(feature = "cluster")]
-            let current_wm = self.cluster_controller.as_ref().map_or(current_wm, |_| {
-                self.decision_bound_source_admission_floor(source_name, current_wm)
-            });
-            if current_wm > i64::MIN {
-                let before = batch.num_rows();
-                // Null timestamps are data-quality, not lateness â€” count separately.
-                let null_ts = batch
-                    .column_by_name(&wm_state.column)
-                    .map_or(0, |c| c.null_count());
-                match filter_late_rows(batch, &wm_state.column, current_wm) {
-                    Ok(out) => {
-                        let after = out.as_ref().map_or(0, arrow_array::RecordBatch::num_rows);
-                        let dropped = before.saturating_sub(after);
-                        let late = dropped.saturating_sub(null_ts);
-                        if null_ts > 0 {
-                            self.prom
-                                .events_null_timestamp
-                                .inc_by(u64::try_from(null_ts).unwrap_or(u64::MAX));
-                        }
-                        if late > 0 {
-                            self.prom
-                                .events_dropped
-                                .inc_by(u64::try_from(late).unwrap_or(u64::MAX));
-                            warn_late_drops(source_name, &wm_state.column, current_wm, late);
-                        }
-                        return Ok(out);
-                    }
-                    Err(e) => {
-                        return Err(crate::pipeline::CycleError::Recovery(format!(
-                            "source '{source_name}' late-row preparation failed for column '{}': {e}",
-                            wm_state.column
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(Some(batch.clone()))
+        self.split_late_rows(source_name, batch)
     }
 
     fn current_watermark(&self) -> i64 {

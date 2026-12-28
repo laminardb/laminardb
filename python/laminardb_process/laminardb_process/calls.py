@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 import pyarrow as pa
 
@@ -70,3 +70,5 @@ class Changes:
     a key counts."""
     timers: Sequence[TimerChange] = ()
     errors: Sequence[RecordError] = ()
+    named_outputs: Mapping[str, ActivationRows] = field(default_factory=dict)
+    """Rows for the outputs that the function declares in ``named_outputs``, by their names."""

@@ -7,13 +7,15 @@ use serde::{Deserialize, Serialize};
 
 use super::schema::{schema_from_canonical_fields, CanonicalField};
 use super::{
-    canonical_fields, ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime,
-    RecordErrorPolicy, STATE_CODEC_VERSION,
+    canonical_fields, LateRowPolicy, NamedOutput, ProcessFunctionDescriptor, ProcessFunctionLimits,
+    ProcessRuntime, RecordErrorPolicy, STATE_CODEC_VERSION,
 };
 use crate::error::DbError;
 
-/// Version of the canonical manifest that [`ProcessFunctionDescriptor::to_manifest_json`] writes.
-pub const MANIFEST_VERSION: u32 = 2;
+/// Latest version of the canonical manifest, which a function with named outputs or dead letters has.
+pub const MANIFEST_VERSION: u32 = 3;
+/// The version of every other function, which the workers of release 0.47 can read.
+const ONE_OUTPUT_MANIFEST_VERSION: u32 = 2;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// Version of the worker protocol in `proto/process_worker.proto`.
 const PROTOCOL_VERSION: u32 = 2;
@@ -41,10 +43,45 @@ struct Manifest {
     partitioning_abi: u16,
     event_time_column: String,
     output_event_time_column: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    named_outputs: Vec<NamedOutputContract>,
     record_error_policy: RecordErrorPolicy,
+    #[serde(default, skip_serializing_if = "drops_late_rows")]
+    late_row_policy: LateRowPolicy,
     state_schema: Vec<CanonicalField>,
     timer_names: Vec<String>,
     limits: ProcessFunctionLimits,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde's signature.
+fn drops_late_rows(policy: &LateRowPolicy) -> bool {
+    *policy == LateRowPolicy::Drop
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NamedOutputContract {
+    name: String,
+    schema: Vec<CanonicalField>,
+    event_time_column: String,
+}
+
+impl NamedOutputContract {
+    fn from_output(output: &NamedOutput) -> Result<Self, DbError> {
+        Ok(Self {
+            name: output.name.clone(),
+            schema: canonical_fields(&output.schema)?,
+            event_time_column: output.event_time_column.clone(),
+        })
+    }
+
+    fn into_output(self) -> Result<NamedOutput, DbError> {
+        Ok(NamedOutput {
+            name: self.name,
+            schema: schema_from_canonical_fields(self.schema)?,
+            event_time_column: self.event_time_column,
+        })
+    }
 }
 
 /// What stored state depends on. A new version of a function that changes nothing here continues
@@ -73,7 +110,7 @@ impl Manifest {
             }
         };
         Ok(Self {
-            version: MANIFEST_VERSION,
+            version: descriptor.manifest_version(),
             protocol_version: PROTOCOL_VERSION,
             runtime: runtime.into(),
             function_id: descriptor.function_id.clone(),
@@ -86,7 +123,13 @@ impl Manifest {
             partitioning_abi: PARTITIONING_ABI_VERSION,
             event_time_column: descriptor.event_time_column.clone(),
             output_event_time_column: descriptor.output_event_time_column.clone(),
+            named_outputs: descriptor
+                .named_outputs
+                .iter()
+                .map(NamedOutputContract::from_output)
+                .collect::<Result<_, _>>()?,
             record_error_policy: descriptor.record_error_policy,
+            late_row_policy: descriptor.late_row_policy,
             state_schema: canonical_fields(&descriptor.state_schema)?,
             timer_names: descriptor.timer_names.clone(),
             limits: descriptor.limits,
@@ -133,14 +176,36 @@ impl Manifest {
             state_schema: schema_from_canonical_fields(self.state_schema)?,
             timer_names: self.timer_names,
             limits: self.limits,
+            named_outputs: self
+                .named_outputs
+                .into_iter()
+                .map(NamedOutputContract::into_output)
+                .collect::<Result<_, _>>()?,
             record_error_policy: self.record_error_policy,
+            late_row_policy: self.late_row_policy,
         };
+        if self.version != descriptor.manifest_version() {
+            return Err(DbError::InvalidOperation(format!(
+                "a process manifest has version {MANIFEST_VERSION} exactly when its function has \
+                 named outputs or dead letters"
+            )));
+        }
         super::operator::validate_descriptor(&descriptor)?;
         Ok(descriptor)
     }
 }
 
 impl ProcessFunctionDescriptor {
+    /// Version of the manifest that [`Self::to_manifest_json`] writes.
+    #[must_use]
+    pub fn manifest_version(&self) -> u32 {
+        if self.named_outputs.is_empty() && !self.writes_dead_letters() {
+            ONE_OUTPUT_MANIFEST_VERSION
+        } else {
+            MANIFEST_VERSION
+        }
+    }
+
     /// Encode the validated function contract as canonical UTF-8 JSON, the form that packages and
     /// workers exchange.
     ///
@@ -174,10 +239,10 @@ impl ProcessFunctionDescriptor {
             DbError::InvalidOperation(format!("decode process manifest: {error}"))
         };
         let ManifestVersion { version } = serde_json::from_slice(bytes).map_err(decode_error)?;
-        if version != MANIFEST_VERSION {
+        if !(ONE_OUTPUT_MANIFEST_VERSION..=MANIFEST_VERSION).contains(&version) {
             return Err(DbError::Unsupported(format!(
-                "process manifest version {version} is not supported; this release reads version \
-                 {MANIFEST_VERSION}"
+                "process manifest version {version} is not supported; this release reads versions \
+                 {ONE_OUTPUT_MANIFEST_VERSION} and {MANIFEST_VERSION}"
             )));
         }
         serde_json::from_slice::<Manifest>(bytes)
@@ -220,4 +285,25 @@ pub fn manifests_sha256<'a>(
         .collect::<Result<BTreeMap<_, _>, DbError>>()?;
     canonical_json_sha256(&(super::WAITING_ROWS_CODEC_VERSION, manifests))
         .map_err(|error| DbError::InvalidOperation(format!("encode process manifests: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use crate::process_function::tests::descriptor;
+
+    /// Workers compare the manifest's digest, and checkpoints and catalogs hold the state contract's.
+    #[test]
+    fn a_function_with_one_output_keeps_the_digests_of_release_0_47() {
+        let manifest = Sha256::digest(descriptor().to_manifest_json().unwrap());
+        assert_eq!(
+            format!("{manifest:x}"),
+            "8a976a0ed8f332a55e37664ff6bcd20989e20c91781e11a07cc61200b7a80d31"
+        );
+        assert_eq!(
+            descriptor().state_contract_sha256().unwrap(),
+            "dfdc7f3cd80b828ef75fc31612b8657bc6fe3191a57cdf5c0549b3ab57643f92"
+        );
+    }
 }

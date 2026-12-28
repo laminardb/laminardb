@@ -39,11 +39,15 @@ mod cold_metrics;
 mod input_admission;
 mod process;
 mod seeding;
+mod source_nodes;
 mod state_restore;
 mod views;
 
 #[cfg(test)]
 use input_admission::retained_input_bytes;
+#[cfg(test)]
+use source_nodes::SourcePassthrough;
+use source_nodes::SourceRoute;
 #[cfg(feature = "cluster")]
 mod execution_poison;
 #[cfg(feature = "cluster")]
@@ -400,6 +404,12 @@ pub(crate) trait GraphOperator: Send {
             .map(|frontier| frontier.watermark_or_min())
             .collect();
         self.process(inputs, &watermarks).await
+    }
+
+    /// The rows of the last step for each of the node's side outputs. A node has some only when it
+    /// was registered with them.
+    fn take_side_output(&mut self) -> Vec<Vec<RecordBatch>> {
+        Vec::new()
     }
 
     /// Transfer partition-aware frames while retaining their unpublished bookkeeping changes.
@@ -792,6 +802,9 @@ struct GraphNode {
     capability: OperatorCapability,
     input_port_count: usize,
     output_routes: Vec<(usize, u8)>,
+    /// The nodes that publish the operator's side outputs, in the order of
+    /// [`GraphOperator::take_side_output`].
+    side_outputs: Vec<usize>,
     /// An input's frontier changed since this node last passed its own on.
     frontier_pending: bool,
     removed: bool,
@@ -813,9 +826,16 @@ impl GraphNode {
             capability,
             input_port_count,
             output_routes: Vec::new(),
+            side_outputs: Vec::new(),
             frontier_pending: false,
             removed: false,
         }
+    }
+
+    /// Every node and port that this node hands output to.
+    fn targets(&self) -> impl Iterator<Item = (usize, u8)> + '_ {
+        let side_outputs = self.side_outputs.iter().map(|&node| (node, 0));
+        self.output_routes.iter().copied().chain(side_outputs)
     }
 
     fn replace_operator(&mut self, operator: Box<dyn GraphOperator>) {
@@ -835,39 +855,6 @@ impl GraphNode {
 struct GraphEdge {
     source: usize,
     target: usize,
-}
-
-#[derive(Clone, Copy)]
-enum SourceBatchView {
-    Visible,
-    Positioned,
-}
-
-struct SourceRoute {
-    name: Arc<str>,
-    node_id: usize,
-    view: SourceBatchView,
-}
-
-struct SourcePassthrough;
-
-#[async_trait]
-impl GraphOperator for SourcePassthrough {
-    fn cluster_capability(&self) -> OperatorCapability {
-        OperatorCapability::fixed(OperatorImplementation::SourcePassthrough)
-    }
-
-    async fn process(
-        &mut self,
-        inputs: &[Vec<RecordBatch>],
-        _watermarks: &[i64],
-    ) -> Result<Vec<RecordBatch>, DbError> {
-        Ok(inputs.first().cloned().unwrap_or_default())
-    }
-
-    fn checkpoint(&mut self) -> Result<Option<OperatorCheckpoint>, DbError> {
-        Ok(None)
-    }
 }
 
 struct TombstonedOperator;
@@ -1106,6 +1093,7 @@ pub(crate) struct OperatorGraph {
     cycle_any_deferred: bool,
     source_map: FxHashMap<Arc<str>, usize>,
     positioned_source_map: FxHashMap<Arc<str>, usize>,
+    late_source_map: FxHashMap<Arc<str>, usize>,
     source_list: Vec<SourceRoute>,
     source_node_ids: FxHashSet<usize>,
     output_map: FxHashMap<Arc<str>, usize>,
@@ -1236,6 +1224,7 @@ impl OperatorGraph {
             cycle_any_deferred: false,
             source_map: FxHashMap::default(),
             positioned_source_map: FxHashMap::default(),
+            late_source_map: FxHashMap::default(),
             source_list: Vec::new(),
             source_node_ids: FxHashSet::default(),
             output_map: FxHashMap::default(),
@@ -1615,7 +1604,7 @@ impl OperatorGraph {
             }
         }
         while let Some(node_id) = pending.pop_front() {
-            for &(target, _) in &self.nodes[node_id].output_routes {
+            for (target, _) in self.nodes[node_id].targets() {
                 if !self.nodes[target].removed && drain.insert(target) {
                     pending.push_back(target);
                 }
@@ -2115,33 +2104,6 @@ impl OperatorGraph {
                 .push(ManagedStateAccountingSnapshot::default());
             id
         }
-    }
-
-    fn ensure_source_node(&mut self, table_name: &str) -> usize {
-        if let Some(&id) = self.source_map.get(table_name) {
-            return id;
-        }
-        let name: Arc<str> = Arc::from(table_name);
-        let node_id = self.allocate_node(GraphNode::new(
-            Arc::clone(&name),
-            Box::new(SourcePassthrough),
-            1,
-        ));
-        self.source_map.insert(name, node_id);
-        self.source_node_ids.insert(node_id);
-        node_id
-    }
-
-    fn ensure_positioned_source_node(&mut self, table_name: &str) -> usize {
-        if let Some(&id) = self.positioned_source_map.get(table_name) {
-            return id;
-        }
-        let source_name: Arc<str> = Arc::from(table_name);
-        let node_name: Arc<str> = Arc::from(format!("__positioned_source::{table_name}"));
-        let node_id = self.allocate_node(GraphNode::new(node_name, Box::new(SourcePassthrough), 1));
-        self.positioned_source_map.insert(source_name, node_id);
-        self.source_node_ids.insert(node_id);
-        node_id
     }
 
     fn insert_filter_node(&mut self, name: &str, filter_sql: String, source_id: usize) -> usize {
@@ -2946,6 +2908,7 @@ impl OperatorGraph {
             self.nodes[id].removed = true;
             self.nodes[id].replace_operator(Box::new(TombstonedOperator));
             self.nodes[id].output_routes.clear();
+            self.nodes[id].side_outputs.clear();
             for port_buf in &mut self.input_bufs[id] {
                 port_buf.clear();
             }
@@ -3052,24 +3015,7 @@ impl OperatorGraph {
         #[cfg(feature = "cluster")]
         self.compute_cluster_routing();
 
-        self.source_list.clear();
-        self.source_list
-            .extend(self.source_map.iter().map(|(name, node_id)| SourceRoute {
-                name: Arc::clone(name),
-                node_id: *node_id,
-                view: SourceBatchView::Visible,
-            }));
-        self.source_list
-            .extend(
-                self.positioned_source_map
-                    .iter()
-                    .map(|(name, node_id)| SourceRoute {
-                        name: Arc::clone(name),
-                        node_id: *node_id,
-                        view: SourceBatchView::Positioned,
-                    }),
-            );
-
+        self.list_source_routes();
         self.output_node_ids.clear();
         self.output_node_ids
             .extend(self.output_map.values().copied());
@@ -3336,6 +3282,9 @@ impl OperatorGraph {
         };
 
         self.route_output(node_id, batches, results)?;
+        if !self.nodes[node_id].side_outputs.is_empty() {
+            self.route_side_output(node_id)?;
+        }
 
         Ok(())
     }
@@ -3364,6 +3313,10 @@ impl OperatorGraph {
         if changed {
             for route in 0..self.nodes[node_id].output_routes.len() {
                 let (target, _) = self.nodes[node_id].output_routes[route];
+                self.nodes[target].frontier_pending = true;
+            }
+            for output in 0..self.nodes[node_id].side_outputs.len() {
+                let target = self.nodes[node_id].side_outputs[output];
                 self.nodes[target].frontier_pending = true;
             }
         }

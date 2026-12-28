@@ -12,9 +12,13 @@
 //! starts with a new handler must be refused beside the running ones, and all nodes must continue
 //! with it after a full stop. At the end each account must have ticked for every second, up to the
 //! same last one, and that tick must hold every produced row once, although rows are replayed after
-//! a fault. Exactly-once, the topic must also hold the addition of every row and every tick once
-//! only, and a second leader is frozen while it publishes a checkpoint. A row sent behind the
-//! watermark must be counted and added to nothing, and no killed server may leave its worker behind.
+//! a fault. A row sent behind the watermark must be counted and added to nothing, and no killed
+//! server may leave its worker behind.
+//!
+//! Exactly-once, the topic must also hold the addition of every row and every tick once only, and a
+//! second leader is frozen while it publishes a checkpoint. There the function has two more outputs,
+//! each with its own topic: one for samples of the rows, and one for the dead letters of rows that
+//! the handler refuses and of late rows. Both topics must hold each of their rows once only.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
@@ -38,7 +42,8 @@ use std::time::{Duration, Instant};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Utc;
 use laminar_db::process_function::{
-    ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
+    LateRowPolicy, NamedOutput, ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime,
+    RecordErrorPolicy,
 };
 use sha2::{Digest, Sha256};
 
@@ -89,7 +94,7 @@ const LATE_ROW_COUNTERS: [&str; 2] = [
 
 const HANDLER: &str = r#"import pyarrow as pa
 
-from laminardb_process import ActivationRows, Changes, DueTimers, TimerChange
+from laminardb_process import ActivationRows, Changes, DueTimers, RecordError, TimerChange
 
 ONE_ROW = 1 << 40
 TICK_US = 1_000_000
@@ -106,28 +111,50 @@ def handle(call):
         times = call.times.cast(pa.int64()).to_pylist()
         return Changes(output=_publish(call.keys, call.state.column("total"), True, call.times),
                        timers=[_next_tick(timer, at_us) for timer, at_us in enumerate(times)])
-    times = call.rows.column("ts")
     totals_by_account = call.state.column("total").to_pylist()
-    totals, timers = [], []
+    added, totals, timers, samples, errors = [], [], [], [], []
     for row, (account, id, at_us) in enumerate(zip(
-            call.key_indices.to_pylist(), call.rows.column("id").to_pylist(), times.cast(pa.int64()).to_pylist())):
+            call.key_indices.to_pylist(), call.rows.column("id").to_pylist(),
+            call.rows.column("ts").cast(pa.int64()).to_pylist())):
+        if HAS_SIDE_OUTPUTS and id % 50 == 7:
+            errors.append(RecordError(row, "refused"))
+            continue
+        if HAS_SIDE_OUTPUTS and id % 10 == 3:
+            samples.append(row)
         if totals_by_account[account] is None:
             timers.append(_next_tick(row, at_us))
         totals_by_account[account] = (totals_by_account[account] or 0) + ONE_ROW + id
+        added.append(row)
         totals.append(totals_by_account[account])
     totals = pa.array(totals, pa.int64())
-    return Changes(output=_publish(call.rows.column("account"), totals, False, times),
-                   state=ActivationRows(pa.record_batch([totals], schema=call.state.schema)), timers=timers)
+    rows = _take(call.rows, added)
+    return Changes(output=_publish(rows.column("account"), totals, False, rows.column("ts"), added),
+                   state=ActivationRows(pa.record_batch([totals], schema=call.state.schema), added),
+                   timers=timers, errors=errors,
+                   named_outputs={"samples": ActivationRows(_take(call.rows, samples), samples)} if samples else {})
+
+
+def _take(rows, positions):
+    return rows.take(pa.array(positions, pa.int64()))
 
 
 def _next_tick(activation, at_us):
     return TimerChange(activation, "tick", at_us - at_us % TICK_US + TICK_US)
 
 
-def _publish(accounts, totals, ticked, times):
+def _publish(accounts, totals, ticked, times, activations=None):
     ticked = pa.array([ticked] * len(times), pa.bool_())
-    return ActivationRows(pa.record_batch([accounts, totals, ticked, times], schema=OUTPUT))
+    return ActivationRows(pa.record_batch([accounts, totals, ticked, times], schema=OUTPUT), activations)
 "#;
+
+/// What the handler does with a row, besides adding it, when it has side outputs.
+fn is_refused(id: i64) -> bool {
+    id % 50 == 7
+}
+
+fn is_sample(id: i64) -> bool {
+    id % 10 == 3
+}
 
 #[test]
 #[ignore = "spawns 3 real laminardb processes and their Python workers with Kafka and S3"]
@@ -169,16 +196,28 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         "one input partition goes silent, so the soak needs at least two"
     );
     kafka_create_topic(&topics.brokers, &topics.input, topics.input_partitions);
-    kafka_create_topic(&topics.brokers, &topics.output, OUTPUT_PARTITIONS);
-    if delivery == JoinDelivery::ExactlyOnce {
-        kafka_create_compacted_topic(&topics.brokers, &commit_topic(&topics.output), 1);
+    let mut outputs = vec![topics.output.clone()];
+    if topics.has_side_outputs() {
+        outputs.extend([topics.samples(), topics.dead_letters()]);
+    }
+    for output in &outputs {
+        kafka_create_topic(&topics.brokers, output, OUTPUT_PARTITIONS);
+        if delivery == JoinDelivery::ExactlyOnce {
+            kafka_create_compacted_topic(&topics.brokers, &commit_topic(output), 1);
+        }
     }
 
     let dir = tempfile::tempdir().expect("tempdir");
     let log_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("soak-{run_id}"));
     std::fs::create_dir(&log_dir).expect("create exclusive soak log directory");
     eprintln!("soak: process function node logs in {}", log_dir.display());
-    let manifest = write_handler(dir.path(), HANDLER);
+    let has_side_outputs = if topics.has_side_outputs() {
+        "True"
+    } else {
+        "False"
+    };
+    let handler = format!("{HANDLER}\nHAS_SIDE_OUTPUTS = {has_side_outputs}\n");
+    let manifest = write_handler(dir.path(), &handler, &topics);
     let mut workers = start_workers(&manifest);
     let mut nodes = cluster_nodes(
         &executable,
@@ -237,7 +276,8 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         latest = give_up_on_a_sidecar(&mut nodes, &mut sidecars[0], &mut writer, &settings, latest);
     }
     latest = rescale_with_a_silent_partition(&mut nodes, &mut writer, &ticks, &settings, latest);
-    write_handler(dir.path(), &format!("{HANDLER}\n# The second version.\n"));
+    let second_version = format!("{handler}\n# The second version.\n");
+    write_handler(dir.path(), &second_version, &topics);
     latest = upgrade_the_handler(&mut nodes, &mut workers, &mut writer, &settings, latest);
     require_one_worker_per_node(&manifest);
 
@@ -274,7 +314,10 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     if delivery == JoinDelivery::ExactlyOnce {
         published.require_no_repeats(&written);
     }
-    let replayed = published.additions() - written.rows;
+    if topics.has_side_outputs() {
+        topics.require_side_outputs_once(&written, settings.recovery_ceiling);
+    }
+    let replayed = published.additions() - written.added_rows();
     eprintln!(
         "soak: process function across {NODES} nodes: rows={} replayed={replayed} kills={} \
          (followers {killed_followers:?})",
@@ -681,23 +724,75 @@ impl Topics {
     fn send_input(&self, rows: &[(i32, String, String)]) {
         produce_temporal_payloads(&self.brokers, &self.input, self.input_partitions, rows);
     }
+
+    /// The at-least-once soaks keep the manifest of a function with one output.
+    fn has_side_outputs(&self) -> bool {
+        self.delivery == JoinDelivery::ExactlyOnce
+    }
+
+    fn samples(&self) -> String {
+        format!("{}-samples", self.output)
+    }
+
+    fn dead_letters(&self) -> String {
+        format!("{}-dead-letters", self.output)
+    }
+
+    /// The sinks of one checkpoint do not commit at the same moment, so these topics can be behind
+    /// the ticks.
+    fn require_side_outputs_once(&self, written: &Written, window: Duration) {
+        let samples = (0..written.rows)
+            .filter(|&id| is_sample(id))
+            .map(|id| ("sample".to_owned(), id));
+        let refused = (0..written.rows)
+            .filter(|&id| is_refused(id))
+            .map(|id| ("row_error".to_owned(), id));
+        let late = (0..LATE_ROWS).map(|id| ("late_row".to_owned(), id));
+        let mut dead_letters = refused.chain(late).collect::<Vec<_>>();
+        dead_letters.sort_unstable();
+        for (topic, expected) in [
+            (self.samples(), samples.collect::<Vec<_>>()),
+            (self.dead_letters(), dead_letters),
+        ] {
+            let mut rows = Vec::new();
+            wait_for(&format!("every row of {topic}"), window, || {
+                rows = self.sorted_rows(&topic);
+                rows.len() >= expected.len()
+            });
+            assert!(rows == expected, "{topic} must hold each row once");
+            eprintln!("soak: {topic} holds each of its {} rows once", rows.len());
+        }
+    }
+
+    /// The reason and the id of each row of a side output.
+    fn sorted_rows(&self, topic: &str) -> Vec<(String, i64)> {
+        let mut rows = Vec::new();
+        read_output(&self.brokers, topic, &AtomicBool::new(true), |payload| {
+            let row: serde_json::Value = serde_json::from_slice(payload).expect("a JSON row");
+            let reason = row["dead_letter_reason"].as_str().unwrap_or("sample");
+            rows.push((reason.to_owned(), row["id"].as_i64().expect("an id")));
+        });
+        rows.sort_unstable();
+        rows
+    }
 }
 
 /// Write the handler and its manifest; returns the manifest's path.
-fn write_handler(dir: &Path, handler: &str) -> PathBuf {
+fn write_handler(dir: &Path, handler: &str, topics: &Topics) -> PathBuf {
     let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
-    let descriptor = ProcessFunctionDescriptor {
+    let input_schema = Arc::new(Schema::new(vec![
+        Field::new("account", DataType::Utf8, false),
+        Field::new("id", DataType::Int64, false),
+        Field::new("ts", timestamp.clone(), false),
+    ]));
+    let mut descriptor = ProcessFunctionDescriptor {
         runtime: ProcessRuntime::RemotePython {
             handler_function: "handle".into(),
         },
         function_id: "account_ticks".into(),
         pipeline_state_id: "account_ticks_v1".into(),
         implementation_digest: format!("{:x}", Sha256::digest(handler)),
-        input_schema: Arc::new(Schema::new(vec![
-            Field::new("account", DataType::Utf8, false),
-            Field::new("id", DataType::Int64, false),
-            Field::new("ts", timestamp.clone(), false),
-        ])),
+        input_schema,
         output_schema: Arc::new(Schema::new(vec![
             Field::new("account", DataType::Utf8, false),
             Field::new("total", DataType::Int64, false),
@@ -714,8 +809,19 @@ fn write_handler(dir: &Path, handler: &str) -> PathBuf {
         )])),
         timer_names: vec!["tick".into()],
         limits: ProcessFunctionLimits::default(),
+        named_outputs: Vec::new(),
         record_error_policy: RecordErrorPolicy::Fail,
+        late_row_policy: LateRowPolicy::Drop,
     };
+    if topics.has_side_outputs() {
+        descriptor.named_outputs.push(NamedOutput {
+            name: "samples".into(),
+            schema: Arc::clone(&descriptor.input_schema),
+            event_time_column: "ts".into(),
+        });
+        descriptor.record_error_policy = RecordErrorPolicy::DeadLetter;
+        descriptor.late_row_policy = LateRowPolicy::DeadLetter;
+    }
     std::fs::write(dir.join("account_ticks.py"), handler).expect("write the handler");
     let manifest = dir.join("manifest.json");
     let json = descriptor.to_manifest_json().expect("a valid manifest");
@@ -733,10 +839,33 @@ fn workload(topics: &Topics, manifest: &Path, worker: &str) -> String {
         delivery,
         ..
     } = topics;
-    let exactly_once = match delivery {
-        JoinDelivery::AtLeastOnce => String::new(),
-        JoinDelivery::ExactlyOnce => exactly_once_properties(output),
+    let sink = |name: &str, stream: &str, topic: &str| {
+        let exactly_once = match delivery {
+            JoinDelivery::AtLeastOnce => String::new(),
+            JoinDelivery::ExactlyOnce => exactly_once_properties(topic),
+        };
+        format!(
+            r#"
+[[sink]]
+name = "{name}"
+pipeline = "{stream}"
+connector = "kafka"
+format = "json"
+[sink.properties]
+"bootstrap.servers" = "{brokers}"
+topic = "{topic}"
+{exactly_once}"#
+        )
     };
+    let mut sinks = sink(SINK, "account_ticks", output);
+    if topics.has_side_outputs() {
+        sinks += &sink("samples_out", "account_ticks_samples", &topics.samples());
+        sinks += &sink(
+            "dead_letters_out",
+            "account_ticks_dead_letter",
+            &topics.dead_letters(),
+        );
+    }
     format!(
         r#"
 [[process_function]]
@@ -750,16 +879,7 @@ FROM KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{input}', 'group.id' =
 """
 manifest = "{manifest}"
 {worker}
-
-[[sink]]
-name = "{SINK}"
-pipeline = "account_ticks"
-connector = "kafka"
-format = "json"
-[sink.properties]
-"bootstrap.servers" = "{brokers}"
-topic = "{output}"
-{exactly_once}"#,
+{sinks}"#,
         delay = WATERMARK_DELAY_MS / 1_000,
         manifest = manifest.display(),
     )
@@ -776,11 +896,18 @@ fn input_row(account: &str, id: i64, at_ms: i64) -> String {
 /// What the function must end up with.
 struct Written {
     rows: i64,
+    /// Of the rows that the handler does not refuse.
     totals: BTreeMap<String, i64>,
     /// The time in the first row of each account.
     started_ms: i64,
     /// The watermark that the closing rows bring.
     closed_at_ms: i64,
+}
+
+impl Written {
+    fn added_rows(&self) -> i64 {
+        self.totals.values().map(|total| total / ONE_ROW).sum()
+    }
 }
 
 /// Rows round-robin over the partitions: one of each account on each partition at once, then paced.
@@ -853,7 +980,8 @@ impl AccountWriter {
             .map(|partition| (partition, CLOSING_ACCOUNT.to_owned(), row.clone()));
         self.topics.send_input(&closing.collect::<Vec<_>>());
         let mut totals = BTreeMap::new();
-        for id in 0..rows {
+        let refuses = self.topics.has_side_outputs();
+        for id in (0..rows).filter(|&id| !(refuses && is_refused(id))) {
             *totals.entry(account_of(id)).or_default() += ONE_ROW + id;
         }
         Written {

@@ -682,13 +682,14 @@ pub trait PipelineCallback: Send + 'static {
         input_channels: Option<Arc<[Vec<u8>]>>,
     ) -> Result<(), CycleError>;
 
-    /// Filter late rows while preserving any validated hidden source metadata.
+    /// Filter late rows while preserving any validated hidden source metadata. Those that a
+    /// process function writes to its dead letters are staged for the cycle.
     ///
     /// # Errors
     ///
     /// Returns an error when hidden metadata is malformed or the batch cannot be filtered.
     fn filter_late_rows(
-        &self,
+        &mut self,
         source_name: &str,
         batch: &RecordBatch,
     ) -> Result<Option<RecordBatch>, CycleError>;

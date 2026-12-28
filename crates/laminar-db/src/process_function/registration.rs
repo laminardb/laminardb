@@ -3,11 +3,13 @@ use std::sync::Arc;
 use datafusion::datasource::empty::EmptyTable;
 use laminar_core::catalog::CatalogObjectKind;
 
+use super::named_outputs::{is_stream_name, OutputStream};
 use super::{
     NativeProcessFunction, ProcessFunctionDescriptor, ProcessFunctionInfo,
     ProcessFunctionRegistration, ProcessHandler, ProcessRuntime,
 };
 use crate::db::{exact_table_reference, DbState, LaminarDB};
+use crate::ddl::catalog::CatalogNameReservation;
 use crate::error::DbError;
 
 impl LaminarDB {
@@ -20,6 +22,10 @@ impl LaminarDB {
             .values()
             .map(|registration| ProcessFunctionInfo {
                 output_name: registration.output_name.clone(),
+                side_output_names: registration
+                    .side_outputs()
+                    .map(|output| output.name)
+                    .collect(),
                 source_name: registration.source_name.clone(),
                 descriptor: registration.descriptor.clone(),
             })
@@ -112,11 +118,6 @@ impl LaminarDB {
                 "process functions require registration before pipeline startup".into(),
             ));
         }
-        if !valid_name(output_name) || !valid_name(source_name) || output_name == source_name {
-            return Err(DbError::InvalidOperation(
-                "process source and output require distinct lowercase SQL identifiers".into(),
-            ));
-        }
         descriptor.to_manifest_json()?;
         let registration = ProcessFunctionRegistration {
             output_name: output_name.into(),
@@ -124,22 +125,42 @@ impl LaminarDB {
             descriptor,
             handler,
         };
+        let outputs = registration.output_streams().collect::<Vec<_>>();
+        if !is_stream_name(source_name)
+            || !outputs
+                .iter()
+                .all(|output| is_stream_name(&output.name) && output.name != source_name)
+        {
+            return Err(DbError::InvalidOperation(
+                "a process function's source and output streams require distinct lowercase SQL \
+                 identifiers of at most 128 bytes"
+                    .into(),
+            ));
+        }
         if self.is_cluster_runtime() {
             let mut manager = self.connector_manager.lock();
-            if manager.process_functions().contains_key(output_name) {
-                return Err(DbError::InvalidOperation(
-                    "process binding already exists".into(),
-                ));
+            let repeated = manager
+                .process_functions()
+                .values()
+                .flat_map(ProcessFunctionRegistration::output_streams)
+                .find(|stream| outputs.iter().any(|output| output.name == stream.name));
+            if let Some(stream) = repeated {
+                return Err(DbError::InvalidOperation(format!(
+                    "a process function already publishes '{}'",
+                    stream.name
+                )));
             }
             manager.register_process_function(registration);
             return Ok(());
         }
-        self.install_process_function(&registration)
+        self.publish_process_function(&registration, &outputs)
     }
 
-    pub(crate) fn install_process_function(
+    /// Enter `outputs` of a function in the catalog, all of them or none.
+    pub(super) fn publish_process_function(
         &self,
         registration: &ProcessFunctionRegistration,
+        outputs: &[OutputStream],
     ) -> Result<(), DbError> {
         let ProcessFunctionRegistration {
             output_name,
@@ -171,36 +192,46 @@ impl LaminarDB {
                     .into(),
             ));
         }
-        let reservation = self
-            .reserve_catalog_name(output_name, CatalogObjectKind::Stream, false)?
-            .ok_or_else(|| DbError::InvalidOperation("process output already exists".into()))?;
-        self.catalog.register_stream(output_name)?;
+        let reservations = outputs
+            .iter()
+            .map(|output| self.publish_process_stream(output, output_name))
+            .collect::<Result<Vec<_>, _>>()?;
         self.connector_manager
             .lock()
             .register_process_function(registration.clone());
+        reservations
+            .into_iter()
+            .for_each(CatalogNameReservation::commit);
+        Ok(())
+    }
+
+    /// Enter one output in the catalog, until the reservation is dropped or committed.
+    fn publish_process_stream(
+        &self,
+        output: &OutputStream,
+        main_output: &str,
+    ) -> Result<CatalogNameReservation<'_>, DbError> {
+        let OutputStream { name, schema, .. } = output;
+        let reservation = self
+            .reserve_catalog_name(name, CatalogObjectKind::Stream, false)?
+            .ok_or_else(|| DbError::InvalidOperation("process output already exists".into()))?;
+        self.catalog.register_stream(name)?;
         self.ctx
             .register_table(
-                exact_table_reference(output_name),
-                Arc::new(EmptyTable::new(Arc::clone(&descriptor.output_schema))),
+                exact_table_reference(name),
+                Arc::new(EmptyTable::new(Arc::clone(schema))),
             )
             .map_err(|error| {
                 DbError::Pipeline(format!(
-                    "could not register process output '{output_name}' for SQL planning: {error}"
+                    "could not register process output '{name}' for SQL planning: {error}"
                 ))
             })?;
         self.stream_schemas
             .write()
-            .insert(output_name.clone(), Arc::clone(&descriptor.output_schema));
-        reservation.commit();
-        Ok(())
+            .insert(name.clone(), Arc::clone(schema));
+        self.connector_manager
+            .lock()
+            .register_process_stream(name, main_output);
+        Ok(reservation)
     }
-}
-
-fn valid_name(name: &str) -> bool {
-    if name.len() > 128 {
-        return false;
-    }
-    let mut bytes = name.bytes();
-    matches!(bytes.next(), Some(b'a'..=b'z' | b'_'))
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }

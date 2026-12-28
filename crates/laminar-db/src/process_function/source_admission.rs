@@ -38,16 +38,8 @@ impl LaminarDB {
         let mut registrations = registrations.iter().collect::<Vec<_>>();
         registrations.sort_unstable_by_key(|registration| &registration.output_name);
         for registration in registrations {
-            if self.is_cluster_runtime()
-                && self
-                    .connector_manager
-                    .lock()
-                    .get_ddl(&registration.output_name)
-                    .is_none()
-            {
-                return Err(DbError::Unsupported(
-                    "cluster process binding must be included in startup catalog bootstrap".into(),
-                ));
+            if self.is_cluster_runtime() {
+                self.require_cataloged_outputs(registration)?;
             }
             self.admit_registered_process_source(
                 &registration.output_name,
@@ -56,6 +48,22 @@ impl LaminarDB {
             )?;
         }
         Ok(())
+    }
+
+    fn require_cataloged_outputs(
+        &self,
+        registration: &ProcessFunctionRegistration,
+    ) -> Result<(), DbError> {
+        let manager = self.connector_manager.lock();
+        let mut streams = registration.output_streams();
+        match streams.find(|stream| manager.get_ddl(&stream.name).is_none()) {
+            Some(missing) => Err(DbError::Unsupported(format!(
+                "the catalog of the cluster lacks output '{}' of process function '{}': its first \
+                 start must define every output, and a new output needs a new checkpoint location",
+                missing.name, registration.output_name
+            ))),
+            None => Ok(()),
+        }
     }
 }
 

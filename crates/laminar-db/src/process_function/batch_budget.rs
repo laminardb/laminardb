@@ -36,6 +36,15 @@ impl BatchBudget {
         self.try_add(batch.num_rows(), self.charged_bytes(batch))
     }
 
+    /// What `batch` counts against the same limits, also when it is over them.
+    pub(super) fn measure(&self, batch: &RecordBatch) -> Self {
+        Self {
+            rows: batch.num_rows(),
+            bytes: self.charged_bytes(batch),
+            ..*self
+        }
+    }
+
     /// Take over everything that `other` was charged, or nothing when it does not fit.
     pub(super) fn try_absorb(&mut self, other: &Self) -> bool {
         self.try_add(other.rows, other.bytes)

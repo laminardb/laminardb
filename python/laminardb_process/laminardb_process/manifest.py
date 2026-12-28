@@ -9,9 +9,11 @@ from typing import Any
 
 import pyarrow as pa
 
-from .function import COLUMN_TYPES, ProcessFunction, check_contract
+from .function import COLUMN_TYPES, ProcessFunction, check_contract, writes_dead_letters
 
-_VERSION = 2
+_VERSION = 3
+# A function with one output, which the engine and the workers of release 0.47 can read.
+_ONE_OUTPUT_VERSION = 2
 _PROTOCOL_VERSION = 2
 # How the engine spreads keys over a cluster.
 _PARTITIONING_ABI = 2
@@ -53,10 +55,10 @@ class Manifest:
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("process manifest is not an object")
-        if data.get("version") != _VERSION:
+        if data.get("version") not in (_ONE_OUTPUT_VERSION, _VERSION):
             raise ValueError(
                 f"process manifest version {data.get('version')} is not supported; this worker reads "
-                f"version {_VERSION}")
+                f"versions {_ONE_OUTPUT_VERSION} and {_VERSION}")
         if data["protocol_version"] != _PROTOCOL_VERSION or data["runtime"] != _RUNTIME:
             raise ValueError(
                 f"worker requires a {_RUNTIME} manifest with protocol version {_PROTOCOL_VERSION}")
@@ -73,8 +75,13 @@ class Manifest:
 def build_manifest(function: type[ProcessFunction], implementation_digest: bytes) -> bytes:
     """The canonical manifest of a function. The engine compares it byte for byte with its own form."""
     check_contract(function)
+    named_outputs = [
+        {"name": name, "schema": _canonical_fields(output.schema), "event_time_column": output.event_time_column}
+        for name, output in function.named_outputs.items()
+    ]
+    has_one_output = not named_outputs and not writes_dead_letters(function)
     manifest = json.dumps({
-        "version": _VERSION,
+        "version": _ONE_OUTPUT_VERSION if has_one_output else _VERSION,
         "protocol_version": _PROTOCOL_VERSION,
         "runtime": _RUNTIME,
         "function_id": function.function_id,
@@ -87,7 +94,9 @@ def build_manifest(function: type[ProcessFunction], implementation_digest: bytes
         "partitioning_abi": _PARTITIONING_ABI,
         "event_time_column": function.event_time_column,
         "output_event_time_column": function.output_event_time_column,
+        **({"named_outputs": named_outputs} if named_outputs else {}),
         "record_error_policy": function.record_error_policy,
+        **({} if function.late_row_policy == "drop" else {"late_row_policy": function.late_row_policy}),
         "state_schema": _canonical_fields(function.state_schema),
         "timer_names": list(function.timer_names),
         "limits": asdict(function.limits),

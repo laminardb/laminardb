@@ -78,6 +78,8 @@ def _encode_changes(changes: Changes) -> wire.Changes:
                 for change in changes.timers],
         errors=[wire.RecordError(activation=error.activation, message=error.message)
                 for error in changes.errors],
+        named_outputs=[wire.NamedOutput(name=name, rows=_encode_rows(rows))
+                       for name, rows in changes.named_outputs.items()],
     )
 
 

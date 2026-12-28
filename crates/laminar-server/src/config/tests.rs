@@ -2128,11 +2128,19 @@ handler_file = "handler.py"
             .to_string()
             .contains("unknown pipeline"));
     }
-    config.sinks[0].pipeline = "missing".into();
-    assert!(validate_config(&config)
-        .unwrap_err()
-        .to_string()
-        .contains("unknown pipeline"));
+    for (pipeline, is_known) in [
+        ("activity_dead_letter", true),
+        ("activity_alerts", true),
+        ("activityalerts", false),
+        ("missing", false),
+    ] {
+        config.sinks[0].pipeline = pipeline.into();
+        let error = validate_config(&config)
+            .err()
+            .map(|error| error.to_string());
+        let is_refused = error.is_some_and(|error| error.contains("unknown pipeline"));
+        assert_ne!(is_refused, is_known, "{pipeline}");
+    }
     config.sinks.clear();
 
     for delivery in [

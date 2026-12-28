@@ -261,6 +261,8 @@ pub struct ConnectorManager {
     sinks: HashMap<String, SinkRegistration>,
     streams: HashMap<String, StreamRegistration>,
     process_functions: HashMap<String, crate::process_function::ProcessFunctionRegistration>,
+    /// Streams of process functions that the catalog holds, with the main output of each function.
+    process_streams: HashMap<String, String>,
     tables: HashMap<String, TableRegistration>,
     ddl_store: HashMap<String, String>,
     // Creation order for dependency-safe catalog manifest replay.
@@ -318,6 +320,7 @@ impl ConnectorManager {
             sinks: HashMap::new(),
             streams: HashMap::new(),
             process_functions: HashMap::new(),
+            process_streams: HashMap::new(),
             tables: HashMap::new(),
             ddl_store: HashMap::new(),
             ddl_order: Vec::new(),
@@ -389,6 +392,16 @@ impl ConnectorManager {
             .insert(registration.output_name.clone(), registration);
     }
 
+    pub(crate) fn register_process_stream(&mut self, stream: &str, main_output: &str) {
+        self.process_streams
+            .insert(stream.into(), main_output.into());
+    }
+
+    /// The main output of the process function that publishes `stream`.
+    pub(crate) fn process_function_of(&self, stream: &str) -> Option<&str> {
+        self.process_streams.get(stream).map(String::as_str)
+    }
+
     /// Bind the complete replayed inventory to its authoritative order and incarnations.
     pub(crate) fn apply_catalog_generations(
         &mut self,
@@ -416,7 +429,7 @@ impl ConnectorManager {
                 table.catalog_generation = entry.catalog_generation;
             }
             if entry.kind == CatalogObjectKind::Stream
-                && self.process_functions.contains_key(&entry.canonical_name)
+                && self.process_function_of(&entry.canonical_name).is_some()
             {
                 if entry.catalog_generation != 1 {
                     return Err(DbError::Checkpoint(
@@ -514,7 +527,8 @@ impl ConnectorManager {
     pub fn unregister_stream(&mut self, name: &str) -> bool {
         self.remove_ddl(name);
         let sql = self.streams.remove(name).is_some();
-        let process = self.process_functions.remove(name).is_some();
+        let process = self.process_streams.remove(name).is_some();
+        self.process_functions.remove(name);
         sql || process
     }
 
@@ -611,6 +625,7 @@ impl std::fmt::Debug for ConnectorManager {
             .field("sinks", &self.sinks.len())
             .field("streams", &self.streams.len())
             .field("process_functions", &self.process_functions.len())
+            .field("process_streams", &self.process_streams.len())
             .field("tables", &self.tables.len())
             .field("ddl_entries", &self.ddl_store.len())
             .field("ddl_order", &self.ddl_order.len())

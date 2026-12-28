@@ -208,6 +208,10 @@ impl GraphOperator for ProcessFunctionOperator {
         }
     }
 
+    fn take_side_output(&mut self) -> Vec<Vec<RecordBatch>> {
+        std::mem::take(&mut self.finished_side_output)
+    }
+
     fn output_frontier(&self, input: InputFrontier) -> InputFrontier {
         #[cfg(feature = "cluster")]
         let input = self
@@ -519,9 +523,10 @@ impl ProcessFunctionOperator {
         input: &[RecordBatch],
         frontier: InputFrontier,
     ) -> Result<Vec<RecordBatch>, DbError> {
+        let mut output = self.begin_output();
         let rows = if self.is_applying() {
             None
-        } else if let Some(arrived) = self.on_time_rows(input)? {
+        } else if let Some(arrived) = self.on_time_rows(input, &mut output)? {
             self.has_applied_rows = true;
             self.keep_blocked_rows(arrived)?
         } else {
@@ -529,12 +534,12 @@ impl ProcessFunctionOperator {
         };
         #[cfg(feature = "process-remote")]
         if matches!(&self.handler, ProcessHandler::Remote(_)) {
-            return self.process_remote(rows, frontier);
+            self.process_remote(rows, frontier, &mut output)?;
+            return self.finish_output(output);
         }
-        let mut output = StepOutput::new(&self.descriptor);
         self.apply_native_step(rows, frontier, &mut output)
             .map_err(|error| halt_unless_recoverable(error, "process function rejected a call"))?;
-        output.into_batches()
+        self.finish_output(output)
     }
 
     fn apply_native_step(

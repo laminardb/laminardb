@@ -120,6 +120,11 @@ state and timers of the rows, which it names by their position in the call. The 
 arrival order, and a handler that gets several of them carries the key's state from one to the next.
 The [account activity example](examples/process_account.rs) shows a complete handler.
 
+The descriptor's `named_outputs` declare up to 16 outputs besides the main one, each with its own
+schema. A function that is registered for the stream `activity` publishes its named output `alerts` as
+the stream `activity_alerts`, which sinks, views, queries and subscriptions read like any other. The
+streams of a function are created and dropped with its main one.
+
 `AtLeastOnce` and `ExactlyOnce` delivery need checkpoints on durable storage, a durable sink if one
 is configured, and an append-only connector source that can be replayed from a checkpoint, such as
 Kafka or `FILES`. `ExactlyOnce` also needs a source and sinks that are certified for it, which
@@ -141,14 +146,16 @@ the watermark a delay that covers the disorder between partitions or files. See 
 
 A delivery larger than `max_input_rows` or `max_input_bytes` is applied in several steps. The
 function takes no new input until the last step is done, and a checkpoint waits for it. The
-output limits hold for one handler call, so size them for the output of `max_batch_rows` rows. One row
+output limits hold for one handler call over all its outputs, so size them for the output of
+`max_batch_rows` rows. One row
 above `max_input_bytes`, or a call above an output limit, is an error.
 
 A handler returns a `RecordError` for a record that it cannot process. By default
 the pipeline stops, and the error holds the reason and the event time of the record. With
 `RecordErrorPolicy::Skip` the function drops the row, or the timer that fired, counts it in
-`process_skipped_records_total{operator}` and goes on. An `Err` from the handler or an invalid response
-stops the pipeline under either policy.
+`process_skipped_records_total{operator}` and goes on. `RecordErrorPolicy::DeadLetter` also writes it to
+the stream `activity_dead_letter`, with the input columns, the handler's message and the time. An
+`Err` from the handler or an invalid response stops the pipeline under every policy.
 
 A worker keeps no state, so one that is lost can be replaced while the pipeline runs.
 `LocalPythonWorker` starts a Python worker and restarts it, up to five times within a minute.
@@ -157,7 +164,10 @@ loopback port, and reconnects to it. A call that a lost worker did not answer is
 one. If no answer arrives within the call's timeout, the pipeline stops and asks for a recovery.
 
 A late row is dropped. Its source counts it in `events_dropped_total`, and a function that finds a
-row older than its own watermark counts it in `process_late_rows_total{operator}`.
+row older than its own watermark counts it in `process_late_rows_total{operator}`. With
+`LateRowPolicy::DeadLetter` the row also goes to `activity_dead_letter`, wherever it was found late. To
+apply it after all, write it to the source again with a new event time.
+[Dead letters](../../python/laminardb_process/README.md#dead-letters) lists the columns.
 
 The timers of a key fire in event-time order once the watermark reaches them. Those that are due fire before the
 next step takes rows. A checkpoint does not wait for them: it keeps them in the state, and they fire
