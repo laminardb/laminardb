@@ -33,6 +33,8 @@ use laminar_connectors::connector::{
 use laminar_connectors::kafka::{KafkaSink, KafkaSinkConfig};
 
 const DEFAULT_BROKERS: &str = "127.0.0.1:19092";
+/// How long a producer of [`transactional_producer`] holds a record back.
+const LINGER: Duration = Duration::from_secs(4);
 
 fn broker() -> Result<Option<String>, String> {
     let configured = std::env::var("LAMINAR_KAFKA_BROKERS").ok();
@@ -456,17 +458,23 @@ fn transactional_producer(topics: &Topics, namespace: &CoordinatedCommitNamespac
             "transactional.id",
             format!("laminardb-{}", namespace.external_key()),
         )
+        .set("linger.ms", LINGER.as_millis().to_string())
         .create()
         .unwrap();
     producer.init_transactions(Duration::from_secs(10)).unwrap();
     producer
 }
 
-fn send(producer: &BaseProducer, topic: &str, key: &str) {
+/// Produce a record that leaves after [`LINGER`], or with the next flush or commit.
+fn enqueue(producer: &BaseProducer, topic: &str, key: &str) {
     producer
         .send(BaseRecord::to(topic).partition(0).key(key).payload("x"))
         .map_err(|(error, _)| error)
         .unwrap();
+}
+
+fn send(producer: &BaseProducer, topic: &str, key: &str) {
+    enqueue(producer, topic, key);
     producer.flush(Duration::from_secs(10)).unwrap();
 }
 
@@ -485,33 +493,36 @@ async fn a_cursor_is_read_while_another_sinks_transaction_is_open() {
 
     let sink = topics.sink().await;
     let committer = sink.as_coordinated_committer().unwrap();
-    let others =
+    let [committed, open] =
         ["payments", "refunds"].map(|sink_id| transactional_producer(&topics, &namespace(sink_id)));
-    // Where the broker orders the two begin records decides whether the committed view ends in one
-    // that no reader is given. Most rounds do.
-    for round in 0..6 {
-        let together = std::sync::Barrier::new(others.len());
-        std::thread::scope(|scope| {
-            for producer in &others {
-                scope.spawn(|| {
-                    producer.begin_transaction().unwrap();
-                    together.wait();
-                    send(producer, &topics.commits, "another sink");
-                });
-            }
-        });
-        let [committed, open] = &others;
-        committed
-            .commit_transaction(Duration::from_secs(10))
-            .unwrap();
-        let read =
-            tokio::time::timeout(Duration::from_secs(8), committer.committed_cursor(&orders));
-        let read = read
-            .await
-            .unwrap_or_else(|_| panic!("round {round}: no answer in 8 s"));
-        assert_eq!(read.unwrap(), cursor(1, 1));
-        open.abort_transaction(Duration::from_secs(10)).unwrap();
+    // Redpanda begins a transaction with a record that it gives no reader. That of `committed` has
+    // to be the last one below that of `open`, so the first record of `committed` lingers.
+    let before = high_watermark(&topics);
+    committed.begin_transaction().unwrap();
+    enqueue(&committed, &topics.commits, "payments");
+    let lingers = std::time::Instant::now() + LINGER / 2;
+    while high_watermark(&topics) == before && std::time::Instant::now() < lingers {
+        std::thread::sleep(Duration::from_millis(5));
     }
+    open.begin_transaction().unwrap();
+    send(&open, &topics.commits, "refunds");
+    committed
+        .commit_transaction(Duration::from_secs(10))
+        .unwrap();
+
+    let read = tokio::time::timeout(Duration::from_secs(8), committer.committed_cursor(&orders));
+    let read = read.await.expect("the cursor within 8 s");
+    assert_eq!(read.unwrap(), cursor(1, 1));
+}
+
+fn high_watermark(topics: &Topics) -> i64 {
+    let consumer: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &topics.brokers)
+        .set("isolation.level", "read_uncommitted")
+        .create()
+        .unwrap();
+    let watermarks = consumer.fetch_watermarks(&topics.commits, 0, Duration::from_secs(10));
+    watermarks.unwrap().1
 }
 
 /// Drive one commit the way the engine does: read the cursor, then commit.

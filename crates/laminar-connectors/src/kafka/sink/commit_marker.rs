@@ -164,14 +164,16 @@ pub(super) fn read_newest_marker(
         wait_for_stable_offset(&committed, location, high, deadline)?;
     }
     let mut window = INITIAL_SCAN_WINDOW;
+    let mut end = high;
     loop {
         let start = high.saturating_sub(window).max(low);
-        if let Some(marker) = scan_marker(&committed, location, start, high, read, deadline)? {
+        if let Some(marker) = scan_marker(&committed, location, start, end, read, deadline)? {
             return Ok(Some(marker));
         }
         if start == low {
             return Ok(None);
         }
+        end = start;
         window = window.saturating_mul(2);
     }
 }
