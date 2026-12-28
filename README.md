@@ -541,7 +541,8 @@ and the [REST API](https://laminardb.io/docs/#rest-api).
 Between releases that speak the same cluster protocol, upgrade a cluster one node at a time and
 wait for `/ready` before the next. The upgrade to 0.46.0, and to any later release whose changelog
 says the cluster protocol changed, needs a full stop: stop every node, then start them all on the
-new version, and they continue from the last committed checkpoint.
+new version, and they continue from the last committed checkpoint. A cluster that runs a process
+function also needs a full stop for the upgrade from 0.47.0.
 
 ## Running in production
 

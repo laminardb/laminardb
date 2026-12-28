@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use datafusion::datasource::empty::EmptyTable;
-use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_core::catalog::CatalogObjectKind;
 
 use super::{
@@ -34,9 +33,11 @@ impl LaminarDB {
     /// database that restores a checkpoint may register a newer handler. The function id,
     /// `pipeline_state_id`, schemas, key and event-time columns must stay the same.
     ///
-    /// At-least-once execution requires checkpointing and a replayable append-only connector
-    /// source; both are verified before any connector starts. A source that the application pushes
-    /// rows into is available only with best-effort delivery, and not in a cluster.
+    /// At-least-once and exactly-once execution require checkpointing and a replayable append-only
+    /// connector source; both are verified before any connector starts. Exactly-once also needs a
+    /// source and sinks that are certified for it, and covers state, timers and sink output: what a
+    /// handler writes to another system can repeat after a failure. A source that the application
+    /// pushes rows into is available only with best-effort delivery, and not in a cluster.
     /// Native code runs in the compute process and must be trusted and nonblocking.
     ///
     /// # Errors
@@ -111,11 +112,6 @@ impl LaminarDB {
                 "process functions require registration before pipeline startup".into(),
             ));
         }
-        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce {
-            return Err(DbError::Unsupported(
-                "process functions do not support exactly-once delivery".into(),
-            ));
-        }
         if !valid_name(output_name) || !valid_name(source_name) || output_name == source_name {
             return Err(DbError::InvalidOperation(
                 "process source and output require distinct lowercase SQL identifiers".into(),
@@ -129,11 +125,6 @@ impl LaminarDB {
             handler,
         };
         if self.is_cluster_runtime() {
-            if self.config.delivery_guarantee != DeliveryGuarantee::AtLeastOnce {
-                return Err(DbError::Unsupported(
-                    "cluster process functions require at-least-once delivery".into(),
-                ));
-            }
             let mut manager = self.connector_manager.lock();
             if manager.process_functions().contains_key(output_name) {
                 return Err(DbError::InvalidOperation(

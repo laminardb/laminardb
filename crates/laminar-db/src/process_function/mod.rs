@@ -5,12 +5,13 @@
 //! authoritative. Native handlers execute on the compute thread and must be trusted, bounded, and
 //! nonblocking. The optional remote transport is restricted to workers on each database host.
 //!
-//! At-least-once delivery takes any replayable, append-only connector source, in every runtime
+//! Delivery across failures takes any replayable, append-only connector source, in every runtime
 //! mode with durable checkpoints. A checkpoint holds state, timers, watermarks and source cursors
 //! of one consistent cut, and a restart replays the input after it. The replay may interleave
-//! independent channels differently, so a restart may publish rows again and, with a handler that
-//! is not deterministic, publish different ones. In a cluster each node runs the function for the
-//! keys it owns. Exactly-once delivery is refused.
+//! independent channels differently, so under at-least-once a restart may publish rows again and,
+//! with a handler that is not deterministic, publish different ones. Exactly-once needs a source and
+//! sinks that are certified for it, and publishes each row once. In a cluster each node runs the
+//! function for the keys it owns.
 
 use std::sync::Arc;
 
@@ -53,6 +54,8 @@ pub(crate) use operator::{DroppedInputCounters, KeyedStateSize, ProcessFunctionO
 pub(crate) use schema::canonical_fields;
 
 pub(crate) const STATE_CODEC_VERSION: u32 = 4;
+/// The codec of a vnode frame that holds waiting rows. Releases before it cannot read such a frame.
+pub(crate) const WAITING_ROWS_CODEC_VERSION: u32 = 5;
 
 /// Execution boundary bound by the function manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -736,6 +736,22 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: certify
             services: seaweedfs redpanda
+          - label: Cluster EO Python process function (gossip)
+            test: process_function::three_node_exactly_once_process_function_kill9_soak
+            features: cluster,aws,kafka,process-remote
+            candidate: "true"
+            delivery: eo
+            topology: cluster-process-function
+            discovery: gossip
+            emulator: "1"
+            # The faults of the at-least-once leg, and a leader paused while it publishes a
+            # checkpoint; the topic must hold the output of every row and every tick once only.
+            checkpoint_ms: "2000"
+            rps: "250"
+            visibility_ms: "120000"
+            slo_mode: observe
+            visibility_slo_mode: observe
+            services: seaweedfs redpanda
           - label: Cluster ALO Delta change feed source (gossip)
             test: delta_cdf_source::three_node_delta_cdf_kill9_soak
             features: cluster,aws,kafka,delta-lake-s3

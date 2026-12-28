@@ -364,16 +364,10 @@ pub(crate) fn input_batch(rows: &[(&str, i64, i64)]) -> RecordBatch {
 }
 
 #[tokio::test]
-async fn stronger_delivery_rejects_direct_process_source_and_exactly_once() {
-    for (delivery, expected) in [
-        (
-            DeliveryGuarantee::AtLeastOnce,
-            "requires a connector source",
-        ),
-        (
-            DeliveryGuarantee::ExactlyOnce,
-            "do not support exactly-once",
-        ),
+async fn delivery_across_failures_requires_a_connector_source() {
+    for delivery in [
+        DeliveryGuarantee::AtLeastOnce,
+        DeliveryGuarantee::ExactlyOnce,
     ] {
         let directory = tempfile::tempdir().unwrap();
         let db = LaminarDB::builder()
@@ -398,7 +392,10 @@ async fn stronger_delivery_rejects_direct_process_source_and_exactly_once() {
             )
             .await
             .unwrap_err();
-        assert!(error.to_string().contains(expected), "{error}");
+        assert!(
+            error.to_string().contains("requires a connector source"),
+            "{error}"
+        );
         assert!(db.process_functions().is_empty());
         db.shutdown().await.unwrap();
     }
@@ -519,9 +516,13 @@ fn source(rows: &[(&str, i64, i64)]) -> FxHashMap<Arc<str>, Vec<RecordBatch>> {
 
 pub(crate) const TICK_US: i64 = 1_000;
 
-/// One slow timer callback per key for every period the watermark passes, with its key and time.
+/// One slow timer callback per key for every period the watermark passes. Remembers the key and
+/// time of every callback and of every row.
 #[derive(Default)]
-pub(crate) struct SlowTicks(parking_lot::Mutex<Vec<(String, i64)>>);
+pub(crate) struct SlowTicks {
+    ticks: parking_lot::Mutex<Vec<(String, i64)>>,
+    rows: parking_lot::Mutex<Vec<(String, i64)>>,
+}
 
 impl SlowTicks {
     pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
@@ -532,14 +533,22 @@ impl SlowTicks {
     }
 
     pub(crate) fn fired(&self) -> usize {
-        self.0.lock().len()
+        self.ticks.lock().len()
     }
 
     pub(crate) fn times_of(&self, key: &str) -> Vec<i64> {
-        self.0
+        Self::of_key(&self.ticks, key)
+    }
+
+    pub(crate) fn rows_of(&self, key: &str) -> Vec<i64> {
+        Self::of_key(&self.rows, key)
+    }
+
+    fn of_key(activations: &parking_lot::Mutex<Vec<(String, i64)>>, key: &str) -> Vec<i64> {
+        activations
             .lock()
             .iter()
-            .filter(|(fired, _)| fired == key)
+            .filter(|(activated, _)| activated == key)
             .map(|(_, at_us)| *at_us)
             .collect()
     }
@@ -557,12 +566,15 @@ impl SlowTicks {
 
 impl EachActivation for SlowTicks {
     fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
-        if activation.amount.is_none() {
+        let activations = if activation.amount.is_some() {
+            &self.rows
+        } else {
             std::thread::sleep(Duration::from_millis(1));
-            self.0
-                .lock()
-                .push((activation.key.clone(), activation.event_time_us));
-        }
+            &self.ticks
+        };
+        activations
+            .lock()
+            .push((activation.key.clone(), activation.event_time_us));
         let at_us = activation.event_time_us + TICK_US;
         Ok(Proposal {
             state: Some(Some(0)),
@@ -1249,9 +1261,9 @@ async fn vnode_capture_budget_failure_preserves_live_state() {
 
 #[test]
 fn vnode_restore_rejects_oversized_frame_before_decoding() {
-    let mut binding = descriptor();
-    binding.limits.max_state_bytes = 1;
-    let mut operator = ProcessFunctionOperator::new(binding, Arc::new(AccountActivity), 4).unwrap();
+    let mut operator =
+        ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
+    operator.set_managed_state_budget(1024);
     let whole = operator.checkpoint().unwrap().unwrap();
     operator.restore(whole).unwrap();
     let error = operator
@@ -1367,6 +1379,16 @@ async fn native_function_emits_through_running_database() {
     assert_eq!(forwarded.num_rows(), 1);
     assert_eq!(values.value(0), 60);
     db.shutdown().await.unwrap();
+}
+
+pub(super) async fn wait_until(mut predicate: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while !predicate() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pipeline did not reach the expected state");
 }
 
 pub(super) async fn wait_for_fault(db: &LaminarDB) -> String {

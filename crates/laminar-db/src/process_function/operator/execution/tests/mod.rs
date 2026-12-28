@@ -237,18 +237,19 @@ async fn run_cycle(
 
 fn state_image(operator: &ProcessFunctionOperator) -> String {
     let state = operator
-        .state
+        .vnodes
         .iter()
-        .flat_map(|slot| slot.iter())
+        .flat_map(|keys| &keys.state)
         .collect::<BTreeMap<_, _>>();
+    let waiting = operator.vnodes.iter().flat_map(|keys| &keys.waiting);
     let image = (
         state,
-        operator
-            .due
-            .iter()
-            .map(|timer| (timer.at_us, &timer.key, &timer.name))
-            .collect::<Vec<_>>(),
-        operator.live_bytes,
+        waiting.collect::<Vec<_>>(),
+        &operator.due,
+        &operator.ready_keys,
+        &operator.arrivals,
+        operator.state_bytes,
+        operator.waiting_bytes,
         operator.key_count,
         operator.timer_count,
         operator.watermark_us,
@@ -297,11 +298,11 @@ async fn graph_routes_single_owner_input_to_canonical_vnodes_and_preserves_key_o
             .iter()
             .find(|(name, slot, _)| name == "activity" && *slot == vnode)
             .unwrap();
-        let state = reader
+        let keys = reader
             .frame_codec()
             .decode(vnode, &frame.2, usize::MAX)
             .unwrap();
-        assert!(state.iter().any(|(encoded, _)| encoded == key.data()));
+        assert!(keys.state.iter().any(|(name, _)| name == key.data()));
     }
     let (restored, count) = fixture
         .graph(

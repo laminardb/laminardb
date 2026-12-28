@@ -479,11 +479,6 @@ pub(crate) trait GraphOperator: Send {
         false
     }
 
-    /// Whether a checkpoint's drain waits for timers, which can outlast its deadline.
-    fn drain_waits_for_timers(&self) -> bool {
-        false
-    }
-
     /// Whether retained operator work can progress without an external wake.
     fn deferred_work_is_runnable(&self) -> bool {
         !self.wants_input()
@@ -522,6 +517,10 @@ pub(crate) trait GraphOperator: Send {
     /// The kind of pass the graph runs next. The graph calls this whenever the kind changes, so an
     /// aborted drain cannot leave an operator in drain behaviour.
     fn set_execution_mode(&mut self, _mode: GraphExecutionMode) {}
+
+    /// Install a process function's share of the retained-state bytes that no operator uses. The
+    /// graph calls this in every checkpoint pass.
+    fn set_free_managed_state(&mut self, _bytes: usize) {}
 
     /// Whether the operator owes a deferred snapshot that a settle pass must emit before the cut.
     fn owes_deferred_snapshot(&self) -> bool {
@@ -3512,11 +3511,34 @@ impl OperatorGraph {
     }
 
     fn set_execution_mode(&mut self, mode: GraphExecutionMode) {
-        if self.last_execution_mode != mode {
-            self.last_execution_mode = mode;
-            for node in &mut self.nodes {
-                node.operator.set_execution_mode(mode);
-            }
+        if self.last_execution_mode == mode {
+            return;
+        }
+        self.last_execution_mode = mode;
+        for node in &mut self.nodes {
+            node.operator.set_execution_mode(mode);
+        }
+    }
+
+    /// Tell each process function its share of the free state bytes in a checkpoint pass.
+    fn share_free_managed_state(&mut self, mode: GraphExecutionMode) {
+        if !mode.is_checkpoint_pass() {
+            return;
+        }
+        let functions = self
+            .nodes
+            .iter()
+            .filter(|node| !node.removed && node.operator.process_state_size().is_some())
+            .count();
+        if functions == 0 {
+            return;
+        }
+        let free_state_bytes = self
+            .max_managed_state_bytes
+            .saturating_sub(self.managed_state_accounted_bytes());
+        for node in &mut self.nodes {
+            node.operator
+                .set_free_managed_state(free_state_bytes / functions);
         }
     }
 
@@ -3588,6 +3610,8 @@ impl OperatorGraph {
             self.apply_pending_vnode_transition()?;
             self.last_execution_assignment_version = execution_assignment_version;
         }
+
+        self.share_free_managed_state(mode);
 
         if self.topo_dirty {
             self.compute_topo_order()?;

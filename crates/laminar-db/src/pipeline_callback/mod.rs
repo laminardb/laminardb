@@ -35,8 +35,7 @@ use crate::error::DbError;
 #[cfg(feature = "cluster")]
 use crate::operator_graph::ShuffleAlignmentOutcome;
 use crate::operator_graph::{GraphExecutionMode, InputFrontier};
-use crate::pipeline::{CheckpointCompletion, CheckpointDrain, SkipReason};
-use checkpoint_publication::catch_up_deadline;
+use crate::pipeline::CheckpointCompletion;
 use state_capture::CapturedOperatorState;
 
 /// Resolution state of a sink WHERE filter.
@@ -2996,7 +2995,10 @@ impl ConnectorPipelineCallback {
         if let Err(error) = self.validate_checkpoint_assignment(Some(assignment_fence)) {
             return self.fail_pending_follower_control(attempt, error).await;
         }
-        if let Err(error) = self.drain_cluster_cut_until(attempt_deadline, false).await {
+        if let Err(error) = self
+            .drain_checkpoint_edges_until_mode(attempt_deadline, false)
+            .await
+        {
             self.record_pipeline_halt(&error);
             return self
                 .fail_pending_follower_control(attempt, error.to_string())
@@ -4182,27 +4184,19 @@ impl ConnectorPipelineCallback {
             .await
     }
 
+    /// Returns whether the drain had anything to do.
     async fn drain_checkpoint_edges_until_mode(
         &mut self,
         deadline: tokio::time::Instant,
         handoff: bool,
-    ) -> Result<CheckpointDrain, crate::pipeline::CycleError> {
+    ) -> Result<bool, crate::pipeline::CycleError> {
         #[cfg(feature = "cluster")]
         self.require_process_authority("checkpoint graph drain")?;
         self.refresh_source_frontiers();
         let watermark = self.effective_pipeline_watermark();
         let work_arrival_wake = self.graph.work_arrival_wake();
         let mut completed_pass = false;
-        let give_way_at = catch_up_deadline(deadline);
         while let Some(mode) = self.graph.next_checkpoint_pass(handoff) {
-            // A cluster cannot abandon an admitted attempt without a coordinated recovery.
-            if !self.in_cluster()
-                && self.graph.drain_waits_for_timers()
-                && tokio::time::Instant::now() >= give_way_at
-            {
-                tracing::warn!("checkpoint gives way to timers that are still catching up");
-                return Ok(CheckpointDrain::GaveWay(SkipReason::TimerCatchUp));
-            }
             #[cfg(feature = "cluster")]
             self.require_process_authority("checkpoint graph execution")?;
             if tokio::time::Instant::now() >= deadline {
@@ -4275,9 +4269,7 @@ impl ConnectorPipelineCallback {
         }
         #[cfg(feature = "cluster")]
         self.require_process_authority("checkpoint graph drain completion")?;
-        Ok(CheckpointDrain::Complete {
-            made_progress: completed_pass,
-        })
+        Ok(completed_pass)
     }
 }
 
@@ -4757,9 +4749,10 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
     async fn drain_checkpoint_edges_until(
         &mut self,
         deadline: tokio::time::Instant,
-    ) -> Result<CheckpointDrain, crate::pipeline::CycleError> {
+    ) -> Result<(), crate::pipeline::CycleError> {
         self.drain_checkpoint_edges_until_mode(deadline, false)
             .await
+            .map(|_| ())
     }
 
     fn push_to_streams(

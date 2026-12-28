@@ -1,8 +1,8 @@
-//! Three-node at-least-once soaks of a Python process function between two Kafka topics. Every node
-//! has its own worker and runs the function for the accounts it owns. In one soak the servers run the
-//! workers, in the other they are separate processes behind Unix sockets, as sidecars are. The
-//! handler adds each row to its account's total and ticks once for every second of event time that
-//! passes.
+//! Three-node soaks of a Python process function between two Kafka topics. Every node has its own
+//! worker and runs the function for the accounts it owns. The servers run the workers in one
+//! at-least-once soak and in the exactly-once soak; in the other at-least-once soak they are separate
+//! processes behind Unix sockets, as sidecars are. The handler adds each row to its account's total
+//! and ticks once for every second of event time that passes.
 //!
 //! The leader and followers are hard-killed inside a checkpoint, the leader is then frozen until it
 //! is fenced, and one node loses its worker and must go on without a recovery. A sidecar then stays
@@ -12,14 +12,16 @@
 //! starts with a new handler must be refused beside the running ones, and all nodes must continue
 //! with it after a full stop. At the end each account must have ticked for every second, up to the
 //! same last one, and that tick must hold every produced row once, although rows are replayed after
-//! a fault. A row sent behind the watermark must be counted and added to nothing, and no killed
-//! server may leave its worker behind.
+//! a fault. Exactly-once, the topic must also hold the addition of every row and every tick once
+//! only, and a second leader is frozen while it publishes a checkpoint. A row sent behind the
+//! watermark must be counted and added to nothing, and no killed server may leave its worker behind.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
 //!   --features cluster,aws,kafka,process-remote --test cluster_soak \
 //!   process_function::three_node_process_function_kill9_soak -- --ignored --exact --nocapture
 //! # or process_function::three_node_sidecar_process_function_kill9_soak
+//! # or process_function::three_node_exactly_once_process_function_kill9_soak
 //! ```
 //!
 //! `LAMINAR_PROCESS_PYTHON` names a Python that has `python/laminardb_process/requirements.lock`
@@ -43,14 +45,17 @@ use sha2::{Digest, Sha256};
 use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, pause_round, per_node, rejoin, steady_phase, SoakSettings,
 };
-use super::multi_writer_sinks::kafka::{read_output, OUTPUT_PARTITIONS};
+use super::multi_writer_sinks::kafka::{
+    commit_topic, exactly_once_properties, read_output, OUTPUT_PARTITIONS,
+};
 use super::multi_writer_sinks::{InputProducer, InputRow};
 use super::paused_leader::{signal, PauseGate};
 use super::{
-    assert_running_nodes, cluster_kafka_partition_count, json_timestamp_ms, kafka_create_topic,
-    produce_temporal_payloads, scoped_soak_storage_url, soak_run_id, wait_for,
-    wait_for_converged_durable_checkpoint, DurableCheckpointStatus, JoinDelivery, Node,
-    ResolvedExecutable, NODES, SOAK_SOURCE_IDLE_TIMEOUT,
+    assert_running_nodes, cluster_kafka_partition_count, json_timestamp_ms,
+    kafka_create_compacted_topic, kafka_create_topic, produce_temporal_payloads,
+    scoped_soak_storage_url, soak_run_id, wait_for, wait_for_converged_durable_checkpoint,
+    DurableCheckpointStatus, JoinDelivery, Node, ResolvedExecutable, NODES,
+    SOAK_SOURCE_IDLE_TIMEOUT,
 };
 
 /// Prime, so that each account's rows are spread over every partition.
@@ -64,6 +69,7 @@ const TICK_MS: i64 = 1_000;
 const WATERMARK_DELAY_MS: i64 = 60_000;
 /// How far the closing rows take the watermark past the last row.
 const CLOSING_GAP_MS: i64 = 30_000;
+const SINK: &str = "ticks_out";
 /// Stands for the id of each node in the configuration that all nodes share.
 const NODE_ID: &str = "@node@";
 /// A container runtime needs some time to notice an exit and start the container again.
@@ -126,28 +132,35 @@ def _publish(accounts, totals, ticked, times):
 #[test]
 #[ignore = "spawns 3 real laminardb processes and their Python workers with Kafka and S3"]
 fn three_node_process_function_kill9_soak() {
-    process_function_soak(|_| Workers::Supervised);
+    process_function_soak(JoinDelivery::AtLeastOnce, |_| Workers::Supervised);
 }
 
 #[test]
 #[ignore = "spawns 3 real laminardb processes and their Python sidecars with Kafka and S3"]
 fn three_node_sidecar_process_function_kill9_soak() {
-    process_function_soak(Workers::sidecars);
+    process_function_soak(JoinDelivery::AtLeastOnce, Workers::sidecars);
 }
 
-fn process_function_soak(start_workers: impl FnOnce(&Path) -> Workers) {
+#[test]
+#[ignore = "spawns 3 real laminardb processes and their Python workers with Kafka and S3"]
+fn three_node_exactly_once_process_function_kill9_soak() {
+    process_function_soak(JoinDelivery::ExactlyOnce, |_| Workers::Supervised);
+}
+
+fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Path) -> Workers) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
             .unwrap_or_else(|error| panic!("invalid soak server executable: {error}")),
     );
     executable.describe();
-    let settings = SoakSettings::from_environment(JoinDelivery::AtLeastOnce);
+    let settings = SoakSettings::from_environment(delivery);
     let brokers = std::env::var("LAMINAR_SOAK_KAFKA_SOURCE_BROKERS")
         .expect("the process function soak requires LAMINAR_SOAK_KAFKA_SOURCE_BROKERS");
     let run_id = soak_run_id();
     let topics = Topics {
         input: format!("soak-process-in-{run_id}"),
         output: format!("soak-process-out-{run_id}"),
+        delivery,
         input_partitions: cluster_kafka_partition_count(),
         brokers,
     };
@@ -157,6 +170,9 @@ fn process_function_soak(start_workers: impl FnOnce(&Path) -> Workers) {
     );
     kafka_create_topic(&topics.brokers, &topics.input, topics.input_partitions);
     kafka_create_topic(&topics.brokers, &topics.output, OUTPUT_PARTITIONS);
+    if delivery == JoinDelivery::ExactlyOnce {
+        kafka_create_compacted_topic(&topics.brokers, &commit_topic(&topics.output), 1);
+    }
 
     let dir = tempfile::tempdir().expect("tempdir");
     let log_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("soak-{run_id}"));
@@ -200,16 +216,20 @@ fn process_function_soak(start_workers: impl FnOnce(&Path) -> Workers) {
         );
         require_one_worker_per_node(&manifest);
     }
-    // Only debug builds compile the gate.
+    // Only debug builds compile the gates.
     if cfg!(debug_assertions) {
-        latest = pause_round(
-            &mut nodes,
-            &mut || writer.assert_running(),
-            PauseGate::CommittedIndex,
-            &settings,
-            EVENTS_EMITTED,
-            latest,
-        );
+        let publishes =
+            (delivery == JoinDelivery::ExactlyOnce).then_some(PauseGate::SinkCommit(SINK));
+        for gate in std::iter::once(PauseGate::CommittedIndex).chain(publishes) {
+            latest = pause_round(
+                &mut nodes,
+                &mut || writer.assert_running(),
+                gate,
+                &settings,
+                EVENTS_EMITTED,
+                latest,
+            );
+        }
     }
     latest = lose_a_worker(&mut nodes, &mut workers, &manifest, &settings, latest);
     if let Workers::Sidecars(sidecars) = &mut workers {
@@ -249,9 +269,12 @@ fn process_function_soak(start_workers: impl FnOnce(&Path) -> Workers) {
             ticks.accounts_ticked_at(last_tick_ms) == written.totals.len()
         },
     );
-    let replayed = ticks
-        .finish()
-        .require_every_row_once(&written, last_tick_ms);
+    let published = ticks.finish();
+    published.require_every_row_once(&written, last_tick_ms);
+    if delivery == JoinDelivery::ExactlyOnce {
+        published.require_no_repeats(&written);
+    }
+    let replayed = published.additions() - written.rows;
     eprintln!(
         "soak: process function across {NODES} nodes: rows={} replayed={replayed} kills={} \
          (followers {killed_followers:?})",
@@ -649,6 +672,7 @@ struct Topics {
     brokers: String,
     input: String,
     output: String,
+    delivery: JoinDelivery,
     input_partitions: i32,
 }
 
@@ -706,8 +730,13 @@ fn workload(topics: &Topics, manifest: &Path, worker: &str) -> String {
         brokers,
         input,
         output,
+        delivery,
         ..
     } = topics;
+    let exactly_once = match delivery {
+        JoinDelivery::AtLeastOnce => String::new(),
+        JoinDelivery::ExactlyOnce => exactly_once_properties(output),
+    };
     format!(
         r#"
 [[process_function]]
@@ -723,14 +752,14 @@ manifest = "{manifest}"
 {worker}
 
 [[sink]]
-name = "ticks_out"
+name = "{SINK}"
 pipeline = "account_ticks"
 connector = "kafka"
 format = "json"
 [sink.properties]
 "bootstrap.servers" = "{brokers}"
 topic = "{output}"
-"#,
+{exactly_once}"#,
         delay = WATERMARK_DELAY_MS / 1_000,
         manifest = manifest.display(),
     )
@@ -841,8 +870,9 @@ impl AccountWriter {
 struct Published {
     /// The total of each tick of an account, by its time. A replayed tick replaces the earlier one.
     ticks: BTreeMap<String, BTreeMap<i64, i64>>,
-    /// Once per row and again for each replay of it.
-    additions: i64,
+    replayed_ticks: i64,
+    /// The totals of an account after each of its rows, and again after each replay of a row.
+    additions: BTreeMap<String, Vec<i64>>,
 }
 
 impl Published {
@@ -852,18 +882,23 @@ impl Published {
         if account == CLOSING_ACCOUNT {
             return;
         }
+        let total = row["total"].as_i64().expect("total");
         if !row["ticked"].as_bool().expect("ticked") {
-            self.additions += 1;
+            let additions = self.additions.entry(account.to_owned()).or_default();
+            additions.push(total);
             return;
         }
         let at_ms = json_timestamp_ms(&row, "ts", "tick").unwrap_or_else(|error| panic!("{error}"));
-        let total = row["total"].as_i64().expect("total");
         let ticks = self.ticks.entry(account.to_owned()).or_default();
-        ticks.insert(at_ms, total);
+        self.replayed_ticks += i64::from(ticks.insert(at_ms, total).is_some());
     }
 
-    /// Returns how many rows were added again after a fault.
-    fn require_every_row_once(&self, written: &Written, last_tick_ms: i64) -> i64 {
+    fn additions(&self) -> i64 {
+        let additions = self.additions.values().map(Vec::len).sum::<usize>();
+        i64::try_from(additions).expect("the row count fits i64")
+    }
+
+    fn require_every_row_once(&self, written: &Written, last_tick_ms: i64) {
         let first_tick_ms = (written.started_ms / TICK_MS + 1) * TICK_MS;
         let expected =
             usize::try_from((last_tick_ms - first_tick_ms) / TICK_MS + 1).expect("a tick count");
@@ -881,7 +916,24 @@ impl Published {
             );
             assert_eq!(ticks.len(), expected, "{account} must tick every second");
         }
-        self.additions - written.rows
+    }
+
+    /// Every row added to its account and every tick reached the topic once only.
+    fn require_no_repeats(&self, written: &Written) {
+        assert_eq!(self.replayed_ticks, 0, "ticks were published again");
+        for (account, last) in &written.totals {
+            let additions = self.additions[account].iter().map(|total| total / ONE_ROW);
+            let rows = additions.collect::<BTreeSet<_>>();
+            assert_eq!(
+                rows.len(),
+                self.additions[account].len(),
+                "{account} published rows again"
+            );
+            assert!(
+                rows.into_iter().eq(1..=last / ONE_ROW),
+                "{account} did not publish every row"
+            );
+        }
     }
 }
 

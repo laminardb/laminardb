@@ -1,4 +1,4 @@
-//! At-least-once process functions over replayable sources on one node.
+//! Process functions over replayable sources on one node.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,7 +18,8 @@ use laminar_connectors::registry::ConnectorRegistry;
 
 use super::each_activation::{Activation, EachActivation, Proposal};
 use super::tests::{
-    descriptor, input_batch, received_rows, rename_state, wait_for_fault, SlowTicks, TICK_US,
+    descriptor, input_batch, received_rows, rename_state, wait_for_fault, wait_until, SlowTicks,
+    TICK_US,
 };
 use super::ProcessFunctionDescriptor;
 use crate::subscription::{SubscribeStart, SubscriptionPortal};
@@ -494,13 +495,8 @@ async fn a_checkpoint_does_not_wait_for_a_timer_catch_up_and_a_restart_continues
 
     let (second, _, after) =
         ticking_database(directory.path(), catch_up_batches(TICKS), None).await;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while after.times_of("a").last() != Some(&(i64::try_from(TICKS).unwrap() * TICK_US)) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let last_tick_us = i64::try_from(TICKS).unwrap() * TICK_US;
+    wait_until(|| after.times_of("a").last() == Some(&last_tick_us)).await;
     second.shutdown().await.unwrap();
 
     let (before, after) = (before.times_of("a"), after.times_of("a"));
@@ -517,31 +513,36 @@ async fn a_checkpoint_does_not_wait_for_a_timer_catch_up_and_a_restart_continues
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_checkpoint_overtaken_by_the_timers_of_a_waiting_row_is_skipped() {
+async fn a_checkpoint_saves_a_row_that_waits_for_the_timers_of_its_key() {
     const TICKS: usize = 2_000;
     let directory = tempfile::tempdir().unwrap();
     let mut batches = catch_up_batches(TICKS);
     let after_the_gap_us = i64::try_from(TICKS).unwrap() * TICK_US;
     batches.push(input_batch(&[("a", 1, after_the_gap_us)]));
     let gate = tokio::sync::Barrier::new(2);
-    let (db, probe, ticks) = ticking_database(directory.path(), batches, Some(gate)).await;
+    let (first, probe, before) =
+        ticking_database(directory.path(), batches.clone(), Some(gate)).await;
     let gate = probe.last_poll.as_ref().unwrap();
     gate.wait().await;
-    ticks.begin().await;
+    before.begin().await;
     // The barrier follows the row that the open poll returns.
-    let (overtaken, ()) = tokio::join!(
-        db.checkpoint_with_timeout(Duration::from_millis(1_500)),
-        async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            gate.wait().await;
-        }
-    );
-    let error = overtaken.unwrap_err();
-    assert!(error.to_string().contains("timer_catch_up"), "{error}");
-    assert!(ticks.fired() < TICKS);
+    let (checkpoint, ()) = tokio::join!(first.checkpoint(), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        gate.wait().await;
+    });
+    assert!(checkpoint.unwrap().success);
+    assert!(before.fired() < TICKS);
+    assert_eq!(before.rows_of("a"), [0]);
+    first.shutdown().await.unwrap();
+    drop(first);
 
-    assert!(db.checkpoint().await.unwrap().success);
-    assert_eq!(ticks.fired(), TICKS);
-    assert_eq!(db.last_fault(), None);
-    db.shutdown().await.unwrap();
+    let (second, probe, after) = ticking_database(directory.path(), batches, None).await;
+    wait_until(|| !after.rows_of("a").is_empty()).await;
+    assert_eq!(probe.starts.lock().as_slice(), &[3]);
+    assert_eq!(after.rows_of("a"), [after_the_gap_us]);
+    let ticks = after.times_of("a");
+    assert_eq!(ticks.last(), Some(&after_the_gap_us));
+    assert!(ticks.windows(2).all(|pair| pair[1] == pair[0] + TICK_US));
+    assert_eq!(second.last_fault(), None);
+    second.shutdown().await.unwrap();
 }

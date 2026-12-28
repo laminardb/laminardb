@@ -1,6 +1,7 @@
-//! Every node of a cluster runs the same process function handlers with the same manifests. A node
-//! advertises the digest of its manifests and does not start beside nodes that have another one.
-//! A new version therefore starts only after every node of the old one has stopped.
+//! Every node of a cluster runs the same process function handlers with the same manifests, and reads
+//! the state that the others write. A node advertises the digest of its manifests and state format
+//! and does not start beside nodes that have another one. A new handler, or a release with another
+//! state format, therefore starts only after every node of the old one has stopped.
 
 use laminar_core::cluster::discovery::{NodeInfo, NodeState};
 
@@ -25,8 +26,8 @@ pub(super) fn require_shared(local: &NodeInfo, peers: &[NodeInfo]) -> Result<(),
     };
     Err(format!(
         "the process function manifests of this node (digest {}) differ from those of node '{}' \
-         (digest {}); every node needs the same handler and manifest, and a new version starts \
-         only after every node has stopped",
+         (digest {}); every node needs the same handler, manifest and state format, so a new \
+         handler, or a release that changes the format, starts only after every node has stopped",
         manifests_sha256(local).unwrap_or("none"),
         peer.name,
         manifests_sha256(peer).unwrap_or("none"),

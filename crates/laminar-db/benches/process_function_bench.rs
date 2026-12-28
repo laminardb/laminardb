@@ -11,6 +11,8 @@ use laminar_db::process_function::{
     ActivationRows, KeyedRows, NativeProcessFunction, ProcessCall, ProcessChanges,
     ProcessFunctionDescriptor, ProcessFunctionLimits, RecordErrorPolicy,
 };
+#[cfg(feature = "benchmark-internals")]
+use laminar_db::process_function::{TimerChange, TimerOperation};
 use laminar_db::subscription::{PortalFrame, SubscribeStart};
 use laminar_db::{DbError, LaminarDB};
 
@@ -68,6 +70,57 @@ impl NativeProcessFunction for RunningTotal {
             state: Some(ActivationRows::one_each(state)),
             ..ProcessChanges::default()
         })
+    }
+}
+
+/// Every key has one timer, which fires each second and publishes a row.
+#[cfg(feature = "benchmark-internals")]
+struct Ticks;
+
+#[cfg(feature = "benchmark-internals")]
+impl Ticks {
+    const TIMER: &str = "tick";
+    const INTERVAL_US: i64 = 1_000_000;
+
+    fn after(times: &TimestampMicrosecondArray) -> Vec<TimerChange> {
+        (0..)
+            .zip(times.values())
+            .map(|(activation, at_us)| TimerChange {
+                activation,
+                name: Self::TIMER.into(),
+                operation: TimerOperation::Set {
+                    at_us: at_us + Self::INTERVAL_US,
+                },
+            })
+            .collect()
+    }
+}
+
+#[cfg(feature = "benchmark-internals")]
+impl NativeProcessFunction for Ticks {
+    fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
+        match call {
+            ProcessCall::Rows(call) => Ok(ProcessChanges {
+                timers: Self::after(call.rows.column(2).as_primitive()),
+                ..ProcessChanges::default()
+            }),
+            ProcessCall::Timers(call) => {
+                let output = RecordBatch::try_new(
+                    output_schema(),
+                    vec![
+                        Arc::new(call.keys.clone()),
+                        Arc::new(Int64Array::from(vec![0; call.state.num_rows()])),
+                        Arc::new(call.times.clone()),
+                    ],
+                )
+                .map_err(|error| DbError::InvalidOperation(error.to_string()))?;
+                Ok(ProcessChanges {
+                    output: Some(ActivationRows::one_each(output)),
+                    timers: Self::after(&call.times),
+                    ..ProcessChanges::default()
+                })
+            }
+        }
     }
 }
 
@@ -353,6 +406,47 @@ fn native_operator_routing(criterion: &mut Criterion) {
     }
 }
 
+/// Each iteration fires and sets again one timer of every key.
+#[cfg(feature = "benchmark-internals")]
+fn native_operator_timers(criterion: &mut Criterion) {
+    use laminar_db::process_function::benchmark::{
+        NativeProcessBenchmark, NativeProcessBenchmarkMode,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for (name, keys) in [
+        ("native_operator_one_timer", 1),
+        ("native_operator_64_timers", 64),
+    ] {
+        let mut fixture = runtime
+            .block_on(NativeProcessBenchmark::new(
+                ProcessFunctionDescriptor {
+                    timer_names: vec![Ticks::TIMER.into()],
+                    ..running_total_descriptor(input_schema())
+                },
+                Arc::new(Ticks),
+                NativeProcessBenchmarkMode::Local,
+            ))
+            .unwrap();
+        let rows = input_rows(&input_schema(), keys, keys);
+        runtime.block_on(fixture.step(&rows)).unwrap();
+        // The rows are of the first second.
+        let mut watermark_ms = 1_000;
+        criterion.bench_function(name, |bench| {
+            bench.iter(|| {
+                watermark_ms += Ticks::INTERVAL_US / 1_000;
+                let output = runtime.block_on(fixture.advance(watermark_ms)).unwrap();
+                assert_eq!(
+                    output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                    keys
+                );
+                black_box(output)
+            });
+        });
+    }
+}
+
 fn native_handler_only(criterion: &mut Criterion) {
     let schema = input_schema();
     let handler = RunningTotal::new();
@@ -383,6 +477,9 @@ fn python_end_to_end(_: &mut Criterion) {}
 fn native_operator_routing(_: &mut Criterion) {}
 
 #[cfg(not(feature = "benchmark-internals"))]
+fn native_operator_timers(_: &mut Criterion) {}
+
+#[cfg(not(feature = "benchmark-internals"))]
 fn native_operator_checkpoint(_: &mut Criterion) {}
 
 criterion_group!(
@@ -391,6 +488,7 @@ criterion_group!(
     native_batch_end_to_end,
     native_handler_only,
     native_operator_routing,
+    native_operator_timers,
     native_operator_checkpoint,
     python_end_to_end
 );

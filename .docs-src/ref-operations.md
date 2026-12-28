@@ -181,6 +181,8 @@ and source positions of everything else.
   upgrade to it, and to any release whose changelog says the protocol changed, needs a full stop:
   stop every node, then start them all on the new version. They continue from the last committed
   checkpoint. A node that speaks another protocol waits for peers and never becomes ready.
+- **Cluster with a process function.** The upgrade from 0.47.0 needs a full stop too, although the
+  protocol is the same.
 - **Single node.** Stop, replace the binary and start; the server restores its last checkpoint.
 - **Rollback.** Read the changelog first: some releases change stored formats that older releases
   cannot read.

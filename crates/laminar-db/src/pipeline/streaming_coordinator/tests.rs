@@ -1061,7 +1061,6 @@ enum MockLateFilter {
 #[allow(clippy::struct_excessive_bools)]
 struct MockCallback {
     periodic_checkpoints_held: bool,
-    drain_gives_way: bool,
     cycle_count: u32,
     attempt_to_reserve: CheckpointAttempt,
     reserve_error: Option<String>,
@@ -1201,7 +1200,6 @@ impl MockCallback {
                 assignment_ready: true,
             },
             periodic_checkpoints_held: false,
-            drain_gives_way: false,
             assignment_fault: None,
             assignment_fence: None,
             assignment_flags: laminar_core::checkpoint::flags::NONE,
@@ -1408,20 +1406,11 @@ impl PipelineCallback for MockCallback {
     async fn drain_checkpoint_edges_until(
         &mut self,
         _deadline: tokio::time::Instant,
-    ) -> Result<CheckpointDrain, CycleError> {
+    ) -> Result<(), CycleError> {
         self.checkpoint_order.lock().push("drain");
         #[cfg(feature = "cluster")]
         self.fence_process_authority_at(ProcessAuthorityFencePoint::CheckpointDrain);
-        if let Some(error) = self.checkpoint_drain_error.take() {
-            return Err(error);
-        }
-        Ok(if self.drain_gives_way {
-            CheckpointDrain::GaveWay(SkipReason::TimerCatchUp)
-        } else {
-            CheckpointDrain::Complete {
-                made_progress: false,
-            }
-        })
+        self.checkpoint_drain_error.take().map_or(Ok(()), Err)
     }
 
     fn note_cycle_error(&self) {
@@ -1990,103 +1979,6 @@ async fn runnable_deferred_replay_does_not_wait_for_notify() {
         .expect("runnable deferred replay waited for a shuffle notification");
     assert!(matches!(exit, ExitReason::Halt(ref reason)
         if reason == "injected halt at cycle 1"));
-}
-
-#[tokio::test]
-async fn a_replay_drain_that_gives_way_to_timers_cancels_the_barrier_and_keeps_the_replay() {
-    for drain_gives_way in [true, false] {
-        let (_source_tx, rx) = test_source_channel(1);
-        let (_control_tx, control_rx) = mpsc::bounded_async::<crate::pipeline::ControlMsg>(1);
-        let mut coordinator = test_coordinator(
-            rx,
-            control_rx,
-            Arc::new(tokio::sync::Notify::new()),
-            DeliveryGuarantee::AtLeastOnce,
-            None,
-        );
-        coordinator.replay_pending = true;
-        coordinator
-            .pending_barrier
-            .reset(CheckpointAttempt::new(7, 7), 1);
-        let mut callback = MockCallback::new();
-        callback.drain_gives_way = drain_gives_way;
-        let mut state = idle_run_state();
-
-        assert!(
-            coordinator
-                .drain_replay_before_barrier(&mut callback, &mut state)
-                .await
-        );
-        assert_eq!(state.fault, None);
-        assert_eq!(coordinator.replay_pending, drain_gives_way);
-        assert_eq!(coordinator.pending_barrier.active, !drain_gives_way);
-        assert_eq!(
-            callback.abandoned_attempts.lock().len(),
-            usize::from(drain_gives_way)
-        );
-        assert!(callback.checkpoint_failures.is_empty());
-    }
-}
-
-#[tokio::test]
-async fn an_aligned_drain_that_gives_way_to_timers_skips_the_attempt_and_leaves_it_due() {
-    let (_source_tx, rx) = test_source_channel(1);
-    let (_control_tx, control_rx) = mpsc::bounded_async::<crate::pipeline::ControlMsg>(1);
-    let mut coordinator = test_coordinator(
-        rx,
-        control_rx,
-        Arc::new(tokio::sync::Notify::new()),
-        DeliveryGuarantee::AtLeastOnce,
-        None,
-    );
-    let due_since = Instant::now() - Duration::from_secs(60);
-    coordinator.last_checkpoint = due_since;
-    let attempt = CheckpointAttempt::new(7, 7);
-    coordinator.pending_barrier.reset(attempt, 1);
-    let mut callback = MockCallback::new();
-    callback.drain_gives_way = true;
-
-    let barrier = CheckpointBarrier::new(attempt.checkpoint_id, attempt.epoch);
-    coordinator
-        .handle_barrier(0, &barrier, &checkpoint_at(attempt.epoch), &mut callback)
-        .await
-        .unwrap();
-
-    assert_eq!(*callback.checkpoint_order.lock(), ["drain", "cleanup"]);
-    let abandoned = callback.abandoned_attempts.lock();
-    assert_eq!(abandoned.len(), 1);
-    assert_eq!(abandoned[0].1, "timer_catch_up");
-    assert!(callback.checkpoint_failures.is_empty());
-    assert_eq!(coordinator.last_checkpoint, due_since);
-    assert!(!coordinator.pending_barrier.active);
-}
-
-#[tokio::test]
-async fn a_source_less_drain_that_gives_way_to_timers_skips_the_attempt_and_leaves_it_due() {
-    let mut coordinator = admission_coordinator(Vec::new());
-    let due_since = Instant::now() - Duration::from_secs(60);
-    coordinator.last_checkpoint = due_since;
-    let mut admission = CheckpointAdmission {
-        manual: false,
-        flags: laminar_core::checkpoint::flags::NONE,
-        assignment_fence: None,
-        assignment_guard: None,
-        deadline: tokio::time::Instant::now() + Duration::from_secs(60),
-    };
-    let mut callback = MockCallback::new();
-    callback.drain_gives_way = true;
-
-    coordinator
-        .admit_source_less_checkpoint(&mut callback, &mut admission)
-        .await;
-
-    assert!(callback.barrier_captures.is_empty());
-    assert!(callback.reserved_subscription_cuts.lock().is_empty());
-    assert!(callback.checkpoint_failures.is_empty());
-    let abandoned = callback.abandoned_attempts.lock();
-    assert_eq!(abandoned.len(), 1);
-    assert_eq!(abandoned[0].1, "timer_catch_up");
-    assert_eq!(coordinator.last_checkpoint, due_since);
 }
 
 #[cfg(feature = "cluster")]
@@ -5137,6 +5029,8 @@ async fn manual_request_after_admission_waits_for_the_next_attempt() {
 
 #[tokio::test]
 async fn noncommitted_aligned_checkpoint_abandons_exact_attempt_with_correct_cadence() {
+    use super::super::callback::SkipReason;
+
     let outcomes = [
         (
             BarrierOutcome::Skipped(SkipReason::PreservingReplayWindowAfterSinkTimeout),
@@ -11750,7 +11644,7 @@ impl PipelineCallback for HeadroomCallback {
     async fn drain_checkpoint_edges_until(
         &mut self,
         deadline: tokio::time::Instant,
-    ) -> Result<CheckpointDrain, CycleError> {
+    ) -> Result<(), CycleError> {
         self.inner.drain_checkpoint_edges_until(deadline).await
     }
 

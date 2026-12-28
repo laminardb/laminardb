@@ -16,15 +16,15 @@ impl LaminarDB {
         source_name: &str,
         sources: &HashMap<String, SourceRegistration>,
     ) -> Result<(), DbError> {
-        if self.config.delivery_guarantee != DeliveryGuarantee::AtLeastOnce {
+        if self.config.delivery_guarantee == DeliveryGuarantee::BestEffort {
             return Ok(());
         }
         let (contract, _) = self
             .resolve_registered_source_contract(source_name, sources)?
             .ok_or_else(|| {
                 DbError::Unsupported(format!(
-                    "at-least-once process function '{output_name}' requires a connector source: \
-                     rows pushed into '{source_name}' cannot be replayed"
+                    "process function '{output_name}' requires a connector source: rows pushed into \
+                     '{source_name}' cannot be replayed"
                 ))
             })?;
         admit_process_source(output_name, source_name, contract)
@@ -66,8 +66,7 @@ fn admit_process_source(
 ) -> Result<(), DbError> {
     let refuse = |reason: &str| {
         Err(DbError::Unsupported(format!(
-            "at-least-once process function '{output_name}' cannot read source '{source_name}': \
-             {reason}"
+            "process function '{output_name}' cannot read source '{source_name}': {reason}"
         )))
     };
     if !contract.supports_replay() {

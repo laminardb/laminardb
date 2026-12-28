@@ -218,14 +218,21 @@ evidence behind each admitted exactly-once composition and exactly what that evi
 ## Evidence for process functions
 
 A process function runs at-least-once in every mode over any append-only source that can be
-replayed and, in a cluster, placed. Its state, its timers and the source position belong to one
-checkpoint, so a restart adds each replayed row to state that does not hold it yet, while output
-rows can repeat. `crates/laminar-db/tests/process_function_kafka_kill.rs` produces rows into a
-Kafka topic of three partitions while a child process sums them per account into another topic, and
-kills the child four times. A timer publishes the last total of each account, which counts the rows
-as well as adding their ids: it must hold every produced row once. A row that is late is dropped
-and counted; [stateful process functions](../crates/laminar-db/README.md#stateful-process-functions) describes which
-rows can become late on a replay.
+replayed and, in a cluster, placed. It runs exactly-once with the sources and sinks that this page
+certifies for the same mode. Its state, its timers, the rows that wait for them and the source
+position belong to one checkpoint, so a restart adds each replayed row to state that does not hold
+it yet. At-least-once, output rows can repeat. Exactly-once, the sinks publish the output of a
+checkpoint once it has committed, so a handler need not return the same rows on a replay; what it
+writes to another system itself can repeat.
+
+`crates/laminar-db/tests/process_function_kafka_kill.rs` produces rows into a Kafka topic of three
+partitions while a child process sums them per account, and kills the child four times. It runs
+at-least-once into another topic, and exactly-once into a topic and into a local Delta table. A timer
+publishes the last total of each account, which counts the rows as well as adding their ids: it must
+hold every produced row once. Exactly-once, every total on the way there must also be published once.
+A row that is late is dropped and counted;
+[stateful process functions](../crates/laminar-db/README.md#stateful-process-functions) describes
+which rows can become late on a replay.
 
 `three_node_process_function_kill9_soak` runs a Python function between two Kafka topics on three
 nodes, each with its own worker. `three_node_sidecar_process_function_kill9_soak` runs the same with
@@ -238,6 +245,9 @@ that node fails to start. A node leaves on SIGTERM and rejoins while one partiti
 longer than the idle timeout. A node with a new handler is then refused beside the running ones, and
 all three continue the state with it after a full stop. Every account must have ticked for each
 second of event time, and its last tick must hold every produced row once.
+`three_node_exactly_once_process_function_kill9_soak` runs the first soak exactly-once into a Kafka
+topic and also freezes a leader that is about to publish a checkpoint. The topic must hold the output
+of every row and every tick once.
 
 ## Evidence for cluster at-least-once sinks
 
