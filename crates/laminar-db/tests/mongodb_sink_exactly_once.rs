@@ -60,6 +60,8 @@ const KILLS: u32 = 8;
 /// Documents in the collection before the first generation starts: a copy of several commits.
 const SEED: i64 = 100_000;
 const CATCH_UP: Duration = Duration::from_secs(180);
+/// How long a generation may apply no change. The copy itself takes minutes on a slow machine.
+const STALLED: Duration = Duration::from_secs(60);
 
 /// Child role: run the pipeline until the parent kills this process.
 #[tokio::test(flavor = "multi_thread")]
@@ -190,13 +192,20 @@ async fn kill_while_applying(
     let mut child = spawn();
     let (mut seen, mut left_open) = (0, 0);
     for kill in 0..KILLS {
-        let deadline = Instant::now() + Duration::from_secs(60);
         if kill == KILLS / 2 {
             seen = seen.max(2 * SEED.unsigned_abs());
         }
-        while applied.load(Ordering::Acquire) <= seen {
+        let (mut reached, mut deadline) = (0, Instant::now() + STALLED);
+        while reached <= seen {
             child.assert_running();
-            assert!(Instant::now() < deadline, "generation {kill} did nothing");
+            let changes = applied.load(Ordering::Acquire);
+            if changes > reached {
+                (reached, deadline) = (changes, Instant::now() + STALLED);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "generation {kill} stopped at {reached} changes"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         while inside_transactions && open_transactions(client).await == 0 {
