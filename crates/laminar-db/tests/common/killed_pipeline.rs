@@ -17,6 +17,8 @@ pub fn location(path: &Path) -> String {
 /// Child role: run `statements` with `delivery` and checkpoints every 200 ms under `storage`,
 /// until the parent kills this process.
 pub async fn run_until_killed(storage: &Path, statements: &[String], delivery: DeliveryGuarantee) {
+    // A fault often says only that a checkpoint failed; the log says why.
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
     let db = open(storage, delivery).await;
     for statement in statements {
         execute(&db, statement).await;
