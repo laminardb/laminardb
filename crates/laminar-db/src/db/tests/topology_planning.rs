@@ -26,10 +26,71 @@ async fn bootstrap(candidate: &LaminarDB, sql: &str) -> Result<ExecuteResult, Db
         .await
 }
 
+fn process_source(name: &str) -> String {
+    use crate::process_function::cluster_recovery_tests::source::SOURCE;
+
+    format!(
+        "CREATE SOURCE {name} (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+         ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
+         FROM \"{SOURCE}\""
+    )
+}
+
+#[tokio::test]
+async fn a_catalog_that_lacks_a_process_output_is_not_sealed() {
+    use crate::process_function::cluster_recovery_tests::source::{register, SourceProbe};
+    use crate::process_function::named_output_tests::{triage_descriptor, Triage};
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let authority = test_catalog_authority(objects).await;
+    let db = LaminarDB::builder()
+        .cluster_controller(Arc::clone(&authority.controller))
+        .cluster_checkpoint_object_store(Arc::clone(&authority.checkpoint_store))
+        .catalog_manifest_store(Arc::clone(&authority.manifest_store))
+        .delivery_guarantee(DeliveryGuarantee::AtLeastOnce)
+        .checkpoint(laminar_core::streaming::StreamCheckpointConfig::default())
+        .register_connector(register(
+            Arc::new(SourceProbe::default()),
+            Vec::new().into(),
+        ))
+        .build()
+        .await
+        .unwrap();
+    db.register_native_process_function(
+        "activity",
+        "events",
+        triage_descriptor(),
+        Arc::new(Triage),
+    )
+    .await
+    .unwrap();
+    let mut complete = vec![process_source("events")];
+    complete.extend(db.process_function_bootstrap_sql("activity").unwrap());
+    let alerts = complete
+        .iter()
+        .position(|statement| statement.contains("STREAM activity_alerts"))
+        .unwrap();
+    let mut omitted = complete.clone();
+    omitted.remove(alerts);
+    let mut taken = complete.clone();
+    taken[alerts] = process_source("activity_alerts");
+    for incomplete in [omitted, taken] {
+        let error = db
+            .execute_cluster_bootstrap_batch(&incomplete)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lacks output 'activity_alerts'"), "{error}");
+        assert!(authority.manifest_store.load().await.unwrap().is_none());
+    }
+    db.execute_cluster_bootstrap_batch(&complete).await.unwrap();
+    db.shutdown().await.unwrap();
+}
+
 #[cfg(all(feature = "kafka", feature = "cluster"))]
 #[tokio::test]
 async fn isolated_catalog_resolves_installed_process_outputs_for_sink_admission() {
-    use crate::process_function::cluster_recovery_tests::source::{register, SourceProbe, SOURCE};
+    use crate::process_function::cluster_recovery_tests::source::{register, SourceProbe};
     use crate::process_function::named_output_tests::{triage_descriptor, Triage};
 
     let base = LaminarDB::builder()
@@ -55,12 +116,9 @@ async fn isolated_catalog_resolves_installed_process_outputs_for_sink_admission(
         )
         .await
         .unwrap();
-    let source = format!(
-        "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
-         ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
-         FROM \"{SOURCE}\""
-    );
-    bootstrap(&candidate, &source).await.unwrap();
+    bootstrap(&candidate, &process_source("events"))
+        .await
+        .unwrap();
     let streams = ["activity", "activity_alerts", "activity_dead_letter"];
     let definitions = candidate
         .process_function_bootstrap_sql("activity")

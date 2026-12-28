@@ -37,6 +37,8 @@ fn max_message_bytes(descriptor: &ProcessFunctionDescriptor) -> usize {
     const BATCH_OVERHEAD: usize = 512 * 1024;
     /// Positions and timer changes.
     const ROW_OVERHEAD: usize = 1024;
+    /// The varint that names the activation of an output row.
+    const ACTIVATION_BYTES: usize = 5;
     let limits = &descriptor.limits;
     let batches = 2 + descriptor.named_outputs.len();
     let row_overhead = ROW_OVERHEAD + null_row_bytes(&descriptor.state_schema);
@@ -45,6 +47,7 @@ fn max_message_bytes(descriptor: &ProcessFunctionDescriptor) -> usize {
         .max(limits.max_output_bytes)
         .saturating_add(limits.max_state_bytes)
         .saturating_add(limits.max_batch_rows.saturating_mul(row_overhead))
+        .saturating_add(limits.max_output_rows.saturating_mul(ACTIVATION_BYTES))
         .saturating_add(BATCH_OVERHEAD * batches)
         .min(i32::MAX as usize)
 }

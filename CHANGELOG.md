@@ -58,6 +58,8 @@ of 0.47.0, which cannot read all of its state. The state continues.
 
 ### Fixed
 
+- Process functions: a worker can return as many small output rows as `max_output_rows` and
+  `max_output_bytes` allow. The limit of one message left out what names the activation of each row.
 - MongoDB CDC: a `document` or `changelog` source no longer stops when a change gives the number in
   an `_id` or shard key field another type, such as `3` to `NumberLong(3)`, if the key column can
   store both.

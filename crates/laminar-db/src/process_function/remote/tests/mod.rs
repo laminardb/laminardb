@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tonic::Code;
 
-use super::codec::{decode_batch, encode_batch, encode_call};
+use super::codec::{decode_batch, encode_batch, encode_call, encode_changes};
 use super::wire::{self, process_worker_client::ProcessWorkerClient};
 use super::{manifest_sha256, max_message_bytes, RemoteProcessClient, RustReferenceWorker};
 use crate::error::DbError;
@@ -363,13 +363,15 @@ fn a_message_holds_everything_that_the_limits_allow() {
         max_output_bytes: 2_000,
         max_state_bytes: 30_000,
         max_batch_rows: 4,
+        max_output_rows: 8,
         ..ProcessFunctionLimits::default()
     };
     let with_named_output = max_message_bytes(&descriptor);
     descriptor.named_outputs.clear();
-    // Nine bytes for the null of an integer in each of the four rows.
-    assert_eq!(max_message_bytes(&descriptor), 1_084_672 + 36);
-    assert_eq!(with_named_output, 1_084_672 + 36 + 512 * 1_024);
+    // Nine bytes for the null of an integer in each of the four rows, and five for the activation of
+    // each of the eight output rows.
+    assert_eq!(max_message_bytes(&descriptor), 1_084_672 + 36 + 40);
+    assert_eq!(with_named_output, 1_084_672 + 36 + 40 + 512 * 1_024);
     descriptor.limits.max_state_bytes = usize::MAX;
     assert_eq!(max_message_bytes(&descriptor), i32::MAX as usize);
 }
@@ -395,6 +397,30 @@ fn a_message_holds_the_null_state_of_new_keys() {
         RecordBatch::try_new(Arc::clone(&descriptor.state_schema), nulls.collect()).unwrap();
     call.key_indices = (0..1_024).collect();
     let message = encode_call(&ProcessCall::Rows(call), [0; 32]).unwrap();
+    assert!(message.encoded_len() <= max_message_bytes(&descriptor));
+}
+
+#[test]
+fn a_message_holds_the_activation_of_every_output_row() {
+    let mut descriptor = descriptor();
+    descriptor.limits = ProcessFunctionLimits {
+        max_input_bytes: 1_024,
+        max_output_bytes: 16_000_256,
+        max_state_bytes: 1_024,
+        max_batch_rows: 1,
+        max_output_rows: 2_000_000,
+        ..ProcessFunctionLimits::default()
+    };
+    let times = TimestampMicrosecondArray::from(vec![TIME_US; 2_000_000]);
+    let schema = Arc::new(Schema::new(vec![time_field("ts", false)]));
+    let changes = ProcessChanges {
+        output: Some(ActivationRows {
+            rows: RecordBatch::try_new(schema, vec![Arc::new(times)]).unwrap(),
+            activations: Some(vec![0; 2_000_000]),
+        }),
+        ..ProcessChanges::default()
+    };
+    let message = encode_changes(changes).unwrap();
     assert!(message.encoded_len() <= max_message_bytes(&descriptor));
 }
 

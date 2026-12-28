@@ -204,6 +204,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_a_stream_leaves_the_nodes_of_the_sources() {
+        let mut graph = triage_graph();
+        graph.remove_query("__late_rows");
+        graph
+            .stage_late_rows("events", input_batch(&[("a", 1, -5)]))
+            .unwrap();
+        let published = run(&mut graph, &[]).await;
+        assert_eq!(total_rows(&published, "activity_dead_letter"), 1);
+    }
+
+    #[tokio::test]
     async fn a_checkpoint_drain_publishes_what_waits_for_a_named_output() {
         let mut graph = triage_graph();
         let alerts = graph.output_map["activity_alerts"];

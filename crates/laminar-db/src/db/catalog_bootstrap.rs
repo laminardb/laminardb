@@ -70,6 +70,7 @@ impl LaminarDB {
             }
             self.recheck_unsealed_bootstrap(&proof)?;
         }
+        candidate.require_cataloged_process_outputs()?;
         // Reuse the startup compiler, including exact delivery, topology and mutation admission.
         let complete_connector_graph = {
             let manager = candidate.connector_manager.lock();

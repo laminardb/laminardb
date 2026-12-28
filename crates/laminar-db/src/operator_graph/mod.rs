@@ -2889,6 +2889,7 @@ impl OperatorGraph {
                     .filter(|(_, n)| !n.removed && n.name.starts_with(&prefix))
                     .map(|(i, _)| i),
             )
+            .filter(|id| !self.source_node_ids.contains(id))
             .collect();
 
         for &id in &ids_to_remove {
