@@ -691,8 +691,9 @@ jobs:
             topology: cluster-kafka-eo-migration
             discovery: gossip
             emulator: "1"
-            # A stream and a second exactly-once Kafka sink added through the public topology API
-            # while every node stages its share; the migration goes live on every node, and the
+            # A stream and a second exactly-once Kafka sink, which writes Avro, added through the
+            # public topology API while every node stages its share; recreating the running sink
+            # under its name is refused first, the migration goes live on every node, and the
             # read_committed oracles require every input id exactly once in the kept sink and every
             # id produced after activation exactly once in the added one.
             checkpoint_ms: "2000"

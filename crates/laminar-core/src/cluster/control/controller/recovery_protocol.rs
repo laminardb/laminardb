@@ -35,8 +35,8 @@ impl ClusterController {
     }
 
     /// Revalidate this round's exact target, complete process terms and selected cut.
-    /// Pass an epoch at Start/install/Release commit; later consumption uses the immutable target
-    /// so ordinary target checkpoints cannot invalidate a healthy released runtime.
+    /// Pass an epoch until this node has resumed from the Release; later audits use the immutable
+    /// target so ordinary target checkpoints cannot invalidate a healthy released runtime.
     ///
     /// # Errors
     /// Classifies stale or damaged target/process/assignment/cut evidence without parent fallback.

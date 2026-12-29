@@ -37,7 +37,7 @@ pub use laminar_core::cluster::control::topology::{
 pub(in crate::db) struct CompiledTopology {
     pub(in crate::db) validation: ClusterTopologyValidation,
     pub(in crate::db) target: CatalogManifest,
-    catalog: LaminarDB,
+    pub(super) catalog: LaminarDB,
 }
 
 impl LaminarDB {
@@ -49,8 +49,9 @@ impl LaminarDB {
     /// Supports replayable sources, supported managed/stateless streams and durable sinks while
     /// proving unchanged definitions remain compatible. New managed state starts empty at the cut;
     /// input that can retract an unavailable prefix is rejected. A new source's connector may read
-    /// its external schema and start position, but no source is opened or polled, no sink is opened
-    /// or published, and no authority/checkpoint ID is written.
+    /// its external schema and start position, and a new sink's its external schema and
+    /// destination, but no source is opened or polled, no sink is opened or published, and no
+    /// authority/checkpoint ID is written.
     /// A successful response does not authorize SQL submission, restore or target activation.
     ///
     /// One compiler per process, 64 statements/256 KiB input, 256 parent/target object mappings, a 1 MiB
@@ -69,8 +70,8 @@ impl LaminarDB {
             .map(|(report, _)| report)
     }
 
-    /// Compile a change and confirm that its new sources can start. The migration seals their start
-    /// positions after its cut, where a refusal would hold the whole cluster.
+    /// Compile a change and confirm that its new sources and sinks can start. The migration starts
+    /// them after its cut, where a refusal would hold the whole cluster.
     pub(in crate::db) async fn plan_cluster_topology_change(
         &self,
         expected_parent: TopologyVersion,
@@ -88,6 +89,7 @@ impl LaminarDB {
             {
                 compiled.catalog.initialize_source(source).await?;
             }
+            compiled.check_added_sinks().await?;
             Ok((compiled.validation, compiled.target))
         };
         tokio::time::timeout(PLANNING_TIMEOUT, Box::pin(plan))
@@ -702,7 +704,7 @@ fn classify_object_transitions(
                     });
                 if !compatible {
                     return Err(TopologyError::Unsupported(format!(
-                        "preserved object '{name}' changed its resolved state, schema, connector or dependency contract; explicitly DROP/CREATE it and its affected dependents for a future-only reset"
+                        "preserved object '{name}' changed its resolved state, schema, connector or dependency contract; explicitly DROP/CREATE it and its affected dependents for a future-only reset (an exactly-once sink under a new name)"
                     )).into());
                 }
             }

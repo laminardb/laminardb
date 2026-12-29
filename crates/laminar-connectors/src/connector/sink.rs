@@ -182,6 +182,15 @@ pub trait SinkConnector: Send {
         Ok(())
     }
 
+    /// Check that the destination accepts this sink, without changing it. A running cluster calls
+    /// it before it commits a topology change that adds the sink, because a destination that
+    /// [`open`](Self::open) refuses after that stops the pipeline.
+    ///
+    /// The default checks nothing.
+    async fn check_destination(&mut self, _config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
     /// Open the connection and prepare to accept writes.
     async fn open(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError>;
 

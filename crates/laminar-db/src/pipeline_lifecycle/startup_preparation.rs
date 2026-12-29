@@ -90,7 +90,7 @@ impl LaminarDB {
             mutation_routes,
         } = pipeline;
         #[cfg(feature = "cluster")]
-        let mut stream_regs = stream_regs;
+        let (mut stream_regs, mut sink_regs) = (stream_regs, sink_regs);
 
         #[cfg(feature = "cluster")]
         if startup_runtime == RuntimeMode::Cluster {
@@ -100,6 +100,8 @@ impl LaminarDB {
                 topology.as_ref(),
             )
             .await?;
+            self.bind_startup_sink_schemas(&mut sink_regs, topology.as_ref())
+                .await?;
         }
 
         // Every cluster catalog change is a topology migration admitted through the live

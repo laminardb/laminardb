@@ -592,7 +592,7 @@ pub(super) async fn prepare_source_positions_at_cut(
                 &initialization.checkpoint,
             );
             candidate
-                .pin_native_schema(registration.catalog_generation, &mut config)
+                .pin_native_schema(&name, registration.catalog_generation, &mut config)
                 .await?;
             connector
                 .validate_initial_position(

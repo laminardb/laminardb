@@ -101,6 +101,7 @@ const SINK: &str = "sink_out";
 /// The checkpoint-committable Kafka sink the migration exercise adds. A running cluster takes no
 /// new sink into a table or collection, whose schema has to be read first.
 const ADDED_SINK: &str = "sink_added";
+const OPERATIONS_PATH: &str = "/api/v1/cluster/topology/operations";
 
 #[test]
 #[ignore = "spawns 3 real laminardb processes with Kafka, S3, and RabbitMQ"]
@@ -248,7 +249,10 @@ impl Observed {
     fn add(&self, payload: &[u8]) {
         let value: serde_json::Value =
             serde_json::from_slice(payload).expect("sink output is a JSON object");
-        let id = value["id"].as_u64().expect("sink output carries a u64 id");
+        self.count(value["id"].as_u64().expect("sink output carries a u64 id"));
+    }
+
+    fn count(&self, id: u64) {
         *self.lock().entry(id).or_default() += 1;
     }
 
@@ -586,7 +590,10 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
             let topic = format!("{name}-added");
             let added = kafka::KafkaExactlyOnce::from_environment();
             added.create(&topic);
-            let mut oracle = added.spawn_oracle(&topic);
+            let registry = kafka::SchemaRegistry::serve();
+            let into = added.avro_sink_into_sql(&topic, &registry);
+            assert_recreation_refused(&nodes, &settings, &into);
+            let mut oracle = added.spawn_avro_oracle(&topic);
             let cut = migrate_topology(
                 &mut nodes,
                 &mut || {
@@ -594,7 +601,7 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
                     oracle.assert_running();
                 },
                 &settings,
-                &added.sink_into_sql(&topic),
+                &into,
             );
             let first_id = producer.enqueued();
             latest = checkpoints_after_cut(&mut nodes, &settings, cut);
@@ -722,13 +729,48 @@ fn topology_versions(node: &Node) -> Option<(u64, u64)> {
     ))
 }
 
+/// A change of the first topology under a new operation id, and its encoded request.
+fn topology_request(statements: Vec<String>) -> (TopologyOperationId, String) {
+    let request = laminar_db::ClusterTopologyRequest {
+        operation_id: uuid::Uuid::new_v4()
+            .try_into()
+            .expect("a nonzero operation id"),
+        expected_parent_version: TopologyVersion::BASELINE,
+        statements,
+    };
+    let body = serde_json::to_string(&request).expect("encode the topology request");
+    (request.operation_id, body)
+}
+
 /// One topology operation's durable status, read through `node`'s public API.
 fn operation_status(
     node: &Node,
     operation: TopologyOperationId,
 ) -> Option<TopologyAdmissionStatus> {
-    let path = format!("/api/v1/cluster/topology/operations/{}", operation.get());
+    let path = format!("{OPERATIONS_PATH}/{}", operation.get());
     serde_json::from_str(&node.http_get(&path)?).ok()
+}
+
+/// Recreating the running exactly-once sink on the target of the `into` clause must be refused
+/// before the cluster stops for it.
+fn assert_recreation_refused(nodes: &[Node], settings: &SoakSettings, into: &str) {
+    let (operation, body) = topology_request(vec![
+        format!("DROP SINK {SINK}"),
+        format!("CREATE SINK {SINK} FROM sink_forwarded {into}"),
+    ]);
+    wait_for(
+        "the recreation of a sink to be refused",
+        settings.recovery_ceiling,
+        || {
+            let Ok((status, response)) = crate::view_reads::http_post(0, OPERATIONS_PATH, &body)
+            else {
+                return false;
+            };
+            assert_ne!(status, 202, "soak: the recreation was admitted: {response}");
+            status == 422 && response.contains("under a new name")
+        },
+    );
+    assert!(operation_status(&nodes[0], operation).is_none());
 }
 
 /// Add a stream over the source and a sink over it, targeted by the `into` clause, through the
@@ -740,21 +782,14 @@ fn migrate_topology(
     settings: &SoakSettings,
     into: &str,
 ) -> DurableCheckpointStatus {
-    let request = laminar_db::ClusterTopologyRequest {
-        operation_id: uuid::Uuid::new_v4()
-            .try_into()
-            .expect("a nonzero operation id"),
-        expected_parent_version: TopologyVersion::BASELINE,
-        statements: vec![
-            "CREATE STREAM sink_migrated AS SELECT id FROM sink_input".into(),
-            format!("CREATE SINK {ADDED_SINK} FROM sink_migrated {into}"),
-        ],
-    };
+    let (operation, body) = topology_request(vec![
+        "CREATE STREAM sink_migrated AS SELECT id FROM sink_input".into(),
+        format!("CREATE SINK {ADDED_SINK} FROM sink_migrated {into}"),
+    ]);
     let target = TopologyVersion::BASELINE
         .successor()
         .expect("a successor topology version")
         .get();
-    let body = serde_json::to_string(&request).expect("encode the topology request");
     let admission_ceiling = Duration::from_secs(120);
     let admitted_by = Instant::now() + admission_ceiling;
     // A request whose response is lost may still have been admitted: read its exact operation id
@@ -769,12 +804,12 @@ fn migrate_topology(
             nodes[0]
                 .http_request(
                     "POST",
-                    "/api/v1/cluster/topology/operations",
+                    OPERATIONS_PATH,
                     Some(&body),
                     remaining.min(Duration::from_secs(45)),
                 )
                 .is_some()
-                || operation_status(&nodes[0], request.operation_id).is_some()
+                || operation_status(&nodes[0], operation).is_some()
         },
     );
     let mut cut = None;
@@ -784,7 +819,7 @@ fn migrate_topology(
         || {
             live();
             assert_running_nodes(nodes);
-            let Some(status) = operation_status(&nodes[0], request.operation_id) else {
+            let Some(status) = operation_status(&nodes[0], operation) else {
                 return false;
             };
             assert!(

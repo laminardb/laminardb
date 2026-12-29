@@ -59,6 +59,21 @@ of 0.47.0, which cannot read all of its state. The state continues.
 
 ### Fixed
 
+- Cluster: a Kafka sink with `FORMAT AVRO` added to a running cluster no longer stops the cluster for
+  good. It was committed without its registered schema, so it could never start. A cluster that an
+  earlier release left in this state starts on this one. With `schema.registry.auto.register` such a
+  sink is refused: register the schema first.
+- Cluster: a Kafka sink that cannot start, because a topic is missing, has fewer partitions than
+  `partition.count`, or is a `commit.topic` that is not compacted, is refused before it is added to a
+  running cluster. It was added, and the cluster stood still until the topic was corrected. The
+  broker no longer creates a missing topic for such a sink. A NATS, RabbitMQ or IBM MQ sink that
+  cannot write the columns of its input is refused too.
+- Cluster: dropping an exactly-once sink and creating it under the same name in one topology change is
+  refused. The change was committed and then could not start. Create the sink under a new name in
+  that request, which leaves no gap in its output, or in a later request.
+- Cluster: a topology change that was committed but could not start for three minutes, because of a sink
+  for example, comes back in one recovery once the cause is removed. Recovery could fail again and
+  again because a checkpoint of the recovering cluster started before the recovery had finished.
 - Process functions: a worker can return as many small output rows as `max_output_rows` and
   `max_output_bytes` allow. The limit of one message left out what names the activation of each row.
 - Kafka sink: a restart after a crash no longer waits for `transaction.timeout.ms`, 60 seconds by
