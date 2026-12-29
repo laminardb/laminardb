@@ -3,9 +3,10 @@
 //! The parent produces rows into an input topic of several partitions while a child process (this
 //! test binary, re-executed) sums them per account, and it kills the child without warning several
 //! times. A total counts its rows as well as their ids, and a timer publishes the last total of each
-//! account: it must hold every produced row once, although rows are replayed after a kill.
-//! At-least-once into a Kafka topic, output rows may repeat. Exactly-once, into a Kafka topic and
-//! into a Delta table, each may be committed once only.
+//! account: it must hold every produced row once, although rows are replayed after a kill. The
+//! function also copies some rows to a named output, and refuses others, which become dead letters.
+//! At-least-once into Kafka topics, output rows may repeat. Exactly-once, into Kafka topics and
+//! into Delta tables, each may be committed once only, to each of the three outputs.
 //!
 //! It skips when no broker answers at `127.0.0.1:19092`, unless `LAMINAR_REQUIRE_REDPANDA=1` is set.
 //! `tests/docker/compose.yml` provides one (start `redpanda` with its own `-p` project name).
@@ -23,14 +24,17 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{
     ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, TimestampMicrosecondArray,
+    UInt32Array,
 };
+use arrow::compute::take_record_batch;
 use arrow::datatypes::{
     DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
 };
 use laminar_db::process_function::{
-    ActivationRows, DueTimers, KeyedRows, NativeProcessFunction, ProcessCall, ProcessChanges,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
-    TimerChange, TimerOperation,
+    ActivationRows, DueTimers, KeyedRows, LateRowPolicy, NamedOutput, NamedOutputRows,
+    NativeProcessFunction, ProcessCall, ProcessChanges, ProcessFunctionDescriptor,
+    ProcessFunctionLimits, ProcessRuntime, RecordError, RecordErrorPolicy, TimerChange,
+    TimerOperation,
 };
 use laminar_db::{DbError, DeliveryGuarantee};
 use rdkafka::config::ClientConfig;
@@ -55,7 +59,7 @@ use killed_pipeline::{execute, kill_after_progress, open, start_until_killed, Ch
 
 const CHILD_DIR: &str = "LAMINAR_PROCESS_KAFKA_DIR";
 const CHILD_INPUT: &str = "LAMINAR_PROCESS_KAFKA_INPUT";
-const CHILD_SINK: &str = "LAMINAR_PROCESS_KAFKA_SINK";
+const CHILD_SINKS: &str = "LAMINAR_PROCESS_KAFKA_SINKS";
 const CHILD_DELIVERY: &str = "LAMINAR_PROCESS_KAFKA_DELIVERY";
 const KILLS: u64 = 4;
 const ACCOUNTS: i64 = 8;
@@ -71,6 +75,21 @@ const FIRST_EVENT_MS: i64 = 1_700_000_000_000;
 const DAY_MS: i64 = 86_400_000;
 /// Its rows only take the watermark past every other row.
 const CLOSING_ACCOUNT: &str = "closing";
+/// The streams of the function: its main output, its named output and its dead letters.
+const TOTALS: &str = "totals";
+const SAMPLES: &str = "totals_samples";
+const DEAD_LETTERS: &str = "totals_dead_letter";
+const STREAMS: [&str; 3] = [TOTALS, SAMPLES, DEAD_LETTERS];
+
+/// The function copies these rows to its named output too.
+fn is_sampled(id: i64) -> bool {
+    id % 10 == 3
+}
+
+/// The function refuses these rows.
+fn is_refused(id: i64) -> bool {
+    id % 50 == 7
+}
 
 fn timestamp() -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, None)
@@ -85,17 +104,21 @@ fn output_schema() -> SchemaRef {
     ]))
 }
 
+fn input_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("account", DataType::Utf8, false),
+        Field::new("id", DataType::Int64, false),
+        Field::new("ts", timestamp(), false),
+    ]))
+}
+
 fn descriptor() -> ProcessFunctionDescriptor {
     ProcessFunctionDescriptor {
         runtime: ProcessRuntime::NativeRust,
         function_id: "account_totals".into(),
         pipeline_state_id: "account_totals_v1".into(),
         implementation_digest: "a".repeat(64),
-        input_schema: Arc::new(Schema::new(vec![
-            Field::new("account", DataType::Utf8, false),
-            Field::new("id", DataType::Int64, false),
-            Field::new("ts", timestamp(), false),
-        ])),
+        input_schema: input_schema(),
         output_schema: output_schema(),
         key_columns: vec!["account".into()],
         event_time_column: "ts".into(),
@@ -107,7 +130,13 @@ fn descriptor() -> ProcessFunctionDescriptor {
         )])),
         timer_names: vec!["close".into()],
         limits: ProcessFunctionLimits::default(),
-        record_error_policy: RecordErrorPolicy::Fail,
+        record_error_policy: RecordErrorPolicy::DeadLetter,
+        late_row_policy: LateRowPolicy::DeadLetter,
+        named_outputs: vec![NamedOutput {
+            name: "samples".into(),
+            schema: input_schema(),
+            event_time_column: "ts".into(),
+        }],
     }
 }
 
@@ -131,26 +160,55 @@ fn add_rows(call: &KeyedRows) -> ProcessChanges {
         .map(Option::unwrap_or_default)
         .collect::<Vec<_>>();
     let ids = call.rows["id"].as_primitive::<Int64Type>().values();
-    let new_totals = call.key_indices.iter().zip(ids).map(|(&account, id)| {
-        let total = &mut totals[account as usize];
-        *total += ROW_COUNT + id;
+    let rows_where = |takes: &dyn Fn(i64) -> bool| {
+        let rows = (0..).zip(ids).filter(|(_, &id)| takes(id));
+        UInt32Array::from_iter_values(rows.map(|(row, _)| row))
+    };
+    let of_rows = |rows: &UInt32Array| {
+        let taken = take_record_batch(&call.rows, rows).expect("taken rows");
+        (taken, rows.values().to_vec())
+    };
+    let (accepted, accepted_rows) = of_rows(&rows_where(&|id| !is_refused(id)));
+    let (samples, sampled_rows) = of_rows(&rows_where(&is_sampled));
+    let new_totals = accepted_rows.iter().map(|&row| {
+        let total = &mut totals[call.key_indices[row as usize] as usize];
+        *total += ROW_COUNT + ids[row as usize];
         *total
     });
     let new_totals: ArrayRef = Arc::new(new_totals.collect::<Int64Array>());
-    let times = call.rows["ts"].as_primitive::<TimestampMicrosecondType>();
+    let times = accepted["ts"].as_primitive::<TimestampMicrosecondType>();
     let state = RecordBatch::try_new(call.state.schema(), vec![Arc::clone(&new_totals)]);
+    let accounts = Arc::clone(&accepted["account"]);
     ProcessChanges {
-        output: publish(Arc::clone(&call.rows["account"]), new_totals, false, times),
-        state: Some(ActivationRows::one_each(state.expect("state rows"))),
-        timers: (0..)
+        output: Some(ActivationRows::new(
+            totals_rows(accounts, new_totals, false, times),
+            accepted_rows.clone(),
+        )),
+        named_outputs: vec![NamedOutputRows {
+            name: "samples".into(),
+            rows: ActivationRows::new(samples, sampled_rows),
+        }],
+        state: Some(ActivationRows::new(
+            state.expect("state rows"),
+            accepted_rows.clone(),
+        )),
+        timers: accepted_rows
+            .iter()
             .zip(times.values())
-            .map(|(row, &at_us)| TimerChange {
+            .map(|(&row, &at_us)| TimerChange {
                 activation: row,
                 name: "close".into(),
                 operation: TimerOperation::Set { at_us },
             })
             .collect(),
-        errors: Vec::new(),
+        errors: rows_where(&is_refused)
+            .values()
+            .iter()
+            .map(|&row| RecordError {
+                activation: row,
+                message: format!("refused id {}", ids[row as usize]),
+            })
+            .collect(),
     }
 }
 
@@ -158,30 +216,34 @@ fn close(call: &DueTimers) -> ProcessChanges {
     let accounts = Arc::new(call.keys.clone());
     let totals = Arc::clone(&call.state["total"]);
     ProcessChanges {
-        output: publish(accounts, totals, true, &call.times),
+        output: Some(ActivationRows::one_each(totals_rows(
+            accounts,
+            totals,
+            true,
+            &call.times,
+        ))),
         ..ProcessChanges::default()
     }
 }
 
-fn publish(
+fn totals_rows(
     accounts: ArrayRef,
     totals: ArrayRef,
     closed: bool,
     times: &TimestampMicrosecondArray,
-) -> Option<ActivationRows> {
+) -> RecordBatch {
     let closed = Arc::new(BooleanArray::from(vec![closed; times.len()]));
     let columns = vec![accounts, totals, closed, Arc::new(times.clone())];
-    let rows = RecordBatch::try_new(output_schema(), columns).expect("output rows");
-    Some(ActivationRows::one_each(rows))
+    RecordBatch::try_new(output_schema(), columns).expect("output rows")
 }
 
 /// Child role: run the pipeline until the parent kills this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn process_function_child_pipeline() {
-    let (Some(dir), Ok(input), Ok(sink), Ok(delivery)) = (
+    let (Some(dir), Ok(input), Ok(sinks), Ok(delivery)) = (
         std::env::var_os(CHILD_DIR),
         std::env::var(CHILD_INPUT),
-        std::env::var(CHILD_SINK),
+        std::env::var(CHILD_SINKS),
         std::env::var(CHILD_DELIVERY),
     ) else {
         return;
@@ -195,10 +257,12 @@ async fn process_function_child_pipeline() {
          'group.id' = '{input}', 'startup.mode' = 'earliest') FORMAT JSON"
     );
     execute(&db, &source).await;
-    db.register_native_process_function("totals", "events", descriptor(), Arc::new(AccountTotals))
+    db.register_native_process_function(TOTALS, "events", descriptor(), Arc::new(AccountTotals))
         .await
         .expect("register the process function");
-    execute(&db, &sink).await;
+    for sink in sinks.split(';') {
+        execute(&db, sink).await;
+    }
     start_until_killed(&db).await;
 }
 
@@ -209,111 +273,186 @@ struct PublishedTotal {
     closed: bool,
 }
 
-enum Output {
-    /// A topic, and the commit topic of an exactly-once sink.
-    Topic {
-        name: String,
-        commits: Option<String>,
-    },
+/// Where the sinks of the three streams write.
+enum Destination<'a> {
+    /// A topic for each stream, which the sinks commit to in transactions if `commits` is set.
+    Topics { topics: &'a Topics, commits: bool },
+    /// The directory of a table for each stream.
     #[cfg(feature = "delta-lake")]
-    Table(PathBuf),
+    Tables(PathBuf),
 }
 
-impl Output {
-    fn sink(&self) -> String {
+impl Destination<'_> {
+    fn sink(&self, stream: &str) -> String {
         match self {
-            Self::Topic { name, commits } => {
+            Self::Topics { topics, commits } => {
                 let commits = commits
-                    .as_ref()
-                    .map(|topic| format!(", 'commit.topic' = '{topic}'"))
+                    .then(|| format!(", 'commit.topic' = '{}'", topics.commits))
                     .unwrap_or_default();
                 format!(
-                    "CREATE SINK out FROM totals INTO KAFKA \
-                     ('bootstrap.servers' = '{KAFKA_BROKERS}', 'topic' = '{name}'{commits}) \
-                     FORMAT JSON"
+                    "CREATE SINK {stream}_out FROM {stream} INTO KAFKA \
+                     ('bootstrap.servers' = '{KAFKA_BROKERS}', 'topic' = '{}'{commits}) \
+                     FORMAT JSON",
+                    topics.of_stream(stream)
                 )
             }
             #[cfg(feature = "delta-lake")]
-            Self::Table(path) => format!(
-                "CREATE SINK out FROM totals INTO \"delta-lake\" ('table.path' = '{}', \
+            Self::Tables(directory) => format!(
+                "CREATE SINK {stream}_out FROM {stream} INTO \"delta-lake\" ('table.path' = '{}', \
                  'write.mode' = 'append', 'auto.create' = 'true')",
-                killed_pipeline::location(path)
+                killed_pipeline::location(&directory.join(stream))
             ),
         }
     }
 
-    /// Everything that is published so far.
-    async fn totals(&self) -> Vec<PublishedTotal> {
+    /// Everything that is published to `stream` so far, as JSON rows of `columns`.
+    async fn rows(&self, stream: &str, columns: &str) -> Vec<serde_json::Value> {
         match self {
-            Self::Topic { name, .. } => read_topic(KAFKA_BROKERS, name, "read_committed")
-                .into_iter()
-                .map(|(_, value)| {
-                    let row: serde_json::Value =
-                        serde_json::from_str(&value.expect("an output row")).expect("JSON row");
-                    PublishedTotal {
-                        account: row["account"].as_str().expect("account").to_owned(),
-                        total: row["total"].as_i64().expect("total"),
-                        closed: row["closed"].as_bool().expect("closed"),
-                    }
-                })
-                .collect(),
-            #[cfg(feature = "delta-lake")]
-            Self::Table(path) => {
-                let query = "SELECT arrow_cast(account, 'Utf8'), total, closed FROM t";
-                delta_table::query_table(path, query)
-                    .await
-                    .iter()
-                    .flat_map(|rows| {
-                        let accounts = rows.column(0).as_string::<i32>().iter();
-                        let totals = rows.column(1).as_primitive::<Int64Type>().values();
-                        let closed = rows.column(2).as_boolean().values();
-                        accounts
-                            .zip(totals)
-                            .zip(closed)
-                            .map(|((account, &total), closed)| PublishedTotal {
-                                account: account.expect("account").to_owned(),
-                                total,
-                                closed,
-                            })
-                    })
+            Self::Topics { topics, .. } => {
+                read_topic(KAFKA_BROKERS, &topics.of_stream(stream), "read_committed")
+                    .into_iter()
+                    .map(|(_, row)| serde_json::from_str(&row.expect("a row")).expect("JSON row"))
                     .collect()
+            }
+            #[cfg(feature = "delta-lake")]
+            Self::Tables(directory) => {
+                let query = format!("SELECT {columns} FROM t");
+                let rows = delta_table::query_table(&directory.join(stream), &query).await;
+                let mut json = arrow::json::ArrayWriter::new(Vec::new());
+                json.write_batches(&rows.iter().collect::<Vec<_>>())
+                    .and_then(|()| json.finish())
+                    .expect("JSON rows");
+                let json = json.into_inner();
+                if json.is_empty() {
+                    return Vec::new();
+                }
+                serde_json::from_slice(&json).expect("JSON rows")
             }
         }
     }
 
-    /// Wait until each account closed at its total over ids `0..written`, then return all that the
-    /// pipeline published before `child` was killed.
-    async fn totals_once_closed(
+    async fn totals(&self) -> Vec<PublishedTotal> {
+        let rows = self.rows(TOTALS, "account, total, closed").await;
+        rows.iter()
+            .map(|row| PublishedTotal {
+                account: row["account"].as_str().expect("account").to_owned(),
+                total: row["total"].as_i64().expect("total"),
+                closed: row["closed"].as_bool().expect("closed"),
+            })
+            .collect()
+    }
+
+    /// The ids that are published to the named output, in order.
+    async fn sampled_ids(&self) -> Vec<i64> {
+        let rows = self.rows(SAMPLES, "id").await;
+        sorted(rows.iter().map(|row| row["id"].as_i64().expect("id")))
+    }
+
+    /// The ids of the dead letters, in order.
+    async fn refused_ids(&self) -> Vec<i64> {
+        let columns = "id, dead_letter_reason, dead_letter_error";
+        let rows = self.rows(DEAD_LETTERS, columns).await;
+        sorted(rows.iter().map(|row| {
+            let id = row["id"].as_i64().expect("id");
+            assert_eq!(row["dead_letter_reason"], "row_error");
+            assert_eq!(row["dead_letter_error"], format!("refused id {id}"));
+            id
+        }))
+    }
+
+    async fn first_missing(&self, expected: &Expected) -> Option<String> {
+        let totals = self.totals().await;
+        let open = expected.totals.iter().find(|(account, total)| {
+            let mut closed = totals.iter().filter(|published| published.closed);
+            !closed.any(|published| published.total == **total && published.account == **account)
+        });
+        if let Some((account, total)) = open {
+            return Some(format!("{account} closed at {total}"));
+        }
+        let lacks = |published: Vec<i64>, ids: &[i64]| {
+            let mut ids = ids.iter().copied();
+            ids.find(|id| published.binary_search(id).is_err())
+        };
+        if let Some(id) = lacks(self.sampled_ids().await, &expected.sampled_ids) {
+            return Some(format!("sample {id}"));
+        }
+        lacks(self.refused_ids().await, &expected.refused_ids)
+            .map(|id| format!("the dead letter of {id}"))
+    }
+
+    async fn published(&self) -> Published {
+        Published {
+            totals: self.totals().await,
+            sampled_ids: self.sampled_ids().await,
+            refused_ids: self.refused_ids().await,
+        }
+    }
+
+    /// Wait until the outputs hold everything that is expected, then return all that the pipeline
+    /// published before `child` was killed.
+    async fn published_once_complete(
         &self,
-        written: i64,
+        expected: &Expected,
         mut child: ChildPipeline,
-    ) -> Vec<PublishedTotal> {
-        let expected = expected_totals(written);
+    ) -> Published {
         let deadline = Instant::now() + CATCH_UP;
-        loop {
+        while let Some(missing) = self.first_missing(expected).await {
             child.assert_running();
-            let totals = self.totals().await;
-            let open = expected
-                .iter()
-                .filter(|&(account, &total)| {
-                    !totals.iter().any(|published| {
-                        published.closed
-                            && published.total == total
-                            && published.account == *account
-                    })
-                })
-                .collect::<Vec<_>>();
-            if open.is_empty() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "accounts never closed at these totals: {open:?}"
-            );
+            assert!(Instant::now() < deadline, "never published: {missing}");
             tokio::time::sleep(POLL_INTERVAL).await;
         }
         child.kill();
-        self.totals().await
+        self.published().await
+    }
+}
+
+fn sorted(ids: impl Iterator<Item = i64>) -> Vec<i64> {
+    let mut ids = ids.collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids
+}
+
+/// The contents of the three outputs.
+struct Published {
+    totals: Vec<PublishedTotal>,
+    sampled_ids: Vec<i64>,
+    refused_ids: Vec<i64>,
+}
+
+impl Published {
+    fn assert_each_once(&self, expected: &Expected) {
+        assert_totals_published_once(&self.totals, &expected.totals);
+        assert_eq!(self.sampled_ids, expected.sampled_ids);
+        assert_eq!(self.refused_ids, expected.refused_ids);
+    }
+}
+
+/// What the three outputs must hold of the rows that were produced.
+struct Expected {
+    /// The last total of each account.
+    totals: BTreeMap<String, i64>,
+    sampled_ids: Vec<i64>,
+    refused_ids: Vec<i64>,
+}
+
+impl Expected {
+    /// Of ids `0..written`.
+    fn of_ids(written: i64) -> Self {
+        let mut totals = BTreeMap::new();
+        for id in (0..written).filter(|&id| !is_refused(id)) {
+            *totals
+                .entry(format!("account-{}", id % ACCOUNTS))
+                .or_default() += ROW_COUNT + id;
+        }
+        Self {
+            totals,
+            sampled_ids: (0..written).filter(|&id| is_sampled(id)).collect(),
+            refused_ids: (0..written).filter(|&id| is_refused(id)).collect(),
+        }
+    }
+
+    fn additions(&self) -> i64 {
+        self.totals.values().map(|total| total / ROW_COUNT).sum()
     }
 }
 
@@ -348,25 +487,13 @@ fn write_rows(topic: &str, stop: &AtomicBool) -> i64 {
             );
         }
         written += ROWS_PER_WRITE;
-        producer.poll(Duration::ZERO);
-        std::thread::sleep(WRITE_INTERVAL);
+        producer.poll(WRITE_INTERVAL);
     }
     for partition in 0..i64::from(PARTITIONS) {
         send(partition, CLOSING_ACCOUNT, 0, FIRST_EVENT_MS + DAY_MS);
     }
     producer.flush(CATCH_UP).expect("flush the input");
     written
-}
-
-/// The total of each account over ids `0..written`.
-fn expected_totals(written: i64) -> BTreeMap<String, i64> {
-    let mut totals = BTreeMap::new();
-    for id in 0..written {
-        *totals
-            .entry(format!("account-{}", id % ACCOUNTS))
-            .or_default() += ROW_COUNT + id;
-    }
-    totals
 }
 
 /// The additions of a row to a total: one for each row, and again for each replay of it.
@@ -377,46 +504,44 @@ fn additions(totals: &[PublishedTotal]) -> i64 {
     i64::try_from(additions.count()).expect("row count")
 }
 
-fn assert_published_once(totals: &[PublishedTotal], written: i64) {
-    for (account, last) in expected_totals(written) {
-        let sorted = |closed: bool| {
-            let mut of_account = totals
+fn assert_totals_published_once(totals: &[PublishedTotal], expected: &BTreeMap<String, i64>) {
+    for (account, last) in expected {
+        let of_account = |closed: bool| {
+            let totals = totals
                 .iter()
-                .filter(|published| published.account == account && published.closed == closed)
-                .map(|published| published.total)
-                .collect::<Vec<_>>();
-            of_account.sort_unstable();
-            of_account
+                .filter(|published| published.account == *account && published.closed == closed);
+            sorted(totals.map(|published| published.total))
         };
-        let additions = sorted(false);
+        let additions = of_account(false);
         let row_counts = additions.iter().map(|total| total / ROW_COUNT);
         assert!(
             row_counts.eq(1..=last / ROW_COUNT),
             "{account} did not publish each of its rows once"
         );
-        let closed = sorted(true);
+        let closed = of_account(true);
         assert!(
             closed.windows(2).all(|pair| pair[0] < pair[1]),
             "{account} closed twice at one total"
         );
-        assert_eq!(closed.last(), Some(&last), "{account}");
+        assert_eq!(closed.last(), Some(last), "{account}");
     }
 }
 
-/// Kill the pipeline while it reads rows that are being produced, then return how many were, and
-/// all that it published.
-async fn totals_across_kills(
+/// Kill the pipeline while it reads rows that are being produced, then return what it had to publish
+/// for them, and all that it did.
+async fn publish_across_kills(
     dir: &Path,
     input: &str,
-    output: &Output,
+    destination: &Destination<'_>,
     delivery: DeliveryGuarantee,
-) -> (i64, Vec<PublishedTotal>) {
+) -> (Expected, Published) {
     let stop = Arc::new(AtomicBool::new(false));
     let writer = {
         let (input, stop) = (input.to_owned(), Arc::clone(&stop));
         tokio::task::spawn_blocking(move || write_rows(&input, &stop))
     };
-    let (sink, delivery) = (output.sink(), delivery.to_string());
+    let sinks = STREAMS.map(|stream| destination.sink(stream)).join(";");
+    let delivery = delivery.to_string();
     let child = kill_after_progress(
         KILLS,
         || {
@@ -425,28 +550,33 @@ async fn totals_across_kills(
                 &[
                     (CHILD_DIR, dir.as_os_str()),
                     (CHILD_INPUT, OsStr::new(input)),
-                    (CHILD_SINK, OsStr::new(&sink)),
+                    (CHILD_SINKS, OsStr::new(&sinks)),
                     (CHILD_DELIVERY, OsStr::new(&delivery)),
                 ],
             )
         },
-        async || output.totals().await.len() as u64,
+        async || destination.totals().await.len() as u64,
         async || (),
     )
     .await;
     stop.store(true, Ordering::Release);
     let written = writer.await.expect("writer");
-    let totals = output.totals_once_closed(written, child).await;
+    let expected = Expected::of_ids(written);
+    let published = destination.published_once_complete(&expected, child).await;
     eprintln!(
-        "{delivery} process function kill run: {KILLS} kills, {written} rows, {} published",
-        additions(&totals)
+        "{delivery} process function kill run: {KILLS} kills, {written} rows; published {} \
+         additions, {} samples and {} dead letters",
+        additions(&published.totals),
+        published.sampled_ids.len(),
+        published.refused_ids.len()
     );
-    (written, totals)
+    (expected, published)
 }
 
 /// The names of the topics of one run.
 struct Topics {
     input: String,
+    /// The start of the name of each output's topic.
     output: String,
     commits: String,
 }
@@ -461,16 +591,25 @@ impl Topics {
         let run = uuid::Uuid::new_v4();
         let [input, output, commits] =
             ["in", "out", "commits"].map(|role| format!("process-kill-{role}-{run}"));
-        create_topics(brokers, &[&input, &output], &commits).await;
-        Some(Self {
+        let topics = Self {
             input,
             output,
             commits,
-        })
+        };
+        let outputs = STREAMS.map(|stream| topics.of_stream(stream));
+        let mut data = vec![topics.input.as_str()];
+        data.extend(outputs.iter().map(String::as_str));
+        create_topics(brokers, &data, &topics.commits).await;
+        Some(topics)
+    }
+
+    fn of_stream(&self, stream: &str) -> String {
+        format!("{}-{stream}", self.output)
     }
 
     async fn delete(self) {
-        for topic in [&self.input, &self.output, &self.commits] {
+        let outputs = STREAMS.map(|stream| self.of_stream(stream));
+        for topic in outputs.iter().chain([&self.input, &self.commits]) {
             delete_topic(KAFKA_BROKERS, topic).await;
         }
     }
@@ -482,46 +621,49 @@ async fn process_kills_lose_no_row_and_add_none_twice() {
         return;
     };
     let dir = tempfile::tempdir().expect("dir");
-    let output = Output::Topic {
-        name: topics.output.clone(),
-        commits: None,
+    let destination = Destination::Topics {
+        topics: &topics,
+        commits: false,
     };
     let delivery = DeliveryGuarantee::AtLeastOnce;
-    let (written, totals) = totals_across_kills(dir.path(), &topics.input, &output, delivery).await;
+    let (expected, published) =
+        publish_across_kills(dir.path(), &topics.input, &destination, delivery).await;
     assert!(
-        additions(&totals) > written,
+        additions(&published.totals) > expected.additions(),
         "no kill fell between two checkpoints"
     );
     topics.delete().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn process_kills_publish_every_row_exactly_once_to_a_topic() {
+async fn process_kills_publish_every_row_exactly_once_to_topics() {
     let Some(topics) = Topics::create().await else {
         return;
     };
     let dir = tempfile::tempdir().expect("dir");
-    let output = Output::Topic {
-        name: topics.output.clone(),
-        commits: Some(topics.commits.clone()),
+    let destination = Destination::Topics {
+        topics: &topics,
+        commits: true,
     };
     let delivery = DeliveryGuarantee::ExactlyOnce;
-    let (written, totals) = totals_across_kills(dir.path(), &topics.input, &output, delivery).await;
-    assert_published_once(&totals, written);
+    let (expected, published) =
+        publish_across_kills(dir.path(), &topics.input, &destination, delivery).await;
+    published.assert_each_once(&expected);
     topics.delete().await;
 }
 
 #[cfg(feature = "delta-lake")]
 #[tokio::test(flavor = "multi_thread")]
-async fn process_kills_commit_every_row_exactly_once_to_a_table() {
+async fn process_kills_commit_every_row_exactly_once_to_tables() {
     let Some(topics) = Topics::create().await else {
         return;
     };
     let dir = tempfile::tempdir().expect("dir");
-    let output = Output::Table(dir.path().join("output"));
+    let destination = Destination::Tables(dir.path().join("output"));
     let storage = dir.path().join("storage");
     let delivery = DeliveryGuarantee::ExactlyOnce;
-    let (written, totals) = totals_across_kills(&storage, &topics.input, &output, delivery).await;
-    assert_published_once(&totals, written);
+    let (expected, published) =
+        publish_across_kills(&storage, &topics.input, &destination, delivery).await;
+    published.assert_each_once(&expected);
     topics.delete().await;
 }

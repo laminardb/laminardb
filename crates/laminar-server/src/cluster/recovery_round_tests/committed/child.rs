@@ -80,11 +80,14 @@ impl DatabasePeer {
                 return Err(anyhow!("this fixture cannot install process code"))
             }
         }
-        let ddl = [
+        let mut ddl = vec![
             "CREATE SOURCE recovery_input (account VARCHAR NOT NULL, amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '1' MILLISECOND) FROM \"recovery-cut-probe\" ('fixture' = 'process-fixed-v1')".into(),
-            self.db()?.process_function_bootstrap_sql("recovery_output")?,
-            "CREATE SINK recovery_probe FROM recovery_output INTO \"recovery-output-probe\" ('fixture' = 'process-fixed-v1')".into(),
         ];
+        ddl.extend(
+            self.db()?
+                .process_function_bootstrap_sql("recovery_output")?,
+        );
+        ddl.push("CREATE SINK recovery_probe FROM recovery_output INTO \"recovery-output-probe\" ('fixture' = 'process-fixed-v1')".into());
         self.db()?.execute_cluster_bootstrap_batch(&ddl).await?;
         Ok(())
     }

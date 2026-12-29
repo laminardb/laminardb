@@ -9,7 +9,16 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from .calls import ActivationRows, Changes, DueTimers, KeyedRows
-from .function import ProcessFunction, check_contract
+from .function import (
+    DEAD_LETTER_OUTPUT,
+    NamedOutput,
+    ProcessFunction,
+    check_contract,
+    dead_letter_schema,
+    writes_dead_letters,
+)
+
+_MAX_MESSAGE_BYTES = 512
 
 
 class ProcessHarness:
@@ -28,9 +37,13 @@ class ProcessHarness:
         self.skipped_records = 0
         self._state: dict[str, pa.RecordBatch] = {}
         self._timers: dict[str, dict[str, int]] = {}
+        self._schemas = {name: output.schema for name, output in self._contract.named_outputs.items()}
+        if writes_dead_letters(self._contract):
+            self._schemas[DEAD_LETTER_OUTPUT] = dead_letter_schema(self._contract)
+        self._side_output: dict[str, list[pa.RecordBatch]] = {name: [] for name in self._schemas}
 
     def process_rows(self, rows: pa.RecordBatch | Sequence[Mapping[str, Any]]) -> pa.Table:
-        """Apply input rows, and the timers that they set at or before the watermark. Returns the output."""
+        """Apply input rows, and the timers that they set at or before the watermark. Returns the main output."""
         contract, limits = self._contract, self._contract.limits
         if not isinstance(rows, pa.RecordBatch):
             rows = pa.RecordBatch.from_pylist(list(rows), schema=contract.input_schema)
@@ -43,10 +56,15 @@ class ProcessHarness:
         return pa.Table.from_batches(output, contract.output_schema)
 
     def advance_watermark(self, to_us: int) -> pa.Table:
-        """Move the watermark, which never goes back, and fire the timers that it reaches."""
+        """Move the watermark, which never goes back, and fire the timers that it reaches. Returns the main output."""
         if self.watermark_us is None or to_us > self.watermark_us:
             self.watermark_us = to_us
         return pa.Table.from_batches(list(self._fire_due_timers()), self._contract.output_schema)
+
+    def take_output(self, name: str) -> pa.Table:
+        """The rows of a named output, or of ``dead_letter``, since this was last called for it."""
+        rows, self._side_output[name] = self._side_output[name], []
+        return pa.Table.from_batches(rows, self._schemas[name])
 
     def state(self, key: str) -> dict[str, Any] | None:
         """The state of a key, or ``None`` when it has none."""
@@ -61,9 +79,13 @@ class ProcessHarness:
         if self.watermark_us is None:
             return rows
         watermark = pa.scalar(self.watermark_us, pa.timestamp("us"))
-        on_time = rows.filter(pc.greater_equal(rows.column(self._contract.event_time_column), watermark))
-        self.late_rows += rows.num_rows - on_time.num_rows
-        return on_time
+        is_late = pc.less(rows.column(self._contract.event_time_column), watermark)
+        late_rows = rows.filter(is_late)
+        self.late_rows += late_rows.num_rows
+        if self._contract.late_row_policy == "dead_letter":
+            absent = [None] * late_rows.num_rows
+            self._write_dead_letters("late_row", late_rows, messages=absent, timers=absent)
+        return rows.filter(pc.invert(is_late))
 
     def _call_rows(self, rows: pa.RecordBatch) -> list[pa.RecordBatch]:
         row_keys = rows.column(self._contract.key_columns[0]).to_pylist()
@@ -71,7 +93,7 @@ class ProcessHarness:
         positions = {key: position for position, key in enumerate(keys)}
         key_indices = pa.array([positions[key] for key in row_keys], pa.uint32())
         changes = self._function(KeyedRows(rows, key_indices, self._state_of(keys)))
-        return self._apply(changes, row_keys, _times(rows, self._contract.event_time_column), fired=None)
+        return self._apply(changes, rows, fired=None)
 
     def _fire_due_timers(self) -> Iterator[pa.RecordBatch]:
         while due := self._next_timers():
@@ -81,7 +103,13 @@ class ProcessHarness:
             changes = self._function(DueTimers(
                 pa.array(keys, pa.utf8()), pa.array(names, pa.utf8()), pa.array(times, pa.timestamp("us")),
                 self._state_of(keys)))
-            yield from self._apply(changes, keys, times, fired=names)
+            yield from self._apply(changes, self._timer_records(keys, times), fired=names)
+
+    def _timer_records(self, keys: list[str], times: list[int]) -> pa.RecordBatch:
+        """Timers as input rows, of which only the key and the time are set."""
+        key, event_time = self._contract.key_columns[0], self._contract.event_time_column
+        schema = pa.schema([field.with_nullable(True) for field in self._contract.input_schema])
+        return pa.RecordBatch.from_pylist([{key: of, event_time: at_us} for of, at_us in zip(keys, times)], schema)
 
     def _next_timers(self) -> list[tuple[int, str, str]]:
         """The time, key and name of the timers to fire next, at most one of each key."""
@@ -99,37 +127,58 @@ class ProcessHarness:
         states = pa.Table.from_batches([self._state.get(key, absent) for key in keys], schema)
         return states.combine_chunks().to_batches()[0]
 
-    def _apply(
-        self, changes: Changes, keys: list[str], times: list[int], fired: list[str] | None,
-    ) -> list[pa.RecordBatch]:
+    def _apply(self, changes: Changes, records: pa.RecordBatch, fired: list[str] | None) -> list[pa.RecordBatch]:
         """Check a call's changes, then apply all of them. ``fired`` names the timers of a timer call."""
-        count = len(keys)
-        output_of = _activations("output", changes.output, count, repeatable=True)
-        state_of = _activations("state", changes.state, count, repeatable=False)
-        timers_of = _ascending("timers", [change.activation for change in changes.timers], count, repeatable=True)
-        failed = _ascending("errors", [error.activation for error in changes.errors], count, repeatable=False)
+        contract = self._contract
+        keys = records.column(contract.key_columns[0]).to_pylist()
+        times = _times(records, contract.event_time_column)
+        output_of = self._activations_of_outputs(changes, times)
+        state_of = _activations("state", changes.state, len(keys), repeatable=False)
+        timers_of = _ascending("timers", [change.activation for change in changes.timers], len(keys), repeatable=True)
+        failed = _ascending("errors", [error.activation for error in changes.errors], len(keys), repeatable=False)
         if set(failed).intersection([*output_of, *state_of, *timers_of]):
             raise ValueError("a record error comes together with output, state or a timer of its activation")
-        if failed and self._contract.record_error_policy == "fail":
+        if failed and contract.record_error_policy == "fail":
             raise ValueError(f"the function could not process a record: {changes.errors[0].message}")
-        output = self._checked_output(changes.output, [times[activation] for activation in output_of])
         states = self._changed_states(changes.state, [keys[activation] for activation in state_of])
         timers = self._changed_timers(changes, keys, times, fired)
         self._check_limits(states, timers)
         self._state, self._timers = states, timers
         self.skipped_records += len(failed)
-        return output
+        for name, output in changes.named_outputs.items():
+            self._side_output[name].append(output.rows)
+        if failed and contract.record_error_policy == "dead_letter":
+            self._write_dead_letters(
+                "row_error" if fired is None else "timer_error",
+                records.take(pa.array(failed)),
+                messages=[_bounded(error.message) for error in changes.errors],
+                timers=[None if fired is None else fired[activation] for activation in failed])
+        return [] if changes.output is None else [changes.output.rows]
 
-    def _checked_output(self, output: ActivationRows | None, earliest: list[int]) -> list[pa.RecordBatch]:
-        if output is None:
-            return []
-        _check_rows("output", output.rows, self._contract.output_schema)
-        if output.rows.num_rows > self._contract.limits.max_output_rows:
+    def _activations_of_outputs(self, changes: Changes, times: list[int]) -> list[int]:
+        """Check the rows of every output, and return the activation of each."""
+        contract = self._contract
+        main = NamedOutput(contract.output_schema, contract.output_event_time_column)
+        activations = _checked_output("output", main, changes.output, times)
+        for name, rows in changes.named_outputs.items():
+            if name not in contract.named_outputs:
+                raise ValueError(f"output '{name}' is not one of named_outputs")
+            activations += _checked_output(f"output '{name}'", contract.named_outputs[name], rows, times)
+        if len(activations) > contract.limits.max_output_rows:
             raise ValueError("the output of a call has more than max_output_rows rows")
-        times = _times(output.rows, self._contract.output_event_time_column)
-        if any(at_us < earliest_us for at_us, earliest_us in zip(times, earliest)):
-            raise ValueError("an output row is older than its activation")
-        return [output.rows]
+        return activations
+
+    def _write_dead_letters(
+        self, reason: str, records: pa.RecordBatch, messages: Sequence[str | None], timers: Sequence[str | None],
+    ) -> None:
+        letters = [
+            *records.columns,
+            pa.array([reason] * records.num_rows, pa.utf8()),
+            pa.array(messages, pa.utf8()),
+            pa.array(timers, pa.utf8()),
+        ]
+        self._side_output[DEAD_LETTER_OUTPUT].append(
+            pa.record_batch(letters, schema=self._schemas[DEAD_LETTER_OUTPUT]))
 
     def _changed_states(self, state: ActivationRows | None, keys: list[str]) -> dict[str, pa.RecordBatch]:
         states = dict(self._state)
@@ -173,12 +222,29 @@ class ProcessHarness:
             raise ValueError("more than max_timers timers are set")
 
 
+def _bounded(message: str) -> str:
+    """A dead letter's message, cut to whole characters."""
+    return message.encode()[:_MAX_MESSAGE_BYTES].decode(errors="ignore")
+
+
 def _slices(rows: pa.RecordBatch, size: int) -> Iterator[pa.RecordBatch]:
     return (rows.slice(start, size) for start in range(0, rows.num_rows, size))
 
 
 def _times(rows: pa.RecordBatch, column: str) -> list[int]:
     return rows.column(column).cast(pa.int64()).to_pylist()
+
+
+def _checked_output(what: str, output: NamedOutput, rows: ActivationRows | None, times: list[int]) -> list[int]:
+    """Check the rows of one output, and return the activation of each."""
+    if rows is None:
+        return []
+    activations = _activations(what, rows, len(times), repeatable=True)
+    _check_rows(what, rows.rows, output.schema)
+    if any(at_us < times[activation]
+           for at_us, activation in zip(_times(rows.rows, output.event_time_column), activations)):
+        raise ValueError(f"a row of the {what} is older than its activation")
+    return activations
 
 
 def _check_rows(what: str, rows: pa.RecordBatch, schema: pa.Schema) -> None:

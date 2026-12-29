@@ -674,7 +674,7 @@ url = "s3://my-bucket/laminardb/prod"</code></pre></div>
 <th scope="col">Description</th>
 </tr></thead><tbody>
 <tr><td class="field-name"><code>name</code></td><td>required</td><td>Sink name, unique.</td></tr>
-<tr><td class="field-name"><code>pipeline</code></td><td>required</td><td>A <code>[[pipeline]]</code> name or a process function's <code>output</code>. For a stream created in <code>sql</code>, write <code>CREATE SINK</code> in <code>sql</code> instead.</td></tr>
+<tr><td class="field-name"><code>pipeline</code></td><td>required</td><td>A <code>[[pipeline]]</code> name, a process function's <code>output</code>, or the stream of one of its <a href="https://github.com/laminardb/laminardb/blob/main/python/laminardb_process/README.md#more-than-one-output">named outputs or dead letters</a>, such as <code>totals_alerts</code>. For a stream created in <code>sql</code>, write <code>CREATE SINK</code> in <code>sql</code> instead.</td></tr>
 <tr><td class="field-name"><code>connector</code></td><td>required</td><td>Sink connector.</td></tr>
 <tr><td class="field-name"><code>format</code></td><td>none</td><td>Serialisation format.</td></tr>
 <tr><td class="field-name"><code>properties</code></td><td>empty</td><td>Connector options, as for sources.</td></tr>

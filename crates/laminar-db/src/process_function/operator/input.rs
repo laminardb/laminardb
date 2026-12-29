@@ -5,18 +5,19 @@ use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, RecordBatch, TimestampMicrosecondArray};
 use arrow::compute::kernels::cmp::gt_eq;
-use arrow::compute::{concat_batches, filter_record_batch};
+use arrow::compute::{concat_batches, filter_record_batch, not};
 use arrow::row::Rows;
 use arrow_schema::ArrowError;
 #[cfg(feature = "cluster")]
 use laminar_core::state::PartitionKeyCodecV1;
 
 use super::open_call::StepRows;
+use super::step_output::StepOutput;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator_graph::InputFrontier;
 use crate::process_function::batch_budget::BatchBudget;
-use crate::process_function::ProcessFunctionLimits;
+use crate::process_function::{LateRowPolicy, ProcessFunctionLimits};
 
 /// Input the graph handed over that waits for a later step, with the frontier that arrived
 /// behind it.
@@ -104,8 +105,12 @@ impl ProcessFunctionOperator {
             .collect())
     }
 
-    /// Merge a step's input and drop its late rows, which are counted.
-    pub(super) fn on_time_rows(&self, input: &[RecordBatch]) -> Result<Option<StepRows>, DbError> {
+    /// Merge a step's input and drop its late rows, which are counted and may be dead letters.
+    pub(super) fn on_time_rows(
+        &self,
+        input: &[RecordBatch],
+        output: &mut StepOutput,
+    ) -> Result<Option<StepRows>, DbError> {
         for batch in input {
             self.check_input(batch)?;
         }
@@ -125,6 +130,14 @@ impl ProcessFunctionOperator {
             let is_on_time = gt_eq(event_times, &watermark).map_err(|error| input_error(&error))?;
             if let Some(dropped) = &self.dropped_input {
                 dropped.late_rows.inc_by(is_on_time.false_count() as u64);
+            }
+            let writes_letters = self.descriptor.late_row_policy == LateRowPolicy::DeadLetter;
+            if let Some(letters) = self.dead_letters.as_ref().filter(|_| writes_letters) {
+                let late_rows = not(&is_on_time)
+                    .and_then(|is_late| filter_record_batch(&rows, &is_late))
+                    .map_err(|error| input_error(&error))?;
+                let late_letters = letters.of_late_rows(&late_rows)?;
+                output.append_dead_letters(late_letters)?;
             }
             rows = filter_record_batch(&rows, &is_on_time).map_err(|error| input_error(&error))?;
         }

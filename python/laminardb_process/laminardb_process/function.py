@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import ClassVar, Literal
 
@@ -26,6 +27,9 @@ COLUMN_TYPES = {
 """The types that a column can have besides ``decimal128``, by their names in a manifest."""
 _MAX_COLUMNS = 256
 _CHANGELOG_COLUMNS = {"_op", "__op", "__weight"}
+_MAX_NAMED_OUTPUTS = 16
+DEAD_LETTER_OUTPUT = "dead_letter"
+"""The output that takes the records which a function did not apply."""
 
 
 @dataclass(frozen=True)
@@ -42,9 +46,17 @@ class Limits:
     """Rows of one engine step. A larger delivery takes several."""
     max_input_bytes: int = 16 * 1024 * 1024
     max_output_rows: int = 4096
-    """Output rows of one call, so size it for ``max_batch_rows`` activations."""
+    """Rows of one call over all outputs, so size it for ``max_batch_rows`` activations."""
     max_output_bytes: int = 16 * 1024 * 1024
     max_timer_callbacks_per_step: int = 256
+
+
+@dataclass(frozen=True)
+class NamedOutput:
+    """An output besides the main one, which the engine publishes as the stream ``<main output>_<name>``."""
+
+    schema: pa.Schema
+    event_time_column: str
 
 
 class ProcessFunction(ABC):
@@ -69,9 +81,14 @@ class ProcessFunction(ABC):
     """The input column that rows are keyed by. The engine takes one, of type ``utf8``."""
     event_time_column: ClassVar[str]
     output_event_time_column: ClassVar[str]
+    named_outputs: ClassVar[Mapping[str, NamedOutput]] = {}
+    """Further outputs by their names, which are lowercase SQL identifiers."""
     timer_names: ClassVar[Sequence[str]] = ()
-    record_error_policy: ClassVar[Literal["fail", "skip"]] = "fail"
-    """Whether a :class:`RecordError` stops the pipeline, or the engine counts and skips the record."""
+    record_error_policy: ClassVar[Literal["fail", "skip", "dead_letter"]] = "fail"
+    """Whether a :class:`RecordError` stops the pipeline, or the engine counts and skips the record.
+    With ``"dead_letter"`` it also writes the record to the output ``dead_letter``."""
+    late_row_policy: ClassVar[Literal["drop", "dead_letter"]] = "drop"
+    """Whether the engine also writes a late row to the output ``dead_letter`` when it drops it."""
     limits: ClassVar[Limits] = Limits()
 
     @abstractmethod
@@ -95,12 +112,9 @@ def check_contract(function: type[ProcessFunction]) -> None:
         raise ValueError(f"{function.__name__} does not set {', '.join(missing)}")
     if not function.function_id or not function.pipeline_state_id:
         raise ValueError("function_id and pipeline_state_id must not be empty")
-    for attribute in ("input_schema", "output_schema", "state_schema"):
-        _check_columns(attribute, getattr(function, attribute))
-    for attribute in ("input_schema", "output_schema"):
-        reserved = [name for name in getattr(function, attribute).names if name.lower() in _CHANGELOG_COLUMNS]
-        if reserved:
-            raise ValueError(f"{attribute}: {', '.join(reserved)} is reserved for changelogs")
+    _check_stream_columns("input_schema", function.input_schema)
+    _check_stream_columns("output_schema", function.output_schema)
+    _check_columns("state_schema", function.state_schema)
     if isinstance(function.key_columns, str) or len(function.key_columns) != 1:
         raise ValueError("key_columns must be a sequence of one column name")
     _require_column(function.input_schema, "key_columns", function.key_columns[0], pa.utf8())
@@ -114,8 +128,11 @@ def check_contract(function: type[ProcessFunction]) -> None:
         raise ValueError("timer_names must be a sequence of different names")
     if function.timer_names and function.on_timers is ProcessFunction.on_timers:
         raise ValueError(f"{function.__name__} has timer_names but no on_timers")
-    if function.record_error_policy not in ("fail", "skip"):
-        raise ValueError("record_error_policy must be 'fail' or 'skip'")
+    if function.record_error_policy not in ("fail", "skip", "dead_letter"):
+        raise ValueError("record_error_policy must be 'fail', 'skip' or 'dead_letter'")
+    if function.late_row_policy not in ("drop", "dead_letter"):
+        raise ValueError("late_row_policy must be 'drop' or 'dead_letter'")
+    _check_side_outputs(function)
     not_positive = [name for name, limit in asdict(function.limits).items() if limit < 1 and name != "max_timers"]
     if not_positive:
         raise ValueError(f"limits must be positive: {', '.join(not_positive)}")
@@ -123,6 +140,40 @@ def check_contract(function: type[ProcessFunction]) -> None:
         raise ValueError("max_timers must not be negative")
     if function.limits.max_batch_rows >= 2**32:
         raise ValueError("max_batch_rows must be less than 2**32")
+
+
+def writes_dead_letters(function: type[ProcessFunction]) -> bool:
+    return "dead_letter" in (function.record_error_policy, function.late_row_policy)
+
+
+def dead_letter_schema(function: type[ProcessFunction]) -> pa.Schema:
+    """The input columns and the reason. A timer that failed has only the key and the time."""
+    of_timers = {*function.key_columns, function.event_time_column}
+    return pa.schema([
+        *(field.with_nullable(field.name not in of_timers) for field in function.input_schema),
+        pa.field("dead_letter_reason", pa.utf8(), nullable=False),
+        pa.field("dead_letter_error", pa.utf8()),
+        pa.field("dead_letter_timer", pa.utf8()),
+    ])
+
+
+def _check_side_outputs(function: type[ProcessFunction]) -> None:
+    if len(function.named_outputs) > _MAX_NAMED_OUTPUTS:
+        raise ValueError(f"named_outputs has more than {_MAX_NAMED_OUTPUTS} outputs")
+    for name, output in function.named_outputs.items():
+        if name == DEAD_LETTER_OUTPUT or not re.fullmatch("[a-z_][a-z0-9_]{0,127}", name):
+            raise ValueError(f"named_outputs: '{name}' is not a lowercase SQL identifier, or is reserved")
+        _check_stream_columns(f"output '{name}'", output.schema)
+        _require_column(output.schema, f"output '{name}'", output.event_time_column, pa.timestamp("us"))
+    if writes_dead_letters(function):
+        _check_columns("dead letters", dead_letter_schema(function))
+
+
+def _check_stream_columns(attribute: str, schema: pa.Schema) -> None:
+    _check_columns(attribute, schema)
+    reserved = [name for name in schema.names if name.lower() in _CHANGELOG_COLUMNS]
+    if reserved:
+        raise ValueError(f"{attribute}: {', '.join(reserved)} is reserved for changelogs")
 
 
 def _check_columns(attribute: str, schema: pa.Schema) -> None:

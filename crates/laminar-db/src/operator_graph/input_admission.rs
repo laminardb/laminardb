@@ -6,9 +6,10 @@ use crate::pipeline::callback::PortHeadroom;
 
 #[cfg(feature = "cluster")]
 use super::merge_input_frontier_iter;
+use super::source_nodes::SourceBatchView;
 use super::{
     Arc, BackpressurePolicy, DbError, FxHashMap, GateDecision, InputFrontier, OperatorGraph,
-    OperatorImplementation, Ordering, RecordBatch, SourceBatchView,
+    OperatorImplementation, Ordering, RecordBatch,
 };
 
 /// A node and the stateless forwards and sources below it whose node-local frontiers it carries.
@@ -126,6 +127,45 @@ impl OperatorGraph {
         Ok(())
     }
 
+    /// Hand the rows of each side output to the node that publishes it.
+    pub(super) fn route_side_output(&mut self, node_id: usize) -> Result<(), DbError> {
+        let outputs = self.nodes[node_id].operator.take_side_output();
+        for (output, batches) in outputs.into_iter().enumerate() {
+            if batches.is_empty() {
+                continue;
+            }
+            let target = self.nodes[node_id].side_outputs[output];
+            let bytes = retained_input_bytes(&batches);
+            self.preflight_target(target, 0, batches.len(), bytes)?;
+            self.push_to_port(target, 0, batches, bytes);
+        }
+        Ok(())
+    }
+
+    /// Whether a process function writes the late rows of `source` to its dead letters.
+    pub(crate) fn takes_late_rows(&self, source: &str) -> bool {
+        self.late_source_map.contains_key(source)
+    }
+
+    /// Stage rows that `source` found late, for the cycle that takes the source's other rows. They
+    /// hold the source's cursor back like those, until the graph has published them.
+    pub(crate) fn stage_late_rows(
+        &mut self,
+        source: &str,
+        rows: RecordBatch,
+    ) -> Result<(), DbError> {
+        let node = self.late_source_map.get(source).copied();
+        let node = node.ok_or_else(|| {
+            DbError::Pipeline(format!(
+                "no process function takes the late rows of '{source}'"
+            ))
+        })?;
+        let bytes = retained_arrow_bytes(&rows);
+        self.require_port_capacity(node, 0, 1, bytes)?;
+        self.push_to_port(node, 0, vec![rows], bytes);
+        Ok(())
+    }
+
     fn port_usage_fits(&self, batches: usize, bytes: usize) -> bool {
         (self.max_input_buf_batches == 0 || batches <= self.max_input_buf_batches)
             && self.max_input_buf_bytes.is_none_or(|max| bytes <= max)
@@ -181,16 +221,26 @@ impl OperatorGraph {
         batches: usize,
         bytes: usize,
     ) -> Result<(), DbError> {
+        // Each destination owns its full charge even when Arrow backing storage is shared.
+        // Duplicate edge registration is normalized when topology is built.
+        for &(target, port) in &self.nodes[node].output_routes {
+            self.preflight_target(target, port, batches, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn preflight_target(
+        &self,
+        target: usize,
+        port: u8,
+        batches: usize,
+        bytes: usize,
+    ) -> Result<(), DbError> {
         // The output already exists and the producer's state has moved past it, and the gate ran
         // the producer only while every target port was below its bound. Under `Backpressure`
         // the port takes the whole output and the gate holds the producer until the consumer
         // drains it, so a port exceeds its bound by at most one producer run.
-        if self.backpressure_policy != BackpressurePolicy::Fail {
-            return Ok(());
-        }
-        // Each destination owns its full charge even when Arrow backing storage is shared.
-        // Duplicate edge registration is normalized when topology is built.
-        for &(target, port) in &self.nodes[node].output_routes {
+        if self.backpressure_policy == BackpressurePolicy::Fail {
             self.require_port_capacity(target, port, batches, bytes)?;
         }
         Ok(())
@@ -206,6 +256,7 @@ impl OperatorGraph {
         let views = [
             self.source_map.get(source),
             self.positioned_source_map.get(source),
+            self.late_source_map.get(source),
         ];
         for &node in views.into_iter().flatten() {
             let (batches, bytes) = (
@@ -232,10 +283,9 @@ impl OperatorGraph {
         if cap == 0 && max_bytes.is_none() {
             return false;
         }
-        let routes = &self.nodes[node_id].output_routes;
         let source_input =
             self.source_node_ids.contains(&node_id) && !self.input_bufs[node_id][0].is_empty();
-        routes.iter().any(|&(target, port)| {
+        self.nodes[node_id].targets().any(|(target, port)| {
             let p = usize::from(port);
             if source_input {
                 // A source passthrough has an exact output size. Defer before consuming it when
@@ -332,6 +382,7 @@ impl OperatorGraph {
             let batches = match route.view {
                 SourceBatchView::Visible => visible_source_batches.get(&route.name),
                 SourceBatchView::Positioned => source_batches.get(&route.name),
+                SourceBatchView::Late => None,
             };
             if let Some(batches) = batches.filter(|batches| !batches.is_empty()) {
                 self.require_port_capacity(
@@ -348,6 +399,7 @@ impl OperatorGraph {
             let batches = match route.view {
                 SourceBatchView::Visible => visible_source_batches.get(&route.name),
                 SourceBatchView::Positioned => source_batches.get(&route.name),
+                SourceBatchView::Late => None,
             };
             if let Some(batches) = batches.filter(|batches| !batches.is_empty()) {
                 self.push_to_port(node, 0, batches.clone(), retained_input_bytes(batches));

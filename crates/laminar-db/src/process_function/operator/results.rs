@@ -12,10 +12,12 @@ use super::open_call::{OpenCall, OpenKey};
 use super::record_errors::SkippedRecords;
 use super::step_output::StepOutput;
 use super::timers::KeyTimers;
-use super::ProcessFunctionOperator;
+use super::{OutputContract, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::process_function::batch_budget::BatchBudget;
-use crate::process_function::{ActivationRows, ProcessCall, ProcessChanges, TimerChange};
+use crate::process_function::{
+    ActivationRows, NamedOutputRows, ProcessCall, ProcessChanges, TimerChange,
+};
 
 /// What a call changes for one of its keys.
 #[derive(Clone, Default)]
@@ -25,11 +27,18 @@ struct KeyChange {
     timers: Option<KeyTimers>,
 }
 
+/// Rows of one call for one output, and what they count against the call's limits.
+struct StagedOutput {
+    rows: RecordBatch,
+    size: BatchBudget,
+}
+
 struct StagedChanges {
     keys: Vec<KeyChange>,
     state: Option<Rows>,
-    output: Option<RecordBatch>,
-    output_size: BatchBudget,
+    output: Option<StagedOutput>,
+    /// The rows of each named output that the call wrote, by its position in the descriptor.
+    named_outputs: Vec<(usize, StagedOutput)>,
     state_bytes: usize,
     key_count: usize,
     timer_count: usize,
@@ -57,10 +66,14 @@ impl ProcessFunctionOperator {
     ) -> Result<StagedChanges, DbError> {
         changes.check_activations(open.activation_count())?;
         let skipped = self.apply_record_error_policy(open, &changes)?;
-        let mut output_size = BatchBudget::call_output(&self.descriptor.limits);
-        if let Some(output) = &changes.output {
-            self.validate_output(open, output, &mut output_size)?;
-        }
+        let mut budget = BatchBudget::call_output(&self.descriptor.limits);
+        let output = match changes.output {
+            Some(output) => {
+                Some(self.stage_output(open, output, &self.main_output, &mut budget)?)
+            }
+            None => None,
+        };
+        let named_outputs = self.stage_named_outputs(open, changes.named_outputs, &mut budget)?;
         let mut keys = vec![KeyChange::default(); open.keys.len()];
         let state = changes
             .state
@@ -70,8 +83,8 @@ impl ProcessFunctionOperator {
         let mut staged = StagedChanges {
             keys,
             state,
-            output: changes.output.map(|output| output.rows),
-            output_size,
+            output,
+            named_outputs,
             state_bytes: self.state_bytes,
             key_count: self.key_count,
             timer_count: self.timer_count,
@@ -81,21 +94,46 @@ impl ProcessFunctionOperator {
         Ok(staged)
     }
 
-    fn validate_output(
+    fn stage_named_outputs(
         &self,
         open: &OpenCall,
-        output: &ActivationRows,
+        outputs: Vec<NamedOutputRows>,
         budget: &mut BatchBudget,
-    ) -> Result<(), DbError> {
-        check_schema("output", &output.rows, &self.descriptor.output_schema)?;
-        if !budget.try_charge(&output.rows) {
+    ) -> Result<Vec<(usize, StagedOutput)>, DbError> {
+        let mut staged = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            let mut declared = self.named_outputs.iter();
+            let index = declared.position(|contract| contract.name == output.name);
+            let Some(index) = index.filter(|index| staged.iter().all(|(other, _)| other != index))
+            else {
+                return Err(DbError::InvalidOperation(format!(
+                    "process function returned output '{}' twice, or did not declare it",
+                    output.name
+                )));
+            };
+            let rows = self.stage_output(open, output.rows, &self.named_outputs[index], budget)?;
+            staged.push((index, rows));
+        }
+        Ok(staged)
+    }
+
+    fn stage_output(
+        &self,
+        open: &OpenCall,
+        output: ActivationRows,
+        contract: &OutputContract,
+        budget: &mut BatchBudget,
+    ) -> Result<StagedOutput, DbError> {
+        check_schema(&contract.name, &output.rows, &contract.schema)?;
+        let mut size = BatchBudget::call_output(&self.descriptor.limits);
+        if !(size.try_charge(&output.rows) && budget.try_absorb(&size)) {
             return Err(DbError::BackpressureFail(
                 "process function output budget exceeded".into(),
             ));
         }
         let times = output
             .rows
-            .column(self.output_time_index)
+            .column(contract.time_index)
             .as_primitive::<TimestampMicrosecondType>();
         let is_early = times
             .values()
@@ -107,7 +145,10 @@ impl ProcessFunctionOperator {
                 "process function emitted a row before the time of its activation".into(),
             ));
         }
-        Ok(())
+        Ok(StagedOutput {
+            rows: output.rows,
+            size,
+        })
     }
 
     fn stage_state(
@@ -186,12 +227,20 @@ impl ProcessFunctionOperator {
         staged: StagedChanges,
         output: &mut StepOutput,
     ) -> Result<(), DbError> {
-        output.append_call(staged.output, staged.output_size)?;
+        if let Some(StagedOutput { rows, size }) = staged.output {
+            output.main.append(rows, size)?;
+        }
+        for (index, StagedOutput { rows, size }) in staged.named_outputs {
+            output.named[index].append(rows, size)?;
+        }
         self.state_bytes = staged.state_bytes;
         self.key_count = staged.key_count;
         self.timer_count = staged.timer_count;
-        if let Some(skipped) = &staged.skipped {
-            self.count_skipped_records(skipped);
+        if let Some(skipped) = staged.skipped {
+            self.count_skipped_records(&skipped);
+            if let Some(letters) = skipped.dead_letters {
+                output.append_dead_letters(letters)?;
+            }
         }
         for (open, change) in keys.into_iter().zip(staged.keys) {
             if let Some(timers) = &change.timers {
@@ -241,6 +290,6 @@ fn check_schema(what: &str, rows: &RecordBatch, expected: &Schema) -> Result<(),
         ),
     };
     Err(DbError::InvalidOperation(format!(
-        "process function returned {what} with {difference}"
+        "process function returned {what} rows with {difference}"
     )))
 }

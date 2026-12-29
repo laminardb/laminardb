@@ -9,6 +9,7 @@ from laminardb_process import (
     DueTimers,
     KeyedRows,
     Limits,
+    NamedOutput,
     ProcessFunction,
     RecordError,
     TimerChange,
@@ -46,6 +47,14 @@ class Scripted(ProcessFunction):
         self.calls.append(call)
         answer = self.answers[type(call)]
         return answer(call) if callable(answer) else answer or Changes()
+
+
+class Sorted(Scripted):
+    """Has an output for alerts, and writes what it does not apply to its dead letters."""
+
+    input_schema = ROWS.append(pa.field("amount", pa.int64(), nullable=False))
+    named_outputs = {"alerts": NamedOutput(ROWS, "ts")}
+    record_error_policy = late_row_policy = "dead_letter"
 
 
 def rows(*key_times):
@@ -152,9 +161,40 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(harness.process_rows(rows(("a", 1), ("b", 2))).num_rows, 1)
         self.assertEqual(harness.skipped_records, 1)
 
+    def test_named_outputs_and_dead_letters_are_taken_once(self):
+        function = Sorted(
+            on_rows=lambda call: Changes(
+                named_outputs={"alerts": ActivationRows(output(("a", 11)), [0])},
+                timers=[TimerChange(0, "flush", 12)],
+                errors=[RecordError(1, "bad amount")]),
+            on_timers=Changes(errors=[RecordError(0, "x" + "é" * 300)]))
+        harness = ProcessHarness(function)
+        harness.advance_watermark(10)
+        amounts = [{**row, "amount": amount} for amount, row in enumerate(rows(("a", 9), ("a", 11), ("b", 12)))]
+        self.assertEqual(harness.process_rows(amounts).num_rows, 0)
+        harness.advance_watermark(12)
+        self.assertEqual(harness.take_output("alerts").to_batches(), [output(("a", 11))])
+        self.assertEqual(harness.take_output("alerts").num_rows, 0)
+        letters = harness.take_output("dead_letter")
+        self.assertEqual(letters.column("ts").cast(pa.int64()).to_pylist(), [9, 12, 12])
+        self.assertEqual(letters.drop_columns("ts").to_pylist(), [
+            {"key": key, "amount": amount, "dead_letter_reason": reason, "dead_letter_error": error,
+             "dead_letter_timer": timer}
+            for key, amount, reason, error, timer in (
+                ("a", 0, "late_row", None, None),
+                ("b", 2, "row_error", "bad amount", None),
+                ("a", None, "timer_error", "x" + "é" * 255, "flush"))
+        ])
+        self.assertEqual((harness.late_rows, harness.skipped_records), (1, 2))
+
     def test_changes_that_the_engine_refuses_are_errors_and_change_nothing(self):
         class Tight(Scripted):
+            named_outputs = {"alerts": NamedOutput(Scripted.state_schema.append(ROWS.field("ts")), "ts")}
             limits = Limits(max_keys=1, max_timers=1, max_output_rows=2)
+
+        def alert(at_us):
+            return pa.RecordBatch.from_pylist(
+                [{"seen": 1, "ts": at_us}], schema=Tight.named_outputs["alerts"].schema)
 
         error = RecordError(1, "bad amount")
         for changes, reason in (
@@ -173,6 +213,12 @@ class HarnessTests(unittest.TestCase):
             (Changes(state=ActivationRows(seen(1, 1))), "max_keys"),
             (Changes(timers=[TimerChange(0, "flush", 9), TimerChange(0, "expire", 9)]), "max_timers"),
             (Changes(output=ActivationRows(output(("a", 5), ("a", 5), ("a", 5)), [0, 0, 0])), "max_output_rows"),
+            (Changes(named_outputs={"other": ActivationRows(output(("a", 5)), [0])}), "'other' is not one of named"),
+            (Changes(named_outputs={"alerts": ActivationRows(output(("a", 5)), [0])}), "output 'alerts' rows have the"),
+            (Changes(named_outputs={"alerts": ActivationRows(alert(5), [1])}), "output 'alerts' is older"),
+            (Changes(named_outputs={"alerts": ActivationRows(alert(6), [1])}, errors=[error]), "comes together with"),
+            (Changes(output=ActivationRows(output(("a", 5), ("b", 6))),
+                     named_outputs={"alerts": ActivationRows(alert(6), [1])}), "max_output_rows"),
         ):
             harness = ProcessHarness(Tight(on_rows=changes))
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):

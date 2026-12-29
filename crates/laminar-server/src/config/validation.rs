@@ -186,19 +186,21 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
 }
 
 fn collect_connector_graph_errors(config: &ServerConfig, errors: &mut Vec<String>) {
-    let sink_inputs: HashSet<&str> = config
-        .pipelines
-        .iter()
-        .map(|pipeline| pipeline.name.as_str())
-        .chain(
-            config
-                .process_functions
-                .iter()
-                .map(|process| process.output.as_str()),
-        )
-        .collect();
+    let is_pipeline = |name: &str| {
+        let mut pipelines = config.pipelines.iter();
+        pipelines.any(|pipeline| pipeline.name == name)
+    };
+    // Only the function's manifest tells its named outputs, so the sink's DDL checks the rest of
+    // the name.
+    let is_process_output = |name: &str| {
+        let mut functions = config.process_functions.iter();
+        functions.any(|process| {
+            let suffix = name.strip_prefix(process.output.as_str());
+            suffix.is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('_'))
+        })
+    };
     for sink in &config.sinks {
-        if !sink_inputs.contains(sink.pipeline.as_str()) {
+        if !is_pipeline(&sink.pipeline) && !is_process_output(&sink.pipeline) {
             errors.push(format!(
                 "sink '{}' references unknown pipeline or process output '{}'",
                 sink.name, sink.pipeline

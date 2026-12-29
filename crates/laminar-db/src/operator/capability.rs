@@ -115,6 +115,7 @@ pub(crate) enum OperatorImplementation {
     TemporalJoin,
     WindowFrame,
     ProcessFunction,
+    DeadLetter,
     ViewResult,
     #[cfg(test)]
     TestProbe,
@@ -193,7 +194,9 @@ impl OperatorCapability {
         use OperatorStateClass as State;
 
         match implementation {
-            Implementation::SourcePassthrough | Implementation::SqlFilter => {
+            Implementation::SourcePassthrough
+            | Implementation::SqlFilter
+            | Implementation::DeadLetter => {
                 Self::ddl_guarded(implementation, State::Stateless)
             }
             Implementation::Tombstoned | Implementation::Rejecting => {
@@ -385,6 +388,7 @@ mod tests {
             ),
             (Implementation::Tombstoned, State::Stateless, InternalOnly),
             (Implementation::SqlFilter, State::Stateless, DdlGuarded),
+            (Implementation::DeadLetter, State::Stateless, DdlGuarded),
             (
                 Implementation::ChangelogEnrich,
                 State::RebuildableReplicated,

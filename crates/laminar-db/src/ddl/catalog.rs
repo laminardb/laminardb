@@ -204,8 +204,7 @@ impl LaminarDB {
                     })?),
             CatalogObjectKind::Stream => Ok(self.catalog.get_stream_entry(name).is_some() && {
                 let manager = self.connector_manager.lock();
-                manager.streams().contains_key(name)
-                    || manager.process_functions().contains_key(name)
+                manager.streams().contains_key(name) || manager.process_function_of(name).is_some()
             }),
             CatalogObjectKind::MaterializedView => Ok(self.mv_registry.lock().get(name).is_some()
                 && self.connector_manager.lock().streams().contains_key(name)
@@ -520,7 +519,7 @@ impl LaminarDB {
                     source: manager.sources().contains_key(name),
                     sink: manager.sinks().contains_key(name),
                     stream: manager.streams().contains_key(name)
-                        || manager.process_functions().contains_key(name),
+                        || manager.process_function_of(name).is_some(),
                     table: manager.tables().contains_key(name),
                 },
             )

@@ -46,6 +46,9 @@ pub struct DueTimers {
 pub struct ProcessChanges {
     /// Rows with the descriptor's output schema. A row may not be older than its activation.
     pub output: Option<ActivationRows>,
+    /// Rows for the descriptor's named outputs, at most one entry for each. The rules of `output`
+    /// hold for them too.
+    pub named_outputs: Vec<NamedOutputRows>,
     /// The new state of an activation's key, at most one row for each activation. It replaces every
     /// state column; a row of nulls clears the state. The handler carries the state from one row of
     /// a key to the next itself, so only the last row of a key counts.
@@ -58,10 +61,19 @@ pub struct ProcessChanges {
     pub errors: Vec<RecordError>,
 }
 
+/// Rows for one of the descriptor's named outputs.
+#[derive(Clone, Debug)]
+pub struct NamedOutputRows {
+    /// Name of the output.
+    pub name: String,
+    /// Rows with the output's schema.
+    pub rows: ActivationRows,
+}
+
 /// Rows that belong to activations of one call.
 #[derive(Clone, Debug)]
 pub struct ActivationRows {
-    /// The rows, with the descriptor's output or state schema.
+    /// The rows, with the schema of an output or of the state.
     pub rows: RecordBatch,
     /// The activation of each row, in ascending order. `None` when row `i` belongs to activation `i`.
     pub activations: Option<Vec<u32>>,
@@ -96,22 +108,22 @@ impl ActivationRows {
 impl ProcessChanges {
     /// Check every position that a handler returned, so that the engine can index with them.
     pub(super) fn check_activations(&self, activation_count: usize) -> Result<(), DbError> {
-        for (what, rows, is_repeatable) in [
-            ("output", &self.output, true),
-            ("state", &self.state, false),
-        ] {
-            let Some(rows) = rows else { continue };
+        let main = self.output.iter().map(|rows| ("output", rows, true));
+        let named = self.named_outputs.iter();
+        let named = named.map(|output| (output.name.as_str(), &output.rows, true));
+        let state = self.state.iter().map(|rows| ("state", rows, false));
+        for (what, rows, is_repeatable) in main.chain(named).chain(state) {
             let row_count = rows.rows.num_rows();
-            let named = rows.activations.as_ref();
-            let named_count = named.map_or(activation_count, Vec::len);
-            if named_count != row_count {
+            let activations = rows.activations.as_ref();
+            let expected_count = activations.map_or(activation_count, Vec::len);
+            if expected_count != row_count {
                 return Err(DbError::InvalidOperation(format!(
-                    "process function returned {row_count} {what} rows for {named_count} \
+                    "process function returned {row_count} {what} rows for {expected_count} \
                      activations"
                 )));
             }
-            let named = named.into_iter().flatten().copied();
-            check_positions(what, named, activation_count, is_repeatable)?;
+            let activations = activations.into_iter().flatten().copied();
+            check_positions(what, activations, activation_count, is_repeatable)?;
         }
         let timers = self.timers.iter().map(|change| change.activation);
         check_positions("timers", timers, activation_count, true)?;

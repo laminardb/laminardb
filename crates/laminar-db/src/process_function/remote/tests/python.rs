@@ -14,7 +14,10 @@ use super::{
 };
 use crate::error::DbError;
 use crate::process_function::remote::{read_manifest, RemoteProcessClient};
-use crate::process_function::{KeyedRows, ProcessCall, ProcessFunctionDescriptor, ProcessRuntime};
+use crate::process_function::{
+    KeyedRows, LateRowPolicy, ProcessCall, ProcessFunctionDescriptor, ProcessRuntime,
+    RecordErrorPolicy, DEAD_LETTER_OUTPUT,
+};
 
 struct PythonWorker {
     _directory: tempfile::TempDir,
@@ -42,27 +45,14 @@ impl PythonWorker {
         let directory = tempfile::tempdir().unwrap();
         let manifest = directory.path().join("manifest.json");
         std::fs::write(&manifest, descriptor.to_manifest_json().unwrap()).unwrap();
-        let package = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../python/laminardb_process")
-            .canonicalize()
-            .unwrap();
-        let mut paths = vec![package.clone()];
-        if let Some(dependencies) = std::env::var_os("LAMINAR_PROCESS_PYTHON_DEPS") {
-            paths.push(PathBuf::from(dependencies));
-        }
-        if let Some(existing) = std::env::var_os("PYTHONPATH") {
-            paths.extend(std::env::split_paths(&existing));
-        }
-        let python_path = std::env::join_paths(paths).unwrap();
-        let mut command = Command::new(python);
+        let mut command = python_command(python, "laminardb_process.worker");
         command
-            .args(["-m", "laminardb_process.worker", "--manifest"])
+            .arg("--manifest")
             .arg(&manifest)
             .arg("--handler-file")
-            .arg(package.join("tests/conformance_handlers.py"))
+            .arg(package().join("tests/conformance_handlers.py"))
             .args(["--bind", bind, "--max-in-flight"])
             .arg(max_in_flight.to_string())
-            .env("PYTHONPATH", python_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
@@ -100,6 +90,29 @@ impl PythonWorker {
     }
 }
 
+fn package() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python/laminardb_process")
+        .canonicalize()
+        .unwrap()
+}
+
+/// Run a module of the package in this repository.
+fn python_command(python: &str, module: &str) -> Command {
+    let mut paths = vec![package()];
+    if let Some(dependencies) = std::env::var_os("LAMINAR_PROCESS_PYTHON_DEPS") {
+        paths.push(PathBuf::from(dependencies));
+    }
+    if let Some(existing) = std::env::var_os("PYTHONPATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let mut command = Command::new(python);
+    command
+        .args(["-m", module])
+        .env("PYTHONPATH", std::env::join_paths(paths).unwrap());
+    command
+}
+
 fn python_descriptor(handler_function: &str) -> ProcessFunctionDescriptor {
     let mut descriptor = descriptor();
     descriptor.runtime = ProcessRuntime::RemotePython {
@@ -135,6 +148,34 @@ fn manifests_built_in_python_are_canonical_and_bind_their_handler() {
             format!("{:x}", Sha256::digest(handler))
         );
     }
+}
+
+/// The class in `conformance_handlers.py` declares what the package takes for its dead letters as a
+/// named output.
+#[tokio::test]
+async fn a_manifest_built_in_python_has_the_outputs_that_the_engine_publishes() {
+    let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let manifest = directory.path().join("handler.manifest.json");
+    let mut build = python_command(&python, "laminardb_process");
+    build
+        .arg("build")
+        .arg(package().join("tests/conformance_handlers.py"))
+        .arg("--output")
+        .arg(&manifest);
+    assert!(build.status().await.unwrap().success());
+    let descriptor = read_manifest(&manifest).unwrap();
+    assert_eq!(descriptor.record_error_policy, RecordErrorPolicy::Skip);
+    assert_eq!(descriptor.late_row_policy, LateRowPolicy::DeadLetter);
+    assert_eq!(descriptor.named_outputs[0].name, "letters");
+    let outputs = descriptor.side_outputs("activity").collect::<Vec<_>>();
+    let [letters, dead_letters] = &outputs[..] else {
+        panic!("a named output and the dead letters");
+    };
+    assert_eq!(dead_letters.name, format!("activity_{DEAD_LETTER_OUTPUT}"));
+    assert_eq!(letters.schema, dead_letters.schema);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

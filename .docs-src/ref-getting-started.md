@@ -389,7 +389,7 @@ Each structured table becomes one SQL statement, so anything here can also be wr
 | Key | Default | Description |
 |---|---|---|
 | `name` | required | Sink name, unique. |
-| `pipeline` | required | A `[[pipeline]]` name or a process function's `output`. For a stream created in `sql`, write `CREATE SINK` in `sql` instead. |
+| `pipeline` | required | A `[[pipeline]]` name, a process function's `output`, or the stream of one of its [named outputs or dead letters](https://github.com/laminardb/laminardb/blob/main/python/laminardb_process/README.md#more-than-one-output), such as `totals_alerts`. For a stream created in `sql`, write `CREATE SINK` in `sql` instead. |
 | `connector` | required | Sink connector. |
 | `format` | none | Serialisation format. |
 | `properties` | empty | Connector options, as for sources. |

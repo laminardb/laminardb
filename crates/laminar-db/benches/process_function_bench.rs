@@ -8,8 +8,8 @@ use arrow::datatypes::Int64Type;
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use criterion::{criterion_group, criterion_main, Criterion};
 use laminar_db::process_function::{
-    ActivationRows, KeyedRows, NativeProcessFunction, ProcessCall, ProcessChanges,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, RecordErrorPolicy,
+    ActivationRows, KeyedRows, LateRowPolicy, NamedOutput, NativeProcessFunction, ProcessCall,
+    ProcessChanges, ProcessFunctionDescriptor, ProcessFunctionLimits, RecordErrorPolicy,
 };
 #[cfg(feature = "benchmark-internals")]
 use laminar_db::process_function::{TimerChange, TimerOperation};
@@ -171,6 +171,8 @@ fn running_total_descriptor(input_schema: Arc<Schema>) -> ProcessFunctionDescrip
         timer_names: Vec::new(),
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,
+        late_row_policy: LateRowPolicy::Drop,
+        named_outputs: Vec::new(),
     }
 }
 
@@ -230,6 +232,7 @@ fn native_end_to_end(
     name: &str,
     row_count: usize,
     distinct_keys: usize,
+    named_outputs: Vec<NamedOutput>,
 ) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -247,7 +250,10 @@ fn native_end_to_end(
         db.register_native_process_function(
             "activity",
             "events",
-            running_total_descriptor(source.schema().clone()),
+            ProcessFunctionDescriptor {
+                named_outputs,
+                ..running_total_descriptor(source.schema().clone())
+            },
             Arc::new(RunningTotal::new()),
         )
         .await
@@ -260,12 +266,37 @@ fn native_end_to_end(
 }
 
 fn native_one_row_end_to_end(criterion: &mut Criterion) {
-    native_end_to_end(criterion, "native_process_one_row_end_to_end", 1, 1);
+    native_end_to_end(
+        criterion,
+        "native_process_one_row_end_to_end",
+        1,
+        1,
+        Vec::new(),
+    );
+}
+
+/// The handler writes nothing to the named outputs, so they show what an idle one costs a cycle.
+fn native_idle_named_outputs(criterion: &mut Criterion) {
+    for (name, count) in [
+        ("native_process_one_row_1_idle_output", 1),
+        ("native_process_one_row_16_idle_outputs", 16),
+    ] {
+        let named_outputs = (0..count).map(|index| NamedOutput {
+            name: format!("idle_{index}"),
+            schema: output_schema(),
+            event_time_column: "ts".into(),
+        });
+        native_end_to_end(criterion, name, 1, 1, named_outputs.collect());
+    }
 }
 
 fn native_batch_end_to_end(criterion: &mut Criterion) {
-    native_end_to_end(criterion, "native_process_64_distinct_keys", 64, 64);
-    native_end_to_end(criterion, "native_process_64_same_key", 64, 1);
+    for (name, distinct_keys) in [
+        ("native_process_64_distinct_keys", 64),
+        ("native_process_64_same_key", 1),
+    ] {
+        native_end_to_end(criterion, name, 64, distinct_keys, Vec::new());
+    }
 }
 
 /// Runs only when `LAMINAR_PROCESS_PYTHON` names an interpreter that has the worker's dependencies.
@@ -490,6 +521,7 @@ criterion_group!(
     native_operator_routing,
     native_operator_timers,
     native_operator_checkpoint,
-    python_end_to_end
+    python_end_to_end,
+    native_idle_named_outputs,
 );
 criterion_main!(benches);

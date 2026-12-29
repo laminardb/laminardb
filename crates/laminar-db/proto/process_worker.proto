@@ -50,6 +50,13 @@ message Changes {
   ActivationRows state = 2;
   repeated TimerChange timers = 3;
   repeated RecordError errors = 4;
+  // Set only when the manifest declares named outputs.
+  repeated NamedOutput named_outputs = 5;
+}
+
+message NamedOutput {
+  string name = 1;
+  ActivationRows rows = 2;
 }
 
 message ActivationRows {

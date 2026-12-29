@@ -5378,14 +5378,15 @@ async fn source_admission_pins_its_committed_frontier_for_the_whole_cycle() {
             channel("unrelated_slow_source", 200),
         ])
         .unwrap();
-    let retained = crate::pipeline::PipelineCallback::filter_late_rows(&callback, "orders", &batch)
-        .unwrap()
-        .expect("the row after the cycle-pinned source frontier must survive replay");
+    let retained =
+        crate::pipeline::PipelineCallback::filter_late_rows(&mut callback, "orders", &batch)
+            .unwrap()
+            .expect("the row after the cycle-pinned source frontier must survive replay");
     assert_eq!(retained.num_rows(), 1);
 
     crate::pipeline::PipelineCallback::pin_source_frontiers_for_new_cycle(&mut callback).unwrap();
     assert!(
-        crate::pipeline::PipelineCallback::filter_late_rows(&callback, "orders", &batch,)
+        crate::pipeline::PipelineCallback::filter_late_rows(&mut callback, "orders", &batch,)
             .unwrap()
             .is_none()
     );
@@ -5444,9 +5445,10 @@ async fn idle_source_admission_uses_the_pinned_committed_cut() {
         .store(1_500, std::sync::atomic::Ordering::Release);
     crate::pipeline::PipelineCallback::pin_source_frontiers_for_new_cycle(&mut callback).unwrap();
 
-    let retained = crate::pipeline::PipelineCallback::filter_late_rows(&callback, "orders", &batch)
-        .unwrap()
-        .expect("the row at or beyond the idle source's committed cut must survive");
+    let retained =
+        crate::pipeline::PipelineCallback::filter_late_rows(&mut callback, "orders", &batch)
+            .unwrap()
+            .expect("the row at or beyond the idle source's committed cut must survive");
     assert_eq!(retained.num_rows(), 1);
     assert_eq!(
         retained
@@ -5463,9 +5465,10 @@ async fn idle_source_admission_uses_the_pinned_committed_cut() {
     callback
         .pipeline_watermark
         .store(100, std::sync::atomic::Ordering::Release);
-    let retained = crate::pipeline::PipelineCallback::filter_late_rows(&callback, "orders", &batch)
-        .unwrap()
-        .expect("active replay must retain rows above its lower local frontier");
+    let retained =
+        crate::pipeline::PipelineCallback::filter_late_rows(&mut callback, "orders", &batch)
+            .unwrap()
+            .expect("active replay must retain rows above its lower local frontier");
     assert_eq!(retained.num_rows(), 2);
 }
 

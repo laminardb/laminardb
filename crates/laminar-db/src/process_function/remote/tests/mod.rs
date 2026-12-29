@@ -14,15 +14,15 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tonic::Code;
 
-use super::codec::{decode_batch, encode_batch, encode_call};
+use super::codec::{decode_batch, encode_batch, encode_call, encode_changes};
 use super::wire::{self, process_worker_client::ProcessWorkerClient};
 use super::{manifest_sha256, max_message_bytes, RemoteProcessClient, RustReferenceWorker};
 use crate::error::DbError;
 use crate::process_function::each_activation::{Activation, EachActivation, Proposal};
 use crate::process_function::{
-    ActivationRows, DueTimers, KeyedRows, NativeProcessFunction, ProcessCall, ProcessChanges,
-    ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime, RecordErrorPolicy,
-    TimerChange, TimerOperation,
+    ActivationRows, DueTimers, KeyedRows, LateRowPolicy, NamedOutput, NativeProcessFunction,
+    ProcessCall, ProcessChanges, ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime,
+    RecordErrorPolicy, TimerChange, TimerOperation,
 };
 
 mod python;
@@ -63,6 +63,12 @@ fn descriptor() -> ProcessFunctionDescriptor {
         timer_names: vec!["flush".into()],
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Skip,
+        late_row_policy: LateRowPolicy::Drop,
+        named_outputs: vec![NamedOutput {
+            name: "unchanged".into(),
+            schema: numbered("total"),
+            event_time_column: "ts".into(),
+        }],
     }
 }
 
@@ -121,11 +127,17 @@ impl EachActivation for Accumulate {
         ];
         let row = RecordBatch::try_new(numbered("total"), columns).unwrap();
         let at_us = activation.event_time_us + 100;
+        let (output, named_output) = if amount == 0 {
+            (Vec::new(), vec![("unchanged", row)])
+        } else {
+            (vec![row; 2], Vec::new())
+        };
         Ok(Proposal {
-            output: vec![row; if amount == 0 { 0 } else { 2 }],
+            output,
+            named_output,
             state: Some(Some(total)),
             timers: vec![("flush", TimerOperation::Set { at_us })],
-            error: None,
+            ..Proposal::default()
         })
     }
 }
@@ -149,6 +161,11 @@ async fn assert_accumulates(client: &RemoteProcessClient) {
     let changes = client.invoke(&call).await.unwrap();
     let output = [(0, 3), (0, 3), (3, 7), (3, 7)].map(|(row, total)| (row, Some(total)));
     assert_eq!(numbers(changes.output.as_ref(), 1), output);
+    let [unchanged] = &changes.named_outputs[..] else {
+        panic!("one named output: {:?}", changes.named_outputs);
+    };
+    assert_eq!(unchanged.name, "unchanged");
+    assert_eq!(numbers(Some(&unchanged.rows), 1), [(1, Some(10))]);
     let state = [(0, 3), (1, 10), (3, 7)].map(|(row, total)| (row, Some(total)));
     assert_eq!(numbers(changes.state.as_ref(), 0), state);
     let set = |activation| TimerChange {
@@ -346,10 +363,15 @@ fn a_message_holds_everything_that_the_limits_allow() {
         max_output_bytes: 2_000,
         max_state_bytes: 30_000,
         max_batch_rows: 4,
+        max_output_rows: 8,
         ..ProcessFunctionLimits::default()
     };
-    // Nine bytes for the null of an integer in each of the four rows.
-    assert_eq!(max_message_bytes(&descriptor), 1_084_672 + 36);
+    let with_named_output = max_message_bytes(&descriptor);
+    descriptor.named_outputs.clear();
+    // Nine bytes for the null of an integer in each of the four rows, and five for the activation of
+    // each of the eight output rows.
+    assert_eq!(max_message_bytes(&descriptor), 1_084_672 + 36 + 40);
+    assert_eq!(with_named_output, 1_084_672 + 36 + 40 + 512 * 1_024);
     descriptor.limits.max_state_bytes = usize::MAX;
     assert_eq!(max_message_bytes(&descriptor), i32::MAX as usize);
 }
@@ -375,6 +397,30 @@ fn a_message_holds_the_null_state_of_new_keys() {
         RecordBatch::try_new(Arc::clone(&descriptor.state_schema), nulls.collect()).unwrap();
     call.key_indices = (0..1_024).collect();
     let message = encode_call(&ProcessCall::Rows(call), [0; 32]).unwrap();
+    assert!(message.encoded_len() <= max_message_bytes(&descriptor));
+}
+
+#[test]
+fn a_message_holds_the_activation_of_every_output_row() {
+    let mut descriptor = descriptor();
+    descriptor.limits = ProcessFunctionLimits {
+        max_input_bytes: 1_024,
+        max_output_bytes: 16_000_256,
+        max_state_bytes: 1_024,
+        max_batch_rows: 1,
+        max_output_rows: 2_000_000,
+        ..ProcessFunctionLimits::default()
+    };
+    let times = TimestampMicrosecondArray::from(vec![TIME_US; 2_000_000]);
+    let schema = Arc::new(Schema::new(vec![time_field("ts", false)]));
+    let changes = ProcessChanges {
+        output: Some(ActivationRows {
+            rows: RecordBatch::try_new(schema, vec![Arc::new(times)]).unwrap(),
+            activations: Some(vec![0; 2_000_000]),
+        }),
+        ..ProcessChanges::default()
+    };
+    let message = encode_changes(changes).unwrap();
     assert!(message.encoded_len() <= max_message_bytes(&descriptor));
 }
 

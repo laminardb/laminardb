@@ -16,8 +16,10 @@ use laminar_core::cluster::discovery::NodeId;
 use laminar_core::state::{NodeId as StateNodeId, VnodeRegistry};
 
 use super::each_activation::{Activation, EachActivation, Proposal};
+use super::named_output_tests::{letters, triage_descriptor, Triage};
 use super::tests::{
-    activity_rows, descriptor, input_batch, wait_until, AccountActivity, SlowTicks, TICK_US,
+    activity_rows, descriptor, input_batch, received_rows, wait_until, AccountActivity, SlowTicks,
+    TICK_US,
 };
 #[cfg(feature = "process-remote")]
 use super::ProcessRuntime;
@@ -414,6 +416,48 @@ async fn remote_single_owner_database_round_restores_process_state_and_timer_cut
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_distributed_database_round_restores_process_state_and_timer_cuts() {
     qualify(true, &[7, 8]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_node_publishes_to_every_output_of_the_keys_that_it_owns() {
+    for remote in [false, true] {
+        if remote && !cfg!(feature = "process-remote") {
+            continue;
+        }
+        let mut rig = runtime::Rig::new(&[7, 8]);
+        let accounts = [key_for(0, "a"), key_for(1, "b")];
+        let [first, second] = accounts.each_ref().map(String::as_str);
+        rig.batches = Arc::from(vec![
+            input_batch(&[(first, 100, 100_000), (second, 250, 100_000)]),
+            input_batch(&[(first, -1, 101_000), (second, -2, 101_000)]),
+            input_batch(&[(first, 5, 50_000), (second, 6, 50_000)]),
+        ]);
+        rig.setup_handler(triage_descriptor(), Arc::new(Triage), remote)
+            .await;
+        let mut portals = triage_descriptor()
+            .side_outputs("activity")
+            .map(|output| rig.observe(&output.name, &output.schema))
+            .collect::<Vec<_>>();
+        rig.available(2);
+        wait_until(|| rig.output_ready(2)).await;
+        rig.commit_source_cut("2", 100).await;
+
+        // The node that reads the source finds these rows late, whoever owns their keys.
+        rig.available(3);
+        for (owner, account) in accounts.iter().enumerate() {
+            let alerts = received_rows(&mut portals[0][owner], 1).await;
+            let amount = if owner == 0 { 100 } else { 250 };
+            assert_eq!(alerts, [input_batch(&[(account, amount, 100_000)])]);
+            let refused = received_rows(&mut portals[1][owner], 1).await;
+            let refused = &letters(&refused)[0];
+            assert_eq!((&refused.account, refused.at_us), (account, 101_000));
+            assert_eq!(refused.error.as_deref(), Some("negative amount"));
+        }
+        let late = letters(&received_rows(&mut portals[1][0], 2).await);
+        let late = late.iter().map(|letter| (&letter.account, &*letter.reason));
+        assert!(late.eq(accounts.iter().map(|account| (account, "late_row"))));
+        assert_eq!(rig.close().await, Vec::<String>::new());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

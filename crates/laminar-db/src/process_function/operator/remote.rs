@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{RecordBatch, UInt32Array};
+use arrow::array::UInt32Array;
 use arrow::compute::take_record_batch;
 use laminar_core::state::PartitionKeyCodecV1;
 use tokio::sync::{mpsc, Notify};
@@ -284,7 +284,8 @@ impl ProcessFunctionOperator {
         &mut self,
         rows: Option<StepRows>,
         frontier: InputFrontier,
-    ) -> Result<Vec<RecordBatch>, DbError> {
+        output: &mut StepOutput,
+    ) -> Result<(), DbError> {
         #[cfg(feature = "cluster")]
         self.require_execution_current()?;
         let ProcessHandler::Remote(client) = &self.handler else {
@@ -298,13 +299,12 @@ impl ProcessFunctionOperator {
                 "process worker scheduler is missing".into(),
             ));
         };
-        let mut output = StepOutput::new(&self.descriptor);
         let result = (|| {
             let was_idle = !remote.is_pending();
             if was_idle {
                 remote.begin_rows(self, rows, frontier)?;
             }
-            remote.apply_completed(self, &mut output)?;
+            remote.apply_completed(self, output)?;
             // With another call always in flight, a drain would last as long as the catch-up.
             let starts_due_work = was_idle || !self.draining || self.must_apply_rows_before_cut();
             if starts_due_work && !remote.is_pending() {
@@ -320,7 +320,6 @@ impl ProcessFunctionOperator {
             }
         })();
         self.remote = Some(remote);
-        result?;
-        output.into_batches()
+        result
     }
 }

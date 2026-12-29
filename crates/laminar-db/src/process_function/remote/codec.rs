@@ -10,8 +10,8 @@ use laminar_core::serialization::{deserialize_batch_stream, serialize_batch_stre
 use super::wire;
 use crate::error::DbError;
 use crate::process_function::{
-    ActivationRows, DueTimers, KeyedRows, ProcessCall, ProcessChanges, ProcessFunctionDescriptor,
-    RecordError, TimerChange, TimerOperation,
+    ActivationRows, DueTimers, KeyedRows, NamedOutputRows, ProcessCall, ProcessChanges,
+    ProcessFunctionDescriptor, RecordError, TimerChange, TimerOperation,
 };
 
 static TIMER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
@@ -108,6 +108,16 @@ pub(super) fn encode_changes(changes: ProcessChanges) -> Result<wire::Changes, D
     };
     Ok(wire::Changes {
         output: changes.output.map(encode_rows).transpose()?,
+        named_outputs: changes
+            .named_outputs
+            .into_iter()
+            .map(|output| {
+                Ok(wire::NamedOutput {
+                    name: output.name,
+                    rows: Some(encode_rows(output.rows)?),
+                })
+            })
+            .collect::<Result<_, DbError>>()?,
         state: changes.state.map(encode_rows).transpose()?,
         timers: changes
             .timers
@@ -142,6 +152,19 @@ pub(super) fn decode_changes(changes: wire::Changes) -> Result<ProcessChanges, D
     };
     Ok(ProcessChanges {
         output: changes.output.map(decode_rows).transpose()?,
+        named_outputs: changes
+            .named_outputs
+            .into_iter()
+            .map(|output| {
+                let rows = output
+                    .rows
+                    .ok_or_else(|| invalid("a named output has no rows"))?;
+                Ok(NamedOutputRows {
+                    name: output.name,
+                    rows: decode_rows(rows)?,
+                })
+            })
+            .collect::<Result<_, DbError>>()?,
         state: changes.state.map(decode_rows).transpose()?,
         timers: changes
             .timers

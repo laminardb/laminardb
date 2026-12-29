@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 
 import pyarrow as pa
-from laminardb_process import Changes, Limits, ProcessFunction
+from laminardb_process import Changes, Limits, NamedOutput, ProcessFunction
+from laminardb_process.function import dead_letter_schema
 from laminardb_process.manifest import Manifest, build_manifest
 
 EXAMPLES = Path(__file__).parents[3] / "examples"
@@ -42,13 +43,41 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(manifest.output_schema, Contract.output_schema)
         self.assertEqual(manifest.state_schema, Contract.state_schema)
 
+    def test_only_a_function_with_side_outputs_needs_a_new_manifest_version(self):
+        def built(**attributes):
+            manifest = build_manifest(type("Changed", (Contract,), attributes), bytes(32))
+            Manifest.from_bytes(manifest)
+            return json.loads(manifest)
+
+        one_output = built()
+        self.assertEqual(one_output["version"], 2)
+        self.assertFalse({"named_outputs", "late_row_policy"} & one_output.keys())
+        alerts = built(named_outputs={"alerts": NamedOutput(Contract.output_schema, "ts")})
+        self.assertEqual(alerts["version"], 3)
+        self.assertEqual(alerts["named_outputs"], [
+            {"name": "alerts", "schema": one_output["output_schema"], "event_time_column": "ts"}])
+        self.assertEqual(built(late_row_policy="dead_letter")["late_row_policy"], "dead_letter")
+        self.assertEqual(built(record_error_policy="dead_letter")["version"], 3)
+
+    def test_dead_letters_have_the_input_columns_and_the_reason(self):
+        self.assertEqual(dead_letter_schema(Contract), pa.schema([
+            pa.field("key", pa.utf8(), nullable=False),
+            pa.field("price", pa.decimal128(38, -2)),
+            pa.field("ts", pa.timestamp("us"), nullable=False),
+            pa.field("dead_letter_reason", pa.utf8(), nullable=False),
+            pa.field("dead_letter_error", pa.utf8()),
+            pa.field("dead_letter_timer", pa.utf8()),
+        ]))
+
     def test_the_guide_shows_the_quickstart_handler(self):
         guide = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
         handler = (EXAMPLES / "process_python/handler.py").read_text(encoding="utf-8")
         self.assertIn(f"```python\n{handler}```", guide)
 
     def test_a_contract_that_the_engine_would_refuse_is_not_built(self):
+        alerts = NamedOutput(Contract.output_schema, "ts")
         nullable_key = pa.schema([pa.field("key", pa.utf8()), Contract.input_schema.field("ts")])
+        with_letter_column = Contract.input_schema.append(pa.field("dead_letter_error", pa.utf8()))
         zoned = pa.schema([pa.field("ts", pa.timestamp("us", tz="UTC"), nullable=False)])
         for change, reason in (
             ({"function_id": ""}, "must not be empty"),
@@ -65,7 +94,14 @@ class ManifestTests(unittest.TestCase):
             ({"state_schema": pa.schema([pa.field("total", pa.int64(), nullable=False)])}, "all of them nullable"),
             ({"timer_names": "flush"}, "sequence of different names"),
             ({"timer_names": ("flush",)}, "no on_timers"),
-            ({"record_error_policy": "ignore"}, "'fail' or 'skip'"),
+            ({"record_error_policy": "ignore"}, "'fail', 'skip' or 'dead_letter'"),
+            ({"late_row_policy": "skip"}, "'drop' or 'dead_letter'"),
+            ({"late_row_policy": "dead_letter", "input_schema": with_letter_column}, "dead letters: column names"),
+            ({"named_outputs": {f"o{i}": alerts for i in range(17)}}, "more than 16 outputs"),
+            ({"named_outputs": {"dead_letter": alerts}}, "or is reserved"),
+            ({"named_outputs": {"Alerts": alerts}}, "'Alerts' is not a lowercase SQL identifier"),
+            ({"named_outputs": {"alerts": NamedOutput(alerts.schema, "at")}}, "'alerts': there is no column 'at'"),
+            ({"named_outputs": {"alerts": NamedOutput(zoned, "ts")}}, "output 'alerts': column 'ts' has type"),
             ({"limits": Limits(max_keys=0)}, "limits must be positive: max_keys"),
             ({"limits": Limits(max_timers=-1)}, "max_timers must not be negative"),
             ({"limits": Limits(max_batch_rows=2**32)}, "max_batch_rows must be less than"),

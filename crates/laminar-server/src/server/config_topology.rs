@@ -100,7 +100,7 @@ pub(crate) async fn execute_config_ddl(
         let mut process_sql = Vec::new();
         for process in &config.process_functions {
             process_sql.push(process.source_sql.clone());
-            process_sql.push(db.process_function_bootstrap_sql(&process.output).map_err(
+            process_sql.extend(db.process_function_bootstrap_sql(&process.output).map_err(
                 |source| ServerError::Ddl {
                     section: "process binding".into(),
                     name: process.output.clone(),

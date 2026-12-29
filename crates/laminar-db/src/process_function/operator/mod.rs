@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use arrow::array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
 use laminar_core::state::PartitionKeyCodecV1;
 use serde::{Deserialize, Serialize};
@@ -11,12 +12,14 @@ use self::keyed_state::{KeyState, RowCodec, VnodeKeys};
 use self::open_call::{OpenCall, OpenKey, StepRows};
 pub(crate) use self::record_errors::DroppedInputCounters;
 use self::record_errors::SKIP_WARNING_INTERVAL;
-use self::step_output::StepOutput;
+use self::step_output::{MergedRows, StepOutput};
 use self::timers::{DueTimer, KeyTimers};
 use self::vnode_frame::VnodeFrameCodec;
 use self::waiting_rows::{ArrivalWatermarks, ReadyKey, WAITING_ROW_CHARGE};
 use super::schema::null_row_bytes;
-use super::{NativeProcessFunction, ProcessFunctionDescriptor, ProcessHandler, ProcessRuntime};
+use super::{
+    DeadLetters, NativeProcessFunction, ProcessFunctionDescriptor, ProcessHandler, ProcessRuntime,
+};
 use crate::error::DbError;
 use crate::log_throttle::LogThrottle;
 
@@ -41,6 +44,29 @@ pub(crate) struct KeyedStateSize {
     pub(crate) timers: usize,
 }
 
+/// One output that a handler can write.
+struct OutputContract {
+    name: String,
+    schema: SchemaRef,
+    time_index: usize,
+}
+
+impl OutputContract {
+    fn new(name: &str, schema: &SchemaRef, time_column: &str) -> Result<Self, DbError> {
+        super::canonical_fields(schema)?;
+        if crate::catalog::schema_has_reserved_mutation_columns(schema) {
+            return Err(DbError::Unsupported(format!(
+                "process function {name} rows require an append-only schema"
+            )));
+        }
+        Ok(Self {
+            name: name.into(),
+            schema: Arc::clone(schema),
+            time_index: validate_time_column(schema, time_column)?,
+        })
+    }
+}
+
 /// Vnode-partitioned authoritative state for one process function.
 pub(crate) struct ProcessFunctionOperator {
     descriptor: ProcessFunctionDescriptor,
@@ -54,7 +80,12 @@ pub(crate) struct ProcessFunctionOperator {
     frame_schema: SchemaRef,
     key_indices: Vec<usize>,
     time_index: usize,
-    output_time_index: usize,
+    main_output: OutputContract,
+    named_outputs: Vec<OutputContract>,
+    /// Set when a policy writes dead letters.
+    dead_letters: Option<DeadLetters>,
+    /// What the last step wrote to each named output, then to the dead letters, for the graph.
+    finished_side_output: Vec<Vec<RecordBatch>>,
     vnode_count: NonZeroU32,
     vnodes: Vec<VnodeKeys>,
     due: BTreeSet<DueTimer>,
@@ -134,8 +165,17 @@ impl ProcessFunctionOperator {
     ) -> Result<Self, DbError> {
         let vnode_count = NonZeroU32::new(vnode_count)
             .ok_or_else(|| DbError::Config("process function requires nonzero vnodes".into()))?;
-        let (key_codec, key_indices, time_index, output_time_index) =
-            validate_descriptor(&descriptor)?;
+        let ValidatedColumns {
+            key_codec,
+            key_indices,
+            time_index,
+            main_output,
+            named_outputs,
+        } = validate_descriptor(&descriptor)?;
+        let dead_letters = descriptor
+            .writes_dead_letters()
+            .then(|| DeadLetters::of_function(&descriptor))
+            .transpose()?;
         let state_contract_sha256 = descriptor.state_contract_sha256()?;
         let state_codec = RowCodec::new(Arc::clone(&descriptor.state_schema))?;
         let input_codec = RowCodec::new(Arc::clone(&descriptor.input_schema))?;
@@ -144,7 +184,6 @@ impl ProcessFunctionOperator {
         })?;
         Ok(Self {
             waiting_row_overhead: WAITING_ROW_CHARGE + null_row_bytes(&descriptor.input_schema),
-            descriptor,
             state_contract_sha256,
             handler,
             #[cfg(feature = "process-remote")]
@@ -155,7 +194,11 @@ impl ProcessFunctionOperator {
             input_codec,
             key_indices,
             time_index,
-            output_time_index,
+            main_output,
+            named_outputs,
+            dead_letters,
+            finished_side_output: Vec::new(),
+            descriptor,
             vnode_count,
             vnodes: (0..count).map(|_| VnodeKeys::default()).collect(),
             due: BTreeSet::new(),
@@ -219,6 +262,33 @@ impl ProcessFunctionOperator {
         }
     }
 
+    fn begin_output(&self) -> StepOutput {
+        let merged =
+            |schema: &SchemaRef| MergedRows::new(Arc::clone(schema), &self.descriptor.limits);
+        let named = self.named_outputs.iter();
+        StepOutput {
+            main: merged(&self.main_output.schema),
+            named: named.map(|output| merged(&output.schema)).collect(),
+            dead_letters: self
+                .dead_letters
+                .as_ref()
+                .map(|letters| merged(letters.schema())),
+        }
+    }
+
+    /// Hand over what a step wrote: the main output to the caller, the rest to the graph's
+    /// `take_side_output`.
+    fn finish_output(&mut self, output: StepOutput) -> Result<Vec<RecordBatch>, DbError> {
+        self.finished_side_output.clear();
+        for rows in output.named {
+            self.finished_side_output.push(rows.into_batches()?);
+        }
+        if let Some(letters) = output.dead_letters {
+            self.finished_side_output.push(letters.into_batches()?);
+        }
+        output.main.into_batches()
+    }
+
     fn process_rows(&mut self, step: &StepRows, output: &mut StepOutput) -> Result<(), DbError> {
         let row_count = step.rows.num_rows();
         let max_rows = self.descriptor.limits.max_batch_rows;
@@ -257,16 +327,23 @@ fn is_python_identifier(value: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// The key codec and the outputs of a valid descriptor, and the positions of the input columns that
+/// the engine reads.
+pub(super) struct ValidatedColumns {
+    key_codec: PartitionKeyCodecV1,
+    key_indices: Vec<usize>,
+    time_index: usize,
+    main_output: OutputContract,
+    named_outputs: Vec<OutputContract>,
+}
+
 pub(super) fn validate_descriptor(
     descriptor: &ProcessFunctionDescriptor,
-) -> Result<(PartitionKeyCodecV1, Vec<usize>, usize, usize), DbError> {
+) -> Result<ValidatedColumns, DbError> {
     super::canonical_fields(&descriptor.input_schema)?;
-    super::canonical_fields(&descriptor.output_schema)?;
-    if crate::catalog::schema_has_reserved_mutation_columns(&descriptor.input_schema)
-        || crate::catalog::schema_has_reserved_mutation_columns(&descriptor.output_schema)
-    {
+    if crate::catalog::schema_has_reserved_mutation_columns(&descriptor.input_schema) {
         return Err(DbError::Unsupported(
-            "process functions require append-only input and output schemas".into(),
+            "process functions require an append-only input schema".into(),
         ));
     }
     super::canonical_fields(&descriptor.state_schema)?;
@@ -340,10 +417,20 @@ pub(super) fn validate_descriptor(
         ));
     }
     let time_index = validate_time_column(&descriptor.input_schema, &descriptor.event_time_column)?;
-    let output_time_index = validate_time_column(
+    let main_output = OutputContract::new(
+        "output",
         &descriptor.output_schema,
         &descriptor.output_event_time_column,
     )?;
+    super::named_outputs::validate_names(descriptor)?;
+    let named_outputs = descriptor
+        .named_outputs
+        .iter()
+        .map(|output| OutputContract::new(&output.name, &output.schema, &output.event_time_column))
+        .collect::<Result<_, _>>()?;
+    if descriptor.writes_dead_letters() {
+        super::dead_letter::validate(descriptor)?;
+    }
     let mut timer_names = BTreeSet::new();
     for name in &descriptor.timer_names {
         if name.is_empty() || !timer_names.insert(name) {
@@ -352,7 +439,13 @@ pub(super) fn validate_descriptor(
             ));
         }
     }
-    Ok((key_codec, key_indices, time_index, output_time_index))
+    Ok(ValidatedColumns {
+        key_codec,
+        key_indices,
+        time_index,
+        main_output,
+        named_outputs,
+    })
 }
 
 fn validate_time_column(schema: &arrow_schema::Schema, name: &str) -> Result<usize, DbError> {

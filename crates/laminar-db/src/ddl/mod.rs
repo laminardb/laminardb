@@ -13,7 +13,7 @@
 //! - `control` — `SET` statements and control-ack resolution.
 #![allow(clippy::disallowed_types)] // cold path
 
-mod catalog;
+pub(crate) mod catalog;
 mod cluster_checks;
 mod control;
 mod drop;

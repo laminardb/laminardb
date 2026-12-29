@@ -143,8 +143,10 @@ A handler is a subclass of `ProcessFunction`. Its attributes are the contract:
 | `output_schema`, `state_schema` | The columns of the output stream, and those kept for each key. All state columns are nullable |
 | `key_columns` | The one input column to key by, a `utf8` column that is not nullable |
 | `event_time_column`, `output_event_time_column` | A `timestamp("us")` column in UTC that is not nullable |
+| `named_outputs` | [Further outputs](#more-than-one-output) by their names. Default: none |
 | `timer_names` | The timers that a key can have. Default: none |
-| `record_error_policy` | `"fail"` (default) or `"skip"`, see below |
+| `record_error_policy` | `"fail"` (default), `"skip"` or `"dead_letter"`, see below |
+| `late_row_policy` | `"drop"` (default) or `"dead_letter"`, see below |
 | `limits` | A `Limits`, whose fields have the engine's defaults |
 
 Columns can be `bool`, `int8` to `int64`, `float32`, `float64`, `utf8`, `binary`, `decimal128` and
@@ -191,6 +193,8 @@ the result. A periodic timer therefore fires once for every
 period that the watermark passes. Rows older than the watermark do not reach the
 handler. The engine counts them in `events_dropped_total` when they are late at
 the source, and in `process_late_rows_total` when they are late at the function.
+With `late_row_policy = "dead_letter"` it also writes them to the
+[dead letters](#dead-letters).
 
 Put `RecordError(activation, "reason")` in `errors` for a record that the handler cannot process, and
 nothing else for that activation. `record_error_policy` decides what follows:
@@ -199,8 +203,9 @@ nothing else for that activation. `record_error_policy` decides what follows:
   the same record again, so fix the handler first.
 - `skip` drops the row, or the timer that fired, and counts it in
   `process_skipped_records_total`. State, other timers and output stay as they were.
+- `dead_letter` does the same, and writes the row or the timer to the [dead letters](#dead-letters).
 
-An exception stops the pipeline under either policy, because the engine cannot tell which record
+An exception stops the pipeline under every policy, because the engine cannot tell which record
 caused it. A single-node server then restarts it from the last checkpoint, as often as its
 `[supervision]` section allows, so return a `RecordError` for a record that no retry can process.
 The worker writes the traceback of an exception to its standard error. A result that breaks the rules
@@ -212,8 +217,62 @@ safe to repeat: the replay after a failure repeats it too, and a restored checkp
 
 `max_input_rows` and `max_input_bytes` bound one engine step, and a larger
 delivery takes several. `max_output_rows` and `max_output_bytes` bound the result
-of one handler call, so size them for the output of `max_batch_rows` rows. The output of a call is
-published as soon as the call has finished, together with that of others that finished meanwhile.
+of one handler call over all its outputs, so size them for the output of `max_batch_rows` rows. The
+output of a call is published as soon as the call has finished, together with that of others that
+finished meanwhile.
+
+## More than one output
+
+`named_outputs` declares up to 16 outputs besides the main one, each with its own schema and
+event-time column. Return their rows in `Changes.named_outputs`, by the same rules as `output`:
+
+```python
+class RunningTotal(ProcessFunction):
+    ...
+    named_outputs = {"alerts": NamedOutput(ALERT_SCHEMA, event_time_column="ts")}
+
+    def process_rows(self, call: KeyedRows) -> Changes:
+        ...
+        return Changes(output=totals, state=state, named_outputs={"alerts": ActivationRows(alerts, alert_rows)})
+```
+
+Each one is a stream of its own, named after the main output: with `output = "totals"` the stream is
+`totals_alerts`. A sink, a view or a query reads it like any other stream:
+
+```toml
+[[sink]]
+name = "alerts"
+pipeline = "totals_alerts"
+connector = "kafka"
+format = "json"
+[sink.properties]
+"bootstrap.servers" = "localhost:9092"
+topic = "alerts"
+```
+
+The state, the source position and the rows of every output belong to one checkpoint, so exactly-once
+holds for each output whose sink is certified for it. The sinks of a checkpoint do not commit at the
+same moment.
+
+### Dead letters
+
+With `record_error_policy` or `late_row_policy` set to `"dead_letter"`, the records that the function
+did not apply go to the stream `totals_dead_letter`. It has the columns of `input_schema` and three
+more, whose names an input column then cannot have:
+
+| Column | Value |
+|---|---|
+| `dead_letter_reason` | `late_row`, `row_error` or `timer_error` |
+| `dead_letter_error` | The handler's message, up to 512 bytes. Null for a late row |
+| `dead_letter_timer` | The name of the timer that failed. Null for a row |
+
+A timer that failed has its key and, as event time, the time that it was set to. Its other input
+columns are null, so all of them but these two are nullable in this stream. The rows are not in
+event-time order. They do not count against `max_output_rows` and `max_output_bytes`, and the metrics
+count the records as before.
+
+To process a dead letter after all, repair it and write it to the source again with a new event time.
+With the old one it is late, unless the watermark has not reached that time yet.
 
 ## Testing a handler
 
@@ -224,6 +283,8 @@ none, raise `ValueError`.
 
 - `process_rows` takes a record batch or a list of dictionaries, and `advance_watermark` a time in
   microseconds. Both return the output rows as a `pyarrow.Table`.
+- `take_output(name)` returns the rows of a named output, or of `"dead_letter"`, since it was last
+  called for that output.
 - `state(key)` and `timers(key)` return what the function keeps for a key.
 - `late_rows` and `skipped_records` count what the engine would count.
 
@@ -343,9 +404,11 @@ Stop the pipeline, deploy the new files and start it again. In a cluster, stop e
 first one starts with the new files: a node does not start beside nodes that run another handler or
 manifest. The new version continues the state and the timers of the last checkpoint. The function id,
 `pipeline_state_id`, key, event-time columns and the input, output and state schemas must stay the
-same. To change one of them, start with a new checkpoint location.
+same, and so must the named outputs and whether the function writes dead letters. To change one of
+them, start with a new checkpoint location.
 
-The new version may change the name of the class, `record_error_policy`, `limits` and `timer_names`. The
+The new version may change the name of the class, `limits`, `timer_names` and, within that rule,
+`record_error_policy` and `late_row_policy`. The
 database refuses to start when the stored state is above the new limits, or when a stored timer has a
 name that `timer_names` no longer lists. To retire a periodic timer, first deploy a
 version that lists it but no longer sets it, and remove the name once the last one has fired.

@@ -97,6 +97,9 @@ struct CanonicalProcess {
     output_name: String,
     source_name: String,
     state_contract_sha256: String,
+    /// The contract of each output besides the main one, by stream name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    side_outputs: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -421,6 +424,13 @@ fn canonical_processes(
                 output_name: registration.output_name.clone(),
                 source_name: registration.source_name.clone(),
                 state_contract_sha256: registration.descriptor.state_contract_sha256()?,
+                side_outputs: registration
+                    .side_outputs()
+                    .map(|output| {
+                        let contract_sha256 = output.contract_sha256()?;
+                        Ok((output.name, contract_sha256))
+                    })
+                    .collect::<Result<_, DbError>>()?,
             })
         })
         .collect::<Result<Vec<_>, DbError>>()?;

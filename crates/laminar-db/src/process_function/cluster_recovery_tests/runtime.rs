@@ -1,10 +1,12 @@
 use super::*;
+use arrow_schema::SchemaRef;
 use laminar_core::checkpoint::CheckpointParticipant;
 use laminar_core::cluster::control::{CatalogManifestStore, LeaderLease};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::cluster_test_support::{prepare_controls, ClusterControl};
+use crate::subscription::{SubscribeStart, SubscriptionPortal};
 
 pub(super) struct Peer {
     pub db: Option<Arc<LaminarDB>>,
@@ -20,7 +22,7 @@ pub(super) struct Rig {
     pub fail: Arc<AtomicBool>,
     pub batches: Arc<[RecordBatch]>,
     pub shutdown: tokio_util::sync::CancellationToken,
-    observers: Vec<crate::subscription::SubscriptionPortal>,
+    observers: Vec<SubscriptionPortal>,
     #[cfg(feature = "process-remote")]
     worker: Option<tokio::task::JoinHandle<Result<(), DbError>>>,
     pub assignment: AssignmentSnapshot,
@@ -77,8 +79,21 @@ impl Rig {
     }
 
     pub async fn setup(&mut self, remote: bool) {
-        let mut binding = descriptor();
-        let handler = self.handler(&mut binding, remote).await;
+        let handler = Arc::new(ObservedActivity {
+            callbacks: Arc::clone(&self.callbacks),
+            fail: Arc::clone(&self.fail),
+        });
+        self.setup_handler(descriptor(), handler, remote).await;
+    }
+
+    /// Set up a function that runs in the nodes, or in one worker for all of them if `remote`.
+    pub(super) async fn setup_handler(
+        &mut self,
+        mut binding: ProcessFunctionDescriptor,
+        handler: Arc<dyn NativeProcessFunction>,
+        remote: bool,
+    ) {
+        let handler = self.handler(&mut binding, handler, remote).await;
         self.setup_process(binding, handler).await;
     }
 
@@ -129,9 +144,10 @@ impl Rig {
             self.peers[index].db = Some(Arc::clone(&db));
             self.register_process(&db, binding.clone(), handler.clone())
                 .await;
-            let statements = [format!(
+            let mut statements = vec![format!(
                 "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '1' MILLISECOND) FROM \"{}\" ('fixture' = 'process')", source::SOURCE
-            ), db.process_function_bootstrap_sql("activity").unwrap()];
+            )];
+            statements.extend(db.process_function_bootstrap_sql("activity").unwrap());
             if index == 0 {
                 db.execute_cluster_bootstrap_batch(&statements)
                     .await
@@ -153,7 +169,7 @@ impl Rig {
                     self.assignment.assignment_fence().unwrap(),
                 ));
             assert!(db
-                .open_subscription("activity", None, crate::subscription::SubscribeStart::Tail)
+                .open_subscription("activity", None, SubscribeStart::Tail)
                 .await
                 .is_err());
             db.fence_cluster_startup();
@@ -181,21 +197,19 @@ impl Rig {
     }
 
     pub fn open_observers(&mut self) {
-        self.observers.clear();
-        for peer in &self.peers {
-            let db = peer.db.as_ref().unwrap();
-            // Private owner-local observation makes no distributed subscription/delivery claim.
-            let reader = db
-                .subscription_registry
-                .subscribe("activity", crate::subscription::SubscribeStart::Tail)
-                .unwrap();
-            self.observers
-                .push(crate::subscription::SubscriptionPortal::open(
-                    "activity",
-                    descriptor().output_schema,
-                    reader,
-                ));
-        }
+        self.observers = self.observe("activity", &descriptor().output_schema);
+    }
+
+    /// What each node publishes to a stream itself, which is no distributed subscription.
+    pub(super) fn observe(&self, stream: &str, schema: &SchemaRef) -> Vec<SubscriptionPortal> {
+        let peers = self.peers.iter();
+        peers
+            .map(|peer| {
+                let registry = &peer.db.as_ref().unwrap().subscription_registry;
+                let reader = registry.subscribe(stream, SubscribeStart::Tail).unwrap();
+                SubscriptionPortal::open(stream, Arc::clone(schema), reader)
+            })
+            .collect()
     }
 
     pub fn output_ready(&mut self, expected: usize) -> bool {
@@ -245,12 +259,9 @@ impl Rig {
     async fn handler(
         &mut self,
         binding: &mut ProcessFunctionDescriptor,
+        handler: Arc<dyn NativeProcessFunction>,
         remote: bool,
     ) -> ProcessHandler {
-        let handler: Arc<dyn NativeProcessFunction> = Arc::new(ObservedActivity {
-            callbacks: Arc::clone(&self.callbacks),
-            fail: Arc::clone(&self.fail),
-        });
         if !remote {
             return ProcessHandler::Native(handler);
         }

@@ -119,12 +119,17 @@ impl LaminarDB {
                 "'{name_str}' is an internal stage of '{owner}'; drop '{owner}' instead"
             )));
         }
-        if self
-            .connector_manager
-            .lock()
-            .process_functions()
-            .contains_key(&name_str)
-        {
+        let process_function = {
+            let manager = self.connector_manager.lock();
+            manager.process_function_of(&name_str).map(str::to_owned)
+        };
+        if let Some(main_output) = process_function {
+            if main_output != name_str {
+                return Err(DbError::InvalidOperation(format!(
+                    "'{name_str}' is an output of the process function of '{main_output}'; drop \
+                     '{main_output}' instead"
+                )));
+            }
             self.ensure_offline_topology_ddl_allowed("DROP PROCESS STREAM")?;
             if self.config.checkpoint.is_some() {
                 return Err(DbError::Unsupported(
@@ -219,14 +224,26 @@ impl LaminarDB {
         }
     }
 
+    /// The streams besides the main one of the process function that publishes `name`.
+    fn process_side_outputs(&self, name: &str) -> Vec<String> {
+        let manager = self.connector_manager.lock();
+        let function = manager.process_functions().get(name);
+        let outputs = function
+            .into_iter()
+            .flat_map(crate::process_function::ProcessFunctionRegistration::side_outputs);
+        outputs.map(|output| output.name).collect()
+    }
+
+    /// What reads `name`, or another output of the process function that publishes it.
     fn direct_dependents(&self, name: &str) -> Result<Vec<CatalogDropTarget>, DbError> {
+        let mut dropped = self.process_side_outputs(name);
+        dropped.push(name.to_owned());
         let mut names = HashSet::new();
         {
             let manager = self.connector_manager.lock();
             for (stream_name, registration) in manager.streams() {
-                if crate::sql_analysis::extract_table_references(&registration.query_sql)
-                    .contains(name)
-                {
+                let inputs = crate::sql_analysis::extract_table_references(&registration.query_sql);
+                if dropped.iter().any(|name| inputs.contains(name)) {
                     names.insert(stream_name.clone());
                 }
             }
@@ -237,13 +254,16 @@ impl LaminarDB {
             }
         }
         for sink_name in self.catalog.list_sinks() {
-            if self.catalog.get_sink_input(&sink_name).as_deref() == Some(name) {
+            let input = self.catalog.get_sink_input(&sink_name);
+            if input.is_some_and(|input| dropped.contains(&input)) {
                 names.insert(sink_name);
             }
         }
         {
             let registry = self.mv_registry.lock();
-            names.extend(registry.get_dependents(name).map(str::to_owned));
+            for name in &dropped {
+                names.extend(registry.get_dependents(name).map(str::to_owned));
+            }
         }
 
         let namespace = self.catalog_namespace.lock();
@@ -324,6 +344,15 @@ impl LaminarDB {
             name: name.to_string(),
             kind: expected,
         });
+        let side_outputs = result
+            .iter()
+            .flat_map(|target| self.process_side_outputs(&target.name))
+            .map(|name| CatalogDropTarget {
+                name,
+                kind: CatalogObjectKind::Stream,
+            })
+            .collect::<Vec<_>>();
+        result.extend(side_outputs);
         let stages: Vec<_> = result
             .iter()
             .filter(|target| {

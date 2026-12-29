@@ -12,6 +12,17 @@ of 0.47.0, which cannot read all of its state. The state continues.
   sources and sinks that are certified for it, such as Kafka to Kafka or Delta Lake. State, timers
   and the output in the sinks count every row that is not late once. After a failure, a source
   decides again which rows are late, and what a handler writes to another system can repeat.
+- Process functions: outputs besides the main one, in every mode. `named_outputs` in the manifest
+  declares up to 16 of them, each with its own schema. A handler returns their rows in
+  `Changes.named_outputs`, and each is a stream that a sink, a view or a query reads: the named output
+  `alerts` of the output `totals` is the stream `totals_alerts`.
+- Process functions: dead letters. With `record_error_policy = "dead_letter"` the rows and timers that
+  a handler reports a `RecordError` for go to the stream `<output>_dead_letter`, with the input
+  columns, the handler's message and the time. `late_row_policy = "dead_letter"` sends late rows there too. See
+  [the guide](python/laminardb_process/README.md#dead-letters).
+- Process functions: `ProcessHarness.take_output` returns the rows of a named output and the dead
+  letters in a unit test, and `GET /api/v1/process-functions` lists the streams of these outputs in
+  `side_outputs`.
 - MongoDB sink: exactly-once delivery with every `write.mode` in embedded and single-node server
   mode, and with `insert` and `upsert` in cluster mode, where the leader publishes the documents of
   every node. The documents of a checkpoint are published after it commits, in a transaction that
@@ -34,6 +45,12 @@ of 0.47.0, which cannot read all of its state. The state continues.
   checkpoints (`timer_catch_up`), or makes a cluster recover. 0.47.0 reads the state that this release
   writes, except while such rows wait: to go back to it, let a checkpoint complete after the catch-up
   before you stop the pipeline.
+- Process functions: a manifest with named outputs or dead letters has version 3, which 0.47.0 does
+  not read. Every other manifest keeps version 2 and its digest, and the worker protocol is the same.
+  To add or remove an output, start the pipeline with a new checkpoint location.
+- Process functions, in Rust: `ProcessFunctionDescriptor` has `named_outputs` and `late_row_policy`,
+  `ProcessChanges` has `named_outputs`, and `ProcessFunctionInfo` has `side_output_names`.
+  `LaminarDB::process_function_bootstrap_sql` returns a statement for each output.
 
 ### Removed
 
@@ -42,6 +59,11 @@ of 0.47.0, which cannot read all of its state. The state continues.
 
 ### Fixed
 
+- Process functions: a worker can return as many small output rows as `max_output_rows` and
+  `max_output_bytes` allow. The limit of one message left out what names the activation of each row.
+- Kafka sink: a restart after a crash no longer waits for `transaction.timeout.ms`, 60 seconds by
+  default, when exactly-once sinks share a `commit.topic` on Redpanda. Each sink could wait there for
+  a transaction that only another waiting sink would end.
 - MongoDB CDC: a `document` or `changelog` source no longer stops when a change gives the number in
   an `_id` or shard key field another type, such as `3` to `NumberLong(3)`, if the key column can
   store both.

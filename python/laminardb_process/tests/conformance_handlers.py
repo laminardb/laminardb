@@ -7,7 +7,17 @@ import time
 from pathlib import Path
 
 import pyarrow as pa
-from laminardb_process import ActivationRows, Changes, DueTimers, KeyedRows, RecordError, TimerChange
+from laminardb_process import (
+    ActivationRows,
+    Changes,
+    DueTimers,
+    KeyedRows,
+    NamedOutput,
+    ProcessFunction,
+    RecordError,
+    TimerChange,
+)
+from laminardb_process.function import dead_letter_schema
 
 OUTPUT_SCHEMA = pa.schema([
     pa.field("key", pa.utf8(), nullable=False),
@@ -17,7 +27,8 @@ OUTPUT_SCHEMA = pa.schema([
 
 
 def accumulate(call: KeyedRows | DueTimers) -> Changes:
-    """Two output rows for each amount but zero, and an error for a negative one."""
+    """Two output rows for each amount but zero, a row of another output for zero, and an error for a
+    negative amount."""
     if isinstance(call, DueTimers):
         cleared = pa.nulls(len(call.keys), pa.int64())
         return Changes(
@@ -25,7 +36,8 @@ def accumulate(call: KeyedRows | DueTimers) -> Changes:
             timers=[TimerChange(timer, name, None) for timer, name in enumerate(call.names.to_pylist())],
         )
     totals_by_key = call.state.column("total").to_pylist()
-    output, output_of, totals, applied, timers, errors = [], [], [], [], [], []
+    output, output_of, unchanged, unchanged_of = [], [], [], []
+    totals, applied, timers, errors = [], [], [], []
     for row, (key, amount) in enumerate(zip(call.key_indices.to_pylist(), call.rows.column("amount").to_pylist())):
         if amount < 0:
             errors.append(RecordError(row, "negative amount"))
@@ -35,14 +47,20 @@ def accumulate(call: KeyedRows | DueTimers) -> Changes:
         applied.append(row)
         time_us = call.rows.column("ts")[row].value
         timers.append(TimerChange(row, "flush", time_us + 100))
-        if amount != 0:
-            output += [{"key": call.rows.column("key")[row].as_py(), "total": total, "ts": time_us}] * 2
+        published = {"key": call.rows.column("key")[row].as_py(), "total": total, "ts": time_us}
+        if amount == 0:
+            unchanged.append(published)
+            unchanged_of.append(row)
+        else:
+            output += [published, published]
             output_of += [row, row]
     return Changes(
         output=ActivationRows(pa.RecordBatch.from_pylist(output, schema=OUTPUT_SCHEMA), output_of),
         state=ActivationRows(pa.record_batch([pa.array(totals, pa.int64())], schema=call.state.schema), applied),
         timers=timers,
         errors=errors,
+        named_outputs={"unchanged": ActivationRows(
+            pa.RecordBatch.from_pylist(unchanged, schema=OUTPUT_SCHEMA), unchanged_of)},
     )
 
 
@@ -63,3 +81,24 @@ def blocking(call: KeyedRows) -> Changes:
         calls.write(f"{call.rows.column('key')[0]}\n")
     time.sleep(1.0)
     return Changes()
+
+
+class DeadLetters(ProcessFunction):
+    """Declares the schema that this package gives its dead letters as a named output, so that a test
+    can compare it with the engine's."""
+
+    function_id = "dead_letters"
+    pipeline_state_id = "conformance"
+    input_schema = OUTPUT_SCHEMA.append(pa.field("price", pa.decimal128(20, 4), nullable=False))
+    output_schema = OUTPUT_SCHEMA
+    state_schema = pa.schema([pa.field("total", pa.int64())])
+    key_columns = ("key",)
+    event_time_column = output_event_time_column = "ts"
+    record_error_policy = "skip"
+    late_row_policy = "dead_letter"
+
+    def process_rows(self, call: KeyedRows) -> Changes:
+        return Changes()
+
+
+DeadLetters.named_outputs = {"letters": NamedOutput(dead_letter_schema(DeadLetters), "ts")}

@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 
 use super::each_activation::{Activation, EachActivation, Proposal};
 use super::{
-    NativeProcessFunction, ProcessFunctionDescriptor, ProcessFunctionLimits,
+    LateRowPolicy, NativeProcessFunction, ProcessFunctionDescriptor, ProcessFunctionLimits,
     ProcessFunctionOperator, ProcessFunctionRegistration, ProcessHandler, ProcessRuntime,
     RecordErrorPolicy, TimerOperation,
 };
@@ -82,6 +82,8 @@ pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
         timer_names: vec!["inactive".into()],
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,
+        late_row_policy: LateRowPolicy::Drop,
+        named_outputs: Vec::new(),
     }
 }
 
@@ -485,12 +487,12 @@ impl EachActivation for AccountActivity {
                     at_us: activation.event_time_us + 10_000,
                 },
             )],
-            error: None,
+            ..Proposal::default()
         })
     }
 }
 
-fn build_graph(
+pub(crate) fn build_graph(
     descriptor: ProcessFunctionDescriptor,
     handler: Arc<dyn NativeProcessFunction>,
 ) -> OperatorGraph {

@@ -143,8 +143,7 @@ impl LaminarDB {
             .list_streams()
             .into_iter()
             .map(|name| {
-                if !stream_regs.contains_key(&name)
-                    && !manager.process_functions().contains_key(&name)
+                if !stream_regs.contains_key(&name) && manager.process_function_of(&name).is_none()
                 {
                     return Err(DbError::Pipeline(format!(
                         "catalog stream '{name}' has no executable registration"

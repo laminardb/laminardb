@@ -6,8 +6,8 @@ use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
 use std::sync::Arc;
 
 use super::{
-    ActivationRows, NativeProcessFunction, ProcessCall, ProcessChanges, RecordError, TimerChange,
-    TimerOperation,
+    ActivationRows, NamedOutputRows, NativeProcessFunction, ProcessCall, ProcessChanges,
+    RecordError, TimerChange, TimerOperation,
 };
 use crate::error::DbError;
 
@@ -25,6 +25,7 @@ pub(crate) struct Activation {
 #[derive(Default)]
 pub(crate) struct Proposal {
     pub(crate) output: Vec<RecordBatch>,
+    pub(crate) named_output: Vec<(&'static str, RecordBatch)>,
     /// The new state, where `Some(None)` clears it.
     #[allow(clippy::option_option)]
     pub(crate) state: Option<Option<i64>>,
@@ -75,6 +76,7 @@ impl<H: EachActivation> NativeProcessFunction for H {
         let mut state_by_key = std::collections::HashMap::new();
         let mut changes = ProcessChanges::default();
         let (mut output, mut output_of) = (Vec::new(), Vec::new());
+        let mut named_output = std::collections::BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
         let (mut states, mut states_of) = (Vec::new(), Vec::new());
         for (index, mut activation) in (0..).zip(activations(call)) {
             if let Some(state) = state_by_key.get(&activation.key) {
@@ -84,6 +86,11 @@ impl<H: EachActivation> NativeProcessFunction for H {
             for batch in proposal.output {
                 output_of.extend(std::iter::repeat_n(index, batch.num_rows()));
                 output.push(batch);
+            }
+            for (name, batch) in proposal.named_output {
+                let (rows, rows_of) = named_output.entry(name).or_default();
+                rows_of.extend(std::iter::repeat_n(index, batch.num_rows()));
+                rows.push(batch);
             }
             if let Some(state) = proposal.state {
                 states.push(state);
@@ -108,6 +115,13 @@ impl<H: EachActivation> NativeProcessFunction for H {
         if let Some(first) = output.first() {
             let rows = concat_batches(&first.schema(), &output).unwrap();
             changes.output = Some(ActivationRows::new(rows, output_of));
+        }
+        for (name, (rows, rows_of)) in named_output {
+            let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
+            changes.named_outputs.push(NamedOutputRows {
+                name: name.into(),
+                rows: ActivationRows::new(rows, rows_of),
+            });
         }
         let state = match call {
             ProcessCall::Rows(call) => &call.state,

@@ -112,7 +112,7 @@ impl AccountActivity {
             output: Some(self.output(accounts, kinds, totals, times)?),
             state: Some(ActivationRows::one_each(state)),
             timers,
-            errors: Vec::new(),
+            ..ProcessChanges::default()
         })
     }
 

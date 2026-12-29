@@ -4989,7 +4989,7 @@ impl GraphOperator for PanicAfterInputOperator {
 }
 
 /// Helper: total row count from result batches.
-fn total_rows(results: &FxHashMap<Arc<str>, Vec<RecordBatch>>, key: &str) -> usize {
+pub(super) fn total_rows(results: &FxHashMap<Arc<str>, Vec<RecordBatch>>, key: &str) -> usize {
     results
         .get(key)
         .map_or(0, |bs| bs.iter().map(|b| b.num_rows()).sum())

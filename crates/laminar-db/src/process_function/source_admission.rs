@@ -35,20 +35,12 @@ impl LaminarDB {
         registrations: &[ProcessFunctionRegistration],
         sources: &HashMap<String, SourceRegistration>,
     ) -> Result<(), DbError> {
+        if self.is_cluster_runtime() {
+            self.require_cataloged_process_outputs()?;
+        }
         let mut registrations = registrations.iter().collect::<Vec<_>>();
         registrations.sort_unstable_by_key(|registration| &registration.output_name);
         for registration in registrations {
-            if self.is_cluster_runtime()
-                && self
-                    .connector_manager
-                    .lock()
-                    .get_ddl(&registration.output_name)
-                    .is_none()
-            {
-                return Err(DbError::Unsupported(
-                    "cluster process binding must be included in startup catalog bootstrap".into(),
-                ));
-            }
             self.admit_registered_process_source(
                 &registration.output_name,
                 &registration.source_name,
@@ -56,6 +48,27 @@ impl LaminarDB {
             )?;
         }
         Ok(())
+    }
+
+    /// Require that the catalog of the cluster defines every output of every function.
+    pub(crate) fn require_cataloged_process_outputs(&self) -> Result<(), DbError> {
+        let manager = self.connector_manager.lock();
+        let functions = manager.process_functions().values();
+        let missing = functions
+            .flat_map(|function| {
+                let streams = function.output_streams();
+                streams.map(|stream| (stream.name, &function.output_name))
+            })
+            .filter(|(stream, _)| manager.process_function_of(stream).is_none())
+            .min();
+        match missing {
+            Some((stream, function)) => Err(DbError::Unsupported(format!(
+                "the catalog of the cluster lacks output '{stream}' of process function \
+                 '{function}': its first start must define every output, and a new output needs a \
+                 new checkpoint location"
+            ))),
+            None => Ok(()),
+        }
     }
 }
 

@@ -480,12 +480,8 @@ impl LaminarDB {
             .lock()
             .process_functions()
             .values()
-            .map(|registration| {
-                (
-                    registration.output_name.clone(),
-                    Arc::clone(&registration.descriptor.output_schema),
-                )
-            })
+            .flat_map(crate::process_function::ProcessFunctionRegistration::output_streams)
+            .map(|stream| (stream.name, stream.schema))
             .collect::<Vec<_>>();
         let mut schemas = self.stream_schemas.write();
         schemas.clear();
