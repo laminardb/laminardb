@@ -276,7 +276,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         );
     }
     let gained;
-    (gained, latest) = gain_a_sink(&mut nodes, &mut writer, &topics, &ticks, &settings);
+    (gained, latest) = gain_a_sink(&mut nodes, &mut writer, &topics, &settings);
     for round in kills_before..settings.kills {
         latest = kill_a_node(
             &mut nodes,
@@ -345,7 +345,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         },
     );
     let published = ticks.finish();
-    let first_tick_ms = (written.started_ms / TICK_MS + 1) * TICK_MS;
+    let first_tick_ms = tick_after(written.started_ms);
     published.require_ticks(&written, first_tick_ms, last_tick_ms);
     for (account, ticks) in &published.ticks {
         let first = ticks.keys().next();
@@ -356,7 +356,8 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         );
     }
     let published_by_gained_sink = gained.ticks.finish();
-    published_by_gained_sink.require_ticks(&written, gained.first_tick_ms, last_tick_ms);
+    let gained_from_ms = gained.first_tick_ms.max(first_tick_ms);
+    published_by_gained_sink.require_ticks(&written, gained_from_ms, last_tick_ms);
     if delivery == JoinDelivery::ExactlyOnce {
         published.require_no_repeats(&written);
         assert_eq!(published.additions(), written.added_rows());
@@ -399,7 +400,7 @@ fn kill_a_node(
 /// A sink that the running cluster gained.
 struct GainedSink {
     ticks: TickReader,
-    /// The first tick that its topic must hold.
+    /// Every tick from here on came after the sink.
     first_tick_ms: i64,
 }
 
@@ -408,7 +409,6 @@ fn gain_a_sink(
     nodes: &mut [Node],
     writer: &mut AccountWriter,
     topics: &Topics,
-    ticks: &TickReader,
     settings: &SoakSettings,
 ) -> (GainedSink, DurableCheckpointStatus) {
     let recoveries = per_node(nodes, RECOVERIES);
@@ -423,19 +423,23 @@ fn gain_a_sink(
     };
     let sink = format!("CREATE SINK gained_out FROM account_ticks {into} FORMAT JSON");
     let cut = migrate_topology(nodes, &mut || writer.assert_running(), settings, vec![sink]);
+    // Rows carry the time at which they were sent, so the watermark was behind this at the cut.
+    let watermark_ms = Utc::now().timestamp_millis() - WATERMARK_DELAY_MS;
     let latest = checkpoints_after_cut(nodes, settings, cut);
     assert_eq!(
         per_node(nodes, RECOVERIES),
         recoveries,
         "a topology migration must not start a recovery"
     );
-    // The first sink has published every tick from before the cut by now.
-    let published_ms = ticks.latest_ms().expect("the function has ticked");
     let gained = GainedSink {
         ticks: gained,
-        first_tick_ms: published_ms + TICK_MS,
+        first_tick_ms: tick_after(watermark_ms),
     };
     (gained, latest)
+}
+
+fn tick_after(at_ms: i64) -> i64 {
+    (at_ms / TICK_MS + 1) * TICK_MS
 }
 
 /// Kill one node's worker under load. The node must go on with the next one, without a recovery.
