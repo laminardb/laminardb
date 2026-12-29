@@ -132,9 +132,10 @@ impl LaminarDB {
             }
             self.ensure_offline_topology_ddl_allowed("DROP PROCESS STREAM")?;
             if self.config.checkpoint.is_some() {
-                return Err(DbError::Unsupported(
-                    "process stream removal requires a reset checkpoint namespace".into(),
-                ));
+                return Err(DbError::Unsupported(format!(
+                    "process function '{main_output}' cannot be dropped while checkpoints hold its \
+                     state; that needs a new checkpoint location"
+                )));
             }
         }
         if !self.require_catalog_kind(&name_str, CatalogObjectKind::Stream, if_exists)? {

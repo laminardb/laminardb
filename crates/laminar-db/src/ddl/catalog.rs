@@ -532,7 +532,7 @@ impl LaminarDB {
     }
 
     fn cleanup_catalog_object(&self, name: &str, kind: CatalogObjectKind) -> Result<(), DbError> {
-        if kind == CatalogObjectKind::Source {
+        if kind == CatalogObjectKind::Source && !self.is_cluster_runtime() {
             // Its functions stay registered, and are published again with the source.
             for stream in self.published_process_streams_of(name) {
                 self.cleanup_catalog_object(&stream, CatalogObjectKind::Stream)?;

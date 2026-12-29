@@ -6,6 +6,9 @@ use laminar_core::cluster::control::{
     TopologyAdmissionPhase, TOPOLOGY_SUBMISSION_PROTOCOL_VERSION,
 };
 
+#[path = "topology_process_functions.rs"]
+mod process_functions;
+
 fn request(value: u128, statements: Vec<String>) -> ClusterTopologyRequest {
     ClusterTopologyRequest {
         operation_id: uuid::Uuid::from_u128(value).try_into().unwrap(),
@@ -94,7 +97,21 @@ async fn latest_index(fixture: &Fixture) -> laminar_core::checkpoint::CommittedC
 
 async fn running_parent() -> (Fixture, Arc<runtime_probe::InstallationProbe>) {
     let (fixture, _) = Box::pin(preparation_fixture()).await;
-    let probe = enable_runtime(&fixture);
+    let probe = Box::pin(start_parent(&fixture)).await;
+    probe.input.lock().insert(
+        "trades".into(),
+        std::collections::VecDeque::from([runtime_probe::positioned(
+            input(10)["trades"][0].clone(),
+            0,
+        )]),
+    );
+    wait_until(|| sink_total(&probe) == 30).await;
+    assert!(Box::pin(fixture.db.checkpoint()).await.unwrap().success);
+    (fixture, probe)
+}
+
+async fn start_parent(fixture: &Fixture) -> Arc<runtime_probe::InstallationProbe> {
+    let probe = enable_runtime(fixture);
     probe.allow_parent_initial.store(true, Ordering::Release);
     fixture
         .authority
@@ -116,16 +133,7 @@ async fn running_parent() -> (Fixture, Arc<runtime_probe::InstallationProbe>) {
     )
     .await
     .unwrap();
-    probe.input.lock().insert(
-        "trades".into(),
-        std::collections::VecDeque::from([runtime_probe::positioned(
-            input(10)["trades"][0].clone(),
-            0,
-        )]),
-    );
-    wait_until(|| sink_total(&probe) == 30).await;
-    assert!(Box::pin(fixture.db.checkpoint()).await.unwrap().success);
-    (fixture, probe)
+    probe
 }
 
 #[tokio::test]

@@ -301,6 +301,16 @@ async fn no_cluster_query_orders_by_the_event_time_of_process_output() {
     base.shutdown().await.unwrap();
 }
 
+fn changelog_schema() -> arrow_schema::SchemaRef {
+    let mut fields = crate::temporal_test_source::schema().fields().to_vec();
+    fields.push(Arc::new(arrow_schema::Field::new(
+        laminar_core::changelog::WEIGHT_COLUMN,
+        arrow_schema::DataType::Int64,
+        false,
+    )));
+    Arc::new(arrow_schema::Schema::new(fields))
+}
+
 /// The guarantee of the harness's pipelines, which every added source must be told.
 const HARNESS_DELIVERY: DeliveryGuarantee = DeliveryGuarantee::AtLeastOnce;
 
@@ -321,7 +331,7 @@ struct PlanningSource(
     Arc<AtomicUsize>,
     Arc<RestoreValidationControl>,
     Option<runtime_probe::RuntimeSource>,
-    bool,
+    arrow_schema::SchemaRef,
 );
 
 #[path = "topology_restore.rs"]
@@ -417,17 +427,7 @@ impl SourceConnector for PlanningSource {
     }
 
     fn schema(&self) -> arrow_schema::SchemaRef {
-        let schema = crate::temporal_test_source::schema();
-        if !self.4 {
-            return schema;
-        }
-        let mut fields = schema.fields().to_vec();
-        fields.push(Arc::new(arrow_schema::Field::new(
-            laminar_core::changelog::WEIGHT_COLUMN,
-            arrow_schema::DataType::Int64,
-            false,
-        )));
-        Arc::new(arrow_schema::Schema::new(fields))
+        Arc::clone(&self.4)
     }
 
     fn contract(&self, config: &ConnectorConfig) -> Result<SourceContract, ConnectorError> {
@@ -634,6 +634,17 @@ impl Fixture {
     }
 
     async fn with_exact_bootstrap(authority: TestCatalogAuthority, bootstrap: Vec<String>) -> Self {
+        let fixture = Self::unsealed(authority).await;
+        fixture
+            .db
+            .execute_cluster_bootstrap_batch(&bootstrap)
+            .await
+            .unwrap();
+        fixture
+    }
+
+    /// A node that has not bootstrapped its catalog yet.
+    async fn unsealed(authority: TestCatalogAuthority) -> Self {
         let effects = Arc::new(AtomicUsize::new(0));
         let factory_effects = Arc::clone(&effects);
         let resolutions = Arc::new(AtomicUsize::new(0));
@@ -667,20 +678,26 @@ impl Fixture {
             })
             .register_connector(move |registry| {
                 let sink_validation = Arc::clone(&factory_validation);
-                for (name, changelog, schema_capabilities) in [
+                let schema = crate::temporal_test_source::schema();
+                for (name, schema, schema_capabilities) in [
                     (
                         "planning-source",
-                        false,
+                        Arc::clone(&schema),
                         SchemaCapabilities::declared(false),
                     ),
                     (
                         "planning-changelog",
-                        true,
+                        changelog_schema(),
+                        SchemaCapabilities::declared(false),
+                    ),
+                    (
+                        "planning-accounts",
+                        crate::process_function::tests::descriptor().input_schema,
                         SchemaCapabilities::declared(false),
                     ),
                     (
                         "planning-metadata",
-                        false,
+                        schema,
                         SchemaCapabilities::metadata(&[], false, SchemaPreparation::None),
                     ),
                 ] {
@@ -706,7 +723,7 @@ impl Fixture {
                                 source_validation.runtime.lock().as_ref().map(|probe| {
                                     runtime_probe::RuntimeSource::new(Arc::clone(probe))
                                 }),
-                                changelog,
+                                Arc::clone(&schema),
                             )))
                         }),
                     )?;
@@ -738,9 +755,6 @@ impl Fixture {
                 )
             })
             .build()
-            .await
-            .unwrap();
-        db.execute_cluster_bootstrap_batch(&bootstrap)
             .await
             .unwrap();
         Self {

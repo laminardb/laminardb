@@ -218,15 +218,6 @@ mod tests {
             .await
             .is_err());
         assert!(db.process_function_bootstrap_sql("unknown").is_err());
-        assert!(db
-            .validate_cluster_topology_change(
-                laminar_core::cluster::control::TopologyVersion::BASELINE,
-                &["DROP STREAM activity".into()],
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("process bindings are immutable"));
         db.shutdown().await.unwrap();
     }
 }

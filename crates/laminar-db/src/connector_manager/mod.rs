@@ -412,6 +412,18 @@ impl ConnectorManager {
         self.process_streams.get(stream).map(String::as_str)
     }
 
+    /// What a stream of a process function reads: the source, for the main output, or the main
+    /// output, for each other one.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn process_stream_input(&self, stream: &str) -> Option<String> {
+        let main_output = self.process_function_of(stream)?;
+        if stream != main_output {
+            return Some(main_output.to_owned());
+        }
+        let function = self.process_functions.get(main_output)?;
+        Some(function.source_name.clone())
+    }
+
     /// Bind the complete replayed inventory to its authoritative order and incarnations.
     pub(crate) fn apply_catalog_generations(
         &mut self,
