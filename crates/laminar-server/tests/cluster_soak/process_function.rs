@@ -353,7 +353,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
 }
 
 fn kill_a_node(
-    nodes: &mut Vec<Node>,
+    nodes: &mut [Node],
     writer: &mut AccountWriter,
     round: u64,
     killed_followers: &mut BTreeSet<usize>,
