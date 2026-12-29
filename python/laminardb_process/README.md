@@ -405,11 +405,11 @@ Stop the pipeline, deploy the new files and start it again. In a cluster, stop e
 first one starts with the new files: a node does not start beside nodes that run another handler or
 manifest. The new version continues the state and the timers of the last checkpoint. The function id,
 `pipeline_state_id`, key, event-time columns and the input, output and state schemas must stay the
-same, and so must the named outputs and whether the function writes dead letters. To change one of
-them, start with a new checkpoint location.
+same. To change one of them, start with a new checkpoint location.
 
-The new version may change the name of the class, `limits`, `timer_names` and, within that rule,
-`record_error_policy` and `late_row_policy`. It may also [add state columns](#adding-state-columns).
+The new version may change the name of the class, `limits`, `timer_names`, `record_error_policy` and
+`late_row_policy`. It may also [add state columns](#adding-state-columns) and
+[change its other outputs](#changing-the-other-outputs).
 The database refuses to start when the stored state is above the new limits, or when a stored timer
 has a name that `timer_names` no longer lists. To retire a periodic timer, first deploy a
 version that lists it but no longer sets it, and remove the name once the last one has fired.
@@ -432,6 +432,22 @@ Keep the name in `added_state_columns` for as long as the state lives, and put t
 versions after it. A column cannot be removed, renamed or given another type, and once the new version
 has saved a checkpoint, the earlier one no longer starts over that state. A manifest with added
 columns has version 3, which release 0.47 cannot read.
+
+### Changing the other outputs
+
+On one node, a new version may add, change or remove a named output or the dead letters, as long as no
+sink, view or query reads that output. To start reading an output that the new version adds, start
+the new version first, and then add the sink or the view in a topology change. With `config_topology =
+"migrate"` a server does both in one start. To change or remove an output that something reads, drop
+its readers in a topology change first.
+
+In a cluster, the named outputs and whether the function writes dead letters must stay the same.
+
+### Changing the rest of the pipeline
+
+Sources, views and sinks beside a function can be added and dropped while the pipeline runs, on one
+node and in a cluster. The function keeps its state and its timers. Its own source and its outputs
+cannot be dropped.
 
 ## Working on this package
 

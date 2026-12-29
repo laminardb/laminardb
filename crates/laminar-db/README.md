@@ -134,6 +134,12 @@ each node runs the function for the keys it owns, over any such source that a cl
 every node must register the same handler with the same limits. To change them, stop every node and
 start them all with the new version, which continues the state.
 
+A later version may add nullable columns at the end of the state schema: list them in
+`added_state_columns`, and they are null in state that an earlier version saved. On one node it may
+also change the outputs that nothing reads. A topology change beside a function
+(`LaminarDB::migrate_topology`, or DDL on a running pipeline) keeps its state and timers, in every
+mode. It cannot drop the function or its source.
+
 After a crash the function's state and timers are restored and the input after the checkpoint is
 replayed. With `AtLeastOnce` an output row can then be published again, and a handler that reads a
 clock, a random number or an external service can publish a different row the second time. With

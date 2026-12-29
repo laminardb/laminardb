@@ -750,8 +750,9 @@ jobs:
             emulator: "0"
             checkpoint_ms: "500"
             # Every node runs a Python worker for the accounts it owns, through kills, a paused
-            # leader and a node that leaves and rejoins while a partition is silent; every account
-            # must tick each second of event time and close with every row once.
+            # leader, a sink added to the running cluster, and a node that leaves and rejoins while a
+            # partition is silent; every account must tick each second of event time and close with
+            # every row once.
             rps: "250"
             visibility_ms: "10000"
             slo_mode: observe

@@ -7,12 +7,11 @@
 //! The leader and followers are hard-killed inside a checkpoint, and the leader is then frozen until
 //! it is fenced. The running cluster gains a second sink on the function's output, and loses its
 //! leader and a follower again. One node loses its worker and must go on without a recovery. A
-//! sidecar then stays
-//! away until calls time out, and the cluster must go on once it is back. The next time it stays
-//! away until its node gives up, and the others must go on without that node. A node leaves on
-//! SIGTERM and rejoins while one input partition is silent past the idle timeout. A node that then
-//! starts with a new handler must be refused beside the running ones, and all nodes must continue
-//! with it after a full stop. At the end each account must have ticked for every second, up to the
+//! sidecar then stays away until calls time out, and the cluster must go on once it is back. The
+//! next time it stays away until its node gives up, and the others must go on without that node. A
+//! node leaves on SIGTERM and rejoins while one input partition is silent past the idle timeout. A
+//! node that then starts with a new handler must be refused beside the running ones, and all nodes
+//! must continue with it after a full stop. At the end each account must have ticked for every second, up to the
 //! same last one, and that tick must hold every produced row once, although rows are replayed after
 //! a fault. A row sent behind the watermark must be counted and added to nothing, and no killed
 //! server may leave its worker behind. The gained sink's topic must hold every later tick, with the
