@@ -160,11 +160,20 @@ fn cursor(checkpoint_id: u64, fencing_token: u64) -> CoordinatedCommitCursor {
     }
 }
 
-/// The commit of `checkpoint` after the one before it.
+/// The commit of `checkpoint` after the one before it, staged by one node.
 fn commit(
     namespace: &CoordinatedCommitNamespace,
     checkpoint: u64,
     payload: Option<Vec<u8>>,
+) -> CoordinatedCommitBatch {
+    commit_of_nodes(namespace, checkpoint, [payload])
+}
+
+/// The commit of `checkpoint` after the one before it, with what each node staged.
+fn commit_of_nodes(
+    namespace: &CoordinatedCommitNamespace,
+    checkpoint: u64,
+    payloads: impl IntoIterator<Item = Option<Vec<u8>>>,
 ) -> CoordinatedCommitBatch {
     let predecessor = checkpoint - 1;
     CoordinatedCommitBatch {
@@ -172,12 +181,28 @@ fn commit(
         expected_predecessor: cursor(predecessor, u64::from(predecessor > 0)),
         fencing_token: 1,
         target: CheckpointAttempt::canonical(checkpoint),
-        entries: vec![CoordinatedCommitPayload {
-            attempt: CheckpointAttempt::canonical(checkpoint),
-            participant_id: 1,
-            payload,
-        }],
+        entries: (1..)
+            .zip(payloads)
+            .map(|(participant_id, payload)| CoordinatedCommitPayload {
+                attempt: CheckpointAttempt::canonical(checkpoint),
+                participant_id,
+                payload,
+            })
+            .collect(),
     }
+}
+
+/// Stage `batches` as the epoch of `checkpoint` and return its descriptor, if there is any row.
+async fn staged(
+    sink: &mut MongoDbSink,
+    checkpoint: u64,
+    batches: &[RecordBatch],
+) -> Option<Vec<u8>> {
+    sink.begin_epoch(checkpoint).await.unwrap();
+    for batch in batches {
+        sink.write_batch(batch).await.unwrap();
+    }
+    sink.pre_commit(checkpoint).await.unwrap()
 }
 
 /// Stage `batches` as the epoch of `checkpoint` and return its commit.
@@ -187,11 +212,7 @@ async fn staged_commit(
     checkpoint: u64,
     batches: &[RecordBatch],
 ) -> CoordinatedCommitBatch {
-    sink.begin_epoch(checkpoint).await.unwrap();
-    for batch in batches {
-        sink.write_batch(batch).await.unwrap();
-    }
-    let descriptor = sink.pre_commit(checkpoint).await.unwrap();
+    let descriptor = staged(sink, checkpoint, batches).await;
     commit(
         namespace,
         checkpoint,
@@ -273,6 +294,36 @@ async fn a_staged_epoch_is_invisible_until_one_idempotent_commit() {
     successor.write_batch(&rows(5..7, "c")).await.unwrap();
     successor.close().await.unwrap();
     assert_eq!(target.count().await, 5);
+}
+
+/// Two nodes stage rows and a third has none. The two take turns to publish what all of them staged,
+/// as leadership moves to the other node and back.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_leader_publishes_the_rows_of_all_nodes() {
+    let (_container, uri) = start_mongo().await;
+    let target = Target::new(&uri, "eo_nodes").await;
+    let namespace = namespace();
+    let input = rows(0..1, "a");
+    let mut nodes = [
+        target.sink("node_1", &input, &[]).await,
+        target.sink("node_2", &input, &[]).await,
+    ];
+    for checkpoint in 1..=4 {
+        let first = i64::try_from(checkpoint - 1).unwrap() * 20;
+        let mut payloads = Vec::new();
+        for (node, start) in nodes.iter_mut().zip([first, first + 10]) {
+            payloads.push(staged(node, checkpoint, &[rows(start..start + 10, "a")]).await);
+        }
+        payloads.push(None);
+        let batch = commit_of_nodes(&namespace, checkpoint, payloads);
+        let leader = &nodes[usize::try_from(checkpoint % 2).unwrap()];
+        publish(leader, &batch).await.unwrap();
+        assert_eq!(occurrences(&target).await, once(0..first + 20));
+        assert_eq!(
+            committed(leader, &namespace).await,
+            Some(cursor(checkpoint, 1))
+        );
+    }
 }
 
 /// A sink whose commit of `input` hangs for `millis` with its transaction open, and that commit.
@@ -393,7 +444,8 @@ fn large_epoch() -> Vec<RecordBatch> {
         .collect()
 }
 
-/// A writer stops between the two transactions of one checkpoint, and a successor adds the rest.
+/// The leader stops between the two transactions of one checkpoint, whose boundary is inside the
+/// second node's rows, and that node adds the rest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_split_checkpoint_continues_where_a_dead_writer_stopped() {
     let (_container, uri) = start_mongo().await;
@@ -401,7 +453,13 @@ async fn a_split_checkpoint_continues_where_a_dead_writer_stopped() {
     let namespace = namespace();
     let epoch = large_epoch();
     let mut first = target.sink("first", &epoch[0], &[]).await;
-    let batch = staged_commit(&mut first, &namespace, 1, &epoch).await;
+    let mut successor = target.sink("second", &epoch[0], &[]).await;
+    let (first_half, second_half) = epoch.split_at(4);
+    let payloads = [
+        staged(&mut first, 1, first_half).await,
+        staged(&mut successor, 1, second_half).await,
+    ];
+    let batch = commit_of_nodes(&namespace, 1, payloads);
     let block = doc! { "blockConnection": true, "blockTimeMS": 5_000 };
     target
         .fail("first", "commitTransaction", doc! { "skip": 1 }, block)
@@ -410,7 +468,7 @@ async fn a_split_checkpoint_continues_where_a_dead_writer_stopped() {
         .await
         .expect_err("the second commit hangs");
     let part = target.count().await;
-    assert!((1..48).contains(&part), "{part} rows are published");
+    assert!((25..48).contains(&part), "{part} rows are published");
     let marker = target.marker().await;
     let progress = marker.get_document("publishing").unwrap();
     assert_eq!(
@@ -419,7 +477,6 @@ async fn a_split_checkpoint_continues_where_a_dead_writer_stopped() {
     );
     assert_eq!(committed(&first, &namespace).await, None);
 
-    let successor = target.sink("second", &epoch[0], &[]).await;
     let other = commit(&namespace, 1, None);
     let refused = publish(&successor, &other).await.unwrap_err().to_string();
     assert!(

@@ -360,15 +360,15 @@ fn test_sink_contract_cdc_replay() {
 }
 
 #[test]
-fn an_exactly_once_sink_commits_with_the_checkpoint_on_one_node_only() {
+fn an_exactly_once_sink_commits_with_the_checkpoint_and_replays_on_one_node_only() {
     let history = super::super::mongodb_history_schema();
     let upsert = WriteMode::Upsert {
         key_fields: vec!["id".to_string()],
     };
-    for (write_mode, schema) in [
-        (WriteMode::Insert, test_schema()),
-        (upsert, test_schema()),
-        (WriteMode::CdcReplay, history),
+    for (write_mode, schema, runs_in_cluster) in [
+        (WriteMode::Insert, test_schema(), true),
+        (upsert, test_schema(), true),
+        (WriteMode::CdcReplay, history, false),
     ] {
         let mut config = test_config();
         config.write_mode = write_mode;
@@ -376,7 +376,10 @@ fn an_exactly_once_sink_commits_with_the_checkpoint_on_one_node_only() {
         let sink = MongoDbSink::new(schema, config, None);
         let contract = sink.contract(&ConnectorConfig::new("mongodb")).unwrap();
         assert_eq!(contract.consistency, SinkConsistency::CheckpointCommittable);
-        assert!(!contract.is_cluster_exact_delivery_certified());
+        assert_eq!(
+            contract.is_cluster_exact_delivery_certified(),
+            runs_in_cluster
+        );
         assert!(sink.as_coordinated_committer().is_some());
     }
 }
@@ -1173,28 +1176,25 @@ fn cdc_replay_maps_an_explicit_source_namespace_to_the_target() {
     assert!(MongoDbSinkConfig::from_config(&config).is_err());
 }
 
-#[tokio::test]
-async fn a_collection_shared_by_key_refuses_a_key_finer_than_milliseconds() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new(
-            "at",
-            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
-            false,
-        ),
-        Field::new("name", DataType::Utf8, false),
-    ]));
-    let mut config = test_config();
-    config.write_mode = WriteMode::Upsert {
-        key_fields: vec!["at".to_string()],
+#[test]
+fn a_key_finer_than_milliseconds_does_not_identify_a_document() {
+    use arrow_schema::TimeUnit;
+
+    let destination_key = |unit| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("at", DataType::Timestamp(unit, None), false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let mut config = test_config();
+        config.write_mode = WriteMode::Upsert {
+            key_fields: vec!["at".to_string()],
+        };
+        MongoDbSink::new(schema, config, None).destination_key(&ConnectorConfig::new("mongodb"))
     };
-    let mut sink = MongoDbSink::new(schema, config, None);
-    sink.share_destination_by_key(crate::testing::destination_writer("orders", 1));
-    let error = sink
-        .open(&ConnectorConfig::new("mongodb"))
-        .await
-        .expect_err("a microsecond key was admitted on a shared collection");
-    assert!(
-        error.to_string().contains("stores in milliseconds"),
-        "{error}"
-    );
+    for unit in [TimeUnit::Microsecond, TimeUnit::Nanosecond] {
+        let error = destination_key(unit).unwrap_err().to_string();
+        assert!(error.contains("stores in milliseconds"), "{error}");
+    }
+    let key = destination_key(TimeUnit::Millisecond).unwrap();
+    assert_eq!(key, Some(vec!["at".to_string()]));
 }

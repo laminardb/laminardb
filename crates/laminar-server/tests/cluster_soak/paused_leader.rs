@@ -17,6 +17,8 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "mongodb-cdc")]
+use super::multi_writer_sinks::mongo_exactly_once;
 use super::{remove_marker, wait_for, JoinDelivery, Node};
 
 const EXACT_SINK: &str = "soak_output";
@@ -48,6 +50,9 @@ pub(super) enum RoundFault {
 pub(super) enum PauseGate {
     CommittedIndex,
     SinkCommit(&'static str),
+    /// With the transaction open that publishes a checkpoint into MongoDB.
+    #[cfg(feature = "mongodb-cdc")]
+    MongoDbTransaction,
 }
 
 /// Paused-leader rounds run after the kill rounds, only for cluster exactly-once.
@@ -104,6 +109,8 @@ impl PauseGate {
                 remove_marker(&path.with_extension("ready"));
                 std::fs::write(path, format!("before:{sink}")).expect("arm sink commit gate");
             }
+            #[cfg(feature = "mongodb-cdc")]
+            Self::MongoDbTransaction => mongo_exactly_once::stall_next_transaction(),
         }
     }
 
@@ -118,6 +125,10 @@ impl PauseGate {
                     std::fs::read_to_string(sink_gate_path(node).with_extension("ready")).ok()?;
                 (ready.split_ascii_whitespace().next() == Some(sink)).then_some(ready)
             }
+            #[cfg(feature = "mongodb-cdc")]
+            Self::MongoDbTransaction => (node.is_leader() == Some(true)
+                && mongo_exactly_once::has_open_transaction())
+            .then(|| "leader inside an open MongoDB transaction".to_owned()),
         }
     }
 
@@ -129,6 +140,8 @@ impl PauseGate {
                 remove_marker(path);
                 remove_marker(&path.with_extension("ready"));
             }
+            #[cfg(feature = "mongodb-cdc")]
+            Self::MongoDbTransaction => mongo_exactly_once::confirm_stalled_transaction(),
         }
     }
 }

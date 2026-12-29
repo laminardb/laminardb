@@ -1515,7 +1515,7 @@ rejects `CREATE LOOKUP TABLE`.
 | RabbitMQ | `rabbitmq` | Publisher-confirmed publishes to one exchange, `mandatory` by default (an unroutable message fails the write); durable at-least-once for persistent messages on durable queues; `delivery.mode = 'transient'` is best effort only | Implemented |
 | IBM MQ | `ibmmq` | `MQPUT` under syncpoint with `MQCMIT` per unit of work; durable at-least-once for persistent messages; `persistence = 'not-persistent'` or `'as-queue-definition'` is best effort only | Implemented |
 | PostgreSQL | `postgres-sink` | COPY BINARY, upsert, durable at-least-once; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster) | Implemented |
-| MongoDB | `mongodb-cdc` | Majority-journalled ordered writes, upsert, history `cdc_replay` (not in a cluster), durable at-least-once; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster); [exactly-once](#exactly-once-mongodb-sink) outside a cluster via checkpoint-staged output and fenced transactions | Implemented |
+| MongoDB | `mongodb-cdc` | Majority-journalled ordered writes, upsert, history `cdc_replay` (not in a cluster), durable at-least-once; upsert in a cluster on [input placed by its key](#keyed-sinks-in-a-cluster); [exactly-once](#exactly-once-mongodb-sink) via checkpoint-staged output and fenced transactions | Implemented |
 | Delta Lake | `delta-lake` | Coordinated append (cluster EO certified only for direct S3/S3A); at-least-once append, MERGE upsert on non-null keys, and whole-table overwrite | Implemented |
 | Iceberg | `iceberg` | Rolling append writer; direct ALO, coordinated local EO, and REST + direct S3/S3A cluster EO; MOR/COW fail closed. In a cluster a local (`fs`) warehouse is rejected, and a warehouse given by name is at-least-once only | Implemented |
 | WebSocket Server | `websocket` | Fan-out to connected subscribers | Implemented |
@@ -1617,18 +1617,19 @@ S3 commits use native conditional put. delta-rs 1.0 removed the DynamoDB log sto
 ### Exactly-once MongoDB sink
 
 With exactly-once delivery the sink stages its writes in the checkpoint, as the Kafka sink does,
-and publishes them after the engine's durable Commit. This runs embedded and on a single node; a
-cluster runs the sink at-least-once only.
+and publishes them after the engine's durable Commit. This runs embedded, on a single node and in a
+cluster, except `cdc_replay`, which a cluster rejects.
 
 1. During a checkpoint, `write_batch` turns rows into BSON writes and holds them in memory, at most
-   `epoch.max.bytes`. An upsert sink keeps only the last write of each key. An inserted row without
-   an `_id` gets one here, so every attempt writes the same document.
+   `epoch.max.bytes` on each node. An upsert sink keeps only the last write of each key. An
+   inserted row without an `_id` gets one here, so every attempt writes the same document.
 2. `pre_commit` checks that the collection's identity and validator are unchanged, and returns the
    compressed writes as the phase-one descriptor.
-3. The committer owns the sink's marker, one document per pipeline and sink in `commit.collection`
-   that names the last published checkpoint and the server session of its one writer. A process that
-   takes over ends that session with `killSessions`, which aborts a transaction the previous
-   process left open, and puts its own session into the marker.
+3. The committer, which the leader runs in a cluster, publishes the writes of every node, with one
+   node's writes uncompressed at a time. It owns the sink's marker, one document per pipeline and
+   sink in `commit.collection` that names the last published checkpoint and the server session of
+   its one writer. A process that takes over ends that session with `killSessions`, which aborts a
+   transaction the previous process left open, and puts its own session into the marker.
 4. Each transaction first replaces the marker, on the condition that it is unchanged, and then
    applies the writes with one ordered `bulkWrite`. A checkpoint that needs several transactions
    records in the marker how many of its writes are published.
@@ -1638,6 +1639,7 @@ cluster runs the sink at-least-once only.
 | Before Commit | The checkpoint is abandoned and its input replayed; nothing was written |
 | Inside a transaction | The successor ends it and publishes the checkpoint from its descriptor |
 | Between two transactions of a checkpoint | The successor continues after the writes the marker counts |
+| A frozen leader resumes | Its successor ended its transaction, and a new one finds the marker changed |
 | Commit response lost | The commit is sent again; if its outcome stays unknown, the marker decides |
 | Write conflict, or an election | The transaction is repeated until the engine's deadline |
 | The server's cache refuses the transaction | It is split in halves until it fits |
@@ -1652,12 +1654,16 @@ cluster runs the sink at-least-once only.
   checkpoint, and publishing only each key's last write could break the index after the checkpoint
   has committed. For the same reason the input may have an `_id` column only when `_id` is the only
   key field.
+- In a cluster a single process writes the collection, so an upsert sink does not need the unique
+  index that the at-least-once sink needs there. Its input still has to be
+  [placed by its key](#keyed-sinks-in-a-cluster).
 - A marker whose collection was dropped, replaced or resharded stops the sink, because rows
   published earlier may be missing.
 
-Evidence: `tests/mongodb_exactly_once_sink.rs` runs the failures above against MongoDB 8.0, and
+Evidence: `tests/mongodb_exactly_once_sink.rs` runs the failures above against MongoDB 8.0,
 `crates/laminar-db/tests/mongodb_sink_exactly_once.rs` kills a pipeline while its transactions are
-open and between two transactions of one checkpoint.
+open and between two transactions of one checkpoint, and the cluster soak
+`three_node_mongodb_exactly_once_sink_kill9_soak` kills and freezes nodes of a cluster.
 
 ### Upsert sinks and changelog collapse
 
@@ -1691,7 +1697,8 @@ Anything else is rejected before the pipeline starts: rows for one key could com
 nodes, and a key's retraction on one node with its new value on another would net to a delete.
 `GROUP BY a, b` into a sink keyed by `a` is rejected for that reason; key the sink by every group
 column, or aggregate by the sink key first. A sink reading a source directly is rejected in a
-cluster, as before.
+cluster, as before. The same rule holds for the exactly-once Kafka and MongoDB upsert sinks, whose
+rows the leader publishes for every node.
 
 When vnodes move between nodes, the previous owner flushes what it wrote before the handoff cut
 commits and writes nothing after it, and the new owner writes the moved keys only once it owns
@@ -1707,14 +1714,14 @@ since, so each key converges on its latest value, except for the MongoDB case be
   `changelog.mode` target may have no unique or exclusion constraint other than the primary key:
   one node defers such a constraint to the end of its flush, but two nodes apply the keys they own
   in separate transactions, so a value moving between their keys could collide.
-- **MongoDB** applies each write as it arrives, without a transaction. A write sent just before a
-  process's lease expired can reach the server after its successor's write of the same key, and
-  the key keeps the older value until its next change. In a cluster the collection must keep one
-  document per key: it needs a unique index on exactly the key fields, with the simple collation
-  and no partial filter, so two upserts of a new key racing at a takeover cannot both insert, and
-  no non-simple default collation. MongoDB stores timestamps in milliseconds, so an upsert key may
-  not be a microsecond or nanosecond timestamp: two keys that differ below a millisecond would
-  share one document.
+- **MongoDB** at at-least-once applies each write as it arrives, without a transaction. A write
+  sent just before a process's lease expired can reach the server after its successor's write of
+  the same key, and the key keeps the older value until its next change. In a cluster the
+  collection must keep one document per key: it needs a unique index on exactly the key fields,
+  with the simple collation and no partial filter, so two upserts of a new key racing at a takeover
+  cannot both insert, and no non-simple default collation. MongoDB stores timestamps in
+  milliseconds, so in a cluster an upsert key may not be a microsecond or nanosecond timestamp,
+  also at exactly-once: two keys that differ below a millisecond would share one document.
 - **Kafka**: librdkafka keeps retrying what a process queued, for up to its delivery timeout, after
   the process's lease ended. In a cluster each process therefore writes through its own
   transactional producer, one transaction per written batch, under the `transactional.id`

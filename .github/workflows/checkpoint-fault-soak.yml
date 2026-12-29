@@ -701,6 +701,27 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs redpanda
+          - label: Cluster EO MongoDB sink (gossip)
+            # The second soak is the migration of the Kafka leg, which adds a Kafka sink.
+            test: >-
+              multi_writer_sinks::three_node_mongodb_exactly_once_sink_kill9_soak
+              multi_writer_sinks::three_node_mongodb_exactly_once_sink_topology_migration_soak
+            features: cluster,aws,kafka,mongodb-cdc
+            candidate: "true"
+            delivery: eo
+            topology: cluster-mongodb-eo
+            discovery: gossip
+            emulator: "1"
+            # Every node stages its share, and the totals of the buckets it owns, and the leader
+            # publishes each checkpoint in MongoDB transactions: the rounds of the Kafka leg, and a
+            # leader frozen inside an open transaction. Every input id must be there once, and no
+            # total may ever go back.
+            checkpoint_ms: "2000"
+            rps: "250"
+            visibility_ms: "120000"
+            slo_mode: observe
+            visibility_slo_mode: observe
+            services: seaweedfs redpanda mongodb-rs
           - label: Cluster ALO split generator (gossip)
             test: generator_splits::three_node_generator_splits_kill9_soak
             features: cluster,aws,kafka

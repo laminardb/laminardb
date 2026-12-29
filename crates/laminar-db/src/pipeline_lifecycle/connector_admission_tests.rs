@@ -4073,6 +4073,90 @@ async fn generic_keyed_upsert_source_takes_the_direct_sink_route_in_local_mode_o
     );
 }
 
+#[cfg(all(feature = "cluster", feature = "mongodb-cdc"))]
+#[test]
+fn a_mongodb_sink_runs_in_cluster_when_each_key_comes_from_one_node() {
+    use arrow_schema::{DataType, Field, TimeUnit};
+    use laminar_connectors::mongodb::mongodb_history_schema;
+
+    let registry = laminar_connectors::registry::ConnectorRegistry::new();
+    laminar_connectors::mongodb::register_mongodb_sink(&registry).unwrap();
+    let admit = |input: &Schema, mode: &[(&str, &str)], placement, delivery, runtime| {
+        let mut config = ConnectorConfig::new("mongodb-sink");
+        for (key, value) in [
+            ("connection.uri", "mongodb://mongo.invalid/?replicaSet=rs0"),
+            ("database", "app"),
+            ("collection", "out"),
+            (
+                "_arrow_schema",
+                &crate::pipeline_callback::encode_arrow_schema(input),
+            ),
+        ]
+        .iter()
+        .chain(mode)
+        {
+            config.set(*key, *value);
+        }
+        if delivery == DeliveryGuarantee::ExactlyOnce {
+            config.set("delivery.guarantee", "exactly-once");
+        }
+        let sink = registry.create_sink(&config, None).unwrap();
+        let context = SinkAdmissionContext {
+            config: &config,
+            name: "out",
+            input: "totals",
+            delivery,
+            runtime,
+            carries_changelog: false,
+            input_placement: &placement,
+            mutation_key: None,
+            checkpointing_enabled: true,
+            checkpoint_storage_scope: CheckpointStorageScope::ClusterShared,
+        };
+        admit_sink(sink.as_ref(), context)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+    let totals = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("at", timestamp, false),
+    ]);
+    let hashed_by = |column: &str| InputPlacement::HashedBy(vec![column.to_string()]);
+    let upsert_by = |key: &'static str| [("write.mode", "upsert"), ("write.mode.key_fields", key)];
+    let replay = [("write.mode", "cdc_replay")];
+    for delivery in [
+        DeliveryGuarantee::AtLeastOnce,
+        DeliveryGuarantee::ExactlyOnce,
+    ] {
+        let in_cluster = |input: &Schema, mode: &[(&str, &str)], placement| {
+            admit(input, mode, placement, delivery, RuntimeMode::Cluster)
+        };
+        assert_eq!(in_cluster(&totals, &[], InputPlacement::AnyNode), Ok(()));
+        assert_eq!(
+            in_cluster(&totals, &upsert_by("id"), hashed_by("id")),
+            Ok(())
+        );
+
+        let unplaced = in_cluster(&totals, &upsert_by("id"), InputPlacement::AnyNode);
+        let unplaced = unplaced.unwrap_err();
+        assert!(unplaced.contains("several cluster nodes"), "{unplaced}");
+        let inexact = in_cluster(&totals, &upsert_by("at"), hashed_by("at")).unwrap_err();
+        assert!(inexact.contains("stores in milliseconds"), "{inexact}");
+        let on_one_node = admit(
+            &totals,
+            &upsert_by("at"),
+            InputPlacement::AnyNode,
+            delivery,
+            RuntimeMode::Local,
+        );
+        assert_eq!(on_one_node, Ok(()));
+
+        let history = mongodb_history_schema();
+        in_cluster(&history, &replay, InputPlacement::OneNode).unwrap_err();
+    }
+}
+
 #[cfg(all(
     feature = "postgres-sink",
     feature = "delta-lake",
