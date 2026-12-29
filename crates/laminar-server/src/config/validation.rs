@@ -142,13 +142,6 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
     if config.process_functions.len() > 32 {
         errors.push("at most 32 process functions may be configured per server".to_string());
     }
-    if config.server.config_topology == ConfigTopology::Migrate {
-        errors.push(
-            "server.config_topology = \"migrate\" cannot be combined with [[process_function]]: \
-             a topology migration cannot carry process function state"
-                .to_string(),
-        );
-    }
     if !cfg!(feature = "process-remote") {
         errors.push("process functions require the server process-remote feature".to_string());
     }

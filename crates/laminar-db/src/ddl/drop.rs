@@ -389,6 +389,9 @@ impl LaminarDB {
     ) -> Result<(), DbError> {
         for target in targets {
             self.rollback_catalog_create(&target.name, target.kind, context)?;
+            self.connector_manager
+                .lock()
+                .unregister_process_function(&target.name);
         }
         Ok(())
     }

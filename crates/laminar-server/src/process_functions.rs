@@ -73,7 +73,9 @@ impl ProcessWorker {
     }
 }
 
-/// Register the configured functions, and return the workers whose loss ends this server.
+/// Start the workers of the configured functions, register the functions, and return the workers
+/// whose loss ends this server. The configuration's definitions create the functions' sources
+/// afterwards.
 pub(crate) async fn install(
     db: &LaminarDB,
     config: &ServerConfig,
@@ -144,17 +146,7 @@ async fn install_one(
     config_dir: &Path,
     mode: ServerMode,
 ) -> Result<Option<ProcessWorker>, ServerError> {
-    let source_sql = validate_source_sql(entry)?;
-    if mode == ServerMode::Single {
-        db.execute(source_sql)
-            .await
-            .map_err(|source| ServerError::Ddl {
-                section: "process source".into(),
-                name: entry.source.clone(),
-                source: Box::new(source),
-            })?;
-    }
-
+    validate_source_sql(entry)?;
     let failed = |error| ServerError::Build(format!("process output '{}': {error}", entry.output));
     let worker = start_worker(entry, config_dir)
         .await
@@ -223,9 +215,8 @@ async fn start_worker(
     }
 }
 
-fn validate_source_sql(entry: &ProcessFunctionConfig) -> Result<&str, ServerError> {
-    let sql = entry.source_sql.trim().trim_end_matches(';').trim();
-    let statements = laminar_sql::parse_streaming_sql(sql).map_err(|error| {
+fn validate_source_sql(entry: &ProcessFunctionConfig) -> Result<(), ServerError> {
+    let statements = laminar_sql::parse_streaming_sql(&entry.source_sql).map_err(|error| {
         ServerError::Build(format!(
             "process output '{}': source_sql must contain one CREATE SOURCE statement: {error}",
             entry.output
@@ -243,7 +234,7 @@ fn validate_source_sql(entry: &ProcessFunctionConfig) -> Result<&str, ServerErro
             entry.output, entry.source
         )));
     }
-    Ok(sql)
+    Ok(())
 }
 
 fn resolve(config_dir: &Path, path: &Path) -> PathBuf {
@@ -299,6 +290,7 @@ mod tests {
     use laminar_db::DeliveryGuarantee;
 
     use super::*;
+    use crate::server::execute_config_ddl;
 
     async fn next_total(portal: &mut SubscriptionPortal) -> Option<i64> {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -419,6 +411,7 @@ mod tests {
                 .unwrap();
             let workers = install(&db, config, config_path).await.unwrap();
             assert_eq!(db.process_functions().len(), 1);
+            execute_config_ddl(&db, config, false).await.unwrap();
             db.start().await.unwrap();
             let mut portal = db
                 .open_subscription("activity", None, SubscribeStart::Tail)
@@ -498,9 +491,7 @@ mod tests {
                 .await
                 .unwrap();
             let workers = install(&db, &config, &config_path).await.unwrap();
-            crate::server::execute_config_ddl(&db, &config, false)
-                .await
-                .unwrap();
+            execute_config_ddl(&db, &config, false).await.unwrap();
             let mut portal = db
                 .open_subscription("activity", None, SubscribeStart::Tail)
                 .await

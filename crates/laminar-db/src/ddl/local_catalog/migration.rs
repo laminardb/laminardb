@@ -151,7 +151,7 @@ impl CompiledMigration {
 
 impl LaminarDB {
     /// Change the topology of a checkpointed embedded or single-node database and keep its
-    /// committed state.
+    /// committed state. Process functions keep theirs too; register them before the call.
     ///
     /// `sql` holds `CREATE` and `DROP` statements for sources, sinks, streams, materialized views,
     /// tables and lookup tables. They are compiled against the definitions the latest committed
@@ -180,7 +180,7 @@ impl LaminarDB {
     /// # Errors
     /// Refuses, before recording anything or stopping the pipeline: a pipeline that is neither
     /// stopped nor running, a database without a committed local checkpoint, a stopped
-    /// exactly-once pipeline, process functions, custom functions or optimizer rules, other
+    /// exactly-once pipeline, custom functions or optimizer rules, dropping a process function, other
     /// statements, an object dropped and created again, a kept object whose definition changes,
     /// adding or dropping only tables nothing loads (without a connector, or `static` lookup
     /// tables), which are not part of the pipeline, added objects whose state cannot start empty
@@ -361,9 +361,7 @@ impl LaminarDB {
 
     fn ensure_topology_migration_allowed(&self) -> Result<(), DbError> {
         self.ensure_local_checkpoint("migrating a topology")?;
-        let refusal = if !self.connector_manager.lock().process_functions().is_empty() {
-            "process functions, whose state a migration cannot carry yet"
-        } else if self.has_custom_planning_extensions() {
+        let refusal = if self.has_custom_planning_extensions() {
             "custom functions or optimizer rules"
         } else if self.has_injected_decision_store() {
             "an injected checkpoint decision store, which does not carry the migration to the \
@@ -481,6 +479,7 @@ impl LaminarDB {
         for statement in statements {
             last = Some(candidate.execute(statement).await?);
         }
+        self.ensure_process_functions_are_kept(&candidate)?;
         let entries = candidate.catalog_ddl_inventory()?;
         let target = candidate.compile_local_topology().await?;
         if target.identities.pipeline == parent_identities.pipeline {
@@ -531,6 +530,23 @@ impl LaminarDB {
             parent_source_names,
             target_source_names,
         }))
+    }
+
+    fn ensure_process_functions_are_kept(&self, candidate: &LaminarDB) -> Result<(), DbError> {
+        let kept = candidate.process_functions();
+        let is_kept = |name: &str| kept.iter().any(|function| function.output_name == name);
+        let functions = self.process_functions();
+        let mut dropped = functions
+            .iter()
+            .map(|function| function.output_name.as_str())
+            .filter(|name| !is_kept(name));
+        match dropped.next() {
+            Some(name) => Err(DbError::Unsupported(format!(
+                "a topology migration cannot drop process function '{name}', whose state the next \
+                 start would still expect"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Bring the installed catalog from `installed` to `catalog`'s latest version and bind it. A

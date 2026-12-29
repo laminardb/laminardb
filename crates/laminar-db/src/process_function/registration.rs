@@ -35,9 +35,12 @@ impl LaminarDB {
     }
 
     /// Register a trusted native keyed process function over one append-only source.
-    /// Registration is offline: call it after creating a local source and before `start()`. A
-    /// database that restores a checkpoint may register a newer handler. The function id,
-    /// `pipeline_state_id`, schemas, key and event-time columns must stay the same.
+    /// Registration is offline: call it before `start()`, and before the statements that read the
+    /// output. The source may be created before or after it; its creation then publishes the
+    /// output, and fails if the function cannot read it. A database that restores a checkpoint may
+    /// register a newer handler. The function id, `pipeline_state_id`, schemas, key and event-time
+    /// columns must stay the same, except for state columns added in
+    /// [`ProcessFunctionDescriptor::added_state_columns`].
     ///
     /// At-least-once and exactly-once execution require checkpointing and a replayable append-only
     /// connector source; both are verified before any connector starts. Exactly-once also needs a
@@ -137,7 +140,8 @@ impl LaminarDB {
                     .into(),
             ));
         }
-        if self.is_cluster_runtime() {
+        let is_source_missing = self.catalog.get_source(source_name).is_none();
+        {
             let mut manager = self.connector_manager.lock();
             let repeated = manager
                 .process_functions()
@@ -150,10 +154,46 @@ impl LaminarDB {
                     stream.name
                 )));
             }
-            manager.register_process_function(registration);
-            return Ok(());
+            if self.is_cluster_runtime() || is_source_missing {
+                manager.register_process_function(registration);
+                return Ok(());
+            }
         }
         self.publish_process_function(&registration, &outputs)
+    }
+
+    /// Publish the registered functions that read `source`, which was just created. In a cluster
+    /// the catalog's own statements publish them.
+    pub(crate) fn publish_process_functions_of(&self, source: &str) -> Result<(), DbError> {
+        if self.is_cluster_runtime() {
+            return Ok(());
+        }
+        let mut functions = {
+            let manager = self.connector_manager.lock();
+            let functions = manager.process_functions().values();
+            functions
+                .filter(|function| function.source_name == source)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        functions.sort_unstable_by(|left, right| left.output_name.cmp(&right.output_name));
+        for function in &functions {
+            let outputs = function.output_streams().collect::<Vec<_>>();
+            self.publish_process_function(function, &outputs)?;
+        }
+        Ok(())
+    }
+
+    /// The streams that the catalog holds of the functions that read `source`.
+    pub(crate) fn published_process_streams_of(&self, source: &str) -> Vec<String> {
+        let manager = self.connector_manager.lock();
+        let functions = manager.process_functions().values();
+        functions
+            .filter(|function| function.source_name == source)
+            .flat_map(ProcessFunctionRegistration::output_streams)
+            .map(|output| output.name)
+            .filter(|stream| manager.process_function_of(stream).is_some())
+            .collect()
     }
 
     /// Enter `outputs` of a function in the catalog, all of them or none.

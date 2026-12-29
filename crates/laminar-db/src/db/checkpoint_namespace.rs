@@ -92,8 +92,8 @@ impl LaminarDB {
     }
 
     /// A catalog that compiles this database's definitions outside its checkpoint namespace: the
-    /// same configuration, variables, optimizer rules, connector registry and vnode domain, with
-    /// no checkpoints.
+    /// same configuration, variables, optimizer rules, connector registry, process functions and
+    /// vnode domain, with no checkpoints.
     pub(crate) fn isolated_local_catalog(&self) -> Result<LaminarDB, DbError> {
         let mut config = self.config.clone();
         config.checkpoint = None;
@@ -105,6 +105,10 @@ impl LaminarDB {
             RuntimeMode::Local,
         )?;
         candidate.connector_registry = std::sync::Arc::clone(&self.connector_registry);
+        candidate
+            .connector_manager
+            .lock()
+            .copy_process_functions(&self.connector_manager.lock());
         candidate
             .migrated_database_checkpoint
             .clone_from(&self.config.checkpoint);

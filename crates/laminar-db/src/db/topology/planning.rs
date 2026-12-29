@@ -305,12 +305,10 @@ impl LaminarDB {
         ));
         candidate.connector_registry = Arc::clone(&self.connector_registry);
         candidate.cluster_checkpoint_object_store = self.cluster_checkpoint_object_store();
-        for registration in self.connector_manager.lock().process_functions().values() {
-            candidate
-                .connector_manager
-                .lock()
-                .register_process_function(registration.clone());
-        }
+        candidate
+            .connector_manager
+            .lock()
+            .copy_process_functions(&self.connector_manager.lock());
         candidate.topology_planning_ownership_scope =
             Some(self.has_cluster_query_ownership_scope());
         *candidate.vnode_registry.lock() =

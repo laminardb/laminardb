@@ -250,7 +250,7 @@ pub(crate) fn commit_reloadable_config(current: &mut ServerConfig, new: ServerCo
 
 /// Apply `diff`, the change from `current` to `new_config`, and commit what it applied to
 /// `current`: as the declared topology of a checkpointed database, which also applies the `sql`
-/// field, or otherwise statement by statement.
+/// field, or otherwise statement by statement. The process functions stay as they are.
 pub(crate) async fn apply_config_reload(
     db: &Arc<LaminarDB>,
     current: &parking_lot::RwLock<ServerConfig>,
@@ -260,6 +260,9 @@ pub(crate) async fn apply_config_reload(
     if diff.is_empty() {
         return apply_statements(db, current, new_config, diff).await;
     }
+    new_config
+        .process_functions
+        .clone_from(&current.read().process_functions);
     let declaration = match server::config_declaration(&new_config) {
         Ok(sql) => db.declare_topology(&sql).await,
         Err(error) => Err(DbError::Config(error.to_string())),

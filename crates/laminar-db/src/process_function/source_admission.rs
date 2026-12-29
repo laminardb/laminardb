@@ -41,6 +41,12 @@ impl LaminarDB {
         let mut registrations = registrations.iter().collect::<Vec<_>>();
         registrations.sort_unstable_by_key(|registration| &registration.output_name);
         for registration in registrations {
+            if self.catalog.get_source(&registration.source_name).is_none() {
+                return Err(DbError::InvalidOperation(format!(
+                    "process function '{}' reads source '{}', which does not exist",
+                    registration.output_name, registration.source_name
+                )));
+            }
             self.admit_registered_process_source(
                 &registration.output_name,
                 &registration.source_name,

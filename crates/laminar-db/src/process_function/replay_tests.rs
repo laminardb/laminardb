@@ -22,11 +22,14 @@ use super::tests::{
     descriptor, input_batch, received_rows, rename_state, wait_for_fault, wait_until, SlowTicks,
     TICK_US,
 };
-use super::{LateRowPolicy, ProcessFunctionDescriptor};
+use super::{LateRowPolicy, NativeProcessFunction, ProcessFunctionDescriptor};
 use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::{DbError, LaminarDB};
 
 const SOURCE: &str = "process-replay-probe";
+pub(super) const EVENTS: &str = "CREATE SOURCE events (account VARCHAR NOT NULL, \
+     amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL, \
+     WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) FROM \"process-replay-probe\"";
 
 fn contract(consistency: SourceConsistency) -> SourceContract {
     SourceContract::new(
@@ -213,8 +216,18 @@ pub(super) async fn database(
     probe: &Arc<Probe>,
     delivery: DeliveryGuarantee,
 ) -> Arc<LaminarDB> {
+    let db = database_without_source(path, probe, delivery).await;
+    db.execute(EVENTS).await.unwrap();
+    db
+}
+
+pub(super) async fn database_without_source(
+    path: &std::path::Path,
+    probe: &Arc<Probe>,
+    delivery: DeliveryGuarantee,
+) -> Arc<LaminarDB> {
     let probe = Arc::clone(probe);
-    let db = LaminarDB::builder()
+    LaminarDB::builder()
         .source_idle_timeout(Duration::from_millis(1))
         .pipeline_batch_window(Duration::from_millis(50))
         .pipeline_drain_budget_ns(10_000_000)
@@ -227,18 +240,10 @@ pub(super) async fn database(
         .register_connector(move |registry| probe.register(registry))
         .build()
         .await
-        .unwrap();
-    db.execute(&format!(
-        "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
-         ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
-         FROM \"{SOURCE}\""
-    ))
-    .await
-    .unwrap();
-    db
+        .unwrap()
 }
 
-async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
+pub(super) async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
     received_rows(portal, 1).await[0]
         .column(1)
         .as_any()
@@ -247,17 +252,17 @@ async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
         .value(0)
 }
 
-async fn register(db: &LaminarDB, probe: &Arc<Probe>) -> Result<(), DbError> {
-    db.register_native_process_function(
-        "activity",
-        "events",
-        binding(),
-        Arc::new(Sum {
-            probe: Arc::clone(probe),
-            factor: 1,
-        }),
-    )
-    .await
+pub(super) async fn register(db: &LaminarDB, probe: &Arc<Probe>) -> Result<(), DbError> {
+    db.register_native_process_function("activity", "events", binding(), sum(probe))
+        .await
+}
+
+/// Adds up the amounts of each key.
+pub(super) fn sum(probe: &Arc<Probe>) -> Arc<dyn NativeProcessFunction> {
+    Arc::new(Sum {
+        probe: Arc::clone(probe),
+        factor: 1,
+    })
 }
 
 #[tokio::test]

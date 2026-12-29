@@ -40,6 +40,8 @@ mod channel_replay_tests;
 #[cfg(test)]
 mod each_activation;
 #[cfg(test)]
+mod migration_tests;
+#[cfg(test)]
 pub(crate) mod named_output_tests;
 #[cfg(test)]
 mod replay_tests;
