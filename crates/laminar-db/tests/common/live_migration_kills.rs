@@ -148,18 +148,27 @@ fn started_marker(marker: &Path) -> PathBuf {
     marker.with_extension("started")
 }
 
-/// Kills a live-migrating child at `kill_point` in fresh storage, and returns that storage. The
-/// parent polls while the child runs on, so a kill can land past its window; such an attempt is
-/// retried.
+/// Kills a live-migrating child at `kill_point` in fresh storage, and returns that storage.
 pub async fn kill_live_migration_at(
     child_test: &str,
     kill_point: LiveKillPoint,
 ) -> tempfile::TempDir {
+    kill_live_migration_in(child_test, kill_point, || tempfile::tempdir().unwrap()).await
+}
+
+/// Kills a live-migrating child at `kill_point` in the storage that `prepare` makes, and returns
+/// that storage. The parent polls while the child runs on, so a kill can land past its window; such
+/// an attempt is retried in new storage.
+pub async fn kill_live_migration_in<S: AsRef<Path>>(
+    child_test: &str,
+    kill_point: LiveKillPoint,
+    prepare: impl Fn() -> S,
+) -> S {
     for _ in 0..KILL_ATTEMPTS {
-        let storage = tempfile::tempdir().unwrap();
-        let is_recorded = kill_live_migrating_child(storage.path(), child_test, kill_point).await;
+        let storage = prepare();
+        let is_recorded = kill_live_migrating_child(storage.as_ref(), child_test, kill_point).await;
         let is_past_window =
-            kill_point.is_before_target_commit() && has_target_committed(storage.path());
+            kill_point.is_before_target_commit() && has_target_committed(storage.as_ref());
         if is_recorded == kill_point.is_after_recording() && !is_past_window {
             return storage;
         }

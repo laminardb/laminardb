@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
-    AsArray, Int64Array, Int64Builder, ListArray, RecordBatch, StringBuilder, StructArray,
+    new_null_array, AsArray, Int64Array, Int64Builder, ListArray, RecordBatch, StringBuilder,
+    StructArray,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{ArrowNativeType, Int64Type};
@@ -225,10 +226,44 @@ impl VnodeFrameCodec<'_> {
         }
         let batch =
             deserialize_batch_stream(&frame.keys_ipc).map_err(|error| decode_error(&error))?;
-        if *batch.schema_ref() != schema {
-            return Err(decode_error(&"unexpected key columns"));
-        }
+        let batch = if *batch.schema_ref() == schema {
+            batch
+        } else {
+            self.with_added_state_columns(&batch, schema)
+                .map_err(|error| decode_error(&error))?
+        };
         self.keys_from_batch(&batch)
+    }
+
+    /// The keys of a frame from before a state column was added, with nulls in that column.
+    fn with_added_state_columns(
+        &self,
+        batch: &RecordBatch,
+        schema: SchemaRef,
+    ) -> Result<RecordBatch, ArrowError> {
+        let declared = self.state.schema().fields();
+        let state = batch
+            .column_by_name("state")
+            .and_then(|column| column.as_struct_opt())
+            .ok_or_else(|| ArrowError::SchemaError("the frame has no state columns".into()))?;
+        let mut stored = state.fields().iter().enumerate();
+        let misplaced = stored.find(|(index, column)| declared.get(*index) != Some(*column));
+        if let Some((_, column)) = misplaced {
+            return Err(ArrowError::SchemaError(format!(
+                "the checkpoint holds the state column '{}' of type {}, which this version of the \
+                 function does not have in that place; a new version can add columns at the end, \
+                 but not remove, change or move them",
+                column.name(),
+                column.data_type()
+            )));
+        }
+        let added = declared[state.num_columns()..]
+            .iter()
+            .map(|field| new_null_array(field.data_type(), batch.num_rows()));
+        let state = state.columns().iter().cloned().chain(added).collect();
+        let mut columns = batch.columns().to_vec();
+        columns[1] = Arc::new(StructArray::try_new(declared.clone(), state, None)?);
+        RecordBatch::try_new(schema, columns)
     }
 
     fn keys_from_batch(&self, batch: &RecordBatch) -> Result<DecodedKeys, DbError> {
@@ -402,6 +437,13 @@ mod tests {
             }
         }
 
+        /// The next version of the function, with a column more.
+        fn with_added_column(&self, column: Field) -> Self {
+            let columns = self.state.schema().fields().iter();
+            let columns = columns.map(|kept| kept.as_ref().clone());
+            Self::with_state_columns(columns.chain([column]).collect())
+        }
+
         fn waiting(&self, rows: &[(&str, &[(i64, Option<i64>)])]) -> VnodeWaitingRows {
             let row = |key: &str, behind_us, amount| {
                 let columns: Vec<ArrayRef> = vec![
@@ -534,6 +576,67 @@ mod tests {
             assert_eq!(state, kept.state.get(key).unwrap_or(&NO_STATE));
         }
         assert_eq!(keys.waiting, kept.waiting);
+    }
+
+    #[test]
+    fn a_column_added_after_a_frame_was_written_is_null_in_it() {
+        let fixture = Fixture::new();
+        let waiting = fixture.waiting(&[("a", &[(1, Some(1))]), ("ключ", &[(0, None)])]);
+        let state = recorded_state(&fixture);
+        let stored = VnodeKeys { state, waiting };
+        let next = fixture.with_added_column(Field::new("risk", DataType::Decimal128(38, 9), true));
+        let after = next.with_added_column(Field::new("note", DataType::Utf8, true));
+        let frames = [
+            FRAME_0_47_0.to_vec(),
+            fixture.codec().encode(3, &stored, usize::MAX).unwrap(),
+        ];
+        for (frame, stored) in frames
+            .iter()
+            .zip([without_waiting_rows(recorded_state(&fixture)), stored])
+        {
+            for version in [&next, &after] {
+                let keys = version.codec().decode(3, frame, usize::MAX).unwrap();
+                assert_eq!(keys.waiting, stored.waiting);
+                for (key, state) in &keys.state {
+                    let kept = stored.state.get(key).unwrap_or(&NO_STATE);
+                    assert_eq!(state.timers, kept.timers);
+                    assert_eq!(state.is_empty(), kept.is_empty());
+                    let columns = |codec: &RowCodec, value: &Vec<u8>| {
+                        codec.columns(std::iter::once(value.as_slice())).unwrap()
+                    };
+                    let restored = columns(&version.state, &state.value);
+                    let (first, added) = restored.columns().split_at(2);
+                    assert_eq!(first, columns(&fixture.state, &kept.value).columns());
+                    assert!(added.iter().all(|column| column.is_null(0)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_with_a_column_that_the_function_lacks_or_changed_is_refused() {
+        let first = Fixture::new();
+        let risk = |data_type| first.with_added_column(Field::new("risk", data_type, true));
+        let next = risk(DataType::Int64);
+        let state = next.key("a");
+        let state = FxHashMap::from_iter([(
+            state,
+            KeyState {
+                value: Vec::new(),
+                timers: KeyTimers::from([("tick".into(), 1)]),
+            },
+        )]);
+        let keys = without_waiting_rows(state);
+        let frame = next.codec().encode(3, &keys, usize::MAX).unwrap();
+        for other in [&first, &risk(DataType::Utf8)] {
+            let error = other.codec().decode(3, &frame, usize::MAX).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("holds the state column 'risk' of type Int64"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

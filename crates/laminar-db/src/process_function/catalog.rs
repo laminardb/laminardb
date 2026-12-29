@@ -5,19 +5,22 @@ use super::ProcessFunctionRegistration;
 use crate::db::DbState;
 use crate::{DbError, DdlInfo, ExecuteResult, LaminarDB};
 
+const MAIN_OUTPUT: &str = "laminar_process";
+const SIDE_OUTPUT: &str = "laminar_process_output";
+
 impl ProcessFunctionRegistration {
     /// The statement that defines one of the function's streams. It binds only what the stored state
     /// and the output depend on, so that a new handler version can start over a sealed catalog.
-    fn stream_ddl(&self, output: &OutputStream) -> Result<String, DbError> {
+    pub(crate) fn stream_ddl(&self, output: &OutputStream) -> Result<String, DbError> {
         let definition = if output.name == self.output_name {
             format!(
-                "laminar_process('{}', '{}')",
+                "{MAIN_OUTPUT}('{}', '{}')",
                 self.source_name,
                 self.descriptor.state_contract_sha256()?
             )
         } else {
             format!(
-                "laminar_process_output('{}', '{}')",
+                "{SIDE_OUTPUT}('{}', '{}')",
                 self.output_name,
                 output.contract_sha256()?
             )
@@ -70,6 +73,18 @@ impl LaminarDB {
             })
         };
         let Some((registration, output)) = registered else {
+            let is_process_output = [MAIN_OUTPUT, SIDE_OUTPUT].iter().any(|function| {
+                sql.starts_with(&format!(
+                    "CREATE STREAM {stream} AS SELECT * FROM {function}("
+                ))
+            });
+            if is_process_output {
+                return Err(DbError::Unsupported(format!(
+                    "no process function that this node has registered publishes '{stream}'; a \
+                     cluster keeps the outputs of its functions until it starts with a new \
+                     checkpoint location"
+                )));
+            }
             return Ok(None);
         };
         if !self.is_cluster_runtime() || DbState::load(&self.state) != DbState::Created {
@@ -218,15 +233,6 @@ mod tests {
             .await
             .is_err());
         assert!(db.process_function_bootstrap_sql("unknown").is_err());
-        assert!(db
-            .validate_cluster_topology_change(
-                laminar_core::cluster::control::TopologyVersion::BASELINE,
-                &["DROP STREAM activity".into()],
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("process bindings are immutable"));
         db.shutdown().await.unwrap();
     }
 }

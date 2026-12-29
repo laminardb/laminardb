@@ -13,7 +13,7 @@
 
 #![cfg(feature = "kafka")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::Path;
 #[cfg(feature = "delta-lake")]
@@ -62,6 +62,8 @@ const CHILD_INPUT: &str = "LAMINAR_PROCESS_KAFKA_INPUT";
 const CHILD_SINKS: &str = "LAMINAR_PROCESS_KAFKA_SINKS";
 const CHILD_DELIVERY: &str = "LAMINAR_PROCESS_KAFKA_DELIVERY";
 const KILLS: u64 = 4;
+/// How many kills a slow machine may need before one of them forces a replay.
+const MOST_KILLS: u64 = 20;
 const ACCOUNTS: i64 = 8;
 const ROWS_PER_WRITE: i64 = 100;
 const WRITE_INTERVAL: Duration = Duration::from_millis(20);
@@ -128,6 +130,7 @@ fn descriptor() -> ProcessFunctionDescriptor {
             DataType::Int64,
             true,
         )])),
+        added_state_columns: Vec::new(),
         timer_names: vec!["close".into()],
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::DeadLetter,
@@ -527,6 +530,13 @@ fn assert_totals_published_once(totals: &[PublishedTotal], expected: &BTreeMap<S
     }
 }
 
+/// Whether some row was added to its account twice, at the same count of rows.
+fn hold_a_replay(totals: &[PublishedTotal]) -> bool {
+    let mut counts = BTreeSet::new();
+    let mut added = totals.iter().filter(|total| !total.closed);
+    added.any(|added| !counts.insert((&added.account, added.total / ROW_COUNT)))
+}
+
 /// Kill the pipeline while it reads rows that are being produced, then return what it had to publish
 /// for them, and all that it did.
 async fn publish_across_kills(
@@ -541,30 +551,33 @@ async fn publish_across_kills(
         tokio::task::spawn_blocking(move || write_rows(&input, &stop))
     };
     let sinks = STREAMS.map(|stream| destination.sink(stream)).join(";");
+    let must_replay = delivery == DeliveryGuarantee::AtLeastOnce;
     let delivery = delivery.to_string();
-    let child = kill_after_progress(
-        KILLS,
-        || {
-            ChildPipeline::spawn(
-                "process_function_child_pipeline",
-                &[
-                    (CHILD_DIR, dir.as_os_str()),
-                    (CHILD_INPUT, OsStr::new(input)),
-                    (CHILD_SINKS, OsStr::new(&sinks)),
-                    (CHILD_DELIVERY, OsStr::new(&delivery)),
-                ],
-            )
-        },
-        async || destination.totals().await.len() as u64,
-        async || (),
-    )
-    .await;
+    let spawn = || {
+        ChildPipeline::spawn(
+            "process_function_child_pipeline",
+            &[
+                (CHILD_DIR, dir.as_os_str()),
+                (CHILD_INPUT, OsStr::new(input)),
+                (CHILD_SINKS, OsStr::new(&sinks)),
+                (CHILD_DELIVERY, OsStr::new(&delivery)),
+            ],
+        )
+    };
+    let published_rows = async || destination.totals().await.len() as u64;
+    let mut kills = KILLS;
+    let mut child = kill_after_progress(KILLS, spawn, published_rows, async || ()).await;
+    while must_replay && kills < MOST_KILLS && !hold_a_replay(&destination.totals().await) {
+        drop(child);
+        child = kill_after_progress(1, spawn, published_rows, async || ()).await;
+        kills += 1;
+    }
     stop.store(true, Ordering::Release);
     let written = writer.await.expect("writer");
     let expected = Expected::of_ids(written);
     let published = destination.published_once_complete(&expected, child).await;
     eprintln!(
-        "{delivery} process function kill run: {KILLS} kills, {written} rows; published {} \
+        "{delivery} process function kill run: {kills} kills, {written} rows; published {} \
          additions, {} samples and {} dead letters",
         additions(&published.totals),
         published.sampled_ids.len(),

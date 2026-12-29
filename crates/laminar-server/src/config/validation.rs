@@ -3,6 +3,8 @@
 //! Checks append errors in declaration order so one startup attempt reports every independent
 //! problem without changing the stable diagnostic ordering.
 
+use laminar_sql::parser::StreamingStatement;
+
 use super::*;
 
 /// Validate the startup-bound HTTP authentication boundary.
@@ -142,13 +144,6 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
     if config.process_functions.len() > 32 {
         errors.push("at most 32 process functions may be configured per server".to_string());
     }
-    if config.server.config_topology == ConfigTopology::Migrate {
-        errors.push(
-            "server.config_topology = \"migrate\" cannot be combined with [[process_function]]: \
-             a topology migration cannot carry process function state"
-                .to_string(),
-        );
-    }
     if !cfg!(feature = "process-remote") {
         errors.push("process functions require the server process-remote feature".to_string());
     }
@@ -161,11 +156,8 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
         if !sources.insert(&entry.source) {
             errors.push(format!("duplicate process source: '{}'", entry.source));
         }
-        if entry.source_sql.trim().is_empty() {
-            errors.push(format!(
-                "process output '{}': source_sql is empty",
-                entry.output
-            ));
+        if let Err(error) = validate_source_sql(entry) {
+            errors.push(format!("process output '{}': {error}", entry.output));
         }
         if let Err(error) = entry.worker() {
             errors.push(format!("process output '{}': {error}", entry.output));
@@ -182,6 +174,20 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
                 entry.output
             ));
         }
+    }
+}
+
+fn validate_source_sql(entry: &ProcessFunctionConfig) -> Result<(), String> {
+    const ONE_SOURCE: &str = "source_sql must contain one CREATE SOURCE statement";
+    let statements = laminar_sql::parse_streaming_sql(&entry.source_sql)
+        .map_err(|error| format!("{ONE_SOURCE}: {error}"))?;
+    let [StreamingStatement::CreateSource(source)] = statements.as_slice() else {
+        return Err(ONE_SOURCE.into());
+    };
+    if source.name.to_string() == entry.source {
+        Ok(())
+    } else {
+        Err(format!("source_sql must create source '{}'", entry.source))
     }
 }
 

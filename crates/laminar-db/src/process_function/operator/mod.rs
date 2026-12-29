@@ -337,6 +337,30 @@ pub(super) struct ValidatedColumns {
     named_outputs: Vec<OutputContract>,
 }
 
+fn validate_state_columns(descriptor: &ProcessFunctionDescriptor) -> Result<(), DbError> {
+    super::canonical_fields(&descriptor.state_schema)?;
+    let state_fields = descriptor.state_schema.fields();
+    if state_fields.is_empty() || state_fields.iter().any(|field| !field.is_nullable()) {
+        return Err(DbError::InvalidOperation(
+            "a process function needs at least one state column, and all of them nullable".into(),
+        ));
+    }
+    let first_columns = descriptor.first_state_columns();
+    let later_columns = state_fields[first_columns..].iter();
+    if first_columns == 0
+        || !later_columns
+            .map(|field| field.name())
+            .eq(&descriptor.added_state_columns)
+    {
+        return Err(DbError::InvalidOperation(
+            "added_state_columns must name the last columns of state_schema in their order, and \
+             not all of them"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_descriptor(
     descriptor: &ProcessFunctionDescriptor,
 ) -> Result<ValidatedColumns, DbError> {
@@ -346,13 +370,7 @@ pub(super) fn validate_descriptor(
             "process functions require an append-only input schema".into(),
         ));
     }
-    super::canonical_fields(&descriptor.state_schema)?;
-    let state_fields = descriptor.state_schema.fields();
-    if state_fields.is_empty() || state_fields.iter().any(|field| !field.is_nullable()) {
-        return Err(DbError::InvalidOperation(
-            "a process function needs at least one state column, and all of them nullable".into(),
-        ));
-    }
+    validate_state_columns(descriptor)?;
     if descriptor.function_id.is_empty()
         || descriptor.pipeline_state_id.is_empty()
         || descriptor.implementation_digest.len() != 64

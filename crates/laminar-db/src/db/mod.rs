@@ -4878,13 +4878,8 @@ impl LaminarDB {
                 sql: Some(reg.query_sql.clone()),
             })
             .collect::<Vec<_>>();
-        let functions = mgr.process_functions().values();
-        let process_streams = functions
-            .flat_map(crate::process_function::ProcessFunctionRegistration::output_streams);
-        streams.extend(process_streams.map(|stream| crate::handle::StreamInfo {
-            name: stream.name,
-            sql: None,
-        }));
+        let process_streams = mgr.process_stream_names().cloned();
+        streams.extend(process_streams.map(|name| crate::handle::StreamInfo { name, sql: None }));
         streams
     }
 

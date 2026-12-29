@@ -594,7 +594,13 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
                     oracle.assert_running();
                 },
                 &settings,
-                &added.sink_into_sql(&topic),
+                vec![
+                    "CREATE STREAM sink_migrated AS SELECT id FROM sink_input".into(),
+                    format!(
+                        "CREATE SINK {ADDED_SINK} FROM sink_migrated {}",
+                        added.sink_into_sql(&topic)
+                    ),
+                ],
             );
             let first_id = producer.enqueued();
             latest = checkpoints_after_cut(&mut nodes, &settings, cut);
@@ -731,24 +737,21 @@ fn operation_status(
     serde_json::from_str(&node.http_get(&path)?).ok()
 }
 
-/// Add a stream over the source and a sink over it, targeted by the `into` clause, through the
-/// public topology API, and wait until every node runs them. Returns the migration's cut, the
-/// parent topology's last checkpoint.
-fn migrate_topology(
+/// Apply `statements` as the first topology migration of the cluster, through the public API, and
+/// wait until every node runs it. Returns the migration's cut, the parent topology's last
+/// checkpoint.
+pub(super) fn migrate_topology(
     nodes: &mut [Node],
     live: &mut dyn FnMut(),
     settings: &SoakSettings,
-    into: &str,
+    statements: Vec<String>,
 ) -> DurableCheckpointStatus {
     let request = laminar_db::ClusterTopologyRequest {
         operation_id: uuid::Uuid::new_v4()
             .try_into()
             .expect("a nonzero operation id"),
         expected_parent_version: TopologyVersion::BASELINE,
-        statements: vec![
-            "CREATE STREAM sink_migrated AS SELECT id FROM sink_input".into(),
-            format!("CREATE SINK {ADDED_SINK} FROM sink_migrated {into}"),
-        ],
+        statements,
     };
     let target = TopologyVersion::BASELINE
         .successor()
@@ -812,7 +815,7 @@ fn migrate_topology(
 
 /// Require two durable checkpoints after the migration's `cut`, the first two of the migrated
 /// topology.
-fn checkpoints_after_cut(
+pub(super) fn checkpoints_after_cut(
     nodes: &mut [Node],
     settings: &SoakSettings,
     cut: DurableCheckpointStatus,

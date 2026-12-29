@@ -534,9 +534,10 @@ in any order and layout; after a reload, the reloaded configuration takes the pl
 one. A definition that differs fails with `LDB-6043` before anything is created, and a
 configuration that leaves one out fails the start with `LDB-6041`, unless `[server]
 config_topology = "migrate"`: the start then migrates to the configuration as a reload would and
-runs it (not with `[[process_function]]` sections, whose state a migration cannot carry yet, nor
-under exactly-once delivery, whose stopped sinks keep their last epoch open: start, then reload). DDL after a stop is refused with `LDB-6043`. To change the definitions on a single node,
-reload the configuration, or send them to `POST /api/v1/sql` while the pipeline runs, as one
+runs it (not under exactly-once delivery, whose stopped sinks keep their last epoch open: start,
+then reload). Process functions keep their state in a migration, but a migration cannot drop one or
+the source that it reads. DDL after a stop is refused with `LDB-6043`. To change the definitions on a
+single node, reload the configuration, or send them to `POST /api/v1/sql` while the pipeline runs, as one
 script of `CREATE` and `DROP` statements, which migrates the topology and keeps the committed
 state of unchanged objects ([REST API](#rest-api)), or start over from an
 empty checkpoint directory, which discards the committed state and starts every source from its

@@ -151,7 +151,7 @@ impl CompiledMigration {
 
 impl LaminarDB {
     /// Change the topology of a checkpointed embedded or single-node database and keep its
-    /// committed state.
+    /// committed state. Process functions keep theirs too; register them before the call.
     ///
     /// `sql` holds `CREATE` and `DROP` statements for sources, sinks, streams, materialized views,
     /// tables and lookup tables. They are compiled against the definitions the latest committed
@@ -179,21 +179,21 @@ impl LaminarDB {
     ///
     /// # Errors
     /// Refuses, before recording anything or stopping the pipeline: a pipeline that is neither
-    /// stopped nor running, a database without a committed local checkpoint, a stopped
-    /// exactly-once pipeline, process functions, custom functions or optimizer rules, other
+    /// stopped nor running, a database without a committed local checkpoint, a stopped exactly-once
+    /// pipeline, custom functions or optimizer rules, dropping a process function, other
     /// statements, an object dropped and created again, a kept object whose definition changes,
     /// adding or dropping only tables nothing loads (without a connector, or `static` lookup
     /// tables), which are not part of the pipeline, added objects whose state cannot start empty
-    /// (an interval or temporal join among them), and added stateful objects that read changes
-    /// made before the checkpoint, except a materialized view reading a kept changelog aggregate
-    /// or changelog view directly, which starts from its rows at the checkpoint, and an added
-    /// materialized view over a kept append-only view. A running
-    /// pipeline whose migration fails before it is recorded starts again unchanged and returns the
-    /// failure, as does one whose exactly-once sinks have not published the latest checkpoint. A migration that is recorded but
-    /// whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
-    /// receipt; the next start runs it. A version a storage failure may have recorded, or
-    /// recorded definitions that then fail to install, fence this process; the next process reads
-    /// the catalog as it was recorded.
+    /// (an interval or temporal join among them), and added stateful objects that read changes made
+    /// before the checkpoint, except a materialized view reading a kept changelog aggregate or
+    /// changelog view directly, which starts from its rows at the checkpoint, and an added
+    /// materialized view over a kept append-only view. A running pipeline whose migration fails
+    /// before it is recorded starts again unchanged and returns the failure, as does one whose
+    /// exactly-once sinks have not published the latest checkpoint. A migration that is recorded
+    /// but whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
+    /// receipt; the next start runs it. A version a storage failure may have recorded, or recorded
+    /// definitions that then fail to install, fence this process; the next process reads the
+    /// catalog as it was recorded.
     pub async fn migrate_topology(
         self: &Arc<Self>,
         sql: &str,
@@ -361,9 +361,7 @@ impl LaminarDB {
 
     fn ensure_topology_migration_allowed(&self) -> Result<(), DbError> {
         self.ensure_local_checkpoint("migrating a topology")?;
-        let refusal = if !self.connector_manager.lock().process_functions().is_empty() {
-            "process functions, whose state a migration cannot carry yet"
-        } else if self.has_custom_planning_extensions() {
+        let refusal = if self.has_custom_planning_extensions() {
             "custom functions or optimizer rules"
         } else if self.has_injected_decision_store() {
             "an injected checkpoint decision store, which does not carry the migration to the \

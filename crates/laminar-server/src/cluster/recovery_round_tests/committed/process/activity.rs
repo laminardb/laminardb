@@ -42,6 +42,7 @@ pub(in super::super) fn descriptor() -> ProcessFunctionDescriptor {
             DataType::Int64,
             true,
         )])),
+        added_state_columns: Vec::new(),
         timer_names: vec!["inactive".into()],
         limits: ProcessFunctionLimits {
             max_keys: 8,

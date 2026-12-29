@@ -4,16 +4,19 @@
 //! processes behind Unix sockets, as sidecars are. The handler adds each row to its account's total
 //! and ticks once for every second of event time that passes.
 //!
-//! The leader and followers are hard-killed inside a checkpoint, the leader is then frozen until it
-//! is fenced, and one node loses its worker and must go on without a recovery. A sidecar then stays
-//! away until calls time out, and the cluster must go on once it is back. The next time it stays
-//! away until its node gives up, and the others must go on without that node. A node leaves on
-//! SIGTERM and rejoins while one input partition is silent past the idle timeout. A node that then
-//! starts with a new handler must be refused beside the running ones, and all nodes must continue
-//! with it after a full stop. At the end each account must have ticked for every second, up to the
-//! same last one, and that tick must hold every produced row once, although rows are replayed after
-//! a fault. A row sent behind the watermark must be counted and added to nothing, and no killed
-//! server may leave its worker behind.
+//! The leader and a follower are hard-killed inside a checkpoint. The running cluster gains a
+//! second sink on the function's output, and loses the leader and a follower again. The leader is
+//! then frozen until it is fenced. One node loses its worker and must go on without a recovery. A
+//! sidecar then stays away until calls time out, and the cluster must go on once it is back. The
+//! next time it stays away until its node gives up, and the others must go on without that node. A
+//! node leaves on SIGTERM and rejoins while one input partition is silent past the idle timeout. A
+//! node that then starts with a new handler must be refused beside the running ones, and all nodes
+//! must continue with it after a full stop, although the stored state lacks a column of the new
+//! one. At the end each account must have ticked for every second, up to the same last one, and
+//! that tick must hold every produced row once, although rows are replayed after a fault. A row
+//! sent behind the watermark must be counted and added to nothing, and no killed server may leave
+//! its worker behind. The gained sink's topic must hold every later tick, with the same last
+//! totals: they count the rows from before the change too.
 //!
 //! Exactly-once, the topic must also hold the addition of every row and every tick once only, and a
 //! second leader is frozen while it publishes a checkpoint. There the function has two more outputs,
@@ -51,9 +54,9 @@ use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, pause_round, per_node, rejoin, steady_phase, SoakSettings,
 };
 use super::multi_writer_sinks::kafka::{
-    commit_topic, exactly_once_properties, read_output, OUTPUT_PARTITIONS,
+    commit_topic, exactly_once_into_sql, exactly_once_properties, read_output, OUTPUT_PARTITIONS,
 };
-use super::multi_writer_sinks::{InputProducer, InputRow};
+use super::multi_writer_sinks::{checkpoints_after_cut, migrate_topology, InputProducer, InputRow};
 use super::paused_leader::{signal, PauseGate};
 use super::{
     assert_running_nodes, cluster_kafka_partition_count, json_timestamp_ms,
@@ -147,6 +150,25 @@ def _publish(accounts, totals, ticked, times, activations=None):
     return ActivationRows(pa.record_batch([accounts, totals, ticked, times], schema=OUTPUT), activations)
 "#;
 
+/// Appended to the handler, makes its second version, which also keeps the id of each account's last
+/// row.
+const SECOND_VERSION: &str = r#"
+
+from dataclasses import replace
+
+_first_version = handle
+
+
+def handle(call):
+    changes = _first_version(replace(call, state=call.state.select(["total"])))
+    if isinstance(call, DueTimers):
+        return changes
+    activations = changes.state.activations
+    ids = call.rows.column("id").take(pa.array(activations, pa.int64()))
+    states = pa.record_batch([changes.state.rows.column("total"), ids], schema=call.state.schema)
+    return replace(changes, state=ActivationRows(states, activations))
+"#;
+
 /// Whether a handler that has side outputs also writes the row to its samples.
 fn is_sample(id: i64) -> bool {
     id % 10 == 3
@@ -192,7 +214,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         "one input partition goes silent, so the soak needs at least two"
     );
     kafka_create_topic(&topics.brokers, &topics.input, topics.input_partitions);
-    let mut outputs = vec![topics.output.clone()];
+    let mut outputs = vec![topics.output.clone(), topics.gained()];
     if topics.has_side_outputs() {
         outputs.extend([topics.samples(), topics.dead_letters()]);
     }
@@ -215,7 +237,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     let first_rows = topics.first_rows();
     let handler =
         format!("{HANDLER}\nHAS_SIDE_OUTPUTS = {has_side_outputs}\nFIRST_ROWS = {first_rows}\n");
-    let manifest = write_handler(dir.path(), &handler, &topics);
+    let manifest = write_handler(dir.path(), &handler, &[], &topics);
     let mut workers = start_workers(&manifest);
     let mut nodes = cluster_nodes(
         &executable,
@@ -232,7 +254,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         std::fs::write(&node.config_path, config).expect("write the node config");
     }
     let mut writer = AccountWriter::spawn(&topics, settings.rps);
-    let ticks = TickReader::spawn(&topics);
+    let ticks = TickReader::spawn(&topics.brokers, &topics.output);
 
     let mut latest = boot(
         &mut nodes,
@@ -241,17 +263,30 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         EVENTS_EMITTED,
     );
     let mut killed_followers = BTreeSet::new();
-    for round in 0..settings.kills {
-        (_, latest) = kill_round(
+    let kills_before = settings.kills / 2;
+    for round in 0..kills_before {
+        latest = kill_a_node(
             &mut nodes,
-            &mut || writer.assert_running(),
+            &mut writer,
+            &manifest,
             round,
             &mut killed_followers,
             &settings,
-            EVENTS_EMITTED,
             latest,
         );
-        require_one_worker_per_node(&manifest);
+    }
+    let gained;
+    (gained, latest) = gain_a_sink(&mut nodes, &mut writer, &topics, &settings);
+    for round in kills_before..settings.kills {
+        latest = kill_a_node(
+            &mut nodes,
+            &mut writer,
+            &manifest,
+            round,
+            &mut killed_followers,
+            &settings,
+            latest,
+        );
     }
     // Only debug builds compile the gates.
     if cfg!(debug_assertions) {
@@ -274,8 +309,8 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         latest = give_up_on_a_sidecar(&mut nodes, &mut sidecars[0], &mut writer, &settings, latest);
     }
     latest = rescale_with_a_silent_partition(&mut nodes, &mut writer, &ticks, &settings, latest);
-    let second_version = format!("{handler}\n# The second version.\n");
-    write_handler(dir.path(), &second_version, &topics);
+    let second_version = format!("{handler}{SECOND_VERSION}");
+    write_handler(dir.path(), &second_version, &["last_id"], &topics);
     latest = upgrade_the_handler(&mut nodes, &mut workers, &mut writer, &settings, latest);
     require_one_worker_per_node(&manifest);
 
@@ -304,13 +339,29 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         || {
             assert_running_nodes(&mut nodes);
             ticks.assert_running();
-            ticks.accounts_ticked_at(last_tick_ms) == written.totals.len()
+            [&ticks, &gained.ticks]
+                .iter()
+                .all(|ticks| ticks.accounts_ticked_at(last_tick_ms) == written.totals.len())
         },
     );
     let published = ticks.finish();
-    published.require_every_row_once(&written, last_tick_ms);
+    let first_tick_ms = tick_after(written.started_ms);
+    published.require_ticks(&written, first_tick_ms, last_tick_ms);
+    for (account, ticks) in &published.ticks {
+        let first = ticks.keys().next();
+        assert_eq!(
+            first,
+            Some(&first_tick_ms),
+            "{account} must tick from its first row"
+        );
+    }
+    let published_by_gained_sink = gained.ticks.finish();
+    let gained_from_ms = gained.first_tick_ms.max(first_tick_ms);
+    published_by_gained_sink.require_ticks(&written, gained_from_ms, last_tick_ms);
     if delivery == JoinDelivery::ExactlyOnce {
         published.require_no_repeats(&written);
+        assert_eq!(published.additions(), written.added_rows());
+        published_by_gained_sink.require_no_repeats(&written);
     }
     if topics.has_side_outputs() {
         topics.require_side_outputs_once(&written, settings.recovery_ceiling);
@@ -321,6 +372,74 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
          (followers {killed_followers:?})",
         written.rows, settings.kills
     );
+}
+
+fn kill_a_node(
+    nodes: &mut [Node],
+    writer: &mut AccountWriter,
+    manifest: &Path,
+    round: u64,
+    killed_followers: &mut BTreeSet<usize>,
+    settings: &SoakSettings,
+    latest: DurableCheckpointStatus,
+) -> DurableCheckpointStatus {
+    let mut assert_writes = || writer.assert_running();
+    let (_, latest) = kill_round(
+        nodes,
+        &mut assert_writes,
+        round,
+        killed_followers,
+        settings,
+        EVENTS_EMITTED,
+        latest,
+    );
+    require_one_worker_per_node(manifest);
+    latest
+}
+
+/// A sink that the running cluster gained.
+struct GainedSink {
+    ticks: TickReader,
+    /// Every tick from here on came after the sink.
+    first_tick_ms: i64,
+}
+
+/// Add a sink on the function's output to the running cluster, while rows arrive.
+fn gain_a_sink(
+    nodes: &mut [Node],
+    writer: &mut AccountWriter,
+    topics: &Topics,
+    settings: &SoakSettings,
+) -> (GainedSink, DurableCheckpointStatus) {
+    let recoveries = per_node(nodes, RECOVERIES);
+    let topic = topics.gained();
+    let gained = TickReader::spawn(&topics.brokers, &topic);
+    let brokers = &topics.brokers;
+    let into = match topics.delivery {
+        JoinDelivery::AtLeastOnce => {
+            format!("INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}')")
+        }
+        JoinDelivery::ExactlyOnce => exactly_once_into_sql(brokers, &topic),
+    };
+    let sink = format!("CREATE SINK gained_out FROM account_ticks {into} FORMAT JSON");
+    let cut = migrate_topology(nodes, &mut || writer.assert_running(), settings, vec![sink]);
+    // Rows carry the time at which they were sent, so the watermark was behind this at the cut.
+    let watermark_ms = Utc::now().timestamp_millis() - WATERMARK_DELAY_MS;
+    let latest = checkpoints_after_cut(nodes, settings, cut);
+    assert_eq!(
+        per_node(nodes, RECOVERIES),
+        recoveries,
+        "a topology migration must not start a recovery"
+    );
+    let gained = GainedSink {
+        ticks: gained,
+        first_tick_ms: tick_after(watermark_ms),
+    };
+    (gained, latest)
+}
+
+fn tick_after(at_ms: i64) -> i64 {
+    (at_ms / TICK_MS + 1) * TICK_MS
 }
 
 /// Kill one node's worker under load. The node must go on with the next one, without a recovery.
@@ -739,6 +858,11 @@ impl Topics {
         self.has_side_outputs() && id >= self.first_rows() && id % 50 == 7
     }
 
+    /// The topic of the sink that the running cluster gains.
+    fn gained(&self) -> String {
+        format!("{}-gained", self.output)
+    }
+
     fn samples(&self) -> String {
         format!("{}-samples", self.output)
     }
@@ -787,7 +911,12 @@ impl Topics {
 }
 
 /// Write the handler and its manifest; returns the manifest's path.
-fn write_handler(dir: &Path, handler: &str, topics: &Topics) -> PathBuf {
+fn write_handler(
+    dir: &Path,
+    handler: &str,
+    added_state_columns: &[&str],
+    topics: &Topics,
+) -> PathBuf {
     let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
     let input_schema = Arc::new(Schema::new(vec![
         Field::new("account", DataType::Utf8, false),
@@ -811,11 +940,16 @@ fn write_handler(dir: &Path, handler: &str, topics: &Topics) -> PathBuf {
         key_columns: vec!["account".into()],
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
-        state_schema: Arc::new(Schema::new(vec![Field::new(
-            "total",
-            DataType::Int64,
-            true,
-        )])),
+        state_schema: Arc::new(Schema::new(
+            std::iter::once("total")
+                .chain(added_state_columns.iter().copied())
+                .map(|column| Field::new(column, DataType::Int64, true))
+                .collect::<Vec<_>>(),
+        )),
+        added_state_columns: added_state_columns
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         timer_names: vec!["tick".into()],
         limits: ProcessFunctionLimits::default(),
         named_outputs: Vec::new(),
@@ -1034,8 +1168,9 @@ impl Published {
         i64::try_from(additions).expect("the row count fits i64")
     }
 
-    fn require_every_row_once(&self, written: &Written, last_tick_ms: i64) {
-        let first_tick_ms = (written.started_ms / TICK_MS + 1) * TICK_MS;
+    /// Every account ticked in each second from the first tick to the last one, which holds every
+    /// row once.
+    fn require_ticks(&self, written: &Written, first_tick_ms: i64, last_tick_ms: i64) {
         let expected =
             usize::try_from((last_tick_ms - first_tick_ms) / TICK_MS + 1).expect("a tick count");
         for (account, total) in &written.totals {
@@ -1046,15 +1181,15 @@ impl Published {
                 "{account} must close with every row once"
             );
             assert_eq!(
-                ticks.keys().next(),
-                Some(&first_tick_ms),
-                "{account} must tick from its first row"
+                ticks.range(first_tick_ms..).count(),
+                expected,
+                "{account} must tick every second from {first_tick_ms}"
             );
-            assert_eq!(ticks.len(), expected, "{account} must tick every second");
         }
     }
 
-    /// Every row added to its account and every tick reached the topic once only.
+    /// From the first one that the topic holds, every row added to its account and every tick
+    /// reached it once only.
     fn require_no_repeats(&self, written: &Written) {
         assert_eq!(self.replayed_ticks, 0, "ticks were published again");
         for (account, last) in &written.totals {
@@ -1065,15 +1200,16 @@ impl Published {
                 self.additions[account].len(),
                 "{account} published rows again"
             );
+            let first = *rows.first().expect("an account with rows");
             assert!(
-                rows.into_iter().eq(1..=last / ONE_ROW),
-                "{account} did not publish every row"
+                rows.into_iter().eq(first..=last / ONE_ROW),
+                "{account} did not publish every row from {first}"
             );
         }
     }
 }
 
-/// Reads the output topic from its beginning.
+/// Reads a topic of the function's output from its beginning.
 struct TickReader {
     published: Arc<Mutex<Published>>,
     stop: Arc<AtomicBool>,
@@ -1081,14 +1217,14 @@ struct TickReader {
 }
 
 impl TickReader {
-    fn spawn(topics: &Topics) -> Self {
+    fn spawn(brokers: &str, topic: &str) -> Self {
         let published = Arc::<Mutex<Published>>::default();
         let stop = Arc::new(AtomicBool::new(false));
         let handle = {
             let (published, stop) = (Arc::clone(&published), Arc::clone(&stop));
-            let (brokers, output) = (topics.brokers.clone(), topics.output.clone());
+            let (brokers, topic) = (brokers.to_owned(), topic.to_owned());
             std::thread::spawn(move || {
-                read_output(&brokers, &output, &stop, |payload| {
+                read_output(&brokers, &topic, &stop, |payload| {
                     published.lock().expect("published rows").add(payload);
                 });
             })

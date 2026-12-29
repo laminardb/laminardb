@@ -404,13 +404,7 @@ def exit_on_signal():
         };
 
         let handle = run_server(config, config_path.clone()).await.unwrap();
-        let runtime = match &handle.runtime {
-            ServerRuntime::Single(runtime) => runtime,
-            #[cfg(feature = "cluster")]
-            ServerRuntime::Cluster(_) => {
-                panic!("process function test requires single-node server")
-            }
-        };
+        let runtime = single_node_runtime(&handle);
         let given_up = crate::process_functions::wait_until_given_up(&runtime.process_workers);
         assert_eq!(given_up.now_or_never(), None);
         let gate = Arc::clone(&runtime.serving_gate);
@@ -440,6 +434,20 @@ def exit_on_signal():
             gate.rejection_message(),
             Some("server serving authority is fenced")
         );
+    }
+}
+
+#[cfg(all(feature = "process-remote", feature = "files"))]
+fn single_node_database(handle: &ServerHandle) -> Arc<LaminarDB> {
+    Arc::clone(&single_node_runtime(handle).db)
+}
+
+#[cfg(feature = "process-remote")]
+fn single_node_runtime(handle: &ServerHandle) -> &SingleServerRuntime {
+    match &handle.runtime {
+        ServerRuntime::Single(runtime) => runtime,
+        #[cfg(feature = "cluster")]
+        ServerRuntime::Cluster(_) => panic!("process test requires single-node server"),
     }
 }
 
@@ -551,9 +559,7 @@ fn file_process_server_config(
     python: PathBuf,
 ) -> ServerConfig {
     let input_dir = root.join("input");
-    let output_dir = root.join("output");
     std::fs::create_dir_all(&input_dir).unwrap();
-    std::fs::create_dir_all(&output_dir).unwrap();
     let (handler_path, manifest_path) = process_failure_handler(root, repository);
     let mut config =
         crate::config::load_config(&repository.join("examples/process_python/server.toml"))
@@ -579,18 +585,7 @@ fn file_process_server_config(
          FROM FILES ('path' = '{input_path}', 'glob_pattern' = '*.json', \
          'stabilisation_delay' = '100ms') FORMAT JSON"
     );
-    let mut properties = toml::Table::new();
-    properties.insert(
-        "path".into(),
-        toml::Value::String(output_dir.display().to_string().replace('\\', "/")),
-    );
-    config.sinks.push(SinkConfig {
-        name: "activity_files".into(),
-        pipeline: "activity".into(),
-        connector: "files".into(),
-        format: Some("json".into()),
-        properties,
-    });
+    config.sinks.push(files_sink(root, "output"));
     let checkpoint_path = root
         .join("checkpoints")
         .to_string_lossy()
@@ -622,11 +617,7 @@ async fn configured_file_process_recovers_after_its_worker_was_given_up() {
     let first = run_server(config.clone(), config_path.clone())
         .await
         .unwrap();
-    let db = match &first.runtime {
-        ServerRuntime::Single(runtime) => Arc::clone(&runtime.db),
-        #[cfg(feature = "cluster")]
-        ServerRuntime::Cluster(_) => panic!("process test requires single-node server"),
-    };
+    let db = single_node_database(&first);
     publish_process_file(root, "first.json", 60, 100_000).unwrap();
     wait_for_process_sink(&output_dir, &[60]).await;
     assert!(db.checkpoint().await.unwrap().success);
@@ -645,16 +636,75 @@ async fn configured_file_process_recovers_after_its_worker_was_given_up() {
     std::fs::remove_file(&fail).unwrap();
 
     let second = run_server(config, config_path).await.unwrap();
-    let restored = match &second.runtime {
-        ServerRuntime::Single(runtime) => Arc::clone(&runtime.db),
-        #[cfg(feature = "cluster")]
-        ServerRuntime::Cluster(_) => panic!("process test requires single-node server"),
-    };
+    let restored = single_node_database(&second);
     wait_for_process_sink(&output_dir, &[60, 110]).await;
     assert!(restored.checkpoint().await.unwrap().success);
     drop(second);
     assert!(restored.is_closed());
     assert_eq!(process_sink_totals(&output_dir), vec![60, 110]);
+}
+
+#[cfg(all(feature = "process-remote", feature = "files"))]
+fn files_sink(root: &std::path::Path, name: &str) -> SinkConfig {
+    let directory = root.join(name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.display().to_string().replace('\\', "/");
+    SinkConfig {
+        name: name.into(),
+        pipeline: "activity".into(),
+        connector: "files".into(),
+        format: Some("json".into()),
+        properties: toml::Table::from_iter([("path".to_owned(), toml::Value::String(path))]),
+    }
+}
+
+#[cfg(all(feature = "process-remote", feature = "files"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_and_a_start_that_migrate_keep_the_state_of_a_process_function() {
+    use crate::reload::{apply_config_reload, diff_configs, ReloadStatus};
+
+    let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
+        return;
+    };
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config_path = repository.join("examples/process_python/server.toml");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = file_process_server_config(root, &repository, python.into());
+    let server = run_server(config.clone(), config_path.clone())
+        .await
+        .unwrap();
+    let db = single_node_database(&server);
+    publish_process_file(root, "first.json", 60, 100_000).unwrap();
+    wait_for_process_sink(&root.join("output"), &[60]).await;
+    assert!(db.checkpoint().await.unwrap().success);
+
+    let current = parking_lot::RwLock::new(config.clone());
+    let mut reloaded = config.clone();
+    reloaded.sinks.push(files_sink(root, "reloaded"));
+    // A changed function waits for a restart, and does not hold back the rest of the reload.
+    reloaded.process_functions[0].source_sql = "CREATE SOURCE events (key VARCHAR)".into();
+    let diff = diff_configs(&config, &reloaded);
+    let applied = apply_config_reload(&db, &current, reloaded, &diff).await;
+    let failed = &applied.result.failed;
+    assert_eq!(applied.status, ReloadStatus::Applied, "{failed:?}");
+    assert!(applied.result.topology_migration.is_some());
+    publish_process_file(root, "second.json", 50, 100_050).unwrap();
+    wait_for_process_sink(&root.join("reloaded"), &[110]).await;
+    assert!(db.checkpoint().await.unwrap().success);
+    db.shutdown().await.unwrap();
+    drop((server, db));
+
+    let mut restarted = current.into_inner();
+    restarted.server.config_topology = crate::config::ConfigTopology::Migrate;
+    restarted.sinks.push(files_sink(root, "restarted"));
+    let server = run_server(restarted, config_path).await.unwrap();
+    let db = single_node_database(&server);
+    publish_process_file(root, "third.json", 1, 100_100).unwrap();
+    wait_for_process_sink(&root.join("restarted"), &[111]).await;
+    wait_for_process_sink(&root.join("reloaded"), &[110, 111]).await;
+    assert!(db.checkpoint().await.unwrap().success);
+    db.shutdown().await.unwrap();
 }
 
 #[cfg(all(feature = "process-remote", feature = "files"))]
@@ -691,11 +741,7 @@ async fn run_configured_process_host_child(root: &std::path::Path, cut: ServerHo
     let config = file_process_server_config(root, &repository, python);
     let config_path = repository.join("examples/process_python/server.toml");
     let handle = run_server(config, config_path).await.unwrap();
-    let db = match &handle.runtime {
-        ServerRuntime::Single(runtime) => Arc::clone(&runtime.db),
-        #[cfg(feature = "cluster")]
-        ServerRuntime::Cluster(_) => panic!("process test requires single-node server"),
-    };
+    let db = single_node_database(&handle);
     publish_process_file(root, "first.json", 60, 100_000).unwrap();
     wait_for_process_sink(&root.join("output"), &[60]).await;
     assert!(db.checkpoint().await.unwrap().success);
@@ -785,11 +831,7 @@ async fn assert_configured_process_recovery_after_host_loss(
     let config_path = repository.join("examples/process_python/server.toml");
     let config = file_process_server_config(root, &repository, python.into());
     let replacement = run_server(config, config_path).await.unwrap();
-    let restored_db = match &replacement.runtime {
-        ServerRuntime::Single(runtime) => Arc::clone(&runtime.db),
-        #[cfg(feature = "cluster")]
-        ServerRuntime::Cluster(_) => panic!("process test requires single-node server"),
-    };
+    let restored_db = single_node_database(&replacement);
     let after_replay = match cut {
         ServerHostLossCut::PendingInvocation => vec![60, 110],
         ServerHostLossCut::PublishedOutput => vec![60, 110, 110],
@@ -872,11 +914,7 @@ async fn configured_python_process_limits_worker_slots_and_input_bytes() {
     let entered = root.join("second-entered");
     std::fs::write(&hold, []).unwrap();
     let server = run_server(config, config_path).await.unwrap();
-    let db = match &server.runtime {
-        ServerRuntime::Single(runtime) => Arc::clone(&runtime.db),
-        #[cfg(feature = "cluster")]
-        ServerRuntime::Cluster(_) => panic!("process test requires single-node server"),
-    };
+    let db = single_node_database(&server);
     publish_process_file(root, "first.json", 50, 100_000).unwrap();
     let entered_call = tokio::time::timeout(Duration::from_secs(10), async {
         while !entered.exists() {

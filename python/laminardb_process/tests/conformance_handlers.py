@@ -85,13 +85,14 @@ def blocking(call: KeyedRows) -> Changes:
 
 class DeadLetters(ProcessFunction):
     """Declares the schema that this package gives its dead letters as a named output, so that a test
-    can compare it with the engine's."""
+    can compare it with the engine's, and has every field that a manifest can leave out."""
 
     function_id = "dead_letters"
     pipeline_state_id = "conformance"
     input_schema = OUTPUT_SCHEMA.append(pa.field("price", pa.decimal128(20, 4), nullable=False))
     output_schema = OUTPUT_SCHEMA
-    state_schema = pa.schema([pa.field("total", pa.int64())])
+    state_schema = pa.schema([pa.field("total", pa.int64()), pa.field("largest", pa.int64())])
+    added_state_columns = ("largest",)
     key_columns = ("key",)
     event_time_column = output_event_time_column = "ts"
     record_error_policy = "skip"

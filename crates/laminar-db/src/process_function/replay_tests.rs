@@ -17,7 +17,7 @@ use laminar_connectors::error::ConnectorError;
 use laminar_connectors::registry::ConnectorRegistry;
 
 use super::each_activation::{Activation, EachActivation, Proposal};
-use super::named_output_tests::{alerts, letters, subscribe, Letter};
+use super::named_output_tests::{letters, subscribe, Letter};
 use super::tests::{
     descriptor, input_batch, received_rows, rename_state, wait_for_fault, wait_until, SlowTicks,
     TICK_US,
@@ -27,6 +27,9 @@ use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::{DbError, LaminarDB};
 
 const SOURCE: &str = "process-replay-probe";
+pub(super) const EVENTS: &str = "CREATE SOURCE events (account VARCHAR NOT NULL, \
+     amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL, \
+     WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) FROM \"process-replay-probe\"";
 
 fn contract(consistency: SourceConsistency) -> SourceContract {
     SourceContract::new(
@@ -36,9 +39,9 @@ fn contract(consistency: SourceConsistency) -> SourceContract {
     )
 }
 
-struct Probe {
+pub(super) struct Probe {
     contract: parking_lot::Mutex<SourceContract>,
-    available: AtomicU64,
+    pub(super) available: AtomicU64,
     starts: parking_lot::Mutex<Vec<u64>>,
     amounts: parking_lot::Mutex<Vec<i64>>,
     fail_second: AtomicBool,
@@ -49,18 +52,28 @@ struct Probe {
 
 impl Probe {
     fn new(consistency: SourceConsistency) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::with_batches(
+            consistency,
+            vec![
+                input_batch(&[("a", 60, 100_000)]),
+                input_batch(&[("a", 50, 100_050)]),
+            ],
+        ))
+    }
+
+    pub(super) fn with_batches(
+        consistency: SourceConsistency,
+        batches: Vec<arrow::array::RecordBatch>,
+    ) -> Self {
+        Self {
             contract: parking_lot::Mutex::new(contract(consistency)),
             available: AtomicU64::new(0),
             starts: parking_lot::Mutex::new(Vec::new()),
             amounts: parking_lot::Mutex::new(Vec::new()),
             fail_second: AtomicBool::new(false),
             last_poll: None,
-            batches: vec![
-                input_batch(&[("a", 60, 100_000)]),
-                input_batch(&[("a", 50, 100_050)]),
-            ],
-        })
+            batches,
+        }
     }
 
     fn register(self: &Arc<Self>, registry: &ConnectorRegistry) -> Result<(), ConnectorError> {
@@ -191,20 +204,30 @@ impl EachActivation for Sum {
     }
 }
 
-fn binding() -> ProcessFunctionDescriptor {
+pub(super) fn binding() -> ProcessFunctionDescriptor {
     let mut binding = descriptor();
     binding.timer_names.clear();
     binding.output_schema = Arc::clone(&binding.input_schema);
     binding
 }
 
-async fn database(
+pub(super) async fn database(
+    path: &std::path::Path,
+    probe: &Arc<Probe>,
+    delivery: DeliveryGuarantee,
+) -> Arc<LaminarDB> {
+    let db = database_without_source(path, probe, delivery).await;
+    db.execute(EVENTS).await.unwrap();
+    db
+}
+
+pub(super) async fn database_without_source(
     path: &std::path::Path,
     probe: &Arc<Probe>,
     delivery: DeliveryGuarantee,
 ) -> Arc<LaminarDB> {
     let probe = Arc::clone(probe);
-    let db = LaminarDB::builder()
+    LaminarDB::builder()
         .source_idle_timeout(Duration::from_millis(1))
         .pipeline_batch_window(Duration::from_millis(50))
         .pipeline_drain_budget_ns(10_000_000)
@@ -217,18 +240,10 @@ async fn database(
         .register_connector(move |registry| probe.register(registry))
         .build()
         .await
-        .unwrap();
-    db.execute(&format!(
-        "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
-         ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
-         FROM \"{SOURCE}\""
-    ))
-    .await
-    .unwrap();
-    db
+        .unwrap()
 }
 
-async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
+pub(super) async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
     received_rows(portal, 1).await[0]
         .column(1)
         .as_any()
@@ -237,7 +252,7 @@ async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
         .value(0)
 }
 
-async fn register(db: &LaminarDB, probe: &Arc<Probe>) -> Result<(), DbError> {
+pub(super) async fn register(db: &LaminarDB, probe: &Arc<Probe>) -> Result<(), DbError> {
     db.register_native_process_function(
         "activity",
         "events",
@@ -419,21 +434,14 @@ async fn a_changed_handler_continues_the_committed_state() {
         state_schema: rename_state(&upgraded.state_schema),
         ..upgraded.clone()
     };
-    let other_output = ProcessFunctionDescriptor {
-        named_outputs: vec![alerts()],
-        ..upgraded.clone()
-    };
-    for changed in [other_state, other_output] {
-        let refused = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
-        let handler = Arc::clone(&handler) as _;
-        refused
-            .register_native_process_function("activity", "events", changed, handler)
-            .await
-            .unwrap();
-        let error = refused.start().await.unwrap_err();
-        assert!(error.to_string().contains("identity"), "{error}");
-        let _ = refused.shutdown().await;
-    }
+    let refused = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
+    refused
+        .register_native_process_function("activity", "events", other_state, handler.clone())
+        .await
+        .unwrap();
+    let error = refused.start().await.unwrap_err();
+    assert!(error.to_string().contains("identity"), "{error}");
+    let _ = refused.shutdown().await;
 
     let second = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
     second
