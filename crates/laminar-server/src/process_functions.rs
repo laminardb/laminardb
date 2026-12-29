@@ -432,12 +432,12 @@ mod tests {
         std::fs::create_dir(&input_dir).unwrap();
         std::fs::create_dir(&output_dir).unwrap();
         let input_path = input_dir.display().to_string().replace('\\', "/");
-        config.process_functions[0].source_sql = format!(
+        config.process_functions[0].source_sql = Some(format!(
             "CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, \
              ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
              FROM FILES ('path' = '{input_path}', 'glob_pattern' = '*.json', \
              'stabilisation_delay' = '100ms') FORMAT JSON"
-        );
+        ));
         let mut sink_properties = toml::Table::new();
         sink_properties.insert(
             "path".into(),

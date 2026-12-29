@@ -5,14 +5,15 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-/// `[[process_function]]` binds one SQL source to a Python process manifest.
+/// `[[process_function]]` binds a source or a stream to a Python process manifest.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessFunctionConfig {
+    /// The source or, on a single node, the stream that the function reads.
     pub source: String,
     pub output: String,
-    /// One `CREATE SOURCE` statement, installed before its process invocation DDL.
-    pub source_sql: String,
+    /// One `CREATE SOURCE` statement for `source`, when nothing else in the configuration defines it.
+    pub source_sql: Option<String>,
     pub manifest: PathBuf,
     /// Makes the server run the worker itself.
     pub handler_file: Option<PathBuf>,

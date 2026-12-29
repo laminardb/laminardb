@@ -1,6 +1,6 @@
-//! The column whose watermark orders a stream's rows, derived per operator: declared by a source,
-//! forwarded by stateless projections, row transforms and `UNION ALL`, carried through interval
-//! joins and closed windows.
+//! The column whose watermark orders a stream's rows, derived per operator: declared by a source or
+//! by a process function for its output, forwarded by stateless projections, row transforms and
+//! `UNION ALL`, carried through interval joins and closed windows.
 
 use std::time::Duration;
 
@@ -15,7 +15,8 @@ use super::{ChangelogKind, StreamProperties};
 
 /// A stream carries at most one event-time column. For a derived column,
 /// `max_out_of_orderness` is how far the stream's frontier trails its inputs' frontiers; it is
-/// `None` when any input's watermark is unbounded.
+/// `None` when any input's watermark is unbounded, and for the output of a process function, which
+/// only plans of a single node read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EventTime {
     pub(crate) column: String,
@@ -29,6 +30,8 @@ pub(crate) struct EventTime {
 pub(crate) enum EventTimeOrigin {
     /// A source's declared watermark column.
     Source,
+    /// The declared event-time column of a process function's output.
+    ProcessFunction,
     /// An interval join's time column of the side present on every output row.
     IntervalJoin(JoinSide),
     /// A closed `TUMBLE` or `HOP` window's boundary marker.

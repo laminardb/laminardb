@@ -1,0 +1,334 @@
+{
+  "pipeline": {
+    "canonical_version": 8,
+    "state_abi_version": 9,
+    "partitioning_abi_version": 2,
+    "state_layout": "vnode",
+    "vnode_count": 256,
+    "delivery_guarantee": "best-effort",
+    "source_idle_timeout_ms": null,
+    "event_time_max_future_skew_ms": 300000,
+    "sources": [
+      {
+        "name": "events",
+        "catalog_generation": 1,
+        "connector_type": "catalog-bridge",
+        "options": {},
+        "input_mode": "append_only",
+        "row_positions": "unavailable",
+        "schema": {
+          "fields": [
+            {
+              "name": "account",
+              "nullable": false,
+              "data_type": "Utf8",
+              "metadata": {}
+            },
+            {
+              "name": "amount",
+              "nullable": false,
+              "data_type": "Int64",
+              "metadata": {}
+            },
+            {
+              "name": "ts",
+              "nullable": false,
+              "data_type": "Timestamp(µs)",
+              "metadata": {}
+            }
+          ],
+          "metadata": {}
+        },
+        "primary_key": [],
+        "watermark_column": "ts",
+        "max_out_of_orderness_ms": 1,
+        "processing_time": false
+      }
+    ],
+    "streams": [
+      {
+        "name": "forwarded",
+        "catalog_generation": 1,
+        "query_sql": "SELECT account, amount, ts FROM activity_alerts WHERE amount > 0",
+        "emit_clause": "None",
+        "window_config": "None",
+        "order_config": "None",
+        "join_config": "None",
+        "incremental": false,
+        "subscription_output": null,
+        "subscription_retention_bytes": 0,
+        "exchange": {
+          "inputs": [
+            {
+              "port": "input",
+              "upstream": "activity_alerts",
+              "exchange": {
+                "kind": "forward"
+              }
+            }
+          ],
+          "distribution": {
+            "kind": "arbitrary"
+          },
+          "changelog": "append_only"
+        }
+      },
+      {
+        "name": "keyed",
+        "catalog_generation": 1,
+        "query_sql": "SELECT account, COUNT(*) AS n FROM activity GROUP BY account",
+        "emit_clause": "None",
+        "window_config": "None",
+        "order_config": "None",
+        "join_config": "None",
+        "incremental": false,
+        "subscription_output": {
+          "distribution": {
+            "kind": "vnode_partitioned",
+            "key_expressions_fingerprint": [
+              136,
+              249,
+              11,
+              217,
+              239,
+              201,
+              86,
+              250,
+              158,
+              69,
+              86,
+              218,
+              190,
+              36,
+              182,
+              34,
+              21,
+              181,
+              187,
+              108,
+              253,
+              67,
+              78,
+              137,
+              105,
+              8,
+              199,
+              19,
+              13,
+              89,
+              164,
+              26
+            ],
+            "partition_abi": 2,
+            "vnode_count": 256
+          },
+          "query_fingerprint": [
+            200,
+            179,
+            159,
+            218,
+            44,
+            11,
+            77,
+            58,
+            162,
+            184,
+            79,
+            46,
+            169,
+            5,
+            29,
+            7,
+            187,
+            120,
+            234,
+            72,
+            223,
+            149,
+            125,
+            134,
+            0,
+            76,
+            84,
+            100,
+            7,
+            122,
+            119,
+            110
+          ],
+          "canonical_query": "SELECT account, COUNT(*) AS n FROM activity GROUP BY account",
+          "changelog_mode": "full_partition_snapshot"
+        },
+        "subscription_retention_bytes": 0,
+        "exchange": {
+          "inputs": [
+            {
+              "port": "input",
+              "upstream": "activity",
+              "exchange": {
+                "kind": "repartition",
+                "key": [
+                  {
+                    "kind": "column",
+                    "name": "account",
+                    "data_type": "Utf8"
+                  }
+                ]
+              }
+            }
+          ],
+          "distribution": {
+            "kind": "hash",
+            "key": [
+              {
+                "kind": "column",
+                "name": "account",
+                "data_type": "Utf8"
+              }
+            ]
+          },
+          "changelog": "running_state"
+        }
+      },
+      {
+        "name": "merged",
+        "catalog_generation": 1,
+        "query_sql": "SELECT account, amount, ts FROM events UNION ALL SELECT account, amount, ts FROM activity_alerts",
+        "emit_clause": "None",
+        "window_config": "None",
+        "order_config": "None",
+        "join_config": "None",
+        "incremental": false,
+        "subscription_output": null,
+        "subscription_retention_bytes": 0,
+        "exchange": {
+          "inputs": [
+            {
+              "port": "input",
+              "upstream": "activity_alerts",
+              "exchange": {
+                "kind": "forward"
+              }
+            },
+            {
+              "port": "input",
+              "upstream": "events",
+              "exchange": {
+                "kind": "forward"
+              }
+            }
+          ],
+          "distribution": {
+            "kind": "arbitrary"
+          },
+          "changelog": "append_only"
+        }
+      },
+      {
+        "name": "recent",
+        "catalog_generation": 1,
+        "query_sql": "SELECT account, total, ts FROM activity",
+        "emit_clause": "None",
+        "window_config": "None",
+        "order_config": "None",
+        "join_config": "None",
+        "incremental": false,
+        "subscription_output": null,
+        "subscription_retention_bytes": 0,
+        "exchange": {
+          "inputs": [
+            {
+              "port": "input",
+              "upstream": "activity",
+              "exchange": {
+                "kind": "forward"
+              }
+            }
+          ],
+          "distribution": {
+            "kind": "arbitrary"
+          },
+          "changelog": "append_only"
+        }
+      },
+      {
+        "name": "tumbling",
+        "catalog_generation": 1,
+        "query_sql": "SELECT account, COUNT(*) AS n FROM activity GROUP BY account, TUMBLE(ts, INTERVAL '1' MINUTE)",
+        "emit_clause": "Some(OnWindowClose)",
+        "window_config": "Some(WindowOperatorConfig { window_type: Tumbling, time_column: \"ts\", size: 60s, slide: None, gap: None, offset_ms: 0, allowed_lateness: 0ns, emit_strategy: OnWindowClose, late_data_side_output: None })",
+        "order_config": "None",
+        "join_config": "None",
+        "incremental": false,
+        "subscription_output": null,
+        "subscription_retention_bytes": 0,
+        "exchange": {
+          "inputs": [
+            {
+              "port": "input",
+              "upstream": "activity",
+              "exchange": {
+                "kind": "repartition",
+                "key": [
+                  {
+                    "kind": "column",
+                    "name": "account",
+                    "data_type": "Utf8"
+                  }
+                ]
+              }
+            }
+          ],
+          "distribution": {
+            "kind": "hash",
+            "key": [
+              {
+                "kind": "column",
+                "name": "account",
+                "data_type": "Utf8"
+              }
+            ]
+          },
+          "changelog": "append_only"
+        }
+      }
+    ],
+    "process_functions": [
+      {
+        "output_name": "activity",
+        "source_name": "events",
+        "state_contract_sha256": "dfdc7f3cd80b828ef75fc31612b8657bc6fe3191a57cdf5c0549b3ab57643f92",
+        "read_side_outputs": {
+          "activity_alerts": "568ffc39d5ae00f02759a04126011676a523d3b725f20db2d6251d57cac109f0"
+        }
+      }
+    ],
+    "tables": [],
+    "sinks": []
+  },
+  "stream_output_schemas": {
+    "forwarded": [
+      "account: Utf8 NOT NULL",
+      "amount: Int64 NOT NULL",
+      "ts: Timestamp(µs) NOT NULL"
+    ],
+    "keyed": [
+      "account: Utf8 NOT NULL",
+      "n: Int64 NOT NULL"
+    ],
+    "merged": [
+      "account: Utf8 NOT NULL",
+      "amount: Int64 NOT NULL",
+      "ts: Timestamp(µs) NOT NULL"
+    ],
+    "recent": [
+      "account: Utf8 NOT NULL",
+      "total: Int64 NOT NULL",
+      "ts: Timestamp(µs) NOT NULL"
+    ],
+    "tumbling": [
+      "account: Utf8 NOT NULL",
+      "n: Int64 NOT NULL"
+    ]
+  }
+}

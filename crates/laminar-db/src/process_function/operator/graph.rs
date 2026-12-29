@@ -534,7 +534,10 @@ impl ProcessFunctionOperator {
         };
         #[cfg(feature = "process-remote")]
         if matches!(&self.handler, ProcessHandler::Remote(_)) {
-            self.process_remote(rows, frontier, &mut output)?;
+            #[cfg(feature = "cluster")]
+            self.require_execution_current()?;
+            self.process_remote(rows, frontier, &mut output)
+                .map_err(|error| halt_unless_recoverable(error, "process worker step failed"))?;
             return self.finish_output(output);
         }
         self.apply_native_step(rows, frontier, &mut output)

@@ -503,7 +503,7 @@ pub(crate) fn build_graph(
     graph
         .add_process_function(&ProcessFunctionRegistration {
             output_name: "activity".into(),
-            source_name: "events".into(),
+            input_name: "events".into(),
             descriptor,
             handler: ProcessHandler::Native(handler),
         })
@@ -831,7 +831,7 @@ async fn same_function_identity_in_two_pipelines_has_independent_state() {
     graph
         .add_process_function(&ProcessFunctionRegistration {
             output_name: "other_activity".into(),
-            source_name: "events".into(),
+            input_name: "events".into(),
             descriptor: second,
             handler: ProcessHandler::Native(Arc::new(AccountActivity)),
         })
@@ -2671,7 +2671,7 @@ pub(crate) mod remote_pipeline {
         graph
             .add_process_function(&ProcessFunctionRegistration {
                 output_name: "activity".into(),
-                source_name: "events".into(),
+                input_name: "events".into(),
                 descriptor: binding,
                 handler: ProcessHandler::Remote(client),
             })
@@ -3351,7 +3351,7 @@ def handle(call):
             graph
                 .add_process_function(&ProcessFunctionRegistration {
                     output_name: output.into(),
-                    source_name: source.into(),
+                    input_name: source.into(),
                     descriptor: binding.clone(),
                     handler: ProcessHandler::Remote(Arc::clone(&client)),
                 })

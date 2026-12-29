@@ -37,7 +37,7 @@ impl LaminarDB {
                 |event_time| format!("carries '{}'", event_time.column),
             );
             return Err(DbError::InvalidOperation(format!(
-                "{side} interval join input '{input}' must carry an event-time watermark on '{time_column}' but {found}: a source that declares it, or an append-only stream that carries it (a projection that forwards it unchanged, an interval join, or a closed window)"
+                "{side} interval join input '{input}' must carry an event-time watermark on '{time_column}' but {found}: a source that declares it, or an append-only stream that carries it (a projection that forwards it unchanged, an interval join, a closed window, or on one node the output of a process function)"
             )));
         }
         Ok(())
@@ -56,6 +56,12 @@ impl LaminarDB {
             return Ok(());
         };
         for input in crate::sql_analysis::extract_table_references(query_sql) {
+            let output = self.connector_manager.lock().process_output(&input);
+            if output.is_some_and(|output| output.is_dead_letter()) {
+                return Err(DbError::InvalidOperation(format!(
+                    "window '{object_name}' cannot window over '{input}': dead letters are not in event-time order"
+                )));
+            }
             let carried = self.input_event_time(&input).await?;
             let windowed = self
                 .connector_manager
@@ -87,11 +93,12 @@ impl LaminarDB {
         Ok(())
     }
 
-    /// The event time an input carries for a consumer that orders by it: a source's declared
-    /// watermark, or the event time of an append-only stream.
+    /// The event time an input carries for a consumer that orders by it: what a source or a process
+    /// function declares, or the event time of an append-only stream.
     pub(crate) async fn input_event_time(&self, input: &str) -> Result<Option<EventTime>, DbError> {
-        if let Some(source) = self.catalog.get_source(input) {
-            return Ok(crate::exchange_plan::source_event_time(&source));
+        let declared = self.declared_event_times().remove(input);
+        if declared.is_some() || self.catalog.get_source(input).is_some() {
+            return Ok(declared);
         }
         let resolved = self.resolve_catalog_stream_outputs(None).await?;
         Ok(resolved

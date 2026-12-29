@@ -226,7 +226,7 @@ Use `/ready` for readiness and alerting, and `GET /api/v1/pipeline/status` for t
 | `POST /api/v1/sql` | Run SQL; see [HTTP SQL](#http-sql). |
 | `GET /api/v1/sources`, `/sinks`, `/streams`, `/streams/{name}`, `/mvs` | The catalogue. |
 | `GET /api/v1/connectors` | Every connector in this build with its options, defaults and descriptions. |
-| `GET /api/v1/graph` | Lineage: nodes and edges between sources, streams and sinks. |
+| `GET /api/v1/graph` | Lineage: nodes and edges between sources, streams, process functions and sinks. |
 | `GET /api/v1/process-functions` | Process functions bound at startup. |
 | `POST /api/v1/checkpoint` | Take a checkpoint now. |
 | `GET /api/v1/cluster/checkpoints` | Checkpoint status (in both modes, despite the path). |

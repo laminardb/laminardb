@@ -7,11 +7,9 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::pipeline_identity::{canonical_value, PipelineIdentityContext, PipelineRegistrations};
+use crate::process_function::named_output_tests::register_triage;
 
-const GOLDEN: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/upgrade/pipeline_identity.json"
-);
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/upgrade");
 const BLESS: &str = "LAMINAR_BLESS_UPGRADE_GOLDEN";
 
 const CORPUS: &[&str] = &[
@@ -47,11 +45,19 @@ const CORPUS: &[&str] = &[
     "CREATE STREAM over_changes AS SELECT total, COUNT(*) AS keys FROM changes GROUP BY total",
 ];
 
-async fn actual() -> Value {
-    let db = LaminarDB::open().unwrap();
-    for statement in CORPUS {
-        db.execute(statement).await.unwrap();
-    }
+/// Streams over the outputs of a process function, which reads the source.
+const PROCESS_CORPUS: &[&str] = &[
+    "CREATE STREAM forwarded AS SELECT account, amount, ts FROM activity_alerts WHERE amount > 0",
+    "CREATE STREAM keyed AS SELECT account, COUNT(*) AS n FROM activity GROUP BY account",
+    "CREATE STREAM tumbling AS SELECT account, COUNT(*) AS n FROM activity \
+     GROUP BY account, TUMBLE(ts, INTERVAL '1' MINUTE) EMIT ON WINDOW CLOSE",
+    "CREATE STREAM merged AS SELECT account, amount, ts FROM events \
+     UNION ALL SELECT account, amount, ts FROM activity_alerts",
+    "CREATE MATERIALIZED VIEW recent AS SELECT account, total, ts FROM activity \
+     WITH (retention = '100 rows')",
+];
+
+async fn identity_and_output_schemas(db: &LaminarDB) -> Value {
     let outputs = db.cluster_stream_outputs().await.unwrap();
     let manager = db.connector_manager.lock();
     let pipeline = canonical_value(&PipelineIdentityContext::new(
@@ -63,7 +69,8 @@ async fn actual() -> Value {
             manager.sinks().values(),
             manager.streams().values(),
             manager.tables().values(),
-        ),
+        )
+        .with_process_functions(manager.process_functions().values()),
         &outputs.exchange_plan,
         db.checkpoint_key_groups().get(),
     ))
@@ -82,19 +89,44 @@ async fn actual() -> Value {
     json!({ "pipeline": pipeline, "stream_output_schemas": schemas })
 }
 
-#[tokio::test]
-async fn pipeline_identity_and_output_schemas_match_the_recorded_baseline() {
-    let actual = actual().await;
+async fn assert_matches_the_recorded_baseline(db: &LaminarDB, fixture: &str) {
+    let actual = identity_and_output_schemas(db).await;
     let rendered = format!("{}\n", serde_json::to_string_pretty(&actual).unwrap());
+    let golden = format!("{FIXTURES}/{fixture}");
     if std::env::var_os(BLESS).is_some() {
-        std::fs::write(GOLDEN, rendered).unwrap();
+        std::fs::write(golden, rendered).unwrap();
         return;
     }
-    let expected = std::fs::read_to_string(GOLDEN).unwrap();
+    let expected = std::fs::read_to_string(golden).unwrap();
     assert_eq!(
         serde_json::to_string_pretty(&serde_json::from_str::<Value>(&expected).unwrap()).unwrap(),
         rendered.trim_end(),
         "a checkpoint written before this change would be refused; re-bless with {BLESS}=1 only \
          for an intended identity or output-schema change"
     );
+}
+
+#[tokio::test]
+async fn pipeline_identity_and_output_schemas_match_the_recorded_baseline() {
+    let db = LaminarDB::open().unwrap();
+    for statement in CORPUS {
+        db.execute(statement).await.unwrap();
+    }
+    assert_matches_the_recorded_baseline(&db, "pipeline_identity.json").await;
+}
+
+#[tokio::test]
+async fn the_identity_of_a_pipeline_with_a_process_function_matches_the_recorded_baseline() {
+    let db = LaminarDB::open().unwrap();
+    db.execute(
+        "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+         ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '1' MILLISECOND)",
+    )
+    .await
+    .unwrap();
+    register_triage(&db, "activity", "events").await.unwrap();
+    for statement in PROCESS_CORPUS {
+        db.execute(statement).await.unwrap();
+    }
+    assert_matches_the_recorded_baseline(&db, "process_function_identity.json").await;
 }

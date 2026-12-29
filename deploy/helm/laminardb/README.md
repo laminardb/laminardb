@@ -386,6 +386,9 @@ helm install my-laminardb laminardb/laminardb -f values.yaml \
   --set-file 'processFunctions[0].manifest=handler.manifest.json'
 ```
 
+`sourceSql` creates the source. Leave it out when `source` names an entry of `sources` or, outside a
+cluster, an entry of `pipelines` or the `output` of another function.
+
 A worker that takes no more calls fails its liveness probe, and Kubernetes restarts it within about
 two minutes. Until then the pipeline keeps recovering from its last checkpoint. When a cluster node
 cannot reach its worker for 3 minutes, its server exits and the other nodes take over its keys. It
@@ -507,7 +510,7 @@ Every value is in [`values.yaml`](values.yaml). The main ones:
 | `laminardb.cluster.discovery.seeds` | `[]` | Empty generates one seed per replica from the headless Service. |
 | `laminardb.cluster.discovery.advertiseHost` | `""` | Empty uses the pod's headless-Service DNS name. Leave it empty. |
 | `sources`, `lookups`, `pipelines`, `sinks` | `[]` | Rendered into `[[source]]`, `[[lookup]]`, `[[pipeline]]` and `[[sink]]` sections. A lookup `strategy` is `replicated` or `on-demand`. The chart does not render `[[lookup.schema]]`, which the server requires, so a lookup given in `lookups` cannot start: define lookups in `laminardb.configOverride` or with `CREATE LOOKUP TABLE` through the SQL API. A pipeline has only `name` and `sql`; `parallelism` is ignored. |
-| `processFunctions` | `[]` | Python process functions, each with `output`, `source`, `sourceSql`, `manifest` and `image`, and optionally `handlerFile` (`handler.py`), `maxInFlight` (2), `timeout` (`15s`), `resources`, `env` and `envFrom` (see [Python process functions](#python-process-functions)). |
+| `processFunctions` | `[]` | Python process functions, each with `output`, `source`, `manifest` and `image`, and optionally `sourceSql`, `handlerFile` (`handler.py`), `maxInFlight` (2), `timeout` (`15s`), `resources`, `env` and `envFrom` (see [Python process functions](#python-process-functions)). |
 | `service.type` | `ClusterIP` | |
 | `service.httpPort` | `8080` | Service port for HTTP. |
 | `service.pgPort` | `5432` | Service port for pgwire. |

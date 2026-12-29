@@ -184,14 +184,16 @@ impl<'a> PipelineRegistrations<'a> {
         self
     }
 
-    /// The name of everything that a stream or a sink reads directly.
-    fn query_and_sink_inputs(&self) -> FxHashSet<String> {
+    /// The name of everything that a stream, a process function or a sink reads directly.
+    fn consumed_names(&self) -> FxHashSet<String> {
         let queries = self
             .streams
             .values()
             .flat_map(|stream| stream.input_names());
+        let functions = self.process_functions.values();
+        let functions = functions.map(|function| function.input_name.clone());
         let sinks = self.sinks.values().map(|sink| sink.input.clone());
-        queries.chain(sinks).collect()
+        queries.chain(functions).chain(sinks).collect()
     }
 }
 
@@ -428,14 +430,14 @@ fn canonical_streams(
 fn canonical_processes(
     registrations: &PipelineRegistrations<'_>,
 ) -> Result<Vec<CanonicalProcess>, DbError> {
-    let inputs = LazyCell::new(|| registrations.query_and_sink_inputs());
+    let inputs = LazyCell::new(|| registrations.consumed_names());
     let mut functions = registrations
         .process_functions
         .values()
         .map(|registration| {
             Ok(CanonicalProcess {
                 output_name: registration.output_name.clone(),
-                source_name: registration.source_name.clone(),
+                source_name: registration.input_name.clone(),
                 state_contract_sha256: registration.descriptor.state_contract_sha256()?,
                 read_side_outputs: registration
                     .side_outputs()

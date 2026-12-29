@@ -76,6 +76,7 @@ async fn topology_migration_keeps_the_state_of_a_process_function() {
     deliver(&probe, ("a", 3, 1_000), 3);
     deliver(&probe, ("a", 5, 11 * SECOND_US), 4);
     wait_until(|| totals(&received(&probe, "totals")) == [100, 107, 100, 112]).await;
+    wait_until(|| letters(&received(&probe, "letters")).len() == 2).await;
     let failed_timer = Letter {
         error: Some("tick failed".into()),
         timer: Some("tick".into()),

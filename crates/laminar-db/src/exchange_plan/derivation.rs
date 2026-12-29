@@ -24,7 +24,8 @@ use crate::sql_analysis::{unaliased, ProjectionFilterInfo};
 
 /// Derive the plan of every stream from the logical plans schema resolution built for it.
 /// `changelog` names every changelog-carrying source and stream; `reference_tables` are lookup
-/// inputs, not ports. Any other input that is not a stream is a source.
+/// inputs, not ports. Any other input that is not a stream is a source or an output of a process
+/// function, with the event time that `declared_event_times` holds for it.
 ///
 /// # Errors
 /// Returns [`ExchangePlanError::Cycle`] when streams read each other's output, or
@@ -35,11 +36,11 @@ pub(crate) async fn derive(
     logical_plans: &HashMap<String, LogicalPlan>,
     reference_tables: &FxHashSet<String>,
     changelog: &FxHashSet<String>,
-    source_event_time: &FxHashMap<String, EventTime>,
+    declared_event_times: &FxHashMap<String, EventTime>,
 ) -> Result<ExchangePlan, ExchangePlanError> {
     let mut plan = ExchangePlan {
         streams: BTreeMap::new(),
-        sources: source_event_time.clone(),
+        declared_event_times: declared_event_times.clone(),
     };
     for registration in dependency_order(streams)? {
         let logical = logical_plans.get(&registration.name);

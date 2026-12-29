@@ -110,7 +110,7 @@ own admitted paths. Feature flags and checkpoints alone do not give exactly-once
 ## Stateful process functions
 
 Embedded databases can register a trusted native Rust handler, or a Rust or Python worker on the
-same machine, before `start()`. Each function consumes one append-only event-time source and
+same machine, before `start()`. Each function consumes one append-only event-time source or stream and
 uses engine-owned keyed state and timers.
 
 A `NativeProcessFunction` gets a `ProcessCall`: up to `max_batch_rows` rows of any number of keys, or
@@ -124,6 +124,12 @@ The descriptor's `named_outputs` declare up to 16 outputs besides the main one, 
 schema. A function that is registered for the stream `activity` publishes its named output `alerts` as
 the stream `activity_alerts`, which sinks, views, queries and subscriptions read like any other. The
 streams of a function are created and dropped with its main one.
+
+Outside a cluster a function can stand anywhere in a pipeline: it can read a stream or the output of
+another function, and windows, interval joins, `UNION ALL` and views can order by the event time of
+its outputs. [Process functions in a pipeline](../../docs/SQL_REFERENCE.md#process-functions-in-a-pipeline)
+has the rules. The input schema must have the columns of the stream in their order. Declare a column
+nullable where the stream's column is nullable.
 
 `AtLeastOnce` and `ExactlyOnce` delivery need checkpoints on durable storage, a durable sink if one
 is configured, and an append-only connector source that can be replayed from a checkpoint, such as

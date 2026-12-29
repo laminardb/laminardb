@@ -409,19 +409,19 @@ Each structured table becomes one SQL statement, so anything here can also be wr
 
 ### [[process_function]] {#process-functions}
 
-Binds one source to a Python process function with engine-owned keyed state and timers. At most
-32 entries. At-least-once needs a connector source that can be replayed, such as Kafka, and
-exactly-once also a source and sinks that are certified for it. In a cluster every node needs the
+Binds a source or a stream to a Python process function with engine-owned keyed state and timers. At
+most 32 entries. At-least-once needs connector sources that can be replayed, such as Kafka, and
+exactly-once also sources and sinks that are certified for it. In a cluster every node needs the
 same entry and runs the function for the keys it owns. A topology change beside a function keeps its
-state and timers, but cannot drop the function or its source.
+state and timers, but cannot drop the function or what it reads.
 The server runs the Python worker and restarts it (`handler_file`), or connects to one that you run
 and restart beside it (`endpoint`). It sends the calls of a lost worker to the next one.
 
 | Key | Default | Description |
 |---|---|---|
-| `source` | required | Source the function reads. |
+| `source` | required | What the function reads: a source, or outside a cluster also an append-only stream that carries the function's event-time column, such as a `[[pipeline]]` or the output of another function. In a cluster only one function can read a source. |
 | `output` | required | Output stream name, which a `[[sink]]` may read. |
-| `source_sql` | required | One `CREATE SOURCE` statement for `source`. |
+| `source_sql` | none | One `CREATE SOURCE` statement for `source`. Leave it out when a `[[source]]`, a `[[pipeline]]`, another function or, outside a cluster, `sql` defines it. `sql` runs last, so what reads the outputs of such a function belongs in `sql` too. |
 | `manifest` | required | Process manifest path, relative to the configuration file. `laminardb-process build handler.py` writes it. |
 | `handler_file` | none | Python file that the manifest was built from. The server runs it in a worker of its own. Set this or `endpoint`. |
 | `python` | `"python"` | Interpreter for `handler_file`. |

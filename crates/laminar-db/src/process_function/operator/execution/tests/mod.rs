@@ -183,7 +183,7 @@ impl Fixture {
         graph
             .add_process_function(&ProcessFunctionRegistration {
                 output_name: "activity".into(),
-                source_name: "events".into(),
+                input_name: "events".into(),
                 descriptor: binding,
                 handler,
             })

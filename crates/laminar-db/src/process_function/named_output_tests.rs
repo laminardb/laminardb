@@ -240,13 +240,17 @@ async fn triage_database() -> Arc<LaminarDB> {
     )
     .await
     .unwrap();
-    register_triage(&db).await.unwrap();
+    register_triage(&db, "activity", "events").await.unwrap();
     db
 }
 
-async fn register_triage(db: &LaminarDB) -> Result<(), DbError> {
+pub(crate) async fn register_triage(
+    db: &LaminarDB,
+    output: &str,
+    input: &str,
+) -> Result<(), DbError> {
     let handler = Arc::new(Triage);
-    db.register_native_process_function("activity", "events", triage_descriptor(), handler)
+    db.register_native_process_function(output, input, triage_descriptor(), handler)
         .await
 }
 
@@ -397,7 +401,7 @@ async fn the_outputs_of_a_function_are_dropped_together() {
     assert!(stream_names(&db).is_empty());
     assert!(db.process_functions().is_empty());
 
-    register_triage(&db).await.unwrap();
+    register_triage(&db, "activity", "events").await.unwrap();
     db.execute("DROP STREAM activity").await.unwrap();
     assert!(stream_names(&db).is_empty());
 
@@ -426,12 +430,14 @@ async fn a_function_whose_output_name_is_taken_registers_nothing() {
         .await
         .unwrap();
     }
-    register_triage(&db).await.unwrap_err();
+    register_triage(&db, "activity", "events")
+        .await
+        .unwrap_err();
     assert!(db.process_functions().is_empty());
     assert!(stream_names(&db).is_empty());
     db.execute("DROP SOURCE activity_dead_letter")
         .await
         .unwrap();
-    register_triage(&db).await.unwrap();
+    register_triage(&db, "activity", "events").await.unwrap();
     assert_eq!(stream_names(&db).len(), 3);
 }
