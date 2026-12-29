@@ -83,10 +83,12 @@ impl SchemaRegistry {
 }
 
 /// The id in a row that follows the registry's five-byte header. Avro writes a `long` as a zigzag
-/// varint, which doubles an id.
+/// varint, which doubles an id and is odd for a negative number.
 fn avro_id(payload: &[u8]) -> u64 {
     let varint = payload[5..].iter().rev();
-    varint.fold(0, |value, byte| value << 7 | u64::from(byte & 0x7f)) >> 1
+    let zigzag = varint.fold(0, |value, byte| value << 7 | u64::from(byte & 0x7f));
+    assert_eq!(zigzag % 2, 0, "sink output carries a negative id");
+    zigzag / 2
 }
 
 pub(crate) fn commit_topic(topic: &str) -> String {

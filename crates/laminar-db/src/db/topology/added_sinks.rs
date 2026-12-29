@@ -1,6 +1,6 @@
 //! Destinations of the sinks that a change adds, checked while the parent topology still runs.
 
-use futures::future::join_all;
+use futures::future::try_join_all;
 use laminar_core::cluster::control::{CatalogObjectKind, TopologyError};
 
 use super::planning::CompiledTopology;
@@ -11,9 +11,8 @@ impl CompiledTopology {
     /// its Commit, where a refusal would hold the whole cluster.
     pub(super) async fn check_added_sinks(&self) -> Result<(), DbError> {
         let added = self.validation.objects.iter().filter(|o| is_new_sink(o));
-        // Every check runs to its end: a Kafka client dropped in the middle of one blocks its worker.
-        let checks = join_all(added.map(|sink| self.check_sink(&sink.name))).await;
-        checks.into_iter().collect()
+        try_join_all(added.map(|sink| self.check_sink(&sink.name))).await?;
+        Ok(())
     }
 
     async fn check_sink(&self, name: &str) -> Result<(), DbError> {

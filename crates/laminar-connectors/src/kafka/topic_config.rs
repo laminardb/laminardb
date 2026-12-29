@@ -25,11 +25,21 @@ pub(crate) async fn describe_topic(
         ConnectorError::ConnectionFailed(format!("create Kafka admin client: {error}"))
     })?;
     let options = AdminOptions::new().request_timeout(Some(timeout));
-    let described = admin
-        .describe_configs([&ResourceSpecifier::Topic(topic)], &options)
-        .await;
-    // The admin client owns librdkafka threads; drop it off the async worker.
-    drop(tokio::task::spawn_blocking(move || drop(admin)));
+    let name = topic.to_owned();
+    // Dropping the admin client joins its threads. The task does that off the async workers, also
+    // when the caller gives up during the lookup.
+    let lookup = tokio::spawn(async move {
+        let described = admin
+            .describe_configs([&ResourceSpecifier::Topic(&name)], &options)
+            .await;
+        drop(tokio::task::spawn_blocking(move || drop(admin)));
+        described
+    });
+    let described = lookup.await.map_err(|error| {
+        ConnectorError::Internal(format!(
+            "Kafka configuration lookup for topic '{topic}' failed: {error}"
+        ))
+    })?;
     let resources = described.map_err(|error| {
         ConnectorError::ConnectionFailed(format!(
             "describe Kafka topic '{topic}' configuration: {error}"
