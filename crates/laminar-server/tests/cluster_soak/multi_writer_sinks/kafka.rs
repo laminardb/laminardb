@@ -54,6 +54,8 @@ impl KafkaExactlyOnce {
     }
 }
 
+const SCHEMA_ID: u8 = 1;
+
 /// A schema registry in which every subject holds a record of one `long`, the `id`.
 pub(super) struct SchemaRegistry {
     url: String,
@@ -69,7 +71,7 @@ impl SchemaRegistry {
         let address = listener.local_addr().expect("schema registry address");
         let row = r#"{"type":"record","name":"row","fields":[{"name":"id","type":"long"}]}"#;
         let latest =
-            serde_json::json!({"id": 1, "version": 1, "schemaType": "AVRO", "schema": row});
+            serde_json::json!({"id": SCHEMA_ID, "version": 1, "schemaType": "AVRO", "schema": row});
         let subjects = axum::Router::new().fallback(move || async move { axum::Json(latest) });
         runtime.spawn(async move { axum::serve(listener, subjects).await });
         Self {
@@ -79,11 +81,18 @@ impl SchemaRegistry {
     }
 }
 
-/// The id in a row that follows the registry's five-byte header. Avro writes a `long` as a zigzag
-/// varint, which doubles an id and is odd for a negative number.
+/// Avro writes a `long` as a zigzag varint, which doubles an id and is odd for a negative number.
 fn avro_id(payload: &[u8]) -> u64 {
-    let varint = payload[5..].iter().rev();
-    let zigzag = varint.fold(0, |value, byte| value << 7 | u64::from(byte & 0x7f));
+    let varint = payload
+        .strip_prefix(&[0, 0, 0, 0, SCHEMA_ID])
+        .expect("an Avro row begins with its schema id");
+    let (last, rest) = varint.split_last().expect("an Avro row holds an id");
+    assert!(
+        rest.len() < 9 && *last < 0x80 && rest.iter().all(|byte| *byte >= 0x80),
+        "an Avro row holds one id and nothing else: {payload:?}"
+    );
+    let bytes = varint.iter().rev();
+    let zigzag = bytes.fold(0, |value, byte| value << 7 | u64::from(byte & 0x7f));
     assert_eq!(zigzag % 2, 0, "sink output carries a negative id");
     zigzag / 2
 }

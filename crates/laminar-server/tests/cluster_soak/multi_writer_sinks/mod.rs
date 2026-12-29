@@ -93,8 +93,8 @@ use laminar_core::cluster::control::{
 use super::{
     assert_running_nodes, cluster_kafka_partition_count, kafka_create_topic,
     scoped_soak_storage_url, soak_run_id, wait_for, wait_for_converged_durable_checkpoint,
-    wait_until, DurableCheckpointStatus, JoinDelivery, Node, ResolvedExecutable, NODES,
-    SOAK_PRODUCER_MAX_IN_FLIGHT,
+    wait_until, BoundedHttpAuthorization, DurableCheckpointStatus, JoinDelivery, Node,
+    ResolvedExecutable, NODES, SOAK_HTTP_OPERATION_TIMEOUT, SOAK_PRODUCER_MAX_IN_FLIGHT,
 };
 
 const SINK: &str = "sink_out";
@@ -745,17 +745,20 @@ fn topology_request(statements: Vec<String>) -> (TopologyOperationId, String) {
     (request.operation_id, body)
 }
 
+fn operation_path(operation: TopologyOperationId) -> String {
+    format!("{OPERATIONS_PATH}/{}", operation.get())
+}
+
 /// One topology operation's durable status, read through `node`'s public API.
 fn operation_status(
     node: &Node,
     operation: TopologyOperationId,
 ) -> Option<TopologyAdmissionStatus> {
-    let path = format!("{OPERATIONS_PATH}/{}", operation.get());
-    serde_json::from_str(&node.http_get(&path)?).ok()
+    serde_json::from_str(&node.http_get(&operation_path(operation))?).ok()
 }
 
 /// Recreating the running exactly-once sink on the target of the `into` clause must be refused
-/// before the cluster stops for it.
+/// before the cluster stops for it, and leave no record.
 fn assert_recreation_refused(nodes: &[Node], settings: &SoakSettings, into: &str) {
     let (operation, body) = topology_request(vec![
         format!("DROP SINK {SINK}"),
@@ -773,7 +776,28 @@ fn assert_recreation_refused(nodes: &[Node], settings: &SoakSettings, into: &str
             status == 422 && response.contains("under a new name")
         },
     );
-    assert!(operation_status(&nodes[0], operation).is_none());
+    let record = operation_path(operation);
+    wait_for(
+        "the refused recreation to have no record",
+        settings.recovery_ceiling,
+        || {
+            let Ok(response) = nodes[0].bounded_http_get(
+                &record,
+                64 * 1_024,
+                Instant::now() + SOAK_HTTP_OPERATION_TIMEOUT,
+                BoundedHttpAuthorization::ConsoleBearer,
+            ) else {
+                return false;
+            };
+            assert_ne!(
+                response.status,
+                200,
+                "soak: the refused recreation left a record: {}",
+                String::from_utf8_lossy(&response.body)
+            );
+            response.status == 404
+        },
+    );
 }
 
 /// Apply `statements` as the first topology migration of the cluster, through the public API, and
