@@ -816,6 +816,7 @@ fn write_handler(dir: &Path, handler: &str, topics: &Topics) -> PathBuf {
             DataType::Int64,
             true,
         )])),
+        added_state_columns: Vec::new(),
         timer_names: vec!["tick".into()],
         limits: ProcessFunctionLimits::default(),
         named_outputs: Vec::new(),

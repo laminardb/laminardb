@@ -77,6 +77,9 @@ class ProcessFunction(ABC):
     output_schema: ClassVar[pa.Schema]
     state_schema: ClassVar[pa.Schema]
     """What the engine keeps for each key. Every column is nullable."""
+    added_state_columns: ClassVar[Sequence[str]] = ()
+    """The columns at the end of ``state_schema`` that a later version of the function added. They are
+    null in state from before them. Keep them here for as long as the state lives."""
     key_columns: ClassVar[Sequence[str]]
     """The input column that rows are keyed by. The engine takes one, of type ``utf8``."""
     event_time_column: ClassVar[str]
@@ -123,6 +126,11 @@ def check_contract(function: type[ProcessFunction]) -> None:
                     pa.timestamp("us"))
     if len(function.state_schema) == 0 or not all(field.nullable for field in function.state_schema):
         raise ValueError("state_schema needs at least one column, and all of them nullable")
+    added = list(function.added_state_columns)
+    if isinstance(function.added_state_columns, str) or len(added) >= len(function.state_schema) \
+            or function.state_schema.names[len(function.state_schema) - len(added):] != added:
+        raise ValueError("added_state_columns must name the last columns of state_schema in their order, "
+                         "and not all of them")
     if isinstance(function.timer_names, str) or len(set(function.timer_names)) != len(function.timer_names) \
             or not all(function.timer_names):
         raise ValueError("timer_names must be a sequence of different names")

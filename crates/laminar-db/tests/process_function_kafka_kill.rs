@@ -128,6 +128,7 @@ fn descriptor() -> ProcessFunctionDescriptor {
             DataType::Int64,
             true,
         )])),
+        added_state_columns: Vec::new(),
         timer_names: vec!["close".into()],
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::DeadLetter,

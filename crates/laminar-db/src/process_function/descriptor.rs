@@ -12,10 +12,11 @@ use super::{
 };
 use crate::error::DbError;
 
-/// Latest version of the canonical manifest, which a function with named outputs or dead letters has.
+/// Latest version of the canonical manifest, which a function with named outputs, dead letters or
+/// added state columns has.
 pub const MANIFEST_VERSION: u32 = 3;
 /// The version of every other function, which the workers of release 0.47 can read.
-const ONE_OUTPUT_MANIFEST_VERSION: u32 = 2;
+const FIRST_MANIFEST_VERSION: u32 = 2;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// Version of the worker protocol in `proto/process_worker.proto`.
 const PROTOCOL_VERSION: u32 = 2;
@@ -49,6 +50,8 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "drops_late_rows")]
     late_row_policy: LateRowPolicy,
     state_schema: Vec<CanonicalField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    added_state_columns: Vec<String>,
     timer_names: Vec<String>,
     limits: ProcessFunctionLimits,
 }
@@ -96,6 +99,7 @@ struct StateContract<'a> {
     partitioning_abi: u16,
     event_time_column: &'a str,
     output_event_time_column: &'a str,
+    /// Without the added columns, which a stored frame may lack.
     state_schema: Vec<CanonicalField>,
     state_codec_version: u32,
 }
@@ -131,6 +135,7 @@ impl Manifest {
             record_error_policy: descriptor.record_error_policy,
             late_row_policy: descriptor.late_row_policy,
             state_schema: canonical_fields(&descriptor.state_schema)?,
+            added_state_columns: descriptor.added_state_columns.clone(),
             timer_names: descriptor.timer_names.clone(),
             limits: descriptor.limits,
         })
@@ -174,6 +179,7 @@ impl Manifest {
             event_time_column: self.event_time_column,
             output_event_time_column: self.output_event_time_column,
             state_schema: schema_from_canonical_fields(self.state_schema)?,
+            added_state_columns: self.added_state_columns,
             timer_names: self.timer_names,
             limits: self.limits,
             named_outputs: self
@@ -187,7 +193,7 @@ impl Manifest {
         if self.version != descriptor.manifest_version() {
             return Err(DbError::InvalidOperation(format!(
                 "a process manifest has version {MANIFEST_VERSION} exactly when its function has \
-                 named outputs or dead letters"
+                 named outputs, dead letters or added state columns"
             )));
         }
         super::operator::validate_descriptor(&descriptor)?;
@@ -199,8 +205,11 @@ impl ProcessFunctionDescriptor {
     /// Version of the manifest that [`Self::to_manifest_json`] writes.
     #[must_use]
     pub fn manifest_version(&self) -> u32 {
-        if self.named_outputs.is_empty() && !self.writes_dead_letters() {
-            ONE_OUTPUT_MANIFEST_VERSION
+        if self.named_outputs.is_empty()
+            && !self.writes_dead_letters()
+            && self.added_state_columns.is_empty()
+        {
+            FIRST_MANIFEST_VERSION
         } else {
             MANIFEST_VERSION
         }
@@ -239,10 +248,10 @@ impl ProcessFunctionDescriptor {
             DbError::InvalidOperation(format!("decode process manifest: {error}"))
         };
         let ManifestVersion { version } = serde_json::from_slice(bytes).map_err(decode_error)?;
-        if !(ONE_OUTPUT_MANIFEST_VERSION..=MANIFEST_VERSION).contains(&version) {
+        if !(FIRST_MANIFEST_VERSION..=MANIFEST_VERSION).contains(&version) {
             return Err(DbError::Unsupported(format!(
                 "process manifest version {version} is not supported; this release reads versions \
-                 {ONE_OUTPUT_MANIFEST_VERSION} and {MANIFEST_VERSION}"
+                 {FIRST_MANIFEST_VERSION} and {MANIFEST_VERSION}"
             )));
         }
         serde_json::from_slice::<Manifest>(bytes)
@@ -250,7 +259,15 @@ impl ProcessFunctionDescriptor {
             .into_descriptor()
     }
 
+    /// How many columns of the state every stored frame has.
+    pub(super) fn first_state_columns(&self) -> usize {
+        let columns = self.state_schema.fields().len();
+        columns.saturating_sub(self.added_state_columns.len())
+    }
+
     pub(crate) fn state_contract_sha256(&self) -> Result<String, DbError> {
+        let mut state_schema = canonical_fields(&self.state_schema)?;
+        state_schema.truncate(self.first_state_columns());
         canonical_json_sha256(&StateContract {
             function_id: &self.function_id,
             pipeline_state_id: &self.pipeline_state_id,
@@ -260,7 +277,7 @@ impl ProcessFunctionDescriptor {
             partitioning_abi: PARTITIONING_ABI_VERSION,
             event_time_column: &self.event_time_column,
             output_event_time_column: &self.output_event_time_column,
-            state_schema: canonical_fields(&self.state_schema)?,
+            state_schema,
             state_codec_version: STATE_CODEC_VERSION,
         })
         .map_err(|error| {

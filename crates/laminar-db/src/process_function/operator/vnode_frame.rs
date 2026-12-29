@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
-    AsArray, Int64Array, Int64Builder, ListArray, RecordBatch, StringBuilder, StructArray,
+    new_null_array, AsArray, Int64Array, Int64Builder, ListArray, RecordBatch, StringBuilder,
+    StructArray,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{ArrowNativeType, Int64Type};
@@ -88,6 +89,8 @@ pub(super) fn frame_schema(state_schema: &Schema) -> SchemaRef {
 pub(super) struct VnodeFrameCodec<'a> {
     pub(super) keys: &'a PartitionKeyCodecV1,
     pub(super) state: &'a RowCodec,
+    /// How many of the state's columns every frame has; the others were added later.
+    pub(super) first_state_columns: usize,
     pub(super) input: &'a RowCodec,
     pub(super) schema: &'a SchemaRef,
 }
@@ -225,10 +228,52 @@ impl VnodeFrameCodec<'_> {
         }
         let batch =
             deserialize_batch_stream(&frame.keys_ipc).map_err(|error| decode_error(&error))?;
-        if *batch.schema_ref() != schema {
-            return Err(decode_error(&"unexpected key columns"));
+        if *batch.schema_ref() == schema {
+            return self.keys_from_batch(&batch);
         }
+        let batch = self
+            .with_added_state_columns(&batch, schema)
+            .map_err(|error| decode_error(&error))?;
         self.keys_from_batch(&batch)
+    }
+
+    /// The keys of a frame from before a state column was added, with nulls in that column.
+    fn with_added_state_columns(
+        &self,
+        batch: &RecordBatch,
+        schema: SchemaRef,
+    ) -> Result<RecordBatch, ArrowError> {
+        let declared = self.state.schema().fields();
+        let state = batch
+            .column_by_name("state")
+            .and_then(|column| column.as_struct_opt())
+            .ok_or_else(|| ArrowError::SchemaError("the frame has no state columns".into()))?;
+        if let Some(column) = state
+            .fields()
+            .iter()
+            .find(|column| !declared.iter().any(|field| field == *column))
+        {
+            return Err(ArrowError::SchemaError(format!(
+                "the checkpoint holds the state column '{}' of type {}, which this version of the \
+                 function does not have; a new version can add columns, but not remove or change \
+                 them",
+                column.name(),
+                column.data_type()
+            )));
+        }
+        let stored = state.num_columns();
+        if stored < self.first_state_columns || state.fields()[..] != declared[..stored] {
+            return Err(ArrowError::SchemaError(
+                "the frame lacks a state column that was not added later".into(),
+            ));
+        }
+        let added = declared[stored..]
+            .iter()
+            .map(|field| new_null_array(field.data_type(), batch.num_rows()));
+        let state = state.columns().iter().cloned().chain(added).collect();
+        let mut columns = batch.columns().to_vec();
+        columns[1] = Arc::new(StructArray::try_new(declared.clone(), state, None)?);
+        RecordBatch::try_new(schema, columns)
     }
 
     fn keys_from_batch(&self, batch: &RecordBatch) -> Result<DecodedKeys, DbError> {
@@ -360,6 +405,7 @@ mod tests {
     struct Fixture {
         keys: PartitionKeyCodecV1,
         state: RowCodec,
+        first_state_columns: usize,
         input: RowCodec,
         schema: SchemaRef,
     }
@@ -382,6 +428,7 @@ mod tests {
         fn with_state_columns(columns: Vec<Field>) -> Self {
             let state_schema = Arc::new(Schema::new(columns));
             Self {
+                first_state_columns: state_schema.fields().len(),
                 keys: PartitionKeyCodecV1::try_new([DataType::Utf8]).unwrap(),
                 schema: frame_schema(&state_schema),
                 state: RowCodec::new(state_schema).unwrap(),
@@ -397,8 +444,19 @@ mod tests {
             VnodeFrameCodec {
                 keys: &self.keys,
                 state: &self.state,
+                first_state_columns: self.first_state_columns,
                 input: &self.input,
                 schema: &self.schema,
+            }
+        }
+
+        /// The next version of the function, with a column more.
+        fn with_added_column(&self, column: Field) -> Self {
+            let mut columns = self.state.schema().fields().to_vec();
+            columns.push(Arc::new(column));
+            Self {
+                first_state_columns: self.first_state_columns,
+                ..Self::with_state_columns(columns.iter().map(|c| c.as_ref().clone()).collect())
             }
         }
 
@@ -534,6 +592,74 @@ mod tests {
             assert_eq!(state, kept.state.get(key).unwrap_or(&NO_STATE));
         }
         assert_eq!(keys.waiting, kept.waiting);
+    }
+
+    #[test]
+    fn a_column_added_after_a_frame_was_written_is_null_in_it() {
+        let fixture = Fixture::new();
+        let waiting = fixture.waiting(&[("a", &[(1, Some(1))]), ("ключ", &[(0, None)])]);
+        let state = recorded_state(&fixture);
+        let stored = VnodeKeys { state, waiting };
+        let next = fixture.with_added_column(Field::new("risk", DataType::Decimal128(38, 9), true));
+        let after = next.with_added_column(Field::new("note", DataType::Utf8, true));
+        let frames = [
+            FRAME_0_47_0.to_vec(),
+            fixture.codec().encode(3, &stored, usize::MAX).unwrap(),
+        ];
+        for (frame, stored) in frames
+            .iter()
+            .zip([without_waiting_rows(recorded_state(&fixture)), stored])
+        {
+            for version in [&next, &after] {
+                let keys = version.codec().decode(3, frame, usize::MAX).unwrap();
+                assert_eq!(keys.waiting, stored.waiting);
+                for (key, state) in &keys.state {
+                    let kept = stored.state.get(key).unwrap_or(&NO_STATE);
+                    assert_eq!(state.timers, kept.timers);
+                    assert_eq!(state.is_empty(), kept.is_empty());
+                    let columns = |codec: &RowCodec, value: &Vec<u8>| {
+                        codec.columns(std::iter::once(value.as_slice())).unwrap()
+                    };
+                    let restored = columns(&version.state, &state.value);
+                    let (first, added) = restored.columns().split_at(2);
+                    assert_eq!(first, columns(&fixture.state, &kept.value).columns());
+                    assert!(added.iter().all(|column| column.is_null(0)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_with_a_column_that_the_function_lacks_or_changed_is_refused() {
+        let first = Fixture::new();
+        let risk = |data_type| first.with_added_column(Field::new("risk", data_type, true));
+        let next = risk(DataType::Int64);
+        let state = next.key("a");
+        let state = FxHashMap::from_iter([(
+            state,
+            KeyState {
+                value: Vec::new(),
+                timers: KeyTimers::from([("tick".into(), 1)]),
+            },
+        )]);
+        let keys = without_waiting_rows(state);
+        let frame = next.codec().encode(3, &keys, usize::MAX).unwrap();
+        for other in [&first, &risk(DataType::Utf8)] {
+            let error = other.codec().decode(3, &frame, usize::MAX).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("holds the state column 'risk' of type Int64"),
+                "{error}"
+            );
+        }
+        let never_without_risk = Fixture {
+            first_state_columns: 3,
+            ..risk(DataType::Int64)
+        };
+        let codec = never_without_risk.codec();
+        let error = codec.decode(3, FRAME_0_47_0, usize::MAX).err().unwrap();
+        assert!(error.to_string().contains("was not added later"), "{error}");
     }
 
     #[test]

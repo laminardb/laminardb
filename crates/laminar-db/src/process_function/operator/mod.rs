@@ -257,6 +257,7 @@ impl ProcessFunctionOperator {
         VnodeFrameCodec {
             keys: &self.key_codec,
             state: &self.state_codec,
+            first_state_columns: self.descriptor.first_state_columns(),
             input: &self.input_codec,
             schema: &self.frame_schema,
         }
@@ -351,6 +352,20 @@ pub(super) fn validate_descriptor(
     if state_fields.is_empty() || state_fields.iter().any(|field| !field.is_nullable()) {
         return Err(DbError::InvalidOperation(
             "a process function needs at least one state column, and all of them nullable".into(),
+        ));
+    }
+    let added = &descriptor.added_state_columns;
+    let first_columns = state_fields.len().saturating_sub(added.len());
+    if first_columns == 0
+        || !state_fields[first_columns..]
+            .iter()
+            .map(|field| field.name())
+            .eq(added)
+    {
+        return Err(DbError::InvalidOperation(
+            "added_state_columns must name the last columns of state_schema in their order, and \
+             not all of them"
+                .into(),
         ));
     }
     if descriptor.function_id.is_empty()

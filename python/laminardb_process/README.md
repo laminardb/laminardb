@@ -141,6 +141,7 @@ A handler is a subclass of `ProcessFunction`. Its attributes are the contract:
 | `function_id`, `pipeline_state_id` | Who owns the state. A new version keeps both, and two pipelines need different `pipeline_state_id`s |
 | `input_schema` | The columns of the source, with their types and `nullable=False` where the source says `NOT NULL` |
 | `output_schema`, `state_schema` | The columns of the output stream, and those kept for each key. All state columns are nullable |
+| `added_state_columns` | The state columns that [a later version](#changing-a-handler) added. Default: none |
 | `key_columns` | The one input column to key by, a `utf8` column that is not nullable |
 | `event_time_column`, `output_event_time_column` | A `timestamp("us")` column in UTC that is not nullable |
 | `named_outputs` | [Further outputs](#more-than-one-output) by their names. Default: none |
@@ -408,13 +409,29 @@ same, and so must the named outputs and whether the function writes dead letters
 them, start with a new checkpoint location.
 
 The new version may change the name of the class, `limits`, `timer_names` and, within that rule,
-`record_error_policy` and `late_row_policy`. The
-database refuses to start when the stored state is above the new limits, or when a stored timer has a
-name that `timer_names` no longer lists. To retire a periodic timer, first deploy a
+`record_error_policy` and `late_row_policy`. It may also [add state columns](#adding-state-columns).
+The database refuses to start when the stored state is above the new limits, or when a stored timer
+has a name that `timer_names` no longer lists. To retire a periodic timer, first deploy a
 version that lists it but no longer sets it, and remove the name once the last one has fired.
 
 Imported modules and installed packages are not part of the digest. Pin them in the image or the
 virtual environment that the worker runs in.
+
+### Adding state columns
+
+Put a new column at the end of `state_schema` and name it in `added_state_columns`:
+
+```python
+class RunningTotal(ProcessFunction):
+    state_schema = pa.schema([pa.field("total", pa.int64()), pa.field("largest", pa.int64())])
+    added_state_columns = ("largest",)
+```
+
+`largest` is null in state that an earlier version saved, so the handler decides what that means.
+Keep the name in `added_state_columns` for as long as the state lives, and put the columns of later
+versions after it. A column cannot be removed, renamed or given another type, and once the new version
+has saved a checkpoint, the earlier one no longer starts over that state. A manifest with added
+columns has version 3, which release 0.47 cannot read.
 
 ## Working on this package
 

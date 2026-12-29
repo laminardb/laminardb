@@ -36,9 +36,9 @@ fn contract(consistency: SourceConsistency) -> SourceContract {
     )
 }
 
-struct Probe {
+pub(super) struct Probe {
     contract: parking_lot::Mutex<SourceContract>,
-    available: AtomicU64,
+    pub(super) available: AtomicU64,
     starts: parking_lot::Mutex<Vec<u64>>,
     amounts: parking_lot::Mutex<Vec<i64>>,
     fail_second: AtomicBool,
@@ -49,18 +49,28 @@ struct Probe {
 
 impl Probe {
     fn new(consistency: SourceConsistency) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::with_batches(
+            consistency,
+            vec![
+                input_batch(&[("a", 60, 100_000)]),
+                input_batch(&[("a", 50, 100_050)]),
+            ],
+        ))
+    }
+
+    pub(super) fn with_batches(
+        consistency: SourceConsistency,
+        batches: Vec<arrow::array::RecordBatch>,
+    ) -> Self {
+        Self {
             contract: parking_lot::Mutex::new(contract(consistency)),
             available: AtomicU64::new(0),
             starts: parking_lot::Mutex::new(Vec::new()),
             amounts: parking_lot::Mutex::new(Vec::new()),
             fail_second: AtomicBool::new(false),
             last_poll: None,
-            batches: vec![
-                input_batch(&[("a", 60, 100_000)]),
-                input_batch(&[("a", 50, 100_050)]),
-            ],
-        })
+            batches,
+        }
     }
 
     fn register(self: &Arc<Self>, registry: &ConnectorRegistry) -> Result<(), ConnectorError> {
@@ -191,14 +201,14 @@ impl EachActivation for Sum {
     }
 }
 
-fn binding() -> ProcessFunctionDescriptor {
+pub(super) fn binding() -> ProcessFunctionDescriptor {
     let mut binding = descriptor();
     binding.timer_names.clear();
     binding.output_schema = Arc::clone(&binding.input_schema);
     binding
 }
 
-async fn database(
+pub(super) async fn database(
     path: &std::path::Path,
     probe: &Arc<Probe>,
     delivery: DeliveryGuarantee,
