@@ -50,6 +50,22 @@ async fn a_function_registered_before_its_source_is_published_with_it() {
 }
 
 #[tokio::test]
+async fn dropping_another_object_with_the_name_of_a_waiting_function_keeps_the_function() {
+    let directory = tempfile::tempdir().unwrap();
+    let probe = three_rows();
+    let checkpointed =
+        database_without_source(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
+    for db in [checkpointed, LaminarDB::open().unwrap()] {
+        register(&db, &probe).await.unwrap();
+        db.execute("CREATE SOURCE activity (id BIGINT)")
+            .await
+            .unwrap();
+        db.execute("DROP SOURCE activity").await.unwrap();
+        assert_eq!(db.process_functions().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_source_that_a_registered_function_cannot_read_is_not_created() {
     let directory = tempfile::tempdir().unwrap();
     let probe = three_rows();

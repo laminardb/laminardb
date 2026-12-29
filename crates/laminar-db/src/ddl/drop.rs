@@ -222,8 +222,8 @@ impl LaminarDB {
     /// The streams besides the main one of the process function that publishes `name`.
     fn process_side_outputs(&self, name: &str) -> Vec<String> {
         let manager = self.connector_manager.lock();
-        let function = manager.process_functions().get(name);
-        let outputs = function
+        let outputs = manager
+            .process_function_publishing(name)
             .into_iter()
             .flat_map(crate::process_function::ProcessFunctionRegistration::side_outputs);
         outputs.map(|output| output.name).collect()
@@ -300,7 +300,7 @@ impl LaminarDB {
         let manager = self.connector_manager.lock();
         let dependents = direct_dependents.iter().map(|target| target.name.as_str());
         let mut dropped = std::iter::once(name).chain(dependents);
-        match dropped.find(|name| manager.process_functions().contains_key(*name)) {
+        match dropped.find(|name| manager.process_function_publishing(name).is_some()) {
             Some(function) => Err(DbError::Unsupported(format!(
                 "process function '{function}' cannot be dropped while checkpoints hold its state; \
                  that needs a new checkpoint location"
@@ -405,10 +405,16 @@ impl LaminarDB {
         context: &str,
     ) -> Result<(), DbError> {
         for target in targets {
+            let publishing = {
+                let manager = self.connector_manager.lock();
+                manager.process_function_publishing(&target.name).is_some()
+            };
             self.rollback_catalog_create(&target.name, target.kind, context)?;
-            self.connector_manager
-                .lock()
-                .unregister_process_function(&target.name);
+            if publishing {
+                self.connector_manager
+                    .lock()
+                    .unregister_process_function(&target.name);
+            }
         }
         Ok(())
     }

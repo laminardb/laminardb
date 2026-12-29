@@ -412,6 +412,17 @@ impl ConnectorManager {
         self.process_streams.get(stream).map(String::as_str)
     }
 
+    /// The process function whose main output is the stream `name`. A function that waits for its
+    /// source publishes nothing, and another object can have that name.
+    pub(crate) fn process_function_publishing(
+        &self,
+        name: &str,
+    ) -> Option<&crate::process_function::ProcessFunctionRegistration> {
+        self.process_function_of(name)
+            .filter(|main_output| *main_output == name)
+            .and_then(|main_output| self.process_functions.get(main_output))
+    }
+
     /// What a stream of a process function reads: the source, for the main output, or the main
     /// output, for each other one.
     #[cfg(feature = "cluster")]
