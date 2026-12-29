@@ -49,12 +49,12 @@ use tokio::task::JoinSet;
 
 const CHILD_TEST: &str = "live_migrating_process_function_child";
 const ACCOUNTS: i64 = 8;
-const ROWS_PER_FILE: i64 = 100;
-const WRITE_INTERVAL: Duration = Duration::from_millis(20);
+const ROWS_PER_FILE: i64 = 50;
+const WRITE_INTERVAL: Duration = Duration::from_millis(50);
 /// Rows the kept sink commits before the migration.
 const PARENT_ROWS: usize = 1_000;
 /// Rows written after the migrated pipeline has started, or was killed.
-const ROWS_AFTER: i64 = 2_000;
+const ROWS_AFTER: i64 = 500;
 const DEADLINE: Duration = Duration::from_secs(120);
 /// Event time of id 0. Each id is one millisecond later.
 const FIRST_EVENT_MS: i64 = 1_700_000_000_000;

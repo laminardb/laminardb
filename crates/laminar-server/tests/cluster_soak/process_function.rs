@@ -11,11 +11,12 @@
 //! next time it stays away until its node gives up, and the others must go on without that node. A
 //! node leaves on SIGTERM and rejoins while one input partition is silent past the idle timeout. A
 //! node that then starts with a new handler must be refused beside the running ones, and all nodes
-//! must continue with it after a full stop. At the end each account must have ticked for every
-//! second, up to the same last one, and that tick must hold every produced row once, although rows
-//! are replayed after a fault. A row sent behind the watermark must be counted and added to
-//! nothing, and no killed server may leave its worker behind. The gained sink's topic must hold
-//! every later tick, with the same last totals: they count the rows from before the change too.
+//! must continue with it after a full stop, although the stored state lacks a column of the new
+//! one. At the end each account must have ticked for every second, up to the same last one, and
+//! that tick must hold every produced row once, although rows are replayed after a fault. A row
+//! sent behind the watermark must be counted and added to nothing, and no killed server may leave
+//! its worker behind. The gained sink's topic must hold every later tick, with the same last
+//! totals: they count the rows from before the change too.
 //!
 //! Exactly-once, the topic must also hold the addition of every row and every tick once only, and a
 //! second leader is frozen while it publishes a checkpoint. There the function has two more outputs,
@@ -149,6 +150,25 @@ def _publish(accounts, totals, ticked, times, activations=None):
     return ActivationRows(pa.record_batch([accounts, totals, ticked, times], schema=OUTPUT), activations)
 "#;
 
+/// Appended to the handler, makes its second version, which also keeps the id of each account's last
+/// row.
+const SECOND_VERSION: &str = r#"
+
+from dataclasses import replace
+
+_first_version = handle
+
+
+def handle(call):
+    changes = _first_version(replace(call, state=call.state.select(["total"])))
+    if isinstance(call, DueTimers):
+        return changes
+    activations = changes.state.activations
+    ids = call.rows.column("id").take(pa.array(activations, pa.int64()))
+    states = pa.record_batch([changes.state.rows.column("total"), ids], schema=call.state.schema)
+    return replace(changes, state=ActivationRows(states, activations))
+"#;
+
 /// Whether a handler that has side outputs also writes the row to its samples.
 fn is_sample(id: i64) -> bool {
     id % 10 == 3
@@ -217,7 +237,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     let first_rows = topics.first_rows();
     let handler =
         format!("{HANDLER}\nHAS_SIDE_OUTPUTS = {has_side_outputs}\nFIRST_ROWS = {first_rows}\n");
-    let manifest = write_handler(dir.path(), &handler, &topics);
+    let manifest = write_handler(dir.path(), &handler, &[], &topics);
     let mut workers = start_workers(&manifest);
     let mut nodes = cluster_nodes(
         &executable,
@@ -248,6 +268,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         latest = kill_a_node(
             &mut nodes,
             &mut writer,
+            &manifest,
             round,
             &mut killed_followers,
             &settings,
@@ -260,13 +281,13 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         latest = kill_a_node(
             &mut nodes,
             &mut writer,
+            &manifest,
             round,
             &mut killed_followers,
             &settings,
             latest,
         );
     }
-    require_one_worker_per_node(&manifest);
     // Only debug builds compile the gates.
     if cfg!(debug_assertions) {
         let publishes =
@@ -288,8 +309,8 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         latest = give_up_on_a_sidecar(&mut nodes, &mut sidecars[0], &mut writer, &settings, latest);
     }
     latest = rescale_with_a_silent_partition(&mut nodes, &mut writer, &ticks, &settings, latest);
-    let second_version = format!("{handler}\n# The second version.\n");
-    write_handler(dir.path(), &second_version, &topics);
+    let second_version = format!("{handler}{SECOND_VERSION}");
+    write_handler(dir.path(), &second_version, &["last_id"], &topics);
     latest = upgrade_the_handler(&mut nodes, &mut workers, &mut writer, &settings, latest);
     require_one_worker_per_node(&manifest);
 
@@ -355,6 +376,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
 fn kill_a_node(
     nodes: &mut [Node],
     writer: &mut AccountWriter,
+    manifest: &Path,
     round: u64,
     killed_followers: &mut BTreeSet<usize>,
     settings: &SoakSettings,
@@ -370,6 +392,7 @@ fn kill_a_node(
         EVENTS_EMITTED,
         latest,
     );
+    require_one_worker_per_node(manifest);
     latest
 }
 
@@ -884,7 +907,12 @@ impl Topics {
 }
 
 /// Write the handler and its manifest; returns the manifest's path.
-fn write_handler(dir: &Path, handler: &str, topics: &Topics) -> PathBuf {
+fn write_handler(
+    dir: &Path,
+    handler: &str,
+    added_state_columns: &[&str],
+    topics: &Topics,
+) -> PathBuf {
     let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
     let input_schema = Arc::new(Schema::new(vec![
         Field::new("account", DataType::Utf8, false),
@@ -908,12 +936,16 @@ fn write_handler(dir: &Path, handler: &str, topics: &Topics) -> PathBuf {
         key_columns: vec!["account".into()],
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
-        state_schema: Arc::new(Schema::new(vec![Field::new(
-            "total",
-            DataType::Int64,
-            true,
-        )])),
-        added_state_columns: Vec::new(),
+        state_schema: Arc::new(Schema::new(
+            std::iter::once("total")
+                .chain(added_state_columns.iter().copied())
+                .map(|column| Field::new(column, DataType::Int64, true))
+                .collect::<Vec<_>>(),
+        )),
+        added_state_columns: added_state_columns
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         timer_names: vec!["tick".into()],
         limits: ProcessFunctionLimits::default(),
         named_outputs: Vec::new(),

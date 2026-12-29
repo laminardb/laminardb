@@ -83,6 +83,12 @@ async fn a_catalog_that_lacks_a_process_output_is_not_sealed() {
         assert!(error.contains("lacks output 'activity_alerts'"), "{error}");
         assert!(authority.manifest_store.load().await.unwrap().is_none());
     }
+    let mut removed_later = complete.clone();
+    removed_later.push(complete[alerts].replace("activity_alerts", "activity_removed"));
+    let refused = db.execute_cluster_bootstrap_batch(&removed_later).await;
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("activity_removed"), "{error}");
+    assert!(authority.manifest_store.load().await.unwrap().is_none());
     db.execute_cluster_bootstrap_batch(&complete).await.unwrap();
     db.shutdown().await.unwrap();
 }

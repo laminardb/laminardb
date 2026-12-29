@@ -66,7 +66,7 @@ async fn a_source_that_a_registered_function_cannot_read_is_not_created() {
 
 /// Dropping a source created before the function's makes the migration create that one again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_migration_that_creates_the_source_again_keeps_its_function() {
+async fn a_migration_keeps_the_function_and_can_create_its_source_again() {
     let directory = tempfile::tempdir().unwrap();
     let probe = three_rows();
     let delivery = DeliveryGuarantee::AtLeastOnce;
@@ -89,6 +89,15 @@ async fn a_migration_that_creates_the_source_again_keeps_its_function() {
     probe.available.store(1, Ordering::Release);
     assert_eq!(next_total(&mut portal).await, 60);
     assert!(db.checkpoint().await.unwrap().success);
+    for change in [
+        "DROP SOURCE events",
+        "DROP SOURCE events CASCADE",
+        "DROP STREAM activity CASCADE",
+    ] {
+        let refused = db.execute(change).await.unwrap_err().to_string();
+        let reason = "process function 'activity' cannot be dropped";
+        assert!(refused.contains(reason), "{change}: {refused}");
+    }
     db.execute("DROP SOURCE other").await.unwrap();
     let mut portal = subscribe(&db, "copy").await;
     probe.available.store(2, Ordering::Release);
