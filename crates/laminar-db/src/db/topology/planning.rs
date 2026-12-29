@@ -111,13 +111,6 @@ impl LaminarDB {
             )
             .into());
         }
-        if !self.connector_manager.lock().process_functions().is_empty() {
-            return Err(TopologyError::Unsupported(
-                "process bindings are immutable; catalog changes require a new checkpoint namespace"
-                    .into(),
-            )
-            .into());
-        }
         let _compiler = self
             .topology_validation_lock
             .try_lock()
@@ -307,12 +300,10 @@ impl LaminarDB {
         ));
         candidate.connector_registry = Arc::clone(&self.connector_registry);
         candidate.cluster_checkpoint_object_store = self.cluster_checkpoint_object_store();
-        for registration in self.connector_manager.lock().process_functions().values() {
-            candidate
-                .connector_manager
-                .lock()
-                .register_process_function(registration.clone());
-        }
+        candidate
+            .connector_manager
+            .lock()
+            .copy_process_functions(&self.connector_manager.lock());
         candidate.topology_planning_ownership_scope =
             Some(self.has_cluster_query_ownership_scope());
         *candidate.vnode_registry.lock() =
@@ -338,7 +329,8 @@ impl LaminarDB {
                 manager.sinks().values(),
                 manager.streams().values(),
                 manager.tables().values(),
-            ),
+            )
+            .with_process_functions(manager.process_functions().values()),
             &exchange_plan,
             vnode_count,
         ))
@@ -611,6 +603,9 @@ fn stream_references(
     manager: &crate::connector_manager::ConnectorManager,
     name: &str,
 ) -> Result<rustc_hash::FxHashSet<String>, DbError> {
+    if let Some(input) = manager.process_stream_input(name) {
+        return Ok(std::iter::once(input).collect());
+    }
     let stream = manager
         .streams()
         .get(name)

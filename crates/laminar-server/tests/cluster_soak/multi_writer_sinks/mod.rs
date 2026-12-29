@@ -601,7 +601,10 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
                     oracle.assert_running();
                 },
                 &settings,
-                &into,
+                vec![
+                    "CREATE STREAM sink_migrated AS SELECT id FROM sink_input".into(),
+                    format!("CREATE SINK {ADDED_SINK} FROM sink_migrated {into}"),
+                ],
             );
             let first_id = producer.enqueued();
             latest = checkpoints_after_cut(&mut nodes, &settings, cut);
@@ -773,19 +776,16 @@ fn assert_recreation_refused(nodes: &[Node], settings: &SoakSettings, into: &str
     assert!(operation_status(&nodes[0], operation).is_none());
 }
 
-/// Add a stream over the source and a sink over it, targeted by the `into` clause, through the
-/// public topology API, and wait until every node runs them. Returns the migration's cut, the
-/// parent topology's last checkpoint.
-fn migrate_topology(
+/// Apply `statements` as the first topology migration of the cluster, through the public API, and
+/// wait until every node runs it. Returns the migration's cut, the parent topology's last
+/// checkpoint.
+pub(super) fn migrate_topology(
     nodes: &mut [Node],
     live: &mut dyn FnMut(),
     settings: &SoakSettings,
-    into: &str,
+    statements: Vec<String>,
 ) -> DurableCheckpointStatus {
-    let (operation, body) = topology_request(vec![
-        "CREATE STREAM sink_migrated AS SELECT id FROM sink_input".into(),
-        format!("CREATE SINK {ADDED_SINK} FROM sink_migrated {into}"),
-    ]);
+    let (operation, body) = topology_request(statements);
     let target = TopologyVersion::BASELINE
         .successor()
         .expect("a successor topology version")
@@ -847,7 +847,7 @@ fn migrate_topology(
 
 /// Require two durable checkpoints after the migration's `cut`, the first two of the migrated
 /// topology.
-fn checkpoints_after_cut(
+pub(super) fn checkpoints_after_cut(
     nodes: &mut [Node],
     settings: &SoakSettings,
     cut: DurableCheckpointStatus,

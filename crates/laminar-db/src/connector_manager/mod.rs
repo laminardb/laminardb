@@ -392,14 +392,47 @@ impl ConnectorManager {
             .insert(registration.output_name.clone(), registration);
     }
 
+    /// Register the functions of `live`, whose definitions this database compiles.
+    pub(crate) fn copy_process_functions(&mut self, live: &Self) {
+        self.process_functions.clone_from(&live.process_functions);
+    }
+
     pub(crate) fn register_process_stream(&mut self, stream: &str, main_output: &str) {
         self.process_streams
             .insert(stream.into(), main_output.into());
     }
 
+    /// The streams of process functions that the catalog holds.
+    pub(crate) fn process_stream_names(&self) -> impl Iterator<Item = &String> {
+        self.process_streams.keys()
+    }
+
     /// The main output of the process function that publishes `stream`.
     pub(crate) fn process_function_of(&self, stream: &str) -> Option<&str> {
         self.process_streams.get(stream).map(String::as_str)
+    }
+
+    /// The process function whose main output is the stream `name`. A function that waits for its
+    /// source publishes nothing, and another object can have that name.
+    pub(crate) fn process_function_publishing(
+        &self,
+        name: &str,
+    ) -> Option<&crate::process_function::ProcessFunctionRegistration> {
+        self.process_function_of(name)
+            .filter(|main_output| *main_output == name)
+            .and_then(|main_output| self.process_functions.get(main_output))
+    }
+
+    /// What a stream of a process function reads: the source, for the main output, or the main
+    /// output, for each other one.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn process_stream_input(&self, stream: &str) -> Option<String> {
+        let main_output = self.process_function_of(stream)?;
+        if stream != main_output {
+            return Some(main_output.to_owned());
+        }
+        let function = self.process_functions.get(main_output)?;
+        Some(function.source_name.clone())
     }
 
     /// Bind the complete replayed inventory to its authoritative order and incarnations.
@@ -528,8 +561,12 @@ impl ConnectorManager {
         self.remove_ddl(name);
         let sql = self.streams.remove(name).is_some();
         let process = self.process_streams.remove(name).is_some();
-        self.process_functions.remove(name);
         sql || process
+    }
+
+    /// Forget the function whose main output is `main_output`, which was dropped.
+    pub(crate) fn unregister_process_function(&mut self, main_output: &str) {
+        self.process_functions.remove(main_output);
     }
 
     pub fn register_table(&mut self, reg: TableRegistration) {

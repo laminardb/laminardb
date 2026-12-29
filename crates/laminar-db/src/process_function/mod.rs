@@ -40,6 +40,8 @@ mod channel_replay_tests;
 #[cfg(test)]
 mod each_activation;
 #[cfg(test)]
+mod migration_tests;
+#[cfg(test)]
 pub(crate) mod named_output_tests;
 #[cfg(test)]
 mod replay_tests;
@@ -130,6 +132,10 @@ pub struct ProcessFunctionDescriptor {
     /// Columns of the state that the engine keeps for each key, all nullable. A key has state while
     /// one of them is not null.
     pub state_schema: SchemaRef,
+    /// The columns at the end of `state_schema` that were added after this state was first saved, in
+    /// their order there. A checkpoint from before a column holds null in it. Keep a column here
+    /// for as long as the state lives.
+    pub added_state_columns: Vec<String>,
     /// Names of supported event-time timers.
     pub timer_names: Vec<String>,
     /// Hard execution and retained-state limits.
@@ -222,5 +228,7 @@ pub struct ProcessFunctionInfo {
     pub descriptor: ProcessFunctionDescriptor,
 }
 
+#[cfg(test)]
+mod state_column_tests;
 #[cfg(test)]
 pub(crate) mod tests;

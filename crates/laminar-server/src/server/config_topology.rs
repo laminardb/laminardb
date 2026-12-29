@@ -16,8 +16,8 @@ struct ConfigDefinition {
     sql: String,
 }
 
-/// The definitions of the `[[source]]`, `[[lookup]]`, `[[pipeline]]` and `[[sink]]` sections and
-/// the `sql` field, in the order they are created.
+/// The definitions of the `[[source]]`, `[[process_function]]`, `[[lookup]]`, `[[pipeline]]` and
+/// `[[sink]]` sections and the `sql` field, in the order they are created.
 fn config_definitions(config: &ServerConfig) -> Result<Vec<ConfigDefinition>, ServerError> {
     let definition = |section, name: &str, sql| ConfigDefinition {
         section,
@@ -27,6 +27,13 @@ fn config_definitions(config: &ServerConfig) -> Result<Vec<ConfigDefinition>, Se
     let mut definitions = Vec::new();
     for source in &config.sources {
         definitions.push(definition("source", &source.name, source_to_ddl(source)));
+    }
+    for function in &config.process_functions {
+        definitions.push(definition(
+            "process source",
+            &function.source,
+            function.source_sql.clone(),
+        ));
     }
     for lookup in &config.lookups {
         definitions.push(definition("lookup", &lookup.name, lookup_to_ddl(lookup)?));
@@ -88,7 +95,7 @@ pub(crate) async fn apply_config_topology(
     execute_config_ddl(db, config, false).await
 }
 
-/// Execute DDL for all config sections (sources, lookups, pipelines, sinks, raw SQL).
+/// Execute the configuration's definitions, or seal them as the catalog of a new cluster.
 pub(crate) async fn execute_config_ddl(
     db: &LaminarDB,
     config: &ServerConfig,
@@ -97,23 +104,19 @@ pub(crate) async fn execute_config_ddl(
     let definitions = config_definitions(config)?;
     #[cfg(feature = "cluster")]
     if cluster_bootstrap {
-        let mut process_sql = Vec::new();
-        for process in &config.process_functions {
-            process_sql.push(process.source_sql.clone());
-            process_sql.extend(db.process_function_bootstrap_sql(&process.output).map_err(
-                |source| ServerError::Ddl {
+        let mut sql = Vec::new();
+        for definition in definitions {
+            sql.push(definition.sql);
+            let mut functions = config.process_functions.iter();
+            if let Some(function) = functions.find(|function| function.source == definition.name) {
+                let outputs = db.process_function_bootstrap_sql(&function.output);
+                sql.extend(outputs.map_err(|source| ServerError::Ddl {
                     section: "process binding".into(),
-                    name: process.output.clone(),
+                    name: function.output.clone(),
                     source: Box::new(source),
-                },
-            )?);
+                })?);
+            }
         }
-        let mut sql = definitions
-            .into_iter()
-            .map(|definition| definition.sql)
-            .collect::<Vec<_>>();
-        let after_sources = config.sources.len();
-        sql.splice(after_sources..after_sources, process_sql);
         db.execute_cluster_bootstrap_batch(&sql)
             .await
             .map_err(|source| ServerError::Ddl {

@@ -90,6 +90,19 @@ class HarnessTests(unittest.TestCase):
         harness.process_rows(rows(("a", 2)))
         self.assertIsNone(harness.state("a"))
 
+    def test_a_column_that_a_later_version_added_is_part_of_the_state(self):
+        class Later(Scripted):
+            state_schema = Scripted.state_schema.append(pa.field("largest", pa.int64()))
+            added_state_columns = ("largest",)
+
+        function = Later(on_rows=lambda call: Changes(state=ActivationRows(
+            pa.RecordBatch.from_pylist([{"seen": 1, "largest": None}], schema=Later.state_schema))))
+        harness = ProcessHarness(function)
+        harness.process_rows(rows(("a", 1)))
+        self.assertEqual(harness.state("a"), {"seen": 1, "largest": None})
+        harness.process_rows(rows(("a", 2)))
+        self.assertEqual(function.calls[1].state.to_pylist(), [{"seen": 1, "largest": None}])
+
     def test_large_input_takes_several_calls(self):
         class SmallCalls(Scripted):
             limits = Limits(max_batch_rows=2, max_input_rows=3)

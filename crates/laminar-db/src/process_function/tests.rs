@@ -79,6 +79,7 @@ pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
         state_schema: total_schema(),
+        added_state_columns: Vec::new(),
         timer_names: vec!["inactive".into()],
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,

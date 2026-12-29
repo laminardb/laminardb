@@ -168,6 +168,7 @@ fn running_total_descriptor(input_schema: Arc<Schema>) -> ProcessFunctionDescrip
         event_time_column: "ts".into(),
         output_event_time_column: "ts".into(),
         state_schema: state_schema(),
+        added_state_columns: Vec::new(),
         timer_names: Vec::new(),
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,

@@ -23,6 +23,12 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Process functions: `ProcessHarness.take_output` returns the rows of a named output and the dead
   letters in a unit test, and `GET /api/v1/process-functions` lists the streams of these outputs in
   `side_outputs`.
+- Process functions: a topology change keeps the state and the timers of every function, on one node
+  and in a cluster. Sources, views and sinks beside a function can be added and dropped while the
+  pipeline runs, and a single-node server with `config_topology = "migrate"` can start with
+  `[[process_function]]` sections. Such a change cannot drop a function or the source that it reads.
+- Process functions: a later version can add columns at the end of `state_schema`. It names them in
+  `added_state_columns`, and they are null in the state that an earlier version saved.
 - MongoDB sink: exactly-once delivery with every `write.mode` in embedded and single-node server
   mode, and with `insert` and `upsert` in cluster mode, where the leader publishes the documents of
   every node. The documents of a checkpoint are published after it commits, in a transaction that
@@ -45,11 +51,13 @@ of 0.47.0, which cannot read all of its state. The state continues.
   checkpoints (`timer_catch_up`), or makes a cluster recover. 0.47.0 reads the state that this release
   writes, except while such rows wait: to go back to it, let a checkpoint complete after the catch-up
   before you stop the pipeline.
-- Process functions: a manifest with named outputs or dead letters has version 3, which 0.47.0 does
-  not read. Every other manifest keeps version 2 and its digest, and the worker protocol is the same.
-  To add or remove an output, start the pipeline with a new checkpoint location.
-- Process functions, in Rust: `ProcessFunctionDescriptor` has `named_outputs` and `late_row_policy`,
-  `ProcessChanges` has `named_outputs`, and `ProcessFunctionInfo` has `side_output_names`.
+- Process functions: a manifest with named outputs, dead letters or added state columns has version 3,
+  which 0.47.0 does not read. Every other manifest keeps version 2 and its digest, and the worker
+  protocol is the same. On one node a later version can add, change or remove an output that nothing
+  reads. In a cluster, start the pipeline with a new checkpoint location for that.
+- Process functions, in Rust: `ProcessFunctionDescriptor` has `named_outputs`, `late_row_policy` and
+  `added_state_columns`, `ProcessChanges` has `named_outputs`, and `ProcessFunctionInfo` has
+  `side_output_names`. A function can be registered before its source is created.
   `LaminarDB::process_function_bootstrap_sql` returns a statement for each output.
 
 ### Removed

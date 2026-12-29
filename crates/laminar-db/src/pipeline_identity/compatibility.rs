@@ -37,6 +37,14 @@ pub(crate) fn compatibility_identities(
     for table in payload.tables.drain(..) {
         insert(&mut objects, &table.name, "table", &table)?;
     }
+    for function in context.registrations.process_functions.values() {
+        for output in function.output_streams() {
+            let definition = function.stream_ddl(&output)?;
+            insert(&mut objects, &output.name, "process stream", &definition)?;
+        }
+    }
+    // The payload holds which outputs are read, and a migration can change that.
+    payload.process_functions.clear();
     // Keeping the canonical payload with empty object lists automatically includes every global
     // ABI/config field. Adding an unrelated object cannot alter a preserved object's definition.
     Ok(PipelineCompatibilityIdentities {

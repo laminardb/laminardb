@@ -225,6 +225,7 @@ impl LaminarDB {
                 });
             }
         }
+        self.publish_process_functions_of(name)?;
 
         reservation.commit();
 

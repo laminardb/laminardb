@@ -131,11 +131,6 @@ impl LaminarDB {
                 )));
             }
             self.ensure_offline_topology_ddl_allowed("DROP PROCESS STREAM")?;
-            if self.config.checkpoint.is_some() {
-                return Err(DbError::Unsupported(
-                    "process stream removal requires a reset checkpoint namespace".into(),
-                ));
-            }
         }
         if !self.require_catalog_kind(&name_str, CatalogObjectKind::Stream, if_exists)? {
             return Ok(ExecuteResult::Ddl(DdlInfo {
@@ -227,8 +222,8 @@ impl LaminarDB {
     /// The streams besides the main one of the process function that publishes `name`.
     fn process_side_outputs(&self, name: &str) -> Vec<String> {
         let manager = self.connector_manager.lock();
-        let function = manager.process_functions().get(name);
-        let outputs = function
+        let outputs = manager
+            .process_function_publishing(name)
             .into_iter()
             .flat_map(crate::process_function::ProcessFunctionRegistration::side_outputs);
         outputs.map(|output| output.name).collect()
@@ -293,6 +288,27 @@ impl LaminarDB {
         Ok(targets)
     }
 
+    /// A function reads a source, so it is the dropped object or depends on it directly.
+    fn ensure_no_process_state_is_dropped(
+        &self,
+        name: &str,
+        direct_dependents: &[CatalogDropTarget],
+    ) -> Result<(), DbError> {
+        if !self.recovers_from_checkpoints() {
+            return Ok(());
+        }
+        let manager = self.connector_manager.lock();
+        let dependents = direct_dependents.iter().map(|target| target.name.as_str());
+        let mut dropped = std::iter::once(name).chain(dependents);
+        match dropped.find(|name| manager.process_function_publishing(name).is_some()) {
+            Some(function) => Err(DbError::Unsupported(format!(
+                "process function '{function}' cannot be dropped while checkpoints hold its state; \
+                 that needs a new checkpoint location"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn build_drop_plan(
         &self,
         name: &str,
@@ -317,6 +333,7 @@ impl LaminarDB {
 
         self.require_catalog_kind(name, expected, false)?;
         let direct = self.direct_dependents(name)?;
+        self.ensure_no_process_state_is_dropped(name, &direct)?;
         if !cascade && !direct.is_empty() {
             let names = direct
                 .iter()
@@ -388,7 +405,16 @@ impl LaminarDB {
         context: &str,
     ) -> Result<(), DbError> {
         for target in targets {
+            let publishing = {
+                let manager = self.connector_manager.lock();
+                manager.process_function_publishing(&target.name).is_some()
+            };
             self.rollback_catalog_create(&target.name, target.kind, context)?;
+            if publishing {
+                self.connector_manager
+                    .lock()
+                    .unregister_process_function(&target.name);
+            }
         }
         Ok(())
     }

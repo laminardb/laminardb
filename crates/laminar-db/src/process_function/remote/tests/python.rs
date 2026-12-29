@@ -167,6 +167,7 @@ async fn a_manifest_built_in_python_has_the_outputs_that_the_engine_publishes() 
         .arg(&manifest);
     assert!(build.status().await.unwrap().success());
     let descriptor = read_manifest(&manifest).unwrap();
+    assert_eq!(descriptor.added_state_columns, ["largest"]);
     assert_eq!(descriptor.record_error_policy, RecordErrorPolicy::Skip);
     assert_eq!(descriptor.late_row_policy, LateRowPolicy::DeadLetter);
     assert_eq!(descriptor.named_outputs[0].name, "letters");

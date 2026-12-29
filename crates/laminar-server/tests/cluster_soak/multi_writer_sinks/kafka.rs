@@ -34,11 +34,8 @@ impl KafkaExactlyOnce {
     /// The `INTO` clause of a `CREATE SINK` that writes Avro to `topic`.
     pub(super) fn avro_sink_into_sql(&self, topic: &str, registry: &SchemaRegistry) -> String {
         format!(
-            "INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}', \
-             'commit.topic' = '{commits}', 'partition.count' = '{OUTPUT_PARTITIONS}', \
-             'schema.registry.url' = '{registry}') FORMAT AVRO",
-            brokers = self.brokers,
-            commits = commit_topic(topic),
+            "INTO KAFKA ({options}, 'schema.registry.url' = '{registry}') FORMAT AVRO",
+            options = exactly_once_options(&self.brokers, topic),
             registry = registry.url,
         )
     }
@@ -89,6 +86,18 @@ fn avro_id(payload: &[u8]) -> u64 {
     let zigzag = varint.fold(0, |value, byte| value << 7 | u64::from(byte & 0x7f));
     assert_eq!(zigzag % 2, 0, "sink output carries a negative id");
     zigzag / 2
+}
+
+pub(crate) fn exactly_once_into_sql(brokers: &str, topic: &str) -> String {
+    format!("INTO KAFKA ({})", exactly_once_options(brokers, topic))
+}
+
+fn exactly_once_options(brokers: &str, topic: &str) -> String {
+    format!(
+        "'bootstrap.servers' = '{brokers}', 'topic' = '{topic}', \
+         'commit.topic' = '{commits}', 'partition.count' = '{OUTPUT_PARTITIONS}'",
+        commits = commit_topic(topic),
+    )
 }
 
 pub(crate) fn commit_topic(topic: &str) -> String {
