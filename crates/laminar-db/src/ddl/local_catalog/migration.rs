@@ -179,21 +179,21 @@ impl LaminarDB {
     ///
     /// # Errors
     /// Refuses, before recording anything or stopping the pipeline: a pipeline that is neither
-    /// stopped nor running, a database without a committed local checkpoint, a stopped
-    /// exactly-once pipeline, custom functions or optimizer rules, dropping a process function, other
+    /// stopped nor running, a database without a committed local checkpoint, a stopped exactly-once
+    /// pipeline, custom functions or optimizer rules, dropping a process function, other
     /// statements, an object dropped and created again, a kept object whose definition changes,
     /// adding or dropping only tables nothing loads (without a connector, or `static` lookup
     /// tables), which are not part of the pipeline, added objects whose state cannot start empty
-    /// (an interval or temporal join among them), and added stateful objects that read changes
-    /// made before the checkpoint, except a materialized view reading a kept changelog aggregate
-    /// or changelog view directly, which starts from its rows at the checkpoint, and an added
-    /// materialized view over a kept append-only view. A running
-    /// pipeline whose migration fails before it is recorded starts again unchanged and returns the
-    /// failure, as does one whose exactly-once sinks have not published the latest checkpoint. A migration that is recorded but
-    /// whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
-    /// receipt; the next start runs it. A version a storage failure may have recorded, or
-    /// recorded definitions that then fail to install, fence this process; the next process reads
-    /// the catalog as it was recorded.
+    /// (an interval or temporal join among them), and added stateful objects that read changes made
+    /// before the checkpoint, except a materialized view reading a kept changelog aggregate or
+    /// changelog view directly, which starts from its rows at the checkpoint, and an added
+    /// materialized view over a kept append-only view. A running pipeline whose migration fails
+    /// before it is recorded starts again unchanged and returns the failure, as does one whose
+    /// exactly-once sinks have not published the latest checkpoint. A migration that is recorded
+    /// but whose pipeline does not start returns [`DbError::TopologyMigrationNotStarted`] with the
+    /// receipt; the next start runs it. A version a storage failure may have recorded, or recorded
+    /// definitions that then fail to install, fence this process; the next process reads the
+    /// catalog as it was recorded.
     pub async fn migrate_topology(
         self: &Arc<Self>,
         sql: &str,
