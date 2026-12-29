@@ -37,6 +37,8 @@ pub(crate) fn compatibility_identities(
     for table in payload.tables.drain(..) {
         insert(&mut objects, &table.name, "table", &table)?;
     }
+    // A migration runs the functions of its parent. What reads their outputs can still change.
+    payload.process_functions.clear();
     // Keeping the canonical payload with empty object lists automatically includes every global
     // ABI/config field. Adding an unrelated object cannot alter a preserved object's definition.
     Ok(PipelineCompatibilityIdentities {

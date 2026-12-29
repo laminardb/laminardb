@@ -10,7 +10,7 @@ use laminar_connectors::connector::{
     SourceRowPositionCapability,
 };
 use laminar_connectors::registry::ConnectorRegistry;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -97,9 +97,10 @@ struct CanonicalProcess {
     output_name: String,
     source_name: String,
     state_contract_sha256: String,
-    /// The contract of each output besides the main one, by stream name.
+    /// The contract of each output besides the main one that a stream or a sink reads, by stream
+    /// name. Nothing committed depends on the other ones, so a later version may change them.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    side_outputs: BTreeMap<String, String>,
+    read_side_outputs: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -180,6 +181,16 @@ impl<'a> PipelineRegistrations<'a> {
             .map(|reg| (reg.output_name.as_str(), reg))
             .collect();
         self
+    }
+
+    /// The name of everything that a stream or a sink reads directly.
+    fn query_and_sink_inputs(&self) -> FxHashSet<String> {
+        let queries = self.streams.values();
+        let mut inputs = queries
+            .flat_map(|stream| stream.input_names())
+            .collect::<FxHashSet<_>>();
+        inputs.extend(self.sinks.values().map(|sink| sink.input.clone()));
+        inputs
     }
 }
 
@@ -416,6 +427,7 @@ fn canonical_streams(
 fn canonical_processes(
     registrations: &PipelineRegistrations<'_>,
 ) -> Result<Vec<CanonicalProcess>, DbError> {
+    let inputs = registrations.query_and_sink_inputs();
     let mut functions = registrations
         .process_functions
         .values()
@@ -424,8 +436,9 @@ fn canonical_processes(
                 output_name: registration.output_name.clone(),
                 source_name: registration.source_name.clone(),
                 state_contract_sha256: registration.descriptor.state_contract_sha256()?,
-                side_outputs: registration
+                read_side_outputs: registration
                     .side_outputs()
+                    .filter(|output| inputs.contains(&output.name))
                     .map(|output| {
                         let contract_sha256 = output.contract_sha256()?;
                         Ok((output.name, contract_sha256))

@@ -17,7 +17,7 @@ use laminar_connectors::error::ConnectorError;
 use laminar_connectors::registry::ConnectorRegistry;
 
 use super::each_activation::{Activation, EachActivation, Proposal};
-use super::named_output_tests::{alerts, letters, subscribe, Letter};
+use super::named_output_tests::{letters, subscribe, Letter};
 use super::tests::{
     descriptor, input_batch, received_rows, rename_state, wait_for_fault, wait_until, SlowTicks,
     TICK_US,
@@ -434,21 +434,14 @@ async fn a_changed_handler_continues_the_committed_state() {
         state_schema: rename_state(&upgraded.state_schema),
         ..upgraded.clone()
     };
-    let other_output = ProcessFunctionDescriptor {
-        named_outputs: vec![alerts()],
-        ..upgraded.clone()
-    };
-    for changed in [other_state, other_output] {
-        let refused = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
-        let handler = Arc::clone(&handler) as _;
-        refused
-            .register_native_process_function("activity", "events", changed, handler)
-            .await
-            .unwrap();
-        let error = refused.start().await.unwrap_err();
-        assert!(error.to_string().contains("identity"), "{error}");
-        let _ = refused.shutdown().await;
-    }
+    let refused = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
+    refused
+        .register_native_process_function("activity", "events", other_state, handler.clone())
+        .await
+        .unwrap();
+    let error = refused.start().await.unwrap_err();
+    assert!(error.to_string().contains("identity"), "{error}");
+    let _ = refused.shutdown().await;
 
     let second = database(directory.path(), &probe, DeliveryGuarantee::AtLeastOnce).await;
     second

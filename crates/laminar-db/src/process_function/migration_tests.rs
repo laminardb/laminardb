@@ -3,10 +3,13 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Field, Schema};
 use laminar_connectors::connector::{DeliveryGuarantee, SourceConsistency};
 
+use super::named_output_tests::{letters, triage_descriptor, Letter, Triage};
 use super::replay_tests::{database_without_source, next_total, register, Probe, EVENTS};
-use super::tests::input_batch;
+use super::tests::{input_batch, received_rows, totals};
+use super::{LateRowPolicy, ProcessFunctionDescriptor, RecordErrorPolicy};
 use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::LaminarDB;
 
@@ -143,6 +146,94 @@ async fn an_abandoned_migration_leaves_the_function_with_its_parent_topology() {
     db.start().await.unwrap();
     probe.available.store(2, Ordering::Release);
     assert_eq!(next_total(&mut portal).await, 110);
+    db.shutdown().await.unwrap();
+}
+
+/// The database of a restart in which `version` of the function runs.
+async fn restarted_with(
+    path: &std::path::Path,
+    probe: &Arc<Probe>,
+    version: ProcessFunctionDescriptor,
+) -> Arc<LaminarDB> {
+    let delivery = DeliveryGuarantee::AtLeastOnce;
+    let db = database_without_source(path, probe, delivery).await;
+    db.register_native_process_function("activity", "events", version, Arc::new(Triage))
+        .await
+        .unwrap();
+    db
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_version_changes_the_outputs_that_nothing_reads_and_keeps_the_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let batches = [
+        ("a", 60, 100_000),
+        ("a", -1, 100_050),
+        ("a", 100, 100_100),
+        ("a", 5, 100_150),
+    ]
+    .map(|row| input_batch(&[row]))
+    .to_vec();
+    let probe = Arc::new(Probe::with_batches(SourceConsistency::Replayable, batches));
+    let one_output = ProcessFunctionDescriptor {
+        named_outputs: Vec::new(),
+        record_error_policy: RecordErrorPolicy::Fail,
+        late_row_policy: LateRowPolicy::Drop,
+        ..triage_descriptor()
+    };
+    let restarted = |version| restarted_with(directory.path(), &probe, version);
+
+    let db = restarted(one_output.clone()).await;
+    db.execute(EVENTS).await.unwrap();
+    let mut activity = subscribe(&db, "activity").await;
+    db.start().await.unwrap();
+    probe.available.store(1, Ordering::Release);
+    assert_eq!(totals(&received_rows(&mut activity, 1).await), [60]);
+    assert!(db.checkpoint().await.unwrap().success);
+    db.shutdown().await.unwrap();
+    drop((activity, db));
+
+    let db = restarted(triage_descriptor()).await;
+    db.migrate_topology("CREATE STREAM alerted AS SELECT account, amount FROM activity_alerts")
+        .await
+        .unwrap();
+    let mut activity = subscribe(&db, "activity").await;
+    let mut dead_letters = subscribe(&db, "activity_dead_letter").await;
+    db.start().await.unwrap();
+    probe.available.store(3, Ordering::Release);
+    assert_eq!(totals(&received_rows(&mut activity, 1).await), [160]);
+    assert_eq!(
+        letters(&received_rows(&mut dead_letters, 1).await),
+        [Letter::refused_row("a", -1, 100_050)]
+    );
+    assert!(db.checkpoint().await.unwrap().success);
+    db.shutdown().await.unwrap();
+    drop((activity, dead_letters, db));
+
+    let mut other_alerts = triage_descriptor();
+    let mut columns = other_alerts.named_outputs[0].schema.fields().to_vec();
+    columns.push(Arc::new(Field::new("note", DataType::Utf8, true)));
+    other_alerts.named_outputs[0].schema = Arc::new(Schema::new(columns));
+    for (version, reason) in [(other_alerts, "identity"), (one_output, "activity_alerts")] {
+        let refused = restarted(version).await;
+        refused.execute(EVENTS).await.unwrap();
+        let error = refused.start().await.unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        let _ = refused.shutdown().await;
+    }
+
+    let only_alerts = ProcessFunctionDescriptor {
+        record_error_policy: RecordErrorPolicy::Fail,
+        late_row_policy: LateRowPolicy::Drop,
+        ..triage_descriptor()
+    };
+    let db = restarted(only_alerts).await;
+    db.execute(EVENTS).await.unwrap();
+    db.start().await.unwrap();
+    assert_eq!(db.streams().len(), 3);
+    let mut activity = subscribe(&db, "activity").await;
+    probe.available.store(4, Ordering::Release);
+    assert_eq!(totals(&received_rows(&mut activity, 1).await), [165]);
     db.shutdown().await.unwrap();
 }
 
