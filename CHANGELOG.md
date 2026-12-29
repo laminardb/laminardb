@@ -12,14 +12,15 @@ of 0.47.0, which cannot read all of its state. The state continues.
   sources and sinks that are certified for it, such as Kafka to Kafka or Delta Lake. State, timers
   and the output in the sinks count every row that is not late once. After a failure, a source
   decides again which rows are late, and what a handler writes to another system can repeat.
-- MongoDB sink: exactly-once delivery with every `write.mode`, in embedded and single-node server
-  mode. The documents of a checkpoint are published after it commits, in a transaction that also
-  advances the sink's record in `commit.collection` (default `laminardb_commits`, created when
+- MongoDB sink: exactly-once delivery with every `write.mode` in embedded and single-node server
+  mode, and with `insert` and `upsert` in cluster mode, where the leader publishes the documents of
+  every node. The documents of a checkpoint are published after it commits, in a transaction that
+  also advances the sink's record in `commit.collection` (default `laminardb_commits`, created when
   missing). A checkpoint of more than 16 MiB, or more than the server's cache can hold, takes
   several transactions, so readers can see a part of it first. The sink needs a replica set or a
   sharded cluster and an ordinary collection, and for `upsert` an index on the key fields and no
-  unique index without them, other than the one on `_id`. `epoch.max.bytes` bounds the output of
-  one checkpoint. A cluster still runs the sink at-least-once.
+  unique index without them, other than the one on `_id`. `epoch.max.bytes` bounds what one node
+  adds to a checkpoint. Create such a sink in a cluster only when every node runs this release.
 - MongoDB sink: `DECIMAL`, `DATE`, `BYTEA`, array, struct and map columns, with `write.mode=insert`
   and `write.mode=upsert`, in embedded, single-node server and cluster mode. A decimal is stored
   exactly, so one of more than 34 digits has to be cast. A nested value cannot be an upsert key.

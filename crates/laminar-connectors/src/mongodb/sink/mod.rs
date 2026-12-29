@@ -186,6 +186,18 @@ impl MongoDbSink {
         Ok((sink_config, schema, write_timeout))
     }
 
+    /// The configuration and input schema in `config`, or this sink's own if `config` is empty.
+    fn config_for(
+        &self,
+        config: &ConnectorConfig,
+    ) -> Result<(MongoDbSinkConfig, SchemaRef), ConnectorError> {
+        if config.properties().is_empty() {
+            return Ok((self.config.clone(), Arc::clone(&self.schema)));
+        }
+        let (sink_config, schema, _) = Self::decode_connector_config(config)?;
+        Ok((sink_config, schema))
+    }
+
     fn configured_write_timeout(config: &ConnectorConfig) -> Result<Duration, ConnectorError> {
         let timeout = config
             .get_parsed::<u64>("sink.write.timeout.ms")?
@@ -204,16 +216,13 @@ impl MongoDbSink {
         self.write_timeout.checked_sub(headroom).unwrap()
     }
 
-    /// A collection written by several cluster nodes needs each document's key to come from one
-    /// node. MongoDB stores a timestamp in milliseconds, so two key values that differ below a
-    /// millisecond would share one document while the engine places them on different nodes.
+    /// A cluster needs the rows of each document to come from one node. MongoDB stores a timestamp
+    /// in milliseconds, so two key values that differ below a millisecond would share one document
+    /// while the engine places them on different nodes.
     fn require_exact_upsert_keys(
         schema: &SchemaRef,
-        config: &MongoDbSinkConfig,
+        key_fields: &[String],
     ) -> Result<(), ConnectorError> {
-        let WriteMode::Upsert { key_fields } = &config.write_mode else {
-            return Ok(());
-        };
         for key in key_fields {
             let Ok(field) = schema.field_with_name(key) else {
                 continue;
@@ -223,9 +232,9 @@ impl MongoDbSink {
                 DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _)
             ) {
                 return Err(ConnectorError::SchemaMismatch(format!(
-                    "MongoDB upsert key field '{key}' is a {:?} timestamp, which MongoDB stores \
-                     in milliseconds: rows that differ below a millisecond would share a \
-                     document that several cluster nodes write; cast the key to milliseconds",
+                    "MongoDB upsert key field '{key}' is a {:?}, which MongoDB stores in \
+                     milliseconds: rows that differ below a millisecond would share a document \
+                     that several cluster nodes write; cast the key to milliseconds",
                     field.data_type()
                 )));
             }

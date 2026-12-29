@@ -187,30 +187,35 @@ fn document_len(bytes: &[u8]) -> Result<usize, ConnectorError> {
 #[derive(Debug)]
 struct StagedWrite {
     kind: WriteKind,
-    /// Index of the descriptor body that holds its documents.
-    body: usize,
+    /// Index of the descriptor whose body holds its documents.
+    descriptor: usize,
     documents: Range<usize>,
 }
 
-/// The writes of one checkpoint read back from its descriptors, in participant order.
+/// The writes of one checkpoint read back from its descriptors, in participant order. Only one
+/// descriptor is held uncompressed, so the memory this takes does not grow with the cluster.
 #[derive(Debug)]
-pub(super) struct StagedWrites {
+pub(super) struct StagedWrites<'a> {
     target: Namespace,
-    bodies: Vec<Vec<u8>>,
+    descriptors: Vec<&'a [u8]>,
+    /// The body read last, with the index of its descriptor. Dropped before the next is decoded.
+    body: Option<(usize, Vec<u8>)>,
     writes: Vec<StagedWrite>,
 }
 
-impl StagedWrites {
+impl<'a> StagedWrites<'a> {
     pub(super) fn new(target: Namespace) -> Self {
         Self {
             target,
-            bodies: Vec::new(),
+            descriptors: Vec::new(),
+            body: None,
             writes: Vec::new(),
         }
     }
 
     /// Append one participant's descriptor.
-    pub(super) fn append(&mut self, descriptor: &[u8]) -> Result<(), ConnectorError> {
+    pub(super) fn append(&mut self, descriptor: &'a [u8]) -> Result<(), ConnectorError> {
+        self.body = None;
         let body = FORMAT.decode(descriptor)?;
         let mut reader = FORMAT.reader(&body);
         let staged_target = reader.text("target")?;
@@ -229,12 +234,13 @@ impl StagedWrites {
             }
             self.writes.push(StagedWrite {
                 kind,
-                body: self.bodies.len(),
+                descriptor: self.descriptors.len(),
                 documents: start..body.len() - reader.remaining().len(),
             });
         }
         reader.finish()?;
-        self.bodies.push(body);
+        self.body = Some((self.descriptors.len(), body));
+        self.descriptors.push(descriptor);
         Ok(())
     }
 
@@ -274,16 +280,31 @@ impl StagedWrites {
         counts
     }
 
-    pub(super) fn models(&self, writes: Range<usize>) -> Result<Vec<WriteModel>, ConnectorError> {
-        let writes = &self.writes[writes];
-        writes.iter().map(|write| self.model(write)).collect()
+    pub(super) fn models(
+        &mut self,
+        writes: Range<usize>,
+    ) -> Result<Vec<WriteModel>, ConnectorError> {
+        writes.map(|index| self.model(index)).collect()
     }
 
-    fn model(&self, write: &StagedWrite) -> Result<WriteModel, ConnectorError> {
-        let mut documents = &self.bodies[write.body][write.documents.clone()];
-        let first = read_document(&mut documents)?;
+    /// The kind of one write and its encoded documents.
+    fn encoded(&mut self, index: usize) -> Result<(WriteKind, &[u8]), ConnectorError> {
+        let write = &self.writes[index];
+        let held = self.body.take();
+        let held = held.filter(|(descriptor, _)| *descriptor == write.descriptor);
+        let body = match held {
+            Some((_, body)) => body,
+            None => FORMAT.decode(self.descriptors[write.descriptor])?,
+        };
+        let (_, body) = self.body.insert((write.descriptor, body));
+        Ok((write.kind, &body[write.documents.clone()]))
+    }
+
+    fn model(&mut self, index: usize) -> Result<WriteModel, ConnectorError> {
         let namespace = self.target.clone();
-        Ok(match write.kind {
+        let (kind, mut documents) = self.encoded(index)?;
+        let first = read_document(&mut documents)?;
+        Ok(match kind {
             WriteKind::Insert => WriteModel::InsertOne(
                 InsertOneModel::builder()
                     .namespace(namespace)
@@ -314,29 +335,27 @@ impl StagedWrites {
         })
     }
 
-    /// The key of one write, for an error that names it.
-    pub(super) fn describe(&self, index: usize) -> String {
-        let Some(write) = self.writes.get(index) else {
-            return format!("write {index}");
-        };
-        let mut documents = &self.bodies[write.body][write.documents.clone()];
-        let key = read_document(&mut documents).map(|mut first| match write.kind {
+    /// What one write does and to which key, for an error that names it.
+    pub(super) fn describe(&mut self, index: usize) -> String {
+        self.action_and_key(index)
+            .unwrap_or_else(|| format!("write {index}"))
+    }
+
+    fn action_and_key(&mut self, index: usize) -> Option<String> {
+        self.writes.get(index)?;
+        let (kind, mut documents) = self.encoded(index).ok()?;
+        let mut key = read_document(&mut documents).ok()?;
+        let action = match kind {
             WriteKind::Insert => {
-                let id = first.remove("_id").unwrap_or(mongodb::bson::Bson::Null);
-                mongodb::bson::doc! { "_id": id }
+                key = mongodb::bson::doc! { "_id": key.remove("_id") };
+                "insert"
             }
-            WriteKind::Replace | WriteKind::Update | WriteKind::Delete => first,
-        });
-        let shown: String = match key {
-            Ok(key) => key.to_string().chars().take(MAX_SHOWN_KEY_CHARS).collect(),
-            Err(_) => format!("write {index}"),
+            WriteKind::Replace => "upsert",
+            WriteKind::Update => "update",
+            WriteKind::Delete => "delete",
         };
-        match write.kind {
-            WriteKind::Insert => format!("insert of {shown}"),
-            WriteKind::Replace => format!("upsert of {shown}"),
-            WriteKind::Update => format!("update of {shown}"),
-            WriteKind::Delete => format!("delete of {shown}"),
-        }
+        let key: String = key.to_string().chars().take(MAX_SHOWN_KEY_CHARS).collect();
+        Some(format!("{action} of {key}"))
     }
 }
 
@@ -395,13 +414,13 @@ mod tests {
         epoch
     }
 
-    fn read_back(epoch: &StagedEpoch) -> StagedWrites {
+    fn read_back(descriptor: &[u8]) -> StagedWrites<'_> {
         let mut writes = StagedWrites::new(target());
-        writes.append(&epoch.encode().unwrap()).unwrap();
+        writes.append(descriptor).unwrap();
         writes
     }
 
-    fn assert_writes(staged: &StagedWrites, expected: &[WriteModel]) {
+    fn assert_writes(staged: &mut StagedWrites<'_>, expected: &[WriteModel]) {
         let models = staged.models(0..staged.len()).unwrap();
         assert_eq!(format!("{models:?}"), format!("{expected:?}"));
     }
@@ -417,9 +436,9 @@ mod tests {
                 upsert(1, 3),
             ]
         };
-        let epoch = stage(false, writes());
-        let staged = read_back(&epoch);
-        assert_writes(&staged, &writes());
+        let descriptor = stage(false, writes()).encode().unwrap();
+        let mut staged = read_back(&descriptor);
+        assert_writes(&mut staged, &writes());
         let counts = staged.counts(0..5);
         assert_eq!((counts.inserts, counts.upserts, counts.deletes), (1, 3, 1));
         assert_eq!(staged.describe(0), "insert of { \"_id\": 1 }");
@@ -432,19 +451,14 @@ mod tests {
             false,
             vec![insert(doc! { "n": 1 }), insert(doc! { "n": 1 })],
         );
-        let ids = |staged: &StagedWrites| {
-            let models = staged.models(0..2).unwrap();
+        let descriptor = epoch.encode().unwrap();
+        let attempt = || {
+            let models = read_back(&descriptor).models(0..2).unwrap();
             let id = |model: &WriteModel| match model {
                 WriteModel::InsertOne(insert) => insert.document.get_object_id("_id").unwrap(),
                 other => panic!("{other:?}"),
             };
             [id(&models[0]), id(&models[1])]
-        };
-        let descriptor = epoch.encode().unwrap();
-        let attempt = || {
-            let mut staged = StagedWrites::new(target());
-            staged.append(&descriptor).unwrap();
-            ids(&staged)
         };
         let [first, second] = attempt();
         assert_ne!(first, second);
@@ -465,12 +479,12 @@ mod tests {
             ],
         );
         let kept = || vec![upsert(1, 2), upsert(2, 1), delete(3)];
-        assert_writes(&read_back(&epoch), &kept());
+        assert_writes(&mut read_back(&epoch.encode().unwrap()), &kept());
 
         epoch.clear();
         assert!(epoch.is_empty());
         epoch.push(upsert(1, 3)).unwrap();
-        assert_writes(&read_back(&epoch), &[upsert(1, 3)]);
+        assert_writes(&mut read_back(&epoch.encode().unwrap()), &[upsert(1, 3)]);
     }
 
     #[test]
@@ -487,7 +501,8 @@ mod tests {
     #[test]
     fn a_transaction_takes_whole_writes_up_to_its_bound() {
         let writes = (0..10).map(|key| upsert(key, 1)).collect();
-        let staged = read_back(&stage(false, writes));
+        let descriptor = stage(false, writes).encode().unwrap();
+        let staged = read_back(&descriptor);
         let one = staged.bytes(0..1);
         assert_eq!(staged.fitting(0, 3 * one), 0..3);
         assert_eq!(staged.fitting(3, 3 * one + 1), 3..6);
@@ -498,10 +513,20 @@ mod tests {
 
     #[test]
     fn the_writes_of_several_participants_follow_each_other() {
-        let mut staged = read_back(&stage(false, vec![delete(1)]));
-        let other = stage(false, vec![update(2, 1), delete(3)]);
-        staged.append(&other.encode().unwrap()).unwrap();
-        assert_writes(&staged, &[delete(1), update(2, 1), delete(3)]);
+        let descriptors = [
+            vec![delete(1)],
+            vec![update(2, 1), delete(3)],
+            vec![delete(4)],
+        ]
+        .map(|writes| stage(false, writes).encode().unwrap());
+        let mut staged = StagedWrites::new(target());
+        for descriptor in &descriptors {
+            staged.append(descriptor).unwrap();
+        }
+        let every = || [delete(1), update(2, 1), delete(3), delete(4)];
+        assert_writes(&mut staged, &every());
+        assert_eq!(staged.describe(1), "update of { \"key\": 2 }");
+        assert_writes(&mut staged, &every());
     }
 
     #[test]
