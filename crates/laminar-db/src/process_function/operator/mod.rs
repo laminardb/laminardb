@@ -257,7 +257,6 @@ impl ProcessFunctionOperator {
         VnodeFrameCodec {
             keys: &self.key_codec,
             state: &self.state_codec,
-            first_state_columns: self.descriptor.first_state_columns(),
             input: &self.input_codec,
             schema: &self.frame_schema,
         }

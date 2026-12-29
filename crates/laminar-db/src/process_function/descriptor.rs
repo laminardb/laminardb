@@ -16,7 +16,7 @@ use crate::error::DbError;
 /// added state columns has.
 pub const MANIFEST_VERSION: u32 = 3;
 /// The version of every other function, which the workers of release 0.47 can read.
-const FIRST_MANIFEST_VERSION: u32 = 2;
+const OLDEST_MANIFEST_VERSION: u32 = 2;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// Version of the worker protocol in `proto/process_worker.proto`.
 const PROTOCOL_VERSION: u32 = 2;
@@ -209,7 +209,7 @@ impl ProcessFunctionDescriptor {
             && !self.writes_dead_letters()
             && self.added_state_columns.is_empty()
         {
-            FIRST_MANIFEST_VERSION
+            OLDEST_MANIFEST_VERSION
         } else {
             MANIFEST_VERSION
         }
@@ -248,10 +248,10 @@ impl ProcessFunctionDescriptor {
             DbError::InvalidOperation(format!("decode process manifest: {error}"))
         };
         let ManifestVersion { version } = serde_json::from_slice(bytes).map_err(decode_error)?;
-        if !(FIRST_MANIFEST_VERSION..=MANIFEST_VERSION).contains(&version) {
+        if !(OLDEST_MANIFEST_VERSION..=MANIFEST_VERSION).contains(&version) {
             return Err(DbError::Unsupported(format!(
                 "process manifest version {version} is not supported; this release reads versions \
-                 {FIRST_MANIFEST_VERSION} and {MANIFEST_VERSION}"
+                 {OLDEST_MANIFEST_VERSION} and {MANIFEST_VERSION}"
             )));
         }
         serde_json::from_slice::<Manifest>(bytes)

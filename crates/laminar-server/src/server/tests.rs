@@ -404,13 +404,7 @@ def exit_on_signal():
         };
 
         let handle = run_server(config, config_path.clone()).await.unwrap();
-        let runtime = match &handle.runtime {
-            ServerRuntime::Single(runtime) => runtime,
-            #[cfg(feature = "cluster")]
-            ServerRuntime::Cluster(_) => {
-                panic!("process function test requires single-node server")
-            }
-        };
+        let runtime = single_node_runtime(&handle);
         let given_up = crate::process_functions::wait_until_given_up(&runtime.process_workers);
         assert_eq!(given_up.now_or_never(), None);
         let gate = Arc::clone(&runtime.serving_gate);
@@ -445,8 +439,13 @@ def exit_on_signal():
 
 #[cfg(all(feature = "process-remote", feature = "files"))]
 fn single_node_database(handle: &ServerHandle) -> Arc<LaminarDB> {
+    Arc::clone(&single_node_runtime(handle).db)
+}
+
+#[cfg(feature = "process-remote")]
+fn single_node_runtime(handle: &ServerHandle) -> &SingleServerRuntime {
     match &handle.runtime {
-        ServerRuntime::Single(runtime) => Arc::clone(&runtime.db),
+        ServerRuntime::Single(runtime) => runtime,
         #[cfg(feature = "cluster")]
         ServerRuntime::Cluster(_) => panic!("process test requires single-node server"),
     }

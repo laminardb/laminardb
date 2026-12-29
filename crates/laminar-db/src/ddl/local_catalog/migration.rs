@@ -479,7 +479,6 @@ impl LaminarDB {
         for statement in statements {
             last = Some(candidate.execute(statement).await?);
         }
-        self.ensure_process_functions_are_kept(&candidate)?;
         let entries = candidate.catalog_ddl_inventory()?;
         let target = candidate.compile_local_topology().await?;
         if target.identities.pipeline == parent_identities.pipeline {
@@ -530,23 +529,6 @@ impl LaminarDB {
             parent_source_names,
             target_source_names,
         }))
-    }
-
-    fn ensure_process_functions_are_kept(&self, candidate: &LaminarDB) -> Result<(), DbError> {
-        let kept = candidate.process_functions();
-        let is_kept = |name: &str| kept.iter().any(|function| function.output_name == name);
-        let functions = self.process_functions();
-        let mut dropped = functions
-            .iter()
-            .map(|function| function.output_name.as_str())
-            .filter(|name| !is_kept(name));
-        match dropped.next() {
-            Some(name) => Err(DbError::Unsupported(format!(
-                "a topology migration cannot drop process function '{name}', whose state the next \
-                 start would still expect"
-            ))),
-            None => Ok(()),
-        }
     }
 
     /// Bring the installed catalog from `installed` to `catalog`'s latest version and bind it. A

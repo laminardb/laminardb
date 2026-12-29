@@ -452,12 +452,7 @@ pub(super) fn describe_catalog(
             objects.get(dependency).map(|object| (&object.name, object.catalog_generation, &object.compatibility_sha256)).ok_or_else(|| TopologyError::Invalid(format!("'{name}' depends on '{dependency}' outside dependency-safe creation order")))
         }).collect::<Result<_, _>>()?;
         let stages = crate::sql_analysis::owned_stages(name, manager.streams().keys());
-        let definition_sha256 = if manager.process_function_of(name).is_some() {
-            // Its definition binds the function's state contract, or the contract of this output.
-            compatibility_digest(&("laminardb-process-stream-definition-v1", &entry.ddl))?
-        } else {
-            object_definition(identities, graph, name, &stages)?
-        };
+        let definition_sha256 = object_definition(identities, graph, name, &stages)?;
         let schema_sha256 = graph
             .schemas
             .get(name)
@@ -566,9 +561,6 @@ fn catalog_dependencies(
             .ok_or_else(|| TopologyError::Invalid(format!("sink '{name}' has no registration")))?
             .input
             .clone()],
-        CatalogObjectKind::Stream if manager.process_function_of(name).is_some() => {
-            manager.process_stream_input(name).into_iter().collect()
-        }
         CatalogObjectKind::Stream | CatalogObjectKind::MaterializedView => {
             // A split stream's inputs are those of its stages.
             let mut references = std::collections::BTreeSet::new();
@@ -609,6 +601,9 @@ fn stream_references(
     manager: &crate::connector_manager::ConnectorManager,
     name: &str,
 ) -> Result<rustc_hash::FxHashSet<String>, DbError> {
+    if let Some(input) = manager.process_stream_input(name) {
+        return Ok(std::iter::once(input).collect());
+    }
     let stream = manager
         .streams()
         .get(name)

@@ -4,18 +4,18 @@
 //! processes behind Unix sockets, as sidecars are. The handler adds each row to its account's total
 //! and ticks once for every second of event time that passes.
 //!
-//! The leader and followers are hard-killed inside a checkpoint, and the leader is then frozen until
-//! it is fenced. The running cluster gains a second sink on the function's output, and loses its
-//! leader and a follower again. One node loses its worker and must go on without a recovery. A
+//! The leader and a follower are hard-killed inside a checkpoint. The running cluster gains a
+//! second sink on the function's output, and loses the leader and a follower again. The leader is
+//! then frozen until it is fenced. One node loses its worker and must go on without a recovery. A
 //! sidecar then stays away until calls time out, and the cluster must go on once it is back. The
 //! next time it stays away until its node gives up, and the others must go on without that node. A
 //! node leaves on SIGTERM and rejoins while one input partition is silent past the idle timeout. A
 //! node that then starts with a new handler must be refused beside the running ones, and all nodes
-//! must continue with it after a full stop. At the end each account must have ticked for every second, up to the
-//! same last one, and that tick must hold every produced row once, although rows are replayed after
-//! a fault. A row sent behind the watermark must be counted and added to nothing, and no killed
-//! server may leave its worker behind. The gained sink's topic must hold every later tick, with the
-//! same last totals: they count the rows from before the change too.
+//! must continue with it after a full stop. At the end each account must have ticked for every
+//! second, up to the same last one, and that tick must hold every produced row once, although rows
+//! are replayed after a fault. A row sent behind the watermark must be counted and added to
+//! nothing, and no killed server may leave its worker behind. The gained sink's topic must hold
+//! every later tick, with the same last totals: they count the rows from before the change too.
 //!
 //! Exactly-once, the topic must also hold the addition of every row and every tick once only, and a
 //! second leader is frozen while it publishes a checkpoint. There the function has two more outputs,
@@ -53,7 +53,7 @@ use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, pause_round, per_node, rejoin, steady_phase, SoakSettings,
 };
 use super::multi_writer_sinks::kafka::{
-    commit_topic, exactly_once_properties, read_output, OUTPUT_PARTITIONS,
+    commit_topic, exactly_once_into_sql, exactly_once_properties, read_output, OUTPUT_PARTITIONS,
 };
 use super::multi_writer_sinks::{checkpoints_after_cut, migrate_topology, InputProducer, InputRow};
 use super::paused_leader::{signal, PauseGate};
@@ -243,18 +243,30 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         EVENTS_EMITTED,
     );
     let mut killed_followers = BTreeSet::new();
-    for round in 0..settings.kills {
-        (_, latest) = kill_round(
+    let kills_before = settings.kills / 2;
+    for round in 0..kills_before {
+        latest = kill_a_node(
             &mut nodes,
-            &mut || writer.assert_running(),
+            &mut writer,
             round,
             &mut killed_followers,
             &settings,
-            EVENTS_EMITTED,
             latest,
         );
-        require_one_worker_per_node(&manifest);
     }
+    let gained;
+    (gained, latest) = gain_a_sink(&mut nodes, &mut writer, &topics, &ticks, &settings);
+    for round in kills_before..settings.kills {
+        latest = kill_a_node(
+            &mut nodes,
+            &mut writer,
+            round,
+            &mut killed_followers,
+            &settings,
+            latest,
+        );
+    }
+    require_one_worker_per_node(&manifest);
     // Only debug builds compile the gates.
     if cfg!(debug_assertions) {
         let publishes =
@@ -269,19 +281,6 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
                 latest,
             );
         }
-    }
-    let gained;
-    (gained, latest) = gain_a_sink(&mut nodes, &mut writer, &topics, &ticks, &settings);
-    for round in 0..2 {
-        (_, latest) = kill_round(
-            &mut nodes,
-            &mut || writer.assert_running(),
-            round,
-            &mut killed_followers,
-            &settings,
-            EVENTS_EMITTED,
-            latest,
-        );
     }
     latest = lose_a_worker(&mut nodes, &mut workers, &manifest, &settings, latest);
     if let Workers::Sidecars(sidecars) = &mut workers {
@@ -353,6 +352,27 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     );
 }
 
+fn kill_a_node(
+    nodes: &mut Vec<Node>,
+    writer: &mut AccountWriter,
+    round: u64,
+    killed_followers: &mut BTreeSet<usize>,
+    settings: &SoakSettings,
+    latest: DurableCheckpointStatus,
+) -> DurableCheckpointStatus {
+    let mut assert_writes = || writer.assert_running();
+    let (_, latest) = kill_round(
+        nodes,
+        &mut assert_writes,
+        round,
+        killed_followers,
+        settings,
+        EVENTS_EMITTED,
+        latest,
+    );
+    latest
+}
+
 /// A sink that the running cluster gained.
 struct GainedSink {
     ticks: TickReader,
@@ -371,18 +391,14 @@ fn gain_a_sink(
     let recoveries = per_node(nodes, RECOVERIES);
     let topic = topics.gained();
     let gained = TickReader::spawn(&topics.brokers, &topic);
-    let commit = match topics.delivery {
-        JoinDelivery::AtLeastOnce => String::new(),
-        JoinDelivery::ExactlyOnce => format!(
-            ", 'commit.topic' = '{}', 'partition.count' = '{OUTPUT_PARTITIONS}'",
-            commit_topic(&topic)
-        ),
+    let brokers = &topics.brokers;
+    let into = match topics.delivery {
+        JoinDelivery::AtLeastOnce => {
+            format!("INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}')")
+        }
+        JoinDelivery::ExactlyOnce => exactly_once_into_sql(brokers, &topic),
     };
-    let sink = format!(
-        "CREATE SINK gained_out FROM account_ticks INTO KAFKA \
-         ('bootstrap.servers' = '{}', 'topic' = '{topic}'{commit}) FORMAT JSON",
-        topics.brokers
-    );
+    let sink = format!("CREATE SINK gained_out FROM account_ticks {into} FORMAT JSON");
     let cut = migrate_topology(nodes, &mut || writer.assert_running(), settings, vec![sink]);
     let latest = checkpoints_after_cut(nodes, settings, cut);
     assert_eq!(

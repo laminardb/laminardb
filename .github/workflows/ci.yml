@@ -673,7 +673,7 @@ jobs:
 
   # A separate job for the same reason: laminar-db with Kafka and Delta shares no other job's feature set.
   process-function-kafka:
-    name: Process functions across process kills
+    name: Process function on Kafka across process kills
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -688,8 +688,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev cmake pkg-config libsasl2-dev mold protobuf-compiler
       - name: Start Redpanda
         run: docker compose -p laminardb-process-ci -f tests/docker/compose.yml up -d --wait redpanda
-      - name: Kill a process function between Kafka and a topic or a Delta table, and during a topology migration
-        run: cargo test -p laminar-db --no-default-features --features kafka,delta-lake,files --test process_function_kafka_kill --test local_migration_process_functions -- --nocapture --test-threads=1
+      - name: Kill a process function between Kafka and a topic or a Delta table
+        run: cargo test -p laminar-db --no-default-features --features kafka,delta-lake --test process_function_kafka_kill -- --nocapture --test-threads=1
         env:
           LAMINAR_REQUIRE_REDPANDA: "1"
       - name: Capture service logs after failure

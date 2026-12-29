@@ -46,12 +46,6 @@ fn deliver(probe: &runtime_probe::InstallationProbe, row: (&str, i64, i64), posi
     input.entry("trades".into()).or_default().push_back(batch);
 }
 
-fn received(probe: &runtime_probe::InstallationProbe, topic: &str) -> Vec<RecordBatch> {
-    let output = probe.output.lock();
-    let batches = output.iter().filter(|(output, _)| output == topic);
-    batches.map(|(_, batch)| batch.clone()).collect()
-}
-
 #[tokio::test]
 async fn topology_migration_keeps_the_state_of_a_process_function() {
     let fixture = Box::pin(cluster_with_function()).await;

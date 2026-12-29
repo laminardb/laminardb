@@ -8,7 +8,7 @@ use crate::{DbError, DdlInfo, ExecuteResult, LaminarDB};
 impl ProcessFunctionRegistration {
     /// The statement that defines one of the function's streams. It binds only what the stored state
     /// and the output depend on, so that a new handler version can start over a sealed catalog.
-    fn stream_ddl(&self, output: &OutputStream) -> Result<String, DbError> {
+    pub(crate) fn stream_ddl(&self, output: &OutputStream) -> Result<String, DbError> {
         let definition = if output.name == self.output_name {
             format!(
                 "laminar_process('{}', '{}')",

@@ -9,9 +9,6 @@ use laminar_db::{LaminarDB, TopologyDeclaration};
 use super::{lookup_to_ddl, pipeline_to_ddl, sink_to_ddl, source_to_ddl, ServerError};
 use crate::config::{ConfigTopology, ServerConfig};
 
-/// The section of a definition that `source_sql` of a `[[process_function]]` gives.
-const PROCESS_SOURCE: &str = "process source";
-
 /// One definition of the configuration.
 struct ConfigDefinition {
     section: &'static str,
@@ -33,7 +30,7 @@ fn config_definitions(config: &ServerConfig) -> Result<Vec<ConfigDefinition>, Se
     }
     for function in &config.process_functions {
         definitions.push(definition(
-            PROCESS_SOURCE,
+            "process source",
             &function.source,
             function.source_sql.clone(),
         ));
@@ -98,7 +95,7 @@ pub(crate) async fn apply_config_topology(
     execute_config_ddl(db, config, false).await
 }
 
-/// Execute DDL for all config sections (sources, lookups, pipelines, sinks, raw SQL).
+/// Execute the configuration's definitions, or seal them as the catalog of a new cluster.
 pub(crate) async fn execute_config_ddl(
     db: &LaminarDB,
     config: &ServerConfig,
@@ -111,10 +108,7 @@ pub(crate) async fn execute_config_ddl(
         for definition in definitions {
             sql.push(definition.sql);
             let mut functions = config.process_functions.iter();
-            let function = functions.find(|function| {
-                definition.section == PROCESS_SOURCE && function.source == definition.name
-            });
-            if let Some(function) = function {
+            if let Some(function) = functions.find(|function| function.source == definition.name) {
                 let outputs = db.process_function_bootstrap_sql(&function.output);
                 sql.extend(outputs.map_err(|source| ServerError::Ddl {
                     section: "process binding".into(),

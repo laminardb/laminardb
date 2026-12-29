@@ -68,15 +68,13 @@ fn sink_total(probe: &runtime_probe::InstallationProbe) -> i64 {
 }
 
 fn topic_total(probe: &runtime_probe::InstallationProbe, topic: &str) -> i64 {
-    total(
-        &probe
-            .output
-            .lock()
-            .iter()
-            .filter(|(output, _)| output == topic)
-            .map(|(_, batch)| batch.clone())
-            .collect::<Vec<_>>(),
-    )
+    total(&received(probe, topic))
+}
+
+fn received(probe: &runtime_probe::InstallationProbe, topic: &str) -> Vec<RecordBatch> {
+    let output = probe.output.lock();
+    let batches = output.iter().filter(|(output, _)| output == topic);
+    batches.map(|(_, batch)| batch.clone()).collect()
 }
 
 async fn latest_index(fixture: &Fixture) -> laminar_core::checkpoint::CommittedCheckpointIndex {

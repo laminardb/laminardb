@@ -22,7 +22,7 @@ use super::tests::{
     descriptor, input_batch, received_rows, rename_state, wait_for_fault, wait_until, SlowTicks,
     TICK_US,
 };
-use super::{LateRowPolicy, NativeProcessFunction, ProcessFunctionDescriptor};
+use super::{LateRowPolicy, ProcessFunctionDescriptor};
 use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::{DbError, LaminarDB};
 
@@ -253,16 +253,16 @@ pub(super) async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
 }
 
 pub(super) async fn register(db: &LaminarDB, probe: &Arc<Probe>) -> Result<(), DbError> {
-    db.register_native_process_function("activity", "events", binding(), sum(probe))
-        .await
-}
-
-/// Adds up the amounts of each key.
-pub(super) fn sum(probe: &Arc<Probe>) -> Arc<dyn NativeProcessFunction> {
-    Arc::new(Sum {
-        probe: Arc::clone(probe),
-        factor: 1,
-    })
+    db.register_native_process_function(
+        "activity",
+        "events",
+        binding(),
+        Arc::new(Sum {
+            probe: Arc::clone(probe),
+            factor: 1,
+        }),
+    )
+    .await
 }
 
 #[tokio::test]

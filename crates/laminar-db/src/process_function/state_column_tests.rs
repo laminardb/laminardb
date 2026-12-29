@@ -9,13 +9,13 @@ use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
 use arrow_schema::{DataType, Field, Schema};
 use laminar_connectors::connector::{DeliveryGuarantee, SourceConsistency};
 
+use super::named_output_tests::subscribe;
 use super::replay_tests::{binding, database, Probe};
 use super::tests::{input_batch, received_rows};
 use super::{
     ActivationRows, NativeProcessFunction, ProcessCall, ProcessChanges, ProcessFunctionDescriptor,
     MANIFEST_VERSION,
 };
-use crate::subscription::SubscribeStart;
 use crate::DbError;
 
 /// Keeps the total of a key, and in every added column the number of rows since that column was
@@ -58,10 +58,9 @@ impl NativeProcessFunction for Counts {
             })
             .collect();
         let states = RecordBatch::try_new(call.state.schema(), columns).unwrap();
-        let every_row = || (0..).take(call.rows.num_rows()).collect::<Vec<_>>();
         Ok(ProcessChanges {
-            output: Some(ActivationRows::new(input_batch(&output), every_row())),
-            state: Some(ActivationRows::new(states, every_row())),
+            output: Some(ActivationRows::one_each(input_batch(&output))),
+            state: Some(ActivationRows::one_each(states)),
             ..ProcessChanges::default()
         })
     }
@@ -91,10 +90,7 @@ async fn run(
     db.register_native_process_function("activity", "events", version, Arc::new(Counts))
         .await
         .unwrap();
-    let mut portal = db
-        .open_subscription("activity", None, SubscribeStart::Tail)
-        .await
-        .unwrap();
+    let mut portal = subscribe(&db, "activity").await;
     let started = db.start().await;
     if let Err(error) = started {
         let _ = db.shutdown().await;

@@ -140,26 +140,26 @@ impl LaminarDB {
                     .into(),
             ));
         }
-        let is_source_missing = self.catalog.get_source(source_name).is_none();
-        {
-            let mut manager = self.connector_manager.lock();
-            let repeated = manager
-                .process_functions()
-                .values()
-                .flat_map(ProcessFunctionRegistration::output_streams)
-                .find(|stream| outputs.iter().any(|output| output.name == stream.name));
-            if let Some(stream) = repeated {
-                return Err(DbError::InvalidOperation(format!(
-                    "a process function already publishes '{}'",
-                    stream.name
-                )));
-            }
-            if self.is_cluster_runtime() || is_source_missing {
-                manager.register_process_function(registration);
-                return Ok(());
-            }
+        let repeated = self
+            .connector_manager
+            .lock()
+            .process_functions()
+            .values()
+            .flat_map(ProcessFunctionRegistration::output_streams)
+            .find(|stream| outputs.iter().any(|output| output.name == stream.name));
+        if let Some(stream) = repeated {
+            return Err(DbError::InvalidOperation(format!(
+                "a process function already publishes '{}'",
+                stream.name
+            )));
         }
-        self.publish_process_function(&registration, &outputs)
+        if !self.is_cluster_runtime() && self.catalog.get_source(source_name).is_some() {
+            self.publish_process_function(&registration, &outputs)?;
+        }
+        self.connector_manager
+            .lock()
+            .register_process_function(registration);
+        Ok(())
     }
 
     /// Publish the registered functions that read `source`, which was just created. In a cluster
@@ -196,7 +196,8 @@ impl LaminarDB {
             .collect()
     }
 
-    /// Enter `outputs` of a function in the catalog, all of them or none.
+    /// Enter `outputs` of a function in the catalog, all of them or none. Callers hold the topology
+    /// lock.
     pub(super) fn publish_process_function(
         &self,
         registration: &ProcessFunctionRegistration,
@@ -236,9 +237,6 @@ impl LaminarDB {
             .iter()
             .map(|output| self.publish_process_stream(output, output_name))
             .collect::<Result<Vec<_>, _>>()?;
-        self.connector_manager
-            .lock()
-            .register_process_function(registration.clone());
         reservations
             .into_iter()
             .for_each(CatalogNameReservation::commit);

@@ -1,5 +1,6 @@
 //! Deterministic logical-pipeline identity used to admit checkpoint recovery.
 
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
@@ -185,12 +186,12 @@ impl<'a> PipelineRegistrations<'a> {
 
     /// The name of everything that a stream or a sink reads directly.
     fn query_and_sink_inputs(&self) -> FxHashSet<String> {
-        let queries = self.streams.values();
-        let mut inputs = queries
-            .flat_map(|stream| stream.input_names())
-            .collect::<FxHashSet<_>>();
-        inputs.extend(self.sinks.values().map(|sink| sink.input.clone()));
-        inputs
+        let queries = self
+            .streams
+            .values()
+            .flat_map(|stream| stream.input_names());
+        let sinks = self.sinks.values().map(|sink| sink.input.clone());
+        queries.chain(sinks).collect()
     }
 }
 
@@ -427,7 +428,7 @@ fn canonical_streams(
 fn canonical_processes(
     registrations: &PipelineRegistrations<'_>,
 ) -> Result<Vec<CanonicalProcess>, DbError> {
-    let inputs = registrations.query_and_sink_inputs();
+    let inputs = LazyCell::new(|| registrations.query_and_sink_inputs());
     let mut functions = registrations
         .process_functions
         .values()

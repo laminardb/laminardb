@@ -2,8 +2,8 @@
 //! goes on with its state and timers: every row gets the next number of its account, before and
 //! after the migration, and each account's timer, set before it, fires once at the end. The sink
 //! that the migration keeps commits each output row once, and the ones that it removes and adds
-//! split them. This holds across a `kill -9` at any point of the migration, which reads rows from
-//! files that the parent process writes all the while.
+//! split them. This holds across a `kill -9` at any point of the migration, while the parent process
+//! keeps writing the files that the source reads.
 
 #![cfg(all(feature = "files", feature = "delta-lake"))]
 
@@ -42,9 +42,10 @@ use laminar_db::process_function::{
 };
 use laminar_db::{DbError, LaminarDB};
 use live_migration_kills::{
-    kill_live_migrating_child, live_child_paths, migrate_until_killed, LiveKillPoint,
+    kill_live_migration_in, live_child_paths, migrate_until_killed, LiveKillPoint,
 };
 use local_catalog::await_namespace_released;
+use tokio::task::JoinSet;
 
 const CHILD_TEST: &str = "live_migrating_process_function_child";
 const ACCOUNTS: i64 = 8;
@@ -131,15 +132,12 @@ fn number_rows(call: &KeyedRows) -> ProcessChanges {
     };
     let columns = [account, id, &numbers, ts].map(Arc::clone).to_vec();
     let state = RecordBatch::try_new(call.state.schema(), vec![numbers]).unwrap();
-    let every_row = || (0..).take(call.rows.num_rows()).collect::<Vec<_>>();
+    let output = RecordBatch::try_new(schema(), columns).unwrap();
     ProcessChanges {
-        output: Some(ActivationRows::new(
-            RecordBatch::try_new(schema(), columns).unwrap(),
-            every_row(),
-        )),
-        state: Some(ActivationRows::new(state, every_row())),
-        timers: every_row()
-            .into_iter()
+        output: Some(ActivationRows::one_each(output)),
+        state: Some(ActivationRows::one_each(state)),
+        timers: (0..)
+            .take(call.rows.num_rows())
             .map(|activation| TimerChange {
                 activation,
                 name: "close".into(),
@@ -168,26 +166,35 @@ fn close_accounts(call: &DueTimers) -> ProcessChanges {
     }
 }
 
-/// The directories of one run: the database's storage, and the files its source reads.
+/// The database's storage, and the files that its source reads while a task writes them.
 struct Run {
     storage: tempfile::TempDir,
-    input: tempfile::TempDir,
+    writer: Writer,
+    _input: tempfile::TempDir,
 }
 
 impl Run {
-    fn new() -> Self {
-        let run = Self {
-            storage: tempfile::tempdir().unwrap(),
-            input: tempfile::tempdir().unwrap(),
-        };
-        std::fs::create_dir(landing(run.input.path())).unwrap();
+    fn start() -> Self {
+        let storage = tempfile::tempdir().unwrap();
+        let input = tempfile::tempdir().unwrap();
+        std::fs::create_dir(landing(input.path())).unwrap();
         // The child finds the input through its storage directory.
         std::fs::write(
-            run.storage.path().join("input-directory"),
-            run.input.path().to_str().unwrap(),
+            storage.path().join("input-directory"),
+            input.path().to_str().unwrap(),
         )
         .unwrap();
-        run
+        Self {
+            storage,
+            writer: Writer::start(input.path()),
+            _input: input,
+        }
+    }
+}
+
+impl AsRef<Path> for Run {
+    fn as_ref(&self) -> &Path {
+        self.storage.path()
     }
 }
 
@@ -211,18 +218,20 @@ fn write_file(input: &Path, name: &str, rows: impl Iterator<Item = (String, i64,
     std::fs::rename(&staged, landing(input).join(name)).expect("move a file in");
 }
 
-/// Writes rows into the source's directory until it is finished.
+/// Writes rows into the source's directory until it is finished or dropped.
 struct Writer {
     input: PathBuf,
     stop: Arc<AtomicBool>,
-    written: tokio::task::JoinHandle<i64>,
+    /// One task, which returns the number of rows.
+    written: JoinSet<i64>,
 }
 
 impl Writer {
     fn start(input: &Path) -> Self {
         let input = input.to_owned();
         let stop = Arc::new(AtomicBool::new(false));
-        let written = tokio::spawn({
+        let mut written = JoinSet::new();
+        written.spawn({
             let (input, stop) = (input.clone(), Arc::clone(&stop));
             async move {
                 let mut ids = 0;
@@ -249,9 +258,10 @@ impl Writer {
 
     /// Writes [`ROWS_AFTER`] rows more, then the one that closes the accounts, and returns the
     /// number of rows before that one.
-    async fn finish(self) -> i64 {
+    async fn finish(&mut self) -> i64 {
         self.stop.store(true, Ordering::Release);
-        let written = self.written.await.expect("writer");
+        let written = self.written.join_next().await.expect("one task");
+        let written = written.expect("writer");
         let closing = (CLOSING_ACCOUNT.to_owned(), written, CLOSE_AT_MS + 1);
         write_file(
             &self.input,
@@ -384,9 +394,8 @@ async fn assert_state_went_on(db: &LaminarDB, storage: &Path, written: i64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_running_pipeline_migrates_and_its_function_goes_on() {
-    let run = Run::new();
+    let mut run = Run::start();
     let storage = run.storage.path();
-    let writer = Writer::start(run.input.path());
     let db = open_with_function(storage, &parent(storage)).await;
     db.start().await.expect("start");
     checkpoint_until(&db, storage, "kept", PARENT_ROWS).await;
@@ -397,12 +406,12 @@ async fn a_running_pipeline_migrates_and_its_function_goes_on() {
     assert!(
         error
             .to_string()
-            .contains("cannot drop process function 'numbered'"),
+            .contains("process function 'numbered' cannot be dropped"),
         "{error}"
     );
 
     db.execute(&migration(storage)).await.expect("migrate");
-    let written = writer.finish().await;
+    let written = run.writer.finish().await;
     assert_state_went_on(&db, storage, written).await;
     db.shutdown().await.expect("shutdown");
 }
@@ -420,17 +429,15 @@ async fn live_migrating_process_function_child() {
 }
 
 async fn assert_a_kill_loses_no_state(kill_point: LiveKillPoint) {
-    let run = Run::new();
+    let mut run = kill_live_migration_in(CHILD_TEST, kill_point, Run::start).await;
     let storage = run.storage.path();
-    let writer = Writer::start(run.input.path());
-    let is_recorded = kill_live_migrating_child(storage, CHILD_TEST, kill_point).await;
     await_namespace_released(storage).await;
     let db = open_with_function(storage, &parent(storage)).await;
     db.start().await.expect("start after the kill");
-    if !is_recorded {
+    if !kill_point.is_after_recording() {
         db.execute(&migration(storage)).await.expect("migrate");
     }
-    let written = writer.finish().await;
+    let written = run.writer.finish().await;
     assert_state_went_on(&db, storage, written).await;
     db.shutdown().await.expect("shutdown");
 }

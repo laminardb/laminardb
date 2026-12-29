@@ -10,7 +10,6 @@ use laminar_db::process_function::remote::{
     read_manifest, LocalPythonWorker, LocalPythonWorkerConfig, RemoteProcessClient,
 };
 use laminar_db::{DbError, LaminarDB};
-use laminar_sql::parser::StreamingStatement;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -146,7 +145,6 @@ async fn install_one(
     config_dir: &Path,
     mode: ServerMode,
 ) -> Result<Option<ProcessWorker>, ServerError> {
-    validate_source_sql(entry)?;
     let failed = |error| ServerError::Build(format!("process output '{}': {error}", entry.output));
     let worker = start_worker(entry, config_dir)
         .await
@@ -213,28 +211,6 @@ async fn start_worker(
             Ok(ProcessWorker::Local(worker.await?))
         }
     }
-}
-
-fn validate_source_sql(entry: &ProcessFunctionConfig) -> Result<(), ServerError> {
-    let statements = laminar_sql::parse_streaming_sql(&entry.source_sql).map_err(|error| {
-        ServerError::Build(format!(
-            "process output '{}': source_sql must contain one CREATE SOURCE statement: {error}",
-            entry.output
-        ))
-    })?;
-    let [StreamingStatement::CreateSource(source)] = statements.as_slice() else {
-        return Err(ServerError::Build(format!(
-            "process output '{}': source_sql must contain one CREATE SOURCE statement",
-            entry.output
-        )));
-    };
-    if source.name.to_string() != entry.source {
-        return Err(ServerError::Build(format!(
-            "process output '{}': source_sql must create source '{}'",
-            entry.output, entry.source
-        )));
-    }
-    Ok(())
 }
 
 fn resolve(config_dir: &Path, path: &Path) -> PathBuf {
@@ -517,38 +493,5 @@ mod tests {
             db.shutdown().await.unwrap();
             shutdown(workers).await.unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn process_source_sql_must_create_the_bound_source() {
-        let mut config: ServerConfig =
-            toml::from_str(include_str!("../../../examples/process_python/server.toml")).unwrap();
-        config.process_functions[0].source = "other".into();
-        let db = LaminarDB::builder()
-            .delivery_guarantee(DeliveryGuarantee::BestEffort)
-            .build()
-            .await
-            .unwrap();
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/process_python/server.toml");
-        let error = install(&db, &config, &path).await.err().unwrap();
-        assert!(error.to_string().contains("must create source 'other'"));
-        db.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn process_source_sql_rejects_multiple_statements_before_ddl() {
-        let mut config: ServerConfig =
-            toml::from_str(include_str!("../../../examples/process_python/server.toml")).unwrap();
-        config.process_functions[0]
-            .source_sql
-            .push_str("; CREATE SOURCE extra (id BIGINT)");
-        let db = LaminarDB::open().unwrap();
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/process_python/server.toml");
-        let error = install(&db, &config, &path).await.err().unwrap();
-        assert!(error.to_string().contains("one CREATE SOURCE statement"));
-        assert!(db.sources().is_empty());
-        db.shutdown().await.unwrap();
     }
 }

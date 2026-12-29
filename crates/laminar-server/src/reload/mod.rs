@@ -254,16 +254,16 @@ pub(crate) fn commit_reloadable_config(current: &mut ServerConfig, new: ServerCo
 pub(crate) async fn apply_config_reload(
     db: &Arc<LaminarDB>,
     current: &parking_lot::RwLock<ServerConfig>,
-    mut new_config: ServerConfig,
+    new_config: ServerConfig,
     diff: &ConfigDiff,
 ) -> AppliedReload {
     if diff.is_empty() {
         return apply_statements(db, current, new_config, diff).await;
     }
-    new_config
-        .process_functions
-        .clone_from(&current.read().process_functions);
-    let declaration = match server::config_declaration(&new_config) {
+    let mut declared = current.read().clone();
+    declared.sql.clone_from(&new_config.sql);
+    commit_reloadable_config(&mut declared, new_config.clone());
+    let declaration = match server::config_declaration(&declared) {
         Ok(sql) => db.declare_topology(&sql).await,
         Err(error) => Err(DbError::Config(error.to_string())),
     };
@@ -286,9 +286,7 @@ pub(crate) async fn apply_config_reload(
         Err(error) => (ReloadStatus::Refused, None, vec![topology_failure(&error)]),
     };
     if matches!(status, ReloadStatus::Applied | ReloadStatus::NotStarted) {
-        let mut current = current.write();
-        current.sql = new_config.sql.take();
-        commit_reloadable_config(&mut current, new_config);
+        *current.write() = declared;
     }
     AppliedReload {
         result: ReloadResult {

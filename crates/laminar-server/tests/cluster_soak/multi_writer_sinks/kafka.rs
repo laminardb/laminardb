@@ -32,13 +32,16 @@ impl KafkaExactlyOnce {
 
     /// The `INTO` clause of a `CREATE SINK` that targets `topic`.
     pub(super) fn sink_into_sql(&self, topic: &str) -> String {
-        format!(
-            "INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}', \
-             'commit.topic' = '{commits}', 'partition.count' = '{OUTPUT_PARTITIONS}')",
-            brokers = self.brokers,
-            commits = commit_topic(topic),
-        )
+        exactly_once_into_sql(&self.brokers, topic)
     }
+}
+
+pub(crate) fn exactly_once_into_sql(brokers: &str, topic: &str) -> String {
+    format!(
+        "INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}', \
+         'commit.topic' = '{commits}', 'partition.count' = '{OUTPUT_PARTITIONS}')",
+        commits = commit_topic(topic),
+    )
 }
 
 pub(crate) fn commit_topic(topic: &str) -> String {

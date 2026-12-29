@@ -397,7 +397,7 @@ impl LaminarDB {
                 {
                     return Err(TopologyError::Fenced.into());
                 }
-                // Process functions take their counters when the graph is built.
+                // Operators take their metrics when the graph is built.
                 candidate.engine_metrics.lock().clone_from(&self.engine_metrics.lock());
                 let (mut description, graph) = candidate.compile_topology_restore_graph(&input, scope).await?;
                 ensure_certified_objects(&candidate, &input, &identities, &mut description)?;

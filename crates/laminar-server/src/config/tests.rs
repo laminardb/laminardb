@@ -2096,7 +2096,6 @@ handler_file = "handler.py"
     .unwrap();
     assert_eq!(config.process_functions[0].max_in_flight, 2);
     assert_eq!(config.process_functions[0].timeout, Duration::from_secs(15));
-    config.server.config_topology = ConfigTopology::Migrate;
     if cfg!(feature = "process-remote") {
         assert!(validate_process_functions(&config).is_ok());
     } else {
@@ -2105,7 +2104,6 @@ handler_file = "handler.py"
             .to_string()
             .contains("process-remote"));
     }
-    config.server.config_topology = ConfigTopology::Refuse;
 
     config.sinks.push(SinkConfig {
         name: "activity_output".into(),
@@ -2157,6 +2155,32 @@ handler_file = "handler.py"
         .unwrap_err()
         .to_string()
         .contains("max_in_flight"));
+}
+
+#[test]
+fn source_sql_creates_the_source_that_its_process_function_reads() {
+    let config: ServerConfig = toml::from_str(include_str!(
+        "../../../../examples/process_python/server.toml"
+    ))
+    .unwrap();
+    let source_sql = &config.process_functions[0].source_sql;
+    for (source_sql, reason) in [
+        (
+            source_sql.replace("events", "other"),
+            "must create source 'events'",
+        ),
+        (
+            format!("{source_sql}; CREATE SOURCE extra (id BIGINT)"),
+            "one CREATE SOURCE statement",
+        ),
+        ("SELECT 1".into(), "one CREATE SOURCE statement"),
+        (String::new(), "one CREATE SOURCE statement"),
+    ] {
+        let mut config = config.clone();
+        config.process_functions[0].source_sql = source_sql;
+        let error = validate_process_functions(&config).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 #[test]

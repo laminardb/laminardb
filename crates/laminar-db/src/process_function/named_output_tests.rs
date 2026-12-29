@@ -16,7 +16,7 @@ use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::{DbError, LaminarDB};
 
 /// Large amounts, in the input's schema.
-fn alerts() -> NamedOutput {
+pub(super) fn alerts() -> NamedOutput {
     NamedOutput {
         name: "alerts".into(),
         schema: descriptor().input_schema,

@@ -14,7 +14,7 @@ from .function import COLUMN_TYPES, ProcessFunction, check_contract, writes_dead
 _VERSION = 3
 # A function without named outputs, dead letters and added state columns, which the engine and the
 # workers of release 0.47 can read.
-_FIRST_VERSION = 2
+_OLDEST_VERSION = 2
 _PROTOCOL_VERSION = 2
 # How the engine spreads keys over a cluster.
 _PARTITIONING_ABI = 2
@@ -56,10 +56,10 @@ class Manifest:
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("process manifest is not an object")
-        if data.get("version") not in (_FIRST_VERSION, _VERSION):
+        if data.get("version") not in (_OLDEST_VERSION, _VERSION):
             raise ValueError(
                 f"process manifest version {data.get('version')} is not supported; this worker reads "
-                f"versions {_FIRST_VERSION} and {_VERSION}")
+                f"versions {_OLDEST_VERSION} and {_VERSION}")
         if data["protocol_version"] != _PROTOCOL_VERSION or data["runtime"] != _RUNTIME:
             raise ValueError(
                 f"worker requires a {_RUNTIME} manifest with protocol version {_PROTOCOL_VERSION}")
@@ -81,9 +81,9 @@ def build_manifest(function: type[ProcessFunction], implementation_digest: bytes
         for name, output in function.named_outputs.items()
     ]
     added_state_columns = list(function.added_state_columns)
-    is_first_version = not named_outputs and not writes_dead_letters(function) and not added_state_columns
+    needs_latest_version = named_outputs or writes_dead_letters(function) or added_state_columns
     manifest = json.dumps({
-        "version": _FIRST_VERSION if is_first_version else _VERSION,
+        "version": _VERSION if needs_latest_version else _OLDEST_VERSION,
         "protocol_version": _PROTOCOL_VERSION,
         "runtime": _RUNTIME,
         "function_id": function.function_id,

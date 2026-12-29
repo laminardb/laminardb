@@ -6,11 +6,10 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema};
 use laminar_connectors::connector::{DeliveryGuarantee, SourceConsistency};
 
-use super::named_output_tests::{letters, triage_descriptor, Letter, Triage};
+use super::named_output_tests::{letters, subscribe, triage_descriptor, Letter, Triage};
 use super::replay_tests::{database_without_source, next_total, register, Probe, EVENTS};
 use super::tests::{input_batch, received_rows, totals};
 use super::{LateRowPolicy, ProcessFunctionDescriptor, RecordErrorPolicy};
-use crate::subscription::{SubscribeStart, SubscriptionPortal};
 use crate::LaminarDB;
 
 fn three_rows() -> Arc<Probe> {
@@ -18,12 +17,6 @@ fn three_rows() -> Arc<Probe> {
         .map(|row| input_batch(&[row]))
         .to_vec();
     Arc::new(Probe::with_batches(SourceConsistency::Replayable, batches))
-}
-
-async fn subscribe(db: &LaminarDB, stream: &str) -> SubscriptionPortal {
-    db.open_subscription(stream, None, SubscribeStart::Tail)
-        .await
-        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -241,40 +234,21 @@ async fn a_later_version_changes_the_outputs_that_nothing_reads_and_keeps_the_st
 mod remote {
     use std::time::Duration;
 
-    use super::super::replay_tests::{binding, sum};
-    use super::super::tests::{remote_pipeline::worker_client, wait_until};
-    use super::super::{NativeProcessFunction, ProcessCall, ProcessChanges, ProcessRuntime};
+    use super::super::tests::descriptor;
+    use super::super::tests::remote_pipeline::{worker_client, DelayedActivity};
+    use super::super::ProcessRuntime;
     use super::*;
-    use crate::DbError;
-
-    /// Holds every call while `is_open` is false.
-    struct Gated {
-        sum: Arc<dyn NativeProcessFunction>,
-        is_open: std::sync::atomic::AtomicBool,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl NativeProcessFunction for Gated {
-        fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
-            self.calls.fetch_add(1, Ordering::AcqRel);
-            while !self.is_open.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            self.sum.invoke(call)
-        }
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_live_migration_waits_for_the_worker_and_goes_on_with_it() {
         let directory = tempfile::tempdir().unwrap();
-        let probe = three_rows();
-        let mut descriptor = binding();
+        let batches = [("a", 60, 100_000), ("a", 999, 100_050), ("a", 1, 100_100)]
+            .map(|row| input_batch(&[row]))
+            .to_vec();
+        let probe = Arc::new(Probe::with_batches(SourceConsistency::Replayable, batches));
+        let mut descriptor = descriptor();
         descriptor.runtime = ProcessRuntime::RemoteRust;
-        let handler = Arc::new(Gated {
-            sum: sum(&probe),
-            is_open: true.into(),
-            calls: 0.into(),
-        });
+        let (handler, release) = DelayedActivity::new();
         let worker_handler = Arc::clone(&handler) as _;
         let timeout = Duration::from_secs(10);
         let (client, shutdown, worker) =
@@ -288,12 +262,13 @@ mod remote {
         let mut portal = subscribe(&db, "activity").await;
         db.start().await.unwrap();
         probe.available.store(1, Ordering::Release);
-        assert_eq!(next_total(&mut portal).await, 60);
+        assert_eq!(totals(&received_rows(&mut portal, 1).await), [60]);
         assert!(db.checkpoint().await.unwrap().success);
 
-        handler.is_open.store(false, Ordering::Release);
         probe.available.store(2, Ordering::Release);
-        wait_until(|| handler.calls.load(Ordering::Acquire) == 2).await;
+        tokio::time::timeout(timeout, handler.entered.notified())
+            .await
+            .unwrap();
         let migration = tokio::spawn({
             let db = Arc::clone(&db);
             async move {
@@ -303,13 +278,12 @@ mod remote {
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!migration.is_finished());
-        handler.is_open.store(true, Ordering::Release);
+        release.send(()).unwrap();
         migration.await.unwrap().unwrap();
 
         let mut portal = subscribe(&db, "copy").await;
         probe.available.store(3, Ordering::Release);
-        assert_eq!(next_total(&mut portal).await, 111);
-        assert_eq!(handler.calls.load(Ordering::Acquire), 3);
+        assert_eq!(totals(&received_rows(&mut portal, 1).await), [1_060]);
         db.shutdown().await.unwrap();
         shutdown.cancel();
         worker.await.unwrap().unwrap();
