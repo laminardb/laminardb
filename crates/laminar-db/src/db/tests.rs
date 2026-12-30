@@ -6896,6 +6896,8 @@ mod topology_planning;
 #[cfg(feature = "cluster")]
 mod upgrade_golden;
 
+mod window_event_time;
+
 #[cfg(feature = "cluster")]
 async fn test_catalog_authority(
     object_store: Arc<dyn object_store::ObjectStore>,

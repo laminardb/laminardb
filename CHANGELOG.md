@@ -81,6 +81,13 @@ of 0.47.0, which cannot read all of its state. The state continues.
   `LaminarDB::process_function_bootstrap_sql` returns a statement for each output.
 - Process functions: in every mode, state or rows that the engine cannot prepare for a call to a worker
   stop the pipeline, as they do with a native handler.
+- SQL: on one node, `CREATE` refuses a window with `EMIT ON WINDOW CLOSE` or `EMIT FINAL` over a column
+  that is not the event time of its input, as a cluster already did. Such a window could close before
+  its rows arrived and drop them, and only `window_late_dropped_total` showed it. Before you upgrade,
+  window on the column that the watermark is declared on, or declare the watermark on the column of
+  the window. A pipeline that has a checkpoint still starts with such a window and warns. See
+  [the time column of a window](docs/SQL_REFERENCE.md#the-time-column-of-a-window).
+- A window that drops late rows reports it with a warning in the log, in every mode.
 
 ### Removed
 

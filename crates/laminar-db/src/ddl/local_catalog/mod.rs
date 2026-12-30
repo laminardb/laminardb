@@ -76,6 +76,22 @@ impl LaminarDB {
         Ok(())
     }
 
+    /// Whether a checkpoint has committed in the store that the next start opens.
+    pub(crate) async fn has_committed_checkpoint(&self) -> Result<bool, DbError> {
+        let decisions = if let Some(root) = self.ensure_local_checkpoint_namespace()? {
+            open_local_decisions(&root)?
+        } else if let Some(store) = self.checkpoint_object_store()? {
+            CheckpointDecisionStore::new(store)
+        } else {
+            return Ok(false);
+        };
+        let committed = decisions
+            .latest_committed_outcome()
+            .await
+            .map_err(|error| decision_error("read the latest committed checkpoint", &error))?;
+        Ok(committed.is_some())
+    }
+
     pub(crate) fn local_catalog_is_bound(&self) -> bool {
         matches!(*self.local_catalog.lock(), LocalCatalog::Bound(_))
     }
