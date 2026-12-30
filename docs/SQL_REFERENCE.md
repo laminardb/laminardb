@@ -185,10 +185,44 @@ GROUP BY account_id, SESSION(ts, INTERVAL '2' SECOND)
 - Useful for detecting bursts/spikes in per-entity activity
 - Each entity (GROUP BY key) has independent sessions
 
+### The time column of a window
+
+A window with `EMIT ON WINDOW CLOSE` or `EMIT FINAL` closes on the watermark of its input, so it has to
+use the event-time column that the watermark is declared on. `CREATE` refuses a window over another
+column, except in the cases listed below, because the window can close before its rows arrive. Renaming
+the column in a stream, a subquery, a join or one side of a `UNION ALL` does not change that:
+
+```sql
+CREATE SOURCE trades (symbol VARCHAR, booked_at TIMESTAMP, ts TIMESTAMP,
+    WATERMARK FOR ts AS ts - INTERVAL '5' SECOND);
+
+-- Refused: no watermark follows 'booked_at'. Window on ts, or declare WATERMARK FOR booked_at.
+CREATE STREAM per_minute AS
+SELECT symbol, COUNT(*) AS trades
+FROM trades
+GROUP BY symbol, tumble(booked_at, INTERVAL '1' MINUTE)
+EMIT ON WINDOW CLOSE;
+```
+
+To window the same data by two columns, create a source for each, with its own watermark.
+
+A cluster needs the event-time column itself. An embedded database and a single-node server also accept
+the following windows, so there a successful `CREATE` does not prove that a watermark follows the time:
+
+- A window over a time computed from the event time, such as `ts - INTERVAL '1' HOUR`. A row is late when
+  the watermark of `ts` has already closed the window that the computed time falls in.
+- A window over a time that `CREATE` cannot judge: one that reads no column, such as `proctime()`, one
+  from a subquery in the `SELECT` list, or a column of a source without a declared watermark.
+- A window that a checkpoint already holds. The pipeline warns when it starts. A checkpoint on an object
+  store records no definitions, so once one has committed there, new windows are accepted too.
+- A stream created before its input. The pipeline warns when it starts, or when the window drops its
+  first rows.
+
 ### Late rows and `ALLOW LATENESS`
 
 With `EMIT ON WINDOW CLOSE`, a window closes when the watermark reaches its end. A row that
-arrives for a closed window is dropped and counted in `window_late_dropped_total`.
+arrives for a closed window is dropped, counted in `window_late_dropped_total` and reported by a
+warning in the log, at most every 10 seconds for each window.
 `ALLOW LATENESS` keeps each window open for longer:
 
 ```sql

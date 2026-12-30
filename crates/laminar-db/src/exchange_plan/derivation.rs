@@ -478,7 +478,7 @@ fn forwarded_window_boundaries(logical: &LogicalPlan) -> Vec<(usize, WindowBound
         .collect()
 }
 
-fn window_boundary(expr: &Expr) -> Option<WindowBoundary> {
+pub(crate) fn window_boundary(expr: &Expr) -> Option<WindowBoundary> {
     let Expr::ScalarFunction(function) = unaliased(expr) else {
         return None;
     };

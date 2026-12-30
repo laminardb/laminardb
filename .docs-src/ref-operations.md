@@ -87,8 +87,9 @@ To size a deployment:
 - `temporal_join_idle_history_retention` is required for temporal joins and bounds the versions
   kept while the input is idle.
 - A source's watermark (`WATERMARK FOR ts AS ts - INTERVAL '5' SECOND`) sets how long windows wait
-  for late events. With `EMIT ON WINDOW CLOSE`, a row for a closed window is dropped and counted in
-  `window_late_dropped_total`; `ALLOW LATENESS` keeps windows open longer on a single node.
+  for late events. With `EMIT ON WINDOW CLOSE`, a row for a closed window is dropped, counted in
+  `window_late_dropped_total` and reported by a warning in the log; `ALLOW LATENESS` keeps windows
+  open longer on a single node.
 
 ### Security {#security}
 

@@ -11,6 +11,7 @@
 //! - `temporal_filter` — retracting `now()`-based temporal-filter recognition;
 //! - `hazards` — cluster query-hazard scanning and managed window-source certification;
 //! - `plan` — `DataFusion` plan inspection and result-batch shaping;
+//! - `column_origins` — the scan columns that an output column or a window's time comes from;
 //! - `row_transform` — certifying stateless row transforms on the logical plan;
 //! - `statement_split` — rewriting join and nested aggregates into internal named stages;
 //! - `ai`, `frame` — managed AI-call and window-frame query routing;
@@ -19,6 +20,7 @@
 mod ai;
 mod ast;
 mod changelog;
+mod column_origins;
 mod cycle_local_reads;
 mod expr_sql;
 mod frame;
@@ -39,6 +41,7 @@ pub(crate) use changelog::{
     projection_sql_preserving_weight, query_has_order_or_row_limit, query_references_weight,
     ChangelogEnrichConfig, CHANGELOG_ENRICH_TMP,
 };
+pub(crate) use column_origins::{output_column_origins, window_time_origins, Origins, ScanColumn};
 pub(crate) use cycle_local_reads::reject_cycle_local_stream_reads;
 pub(crate) use frame::{plan_frame_query, FrameQueryPlan, FRAME_TMP_TABLE};
 pub(crate) use hazards::{cluster_query_hazards, managed_core_window_input};

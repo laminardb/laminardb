@@ -766,6 +766,7 @@ impl EowcQueryOperator {
             }
         }
 
+        cw.warn_late_rows(op_name);
         cw.close_windows(watermark)
             .map_err(|error| Self::core_window_apply_error(op_name, "window close", error))
     }
