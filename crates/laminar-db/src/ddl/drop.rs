@@ -123,14 +123,11 @@ impl LaminarDB {
             let manager = self.connector_manager.lock();
             manager.process_function_of(&name_str).map(str::to_owned)
         };
-        if let Some(main_output) = process_function {
-            if main_output != name_str {
-                return Err(DbError::InvalidOperation(format!(
-                    "'{name_str}' is an output of the process function of '{main_output}'; drop \
-                     '{main_output}' instead"
-                )));
-            }
-            self.ensure_offline_topology_ddl_allowed("DROP PROCESS STREAM")?;
+        if let Some(main_output) = process_function.filter(|main_output| *main_output != name_str) {
+            return Err(DbError::InvalidOperation(format!(
+                "'{name_str}' is an output of the process function of '{main_output}'; drop \
+                 '{main_output}' instead"
+            )));
         }
         if !self.require_catalog_kind(&name_str, CatalogObjectKind::Stream, if_exists)? {
             return Ok(ExecuteResult::Ddl(DdlInfo {
@@ -243,7 +240,7 @@ impl LaminarDB {
                 }
             }
             for registration in manager.process_functions().values() {
-                if registration.source_name == name {
+                if dropped.contains(&registration.input_name) {
                     names.insert(registration.output_name.clone());
                 }
             }
@@ -288,25 +285,28 @@ impl LaminarDB {
         Ok(targets)
     }
 
-    /// A function reads a source, so it is the dropped object or depends on it directly.
-    fn ensure_no_process_state_is_dropped(
+    /// A process function can be dropped only while the pipeline is stopped, and only while no
+    /// checkpoint holds its state.
+    fn ensure_process_functions_droppable(
         &self,
-        name: &str,
-        direct_dependents: &[CatalogDropTarget],
+        dropped: &[CatalogDropTarget],
     ) -> Result<(), DbError> {
-        if !self.recovers_from_checkpoints() {
+        let function = {
+            let manager = self.connector_manager.lock();
+            dropped
+                .iter()
+                .find(|target| manager.process_function_publishing(&target.name).is_some())
+        };
+        let Some(CatalogDropTarget { name, .. }) = function else {
             return Ok(());
-        }
-        let manager = self.connector_manager.lock();
-        let dependents = direct_dependents.iter().map(|target| target.name.as_str());
-        let mut dropped = std::iter::once(name).chain(dependents);
-        match dropped.find(|name| manager.process_function_publishing(name).is_some()) {
-            Some(function) => Err(DbError::Unsupported(format!(
-                "process function '{function}' cannot be dropped while checkpoints hold its state; \
+        };
+        if self.recovers_from_checkpoints() {
+            return Err(DbError::Unsupported(format!(
+                "process function '{name}' cannot be dropped while checkpoints hold its state; \
                  that needs a new checkpoint location"
-            ))),
-            None => Ok(()),
+            )));
         }
+        self.ensure_offline_topology_ddl_allowed("DROP PROCESS STREAM")
     }
 
     fn build_drop_plan(
@@ -332,10 +332,17 @@ impl LaminarDB {
         }
 
         self.require_catalog_kind(name, expected, false)?;
-        let direct = self.direct_dependents(name)?;
-        self.ensure_no_process_state_is_dropped(name, &direct)?;
-        if !cascade && !direct.is_empty() {
-            let names = direct
+        let target = CatalogDropTarget {
+            name: name.to_string(),
+            kind: expected,
+        };
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        visit(self, target, &mut seen, &mut result)?;
+        self.ensure_process_functions_droppable(&result)?;
+        if !cascade && result.len() > 1 {
+            let names = self
+                .direct_dependents(name)?
                 .iter()
                 .map(|target| {
                     crate::sql_analysis::stage_owner(&target.name).unwrap_or(&target.name)
@@ -349,18 +356,6 @@ impl LaminarDB {
             )));
         }
 
-        let mut result = Vec::new();
-        let mut seen = HashSet::new();
-        if cascade {
-            for dependent in direct {
-                visit(self, dependent, &mut seen, &mut result)?;
-            }
-        }
-        seen.insert(name.to_string());
-        result.push(CatalogDropTarget {
-            name: name.to_string(),
-            kind: expected,
-        });
         let side_outputs = result
             .iter()
             .flat_map(|target| self.process_side_outputs(&target.name))

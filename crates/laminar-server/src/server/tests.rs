@@ -579,12 +579,12 @@ fn file_process_server_config(
             });
     }
     let input_path = input_dir.display().to_string().replace('\\', "/");
-    config.process_functions[0].source_sql = format!(
+    config.process_functions[0].source_sql = Some(format!(
         "CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, \
          ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
          FROM FILES ('path' = '{input_path}', 'glob_pattern' = '*.json', \
          'stabilisation_delay' = '100ms') FORMAT JSON"
-    );
+    ));
     config.sinks.push(files_sink(root, "output"));
     let checkpoint_path = root
         .join("checkpoints")
@@ -683,7 +683,7 @@ async fn a_reload_and_a_start_that_migrate_keep_the_state_of_a_process_function(
     let mut reloaded = config.clone();
     reloaded.sinks.push(files_sink(root, "reloaded"));
     // A changed function waits for a restart, and does not hold back the rest of the reload.
-    reloaded.process_functions[0].source_sql = "CREATE SOURCE events (key VARCHAR)".into();
+    reloaded.process_functions[0].source_sql = Some("CREATE SOURCE events (key VARCHAR)".into());
     let diff = diff_configs(&config, &reloaded);
     let applied = apply_config_reload(&db, &current, reloaded, &diff).await;
     let failed = &applied.result.failed;
@@ -705,6 +705,71 @@ async fn a_reload_and_a_start_that_migrate_keep_the_state_of_a_process_function(
     wait_for_process_sink(&root.join("reloaded"), &[110, 111]).await;
     assert!(db.checkpoint().await.unwrap().success);
     db.shutdown().await.unwrap();
+}
+
+/// The second function reads the output of the first through a pipeline, and the first a pipeline
+/// over a `[[source]]`.
+#[cfg(all(feature = "process-remote", feature = "files"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_functions_read_pipelines_and_continue_after_a_restart() {
+    let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
+        return;
+    };
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config_path = repository.join("examples/process_python/server.toml");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut config = file_process_server_config(root, &repository, python.into());
+    let input = root.join("input").display().to_string().replace('\\', "/");
+    let sections = format!(
+        r#"
+[[source]]
+name = "events"
+connector = "files"
+format = "json"
+schema = [
+    {{ name = "key", type = "VARCHAR", nullable = false }},
+    {{ name = "amount", type = "BIGINT", nullable = false }},
+    {{ name = "ts", type = "TIMESTAMP", nullable = false }},
+]
+properties = {{ path = "{input}", glob_pattern = "*.json", stabilisation_delay = "100ms" }}
+watermark = {{ column = "ts", max_out_of_orderness = "0s" }}
+
+[[pipeline]]
+name = "positive"
+sql = "SELECT * FROM events WHERE amount > 0"
+
+[[pipeline]]
+name = "totals"
+sql = "SELECT key, total AS amount, ts FROM activity"
+"#
+    );
+    let sections: ServerConfig = toml::from_str(&sections).unwrap();
+    config.sources = sections.sources;
+    config.pipelines = sections.pipelines;
+    let first = &mut config.process_functions[0];
+    first.source = "positive".into();
+    first.source_sql = None;
+    let mut second = first.clone();
+    second.source = "totals".into();
+    second.output = "sum_of_totals".into();
+    config.process_functions.push(second);
+    config.sinks[0].pipeline = "sum_of_totals".into();
+
+    for (name, amount, published) in [
+        ("first.json", 60, &[60][..]),
+        ("ignored.json", -5, &[60][..]),
+        ("second.json", 50, &[60, 170][..]),
+    ] {
+        let server = run_server(config.clone(), config_path.clone())
+            .await
+            .unwrap();
+        let db = single_node_database(&server);
+        publish_process_file(root, name, amount, 100_000).unwrap();
+        wait_for_process_sink(&root.join("output"), published).await;
+        assert!(db.checkpoint().await.unwrap().success);
+        db.shutdown().await.unwrap();
+    }
 }
 
 #[cfg(all(feature = "process-remote", feature = "files"))]

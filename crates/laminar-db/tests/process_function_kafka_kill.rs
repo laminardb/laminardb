@@ -6,7 +6,9 @@
 //! account: it must hold every produced row once, although rows are replayed after a kill. The
 //! function also copies some rows to a named output, and refuses others, which become dead letters.
 //! At-least-once into Kafka topics, output rows may repeat. Exactly-once, into Kafka topics and
-//! into Delta tables, each may be committed once only, to each of the three outputs.
+//! into Delta tables, each may be committed once only, to each of the three outputs. That also holds
+//! for a second function over the topic, a third one over the named output of the first, and a
+//! window over the totals.
 //!
 //! It skips when no broker answers at `127.0.0.1:19092`, unless `LAMINAR_REQUIRE_REDPANDA=1` is set.
 //! `tests/docker/compose.yml` provides one (start `redpanda` with its own `-p` project name).
@@ -59,7 +61,8 @@ use killed_pipeline::{execute, kill_after_progress, open, start_until_killed, Ch
 
 const CHILD_DIR: &str = "LAMINAR_PROCESS_KAFKA_DIR";
 const CHILD_INPUT: &str = "LAMINAR_PROCESS_KAFKA_INPUT";
-const CHILD_SINKS: &str = "LAMINAR_PROCESS_KAFKA_SINKS";
+const CHILD_FUNCTIONS: &str = "LAMINAR_PROCESS_KAFKA_FUNCTIONS";
+const CHILD_STATEMENTS: &str = "LAMINAR_PROCESS_KAFKA_STATEMENTS";
 const CHILD_DELIVERY: &str = "LAMINAR_PROCESS_KAFKA_DELIVERY";
 const KILLS: u64 = 4;
 /// How many kills a slow machine may need before one of them forces a replay.
@@ -243,10 +246,11 @@ fn totals_rows(
 /// Child role: run the pipeline until the parent kills this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn process_function_child_pipeline() {
-    let (Some(dir), Ok(input), Ok(sinks), Ok(delivery)) = (
+    let (Some(dir), Ok(input), Ok(functions), Ok(statements), Ok(delivery)) = (
         std::env::var_os(CHILD_DIR),
         std::env::var(CHILD_INPUT),
-        std::env::var(CHILD_SINKS),
+        std::env::var(CHILD_FUNCTIONS),
+        std::env::var(CHILD_STATEMENTS),
         std::env::var(CHILD_DELIVERY),
     ) else {
         return;
@@ -260,11 +264,15 @@ async fn process_function_child_pipeline() {
          'group.id' = '{input}', 'startup.mode' = 'earliest') FORMAT JSON"
     );
     execute(&db, &source).await;
-    db.register_native_process_function(TOTALS, "events", descriptor(), Arc::new(AccountTotals))
-        .await
-        .expect("register the process function");
-    for sink in sinks.split(';') {
-        execute(&db, sink).await;
+    for function in functions.split(';') {
+        let (output, input) = function.split_once('=').expect("an output and an input");
+        let handler = Arc::new(AccountTotals);
+        db.register_native_process_function(output, input, descriptor(), handler)
+            .await
+            .expect("register a process function");
+    }
+    for statement in statements.split(';') {
+        execute(&db, statement).await;
     }
     start_until_killed(&db).await;
 }
@@ -334,8 +342,9 @@ impl Destination<'_> {
         }
     }
 
-    async fn totals(&self) -> Vec<PublishedTotal> {
-        let rows = self.rows(TOTALS, "account, total, closed").await;
+    /// What the function whose main output is `stream` published to it.
+    async fn totals(&self, stream: &str) -> Vec<PublishedTotal> {
+        let rows = self.rows(stream, "account, total, closed").await;
         rows.iter()
             .map(|row| PublishedTotal {
                 account: row["account"].as_str().expect("account").to_owned(),
@@ -364,13 +373,9 @@ impl Destination<'_> {
     }
 
     async fn first_missing(&self, expected: &Expected) -> Option<String> {
-        let totals = self.totals().await;
-        let open = expected.totals.iter().find(|(account, total)| {
-            let mut closed = totals.iter().filter(|published| published.closed);
-            !closed.any(|published| published.total == **total && published.account == **account)
-        });
-        if let Some((account, total)) = open {
-            return Some(format!("{account} closed at {total}"));
+        let totals = self.totals(TOTALS).await;
+        if let Some(open) = first_open(&totals, &expected.totals) {
+            return Some(open);
         }
         let lacks = |published: Vec<i64>, ids: &[i64]| {
             let mut ids = ids.iter().copied();
@@ -385,28 +390,35 @@ impl Destination<'_> {
 
     async fn published(&self) -> Published {
         Published {
-            totals: self.totals().await,
+            totals: self.totals(TOTALS).await,
             sampled_ids: self.sampled_ids().await,
             refused_ids: self.refused_ids().await,
         }
     }
+}
 
-    /// Wait until the outputs hold everything that is expected, then return all that the pipeline
-    /// published before `child` was killed.
-    async fn published_once_complete(
-        &self,
-        expected: &Expected,
-        mut child: ChildPipeline,
-    ) -> Published {
-        let deadline = Instant::now() + CATCH_UP;
-        while let Some(missing) = self.first_missing(expected).await {
-            child.assert_running();
-            assert!(Instant::now() < deadline, "never published: {missing}");
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-        child.kill();
-        self.published().await
+/// Run `child` until nothing is missing from what it publishes.
+async fn kill_once_complete(
+    mut child: ChildPipeline,
+    first_missing: impl AsyncFn() -> Option<String>,
+) {
+    let deadline = Instant::now() + CATCH_UP;
+    while let Some(missing) = first_missing().await {
+        child.assert_running();
+        assert!(Instant::now() < deadline, "never published: {missing}");
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
+    child.kill();
+}
+
+/// The first account that did not close at its last total.
+fn first_open(totals: &[PublishedTotal], expected: &BTreeMap<String, i64>) -> Option<String> {
+    let mut expected = expected.iter();
+    let (account, total) = expected.find(|(account, total)| {
+        let mut closed = totals.iter().filter(|published| published.closed);
+        !closed.any(|published| published.total == **total && published.account == **account)
+    })?;
+    Some(format!("{account} closed at {total}"))
 }
 
 fn sorted(ids: impl Iterator<Item = i64>) -> Vec<i64> {
@@ -441,14 +453,8 @@ struct Expected {
 impl Expected {
     /// Of ids `0..written`.
     fn of_ids(written: i64) -> Self {
-        let mut totals = BTreeMap::new();
-        for id in (0..written).filter(|&id| !is_refused(id)) {
-            *totals
-                .entry(format!("account-{}", id % ACCOUNTS))
-                .or_default() += ROW_COUNT + id;
-        }
         Self {
-            totals,
+            totals: last_totals((0..written).filter(|&id| !is_refused(id))),
             sampled_ids: (0..written).filter(|&id| is_sampled(id)).collect(),
             refused_ids: (0..written).filter(|&id| is_refused(id)).collect(),
         }
@@ -457,6 +463,19 @@ impl Expected {
     fn additions(&self) -> i64 {
         self.totals.values().map(|total| total / ROW_COUNT).sum()
     }
+}
+
+fn account_of(id: i64) -> String {
+    format!("account-{}", id % ACCOUNTS)
+}
+
+/// The last total of each account over the rows `ids`.
+fn last_totals(ids: impl Iterator<Item = i64>) -> BTreeMap<String, i64> {
+    let mut totals = BTreeMap::new();
+    for id in ids {
+        *totals.entry(account_of(id)).or_default() += ROW_COUNT + id;
+    }
+    totals
 }
 
 /// Produce ids `0..` in event-time order until `stop`, then close every account; returns how many
@@ -481,7 +500,7 @@ fn write_rows(topic: &str, stop: &AtomicBool) -> i64 {
     let mut written = 0;
     while !stop.load(Ordering::Acquire) {
         for id in written..written + ROWS_PER_WRITE {
-            let account = format!("account-{}", id % ACCOUNTS);
+            let account = account_of(id);
             send(
                 id % i64::from(PARTITIONS),
                 &account,
@@ -537,48 +556,81 @@ fn hold_a_replay(totals: &[PublishedTotal]) -> bool {
     added.any(|added| !counts.insert((&added.account, added.total / ROW_COUNT)))
 }
 
-/// Kill the pipeline while it reads rows that are being produced, then return what it had to publish
-/// for them, and all that it did.
+/// The pipeline that the child process runs over the topic `input`.
+struct Pipeline<'a> {
+    dir: &'a Path,
+    input: &'a str,
+    /// The output and the input of each function.
+    functions: &'a [(&'a str, &'a str)],
+    /// The streams and sinks that read them.
+    statements: Vec<String>,
+    delivery: DeliveryGuarantee,
+}
+
+impl Pipeline<'_> {
+    /// Kill the pipeline while it reads rows that are being produced; returns how many there were,
+    /// and the pipeline running again.
+    async fn run_across_kills(&self, destination: &Destination<'_>) -> (i64, ChildPipeline) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (input, stop) = (self.input.to_owned(), Arc::clone(&stop));
+            tokio::task::spawn_blocking(move || write_rows(&input, &stop))
+        };
+        let functions = self.functions.iter();
+        let functions = functions.map(|(output, input)| format!("{output}={input}"));
+        let functions = Vec::from_iter(functions).join(";");
+        let statements = self.statements.join(";");
+        let delivery = self.delivery.to_string();
+        let spawn = || {
+            ChildPipeline::spawn(
+                "process_function_child_pipeline",
+                &[
+                    (CHILD_DIR, self.dir.as_os_str()),
+                    (CHILD_INPUT, OsStr::new(self.input)),
+                    (CHILD_FUNCTIONS, OsStr::new(&functions)),
+                    (CHILD_STATEMENTS, OsStr::new(&statements)),
+                    (CHILD_DELIVERY, OsStr::new(&delivery)),
+                ],
+            )
+        };
+        let published_rows = async || destination.totals(TOTALS).await.len() as u64;
+        let must_replay = self.delivery == DeliveryGuarantee::AtLeastOnce;
+        let mut kills = KILLS;
+        let mut child = kill_after_progress(KILLS, spawn, published_rows, async || ()).await;
+        while must_replay && kills < MOST_KILLS && !hold_a_replay(&destination.totals(TOTALS).await)
+        {
+            drop(child);
+            child = kill_after_progress(1, spawn, published_rows, async || ()).await;
+            kills += 1;
+        }
+        stop.store(true, Ordering::Release);
+        let written = writer.await.expect("writer");
+        eprintln!("{delivery} process function kill run: {kills} kills, {written} rows");
+        (written, child)
+    }
+}
+
+/// Kill the pipeline of one function while it reads rows that are being produced, then return what
+/// it had to publish for them, and all that it did.
 async fn publish_across_kills(
     dir: &Path,
     input: &str,
     destination: &Destination<'_>,
     delivery: DeliveryGuarantee,
 ) -> (Expected, Published) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer = {
-        let (input, stop) = (input.to_owned(), Arc::clone(&stop));
-        tokio::task::spawn_blocking(move || write_rows(&input, &stop))
+    let pipeline = Pipeline {
+        dir,
+        input,
+        functions: &[(TOTALS, "events")],
+        statements: STREAMS.map(|stream| destination.sink(stream)).to_vec(),
+        delivery,
     };
-    let sinks = STREAMS.map(|stream| destination.sink(stream)).join(";");
-    let must_replay = delivery == DeliveryGuarantee::AtLeastOnce;
-    let delivery = delivery.to_string();
-    let spawn = || {
-        ChildPipeline::spawn(
-            "process_function_child_pipeline",
-            &[
-                (CHILD_DIR, dir.as_os_str()),
-                (CHILD_INPUT, OsStr::new(input)),
-                (CHILD_SINKS, OsStr::new(&sinks)),
-                (CHILD_DELIVERY, OsStr::new(&delivery)),
-            ],
-        )
-    };
-    let published_rows = async || destination.totals().await.len() as u64;
-    let mut kills = KILLS;
-    let mut child = kill_after_progress(KILLS, spawn, published_rows, async || ()).await;
-    while must_replay && kills < MOST_KILLS && !hold_a_replay(&destination.totals().await) {
-        drop(child);
-        child = kill_after_progress(1, spawn, published_rows, async || ()).await;
-        kills += 1;
-    }
-    stop.store(true, Ordering::Release);
-    let written = writer.await.expect("writer");
+    let (written, child) = pipeline.run_across_kills(destination).await;
     let expected = Expected::of_ids(written);
-    let published = destination.published_once_complete(&expected, child).await;
+    kill_once_complete(child, async || destination.first_missing(&expected).await).await;
+    let published = destination.published().await;
     eprintln!(
-        "{delivery} process function kill run: {kills} kills, {written} rows; published {} \
-         additions, {} samples and {} dead letters",
+        "published {} additions, {} samples and {} dead letters",
         additions(&published.totals),
         published.sampled_ids.len(),
         published.refused_ids.len()
@@ -678,5 +730,85 @@ async fn process_kills_commit_every_row_exactly_once_to_tables() {
     let (expected, published) =
         publish_across_kills(&storage, &topics.input, &destination, delivery).await;
     published.assert_each_once(&expected);
+    topics.delete().await;
+}
+
+/// How many rows each account got in each second, as `(account, end of the second)`.
+#[cfg(feature = "delta-lake")]
+fn rows_per_second(ids: impl Iterator<Item = i64>) -> BTreeMap<(String, i64), i64> {
+    let mut counts = BTreeMap::new();
+    for id in ids {
+        let account = account_of(id);
+        let ends_at = ((FIRST_EVENT_MS + id) / 1_000 + 1) * 1_000;
+        *counts.entry((account, ends_at)).or_default() += 1;
+    }
+    counts
+}
+
+/// Two functions read the topic, a third one the named output of the first, and a window the totals
+/// of the first.
+#[cfg(feature = "delta-lake")]
+#[tokio::test(flavor = "multi_thread")]
+async fn process_kills_commit_every_row_exactly_once_through_a_chain_of_functions() {
+    const CHECKED: &str = "checked";
+    const AUDITED: &str = "audited";
+    const PER_SECOND: &str = "per_second";
+    let Some(topics) = Topics::create().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let destination = Destination::Tables(dir.path().join("output"));
+    let mut statements = vec![
+        "CREATE STREAM additions AS SELECT account, ts FROM totals WHERE NOT closed".to_owned(),
+        format!(
+            "CREATE STREAM {PER_SECOND} AS SELECT account, COUNT(*) AS n, \
+             CAST(tumble_end(ts, INTERVAL '1' SECOND) AS BIGINT) AS ends_at FROM additions \
+             GROUP BY account, tumble(ts, INTERVAL '1' SECOND), \
+             tumble_end(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
+        ),
+    ];
+    let published = [TOTALS, CHECKED, AUDITED, PER_SECOND];
+    statements.extend(published.map(|stream| destination.sink(stream)));
+    let pipeline = Pipeline {
+        dir: &dir.path().join("storage"),
+        input: &topics.input,
+        functions: &[(AUDITED, SAMPLES), (TOTALS, "events"), (CHECKED, "events")],
+        statements,
+        delivery: DeliveryGuarantee::ExactlyOnce,
+    };
+    let (written, child) = pipeline.run_across_kills(&destination).await;
+
+    let accepted = || (0..written).filter(|&id| !is_refused(id));
+    let last = last_totals(accepted());
+    let last_sampled = last_totals((0..written).filter(|&id| is_sampled(id)));
+    let expected = [(TOTALS, &last), (CHECKED, &last), (AUDITED, &last_sampled)];
+    let expected_counts = rows_per_second(accepted());
+    let counts = async || {
+        let rows = destination.rows(PER_SECOND, "account, n, ends_at").await;
+        rows.into_iter()
+            .map(|row| {
+                let account = row["account"].as_str().expect("account").to_owned();
+                let number = |column: &str| row[column].as_i64().expect("a number");
+                ((account, number("ends_at") / 1_000), number("n"))
+            })
+            .collect::<Vec<_>>()
+    };
+    kill_once_complete(child, async || {
+        for (stream, totals) in expected {
+            if let Some(open) = first_open(&destination.totals(stream).await, totals) {
+                return Some(format!("{stream}: {open}"));
+            }
+        }
+        let missing = expected_counts.len().saturating_sub(counts().await.len());
+        (missing > 0).then(|| format!("{missing} rows of {PER_SECOND}"))
+    })
+    .await;
+
+    for (stream, totals) in expected {
+        assert_totals_published_once(&destination.totals(stream).await, totals);
+    }
+    let counts = counts().await;
+    assert_eq!(counts.len(), expected_counts.len());
+    assert_eq!(BTreeMap::from_iter(counts), expected_counts);
     topics.delete().await;
 }

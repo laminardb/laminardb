@@ -32,7 +32,7 @@ async fn a_function_registered_before_its_source_is_published_with_it() {
     assert!(
         missing
             .to_string()
-            .contains("'activity' reads source 'events', which does not exist"),
+            .contains("does not exist: 'activity' reads 'events'"),
         "{missing}"
     );
     assert!(db.streams().is_empty());

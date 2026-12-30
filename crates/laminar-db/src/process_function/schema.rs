@@ -62,6 +62,19 @@ pub(crate) fn schema_from_canonical_fields(
     Ok(schema)
 }
 
+/// Whether two schemas have columns of the same names and types in the same order, whatever they say
+/// about nulls.
+pub(super) fn has_same_columns(left: &Schema, right: &Schema) -> bool {
+    left.fields().len() == right.fields().len()
+        && left
+            .fields()
+            .iter()
+            .zip(right.fields())
+            .all(|(left, right)| {
+                left.name() == right.name() && left.data_type() == right.data_type()
+            })
+}
+
 /// The most that one null of each column takes in an Arrow batch: its value or text offset, and its
 /// validity.
 pub(crate) fn null_row_bytes(schema: &Schema) -> usize {

@@ -173,7 +173,7 @@ impl LaminarDB {
         for (name, reg) in &sinks {
             tracing::debug!(sink = %name, connector_type = ?reg.connector_type, "Registered sink");
         }
-        self.admit_registered_process_sources(&process_functions, &sources)?;
+        self.admit_registered_process_functions()?;
         let temporal_source_roles =
             self.validate_persisted_temporal_source_contracts(&sources, &sinks, &streams, runtime)?;
         let ordered_interval_admissions = self
@@ -256,7 +256,7 @@ impl LaminarDB {
             &self.static_table_names(),
             &pipeline.ordered_interval_admissions.joins,
             &pipeline.mutation_routes.changelog,
-            &crate::exchange_plan::source_event_times(&self.catalog),
+            &self.declared_event_times(),
         )
         .await
     }

@@ -191,7 +191,7 @@ impl LaminarDB {
             &reference_tables,
             &admissions.joins,
             &routes.changelog,
-            &crate::exchange_plan::source_event_times(&self.catalog),
+            &self.declared_event_times(),
         )
         .await?;
         let consumes_ordered_changelog = query_references

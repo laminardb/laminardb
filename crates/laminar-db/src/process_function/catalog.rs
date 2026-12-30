@@ -15,7 +15,7 @@ impl ProcessFunctionRegistration {
         let definition = if output.name == self.output_name {
             format!(
                 "{MAIN_OUTPUT}('{}', '{}')",
-                self.source_name,
+                self.input_name,
                 self.descriptor.state_contract_sha256()?
             )
         } else {
@@ -102,7 +102,8 @@ impl LaminarDB {
                 registration.output_name
             )));
         }
-        self.publish_process_function(&registration, &[output])?;
+        self.admit_process_source(&registration)?;
+        self.publish_process_streams(&registration.output_name, &[output])?;
         Ok(Some(ExecuteResult::Ddl(DdlInfo {
             statement_type: "CREATE STREAM".into(),
             object_name: stream.into(),
@@ -189,6 +190,83 @@ mod tests {
             "{error}"
         );
         db.shutdown().await.unwrap();
+    }
+
+    /// Nothing in a cluster orders by the event time of a function's output, whose watermark can go
+    /// back when a key moves.
+    #[tokio::test]
+    async fn an_output_carries_no_event_time_and_a_function_reads_no_stream() {
+        const EVENTS: &str = "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT \
+             NOT NULL, ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
+             FROM GENERATOR ()";
+        const COPY: &str = "CREATE STREAM copy AS SELECT account, total, ts FROM activity";
+        let per_second = |input: &str| {
+            format!(
+                "CREATE STREAM refused AS SELECT account, COUNT(*) AS n FROM {input} \
+                 GROUP BY account, tumble(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
+            )
+        };
+        let joined = |input: &str| {
+            format!(
+                "CREATE STREAM refused AS SELECT a.account AS account, a.ts AS ts \
+                 FROM {input} a JOIN events e ON a.account = e.account \
+                 AND e.ts BETWEEN a.ts AND a.ts + INTERVAL '1' SECOND"
+            )
+        };
+        let view = |input: &str| {
+            format!(
+                "CREATE MATERIALIZED VIEW refused AS SELECT account, total, ts FROM {input} \
+                 WITH (retention = '1 minute')"
+            )
+        };
+        for (statement, reason) in [
+            (
+                per_second("activity"),
+                "requires a bounded event-time watermark",
+            ),
+            (
+                per_second("copy"),
+                "requires a bounded event-time watermark",
+            ),
+            (
+                joined("activity"),
+                "'activity' must carry an event-time watermark",
+            ),
+            (joined("copy"), "'copy' must carry an event-time watermark"),
+            (view("activity"), "has no event-time column"),
+            (view("copy"), "has no event-time column"),
+        ] {
+            let error = bootstrap(&[EVENTS, "activity", COPY, &statement]).await;
+            assert!(error.contains(reason), "{statement}: {error}");
+        }
+        let error = bootstrap(&[EVENTS, "activity", COPY, "over_copy"]).await;
+        let reason = "'over_copy' reads 'copy', which is not a source";
+        assert!(error.contains(reason), "{error}");
+    }
+
+    /// Why the catalog of a cluster refuses one of `entries`, statements or names of functions.
+    async fn bootstrap(entries: &[&str]) -> String {
+        let db = database().await;
+        for (output, input) in [("activity", "events"), ("over_copy", "copy")] {
+            let handler = Arc::new(AccountActivity);
+            db.register_native_process_function(output, input, descriptor(), handler)
+                .await
+                .unwrap();
+        }
+        for entry in entries {
+            let statements = match db.process_function_bootstrap_sql(entry) {
+                Ok(outputs) => outputs,
+                Err(_) => vec![(*entry).to_owned()],
+            };
+            for statement in statements {
+                let created = crate::db::CATALOG_MANIFEST_REPLAY
+                    .scope((), db.execute_single_already_gated(&statement));
+                if let Err(error) = created.await {
+                    return error.to_string();
+                }
+            }
+        }
+        panic!("the cluster accepts {entries:?}");
     }
 
     #[tokio::test]

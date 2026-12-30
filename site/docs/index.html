@@ -696,16 +696,16 @@ url = "s3://my-bucket/laminardb/prod"</code></pre></div>
 <tr><td class="field-name"><code>cache.ttl</code></td><td><code>"300s"</code></td><td>On-demand cache entry lifetime, in whole seconds.</td></tr>
 </tbody></table></div>
 <h3 id="process-functions">[[process_function]]</h3>
-<p>Binds one source to a Python process function with engine-owned keyed state and timers. At most 32 entries. At-least-once needs a connector source that can be replayed, such as Kafka, and exactly-once also a source and sinks that are certified for it. In a cluster every node needs the same entry and runs the function for the keys it owns. A topology change beside a function keeps its state and timers, but cannot drop the function or its source. The server runs the Python worker and restarts it (<code>handler_file</code>), or connects to one that you run and restart beside it (<code>endpoint</code>). It sends the calls of a lost worker to the next one.</p>
+<p>Binds a source or a stream to a Python process function with engine-owned keyed state and timers. At most 32 entries. At-least-once needs connector sources that can be replayed, such as Kafka, and exactly-once also sources and sinks that are certified for it. In a cluster every node needs the same entry and runs the function for the keys it owns. A topology change beside a function keeps its state and timers, but cannot drop the function or what it reads. The server runs the Python worker and restarts it (<code>handler_file</code>), or connects to one that you run and restart beside it (<code>endpoint</code>). It sends the calls of a lost worker to the next one.</p>
 <div class="table-scroll"><table class="config-table">
 <thead><tr>
 <th scope="col">Key</th>
 <th scope="col">Default</th>
 <th scope="col">Description</th>
 </tr></thead><tbody>
-<tr><td class="field-name"><code>source</code></td><td>required</td><td>Source the function reads.</td></tr>
+<tr><td class="field-name"><code>source</code></td><td>required</td><td>What the function reads: a source, or outside a cluster also an append-only stream that carries the function's event-time column, such as a <code>[[pipeline]]</code> or the output of another function. In a cluster only one function can read a source.</td></tr>
 <tr><td class="field-name"><code>output</code></td><td>required</td><td>Output stream name, which a <code>[[sink]]</code> may read.</td></tr>
-<tr><td class="field-name"><code>source_sql</code></td><td>required</td><td>One <code>CREATE SOURCE</code> statement for <code>source</code>.</td></tr>
+<tr><td class="field-name"><code>source_sql</code></td><td>none</td><td>One <code>CREATE SOURCE</code> statement for <code>source</code>. Leave it out when a <code>[[source]]</code> or, outside a cluster, a <code>[[pipeline]]</code>, another function or <code>sql</code> defines it. <code>sql</code> runs last, so what reads the outputs of such a function belongs in <code>sql</code> too.</td></tr>
 <tr><td class="field-name"><code>manifest</code></td><td>required</td><td>Process manifest path, relative to the configuration file. <code>laminardb-process build handler.py</code> writes it.</td></tr>
 <tr><td class="field-name"><code>handler_file</code></td><td>none</td><td>Python file that the manifest was built from. The server runs it in a worker of its own. Set this or <code>endpoint</code>.</td></tr>
 <tr><td class="field-name"><code>python</code></td><td><code>"python"</code></td><td>Interpreter for <code>handler_file</code>.</td></tr>
@@ -2809,7 +2809,7 @@ aws_secret_access_key = "${CHECKPOINT_SECRET_KEY}"</code></pre></div>
 <tr><td class="field-name"><code>POST /api/v1/sql</code></td><td>Run SQL; see <a href="#http-sql">HTTP SQL</a>.</td></tr>
 <tr><td class="field-name"><code>GET /api/v1/sources</code>, <code>/sinks</code>, <code>/streams</code>, <code>/streams/{name}</code>, <code>/mvs</code></td><td>The catalogue.</td></tr>
 <tr><td class="field-name"><code>GET /api/v1/connectors</code></td><td>Every connector in this build with its options, defaults and descriptions.</td></tr>
-<tr><td class="field-name"><code>GET /api/v1/graph</code></td><td>Lineage: nodes and edges between sources, streams and sinks.</td></tr>
+<tr><td class="field-name"><code>GET /api/v1/graph</code></td><td>Lineage: nodes and edges between sources, streams, process functions and sinks.</td></tr>
 <tr><td class="field-name"><code>GET /api/v1/process-functions</code></td><td>Process functions bound at startup.</td></tr>
 <tr><td class="field-name"><code>POST /api/v1/checkpoint</code></td><td>Take a checkpoint now.</td></tr>
 <tr><td class="field-name"><code>GET /api/v1/cluster/checkpoints</code></td><td>Checkpoint status (in both modes, despite the path).</td></tr>

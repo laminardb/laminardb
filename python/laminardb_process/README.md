@@ -139,7 +139,7 @@ A handler is a subclass of `ProcessFunction`. Its attributes are the contract:
 | Attribute | Meaning |
 |---|---|
 | `function_id`, `pipeline_state_id` | Who owns the state. A new version keeps both, and two pipelines need different `pipeline_state_id`s |
-| `input_schema` | The columns of the source, with their types and `nullable=False` where the source says `NOT NULL` |
+| `input_schema` | The columns of the source, with their types and `nullable=False` where the source says `NOT NULL`. For [a stream](#functions-inside-a-pipeline), a column can be declared nullable although it never is |
 | `output_schema`, `state_schema` | The columns of the output stream, and those kept for each key. All state columns are nullable |
 | `added_state_columns` | The state columns that [a later version](#changing-a-handler) added. Default: none |
 | `key_columns` | The one input column to key by, a `utf8` column that is not nullable |
@@ -275,6 +275,52 @@ count the records as before.
 To process a dead letter after all, repair it and write it to the source again with a new event time.
 With the old one it is late, unless the watermark has not reached that time yet.
 
+## Functions inside a pipeline
+
+Outside a cluster, `source` can name a stream instead of a source: a `[[pipeline]]`, or the output of
+another function. The stream must be append-only and carry `event_time_column`: a projection, filter
+or `UNION ALL` that forwards the column, an interval join, a closed window, or a function's output
+other than its dead letters. Each output of a function carries its own event-time column, so a window
+or an interval join can read it:
+
+```toml
+[[source]]
+name = "events"
+connector = "kafka"
+# ...
+
+[[pipeline]]
+name = "positive"
+sql = "SELECT key, amount, ts FROM events WHERE amount > 0"
+
+[[process_function]]
+source = "positive"
+output = "totals"
+manifest = "handler.manifest.json"
+handler_file = "handler.py"
+
+[[pipeline]]
+name = "updates_per_minute"
+sql = """
+SELECT key, COUNT(*) AS updates, tumble_end(ts, INTERVAL '1' MINUTE) AS ts FROM totals
+GROUP BY key, tumble(ts, INTERVAL '1' MINUTE), tumble_end(ts, INTERVAL '1' MINUTE)
+EMIT ON WINDOW CLOSE
+"""
+```
+
+`input_schema` must name the columns of the stream in their order. SQL types many results as
+nullable, such as a `SUM`, and the schema then has to declare the column nullable too. The server
+refuses to start with a function whose input does not fit, and its error lists the columns of both.
+
+Several functions can read one source or stream, each with its own state. The server creates the
+sections in this order: `[[source]]`, `source_sql`, `[[pipeline]]`, `[[sink]]` and `sql`. Pipelines keep
+the order of the file, so put a pipeline that reads a function after the ones that the function reads.
+If the function reads a stream of `sql`, the pipelines and sinks that read the function belong in `sql`
+too.
+
+In a cluster a function reads a source that no other function reads, and windows, interval joins and
+views with a time-based retention cannot read its outputs.
+
 ## Testing a handler
 
 `ProcessHarness` holds the state and the timers of a function in memory and applies its changes by the
@@ -320,7 +366,7 @@ covers the wait for a free call slot, the restart and the second call.
 [[process_function]]
 source = "events"
 output = "activity"
-source_sql = "CREATE SOURCE events (...)"
+source_sql = "CREATE SOURCE events (...)"  # unless something else in the file defines `events`
 manifest = "handler.manifest.json"
 endpoint = "unix:/run/laminardb/activity.sock"
 ```
@@ -372,7 +418,7 @@ These metrics have the label `operator`, the name of the function's output. The 
 
 | Mode | `best_effort` | `at_least_once` | `exactly_once` |
 |---|---|---|---|
-| Embedded, single-node server | An append-only source | A replayable append-only connector source, checkpoints on durable storage and an at-least-once sink | The same, with a source and sinks that are certified for exactly-once |
+| Embedded, single-node server | Append-only sources | Replayable append-only connector sources, checkpoints on durable storage and an at-least-once sink | The same, with sources and sinks that are certified for exactly-once |
 | Cluster | Refused | The same, with a source that a cluster can place and the same handler and manifest on every node | The same, with a source and sinks that are certified for exactly-once in a cluster |
 
 The [delivery guarantees](https://github.com/laminardb/laminardb/blob/main/docs/DELIVERY_GUARANTEES.md)
@@ -446,7 +492,7 @@ In a cluster, the named outputs and whether the function writes dead letters mus
 ### Changing the rest of the pipeline
 
 Sources, views and sinks beside a function can be added and dropped while the pipeline runs, on one
-node and in a cluster. The function keeps its state and its timers. Its own source and its outputs
+node and in a cluster. The function keeps its state and its timers. What it reads and its outputs
 cannot be dropped.
 
 ## Working on this package
