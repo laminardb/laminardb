@@ -4,7 +4,7 @@
 //! them into live connector instances when `start()` is called.
 #![allow(clippy::disallowed_types)] // cold path
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use laminar_connectors::config::ConnectorConfig;
 
@@ -275,7 +275,7 @@ pub struct ConnectorManager {
     sources: HashMap<String, SourceRegistration>,
     sinks: HashMap<String, SinkRegistration>,
     streams: HashMap<String, StreamRegistration>,
-    process_functions: HashMap<String, crate::process_function::ProcessFunctionRegistration>,
+    process_functions: BTreeMap<String, crate::process_function::ProcessFunctionRegistration>,
     /// Streams of process functions that the catalog holds, with the main output of each function.
     process_streams: HashMap<String, String>,
     tables: HashMap<String, TableRegistration>,
@@ -334,7 +334,7 @@ impl ConnectorManager {
             sources: HashMap::new(),
             sinks: HashMap::new(),
             streams: HashMap::new(),
-            process_functions: HashMap::new(),
+            process_functions: BTreeMap::new(),
             process_streams: HashMap::new(),
             tables: HashMap::new(),
             ddl_store: HashMap::new(),
@@ -438,16 +438,66 @@ impl ConnectorManager {
             .and_then(|main_output| self.process_functions.get(main_output))
     }
 
-    /// What a stream of a process function reads: the source, for the main output, or the main
-    /// output, for each other one.
-    #[cfg(feature = "cluster")]
+    /// The functions whose input the catalog does not hold yet.
+    pub(crate) fn waiting_process_functions(
+        &self,
+    ) -> impl Iterator<Item = &crate::process_function::ProcessFunctionRegistration> {
+        let functions = self.process_functions.values();
+        functions.filter(|function| {
+            self.process_function_publishing(&function.output_name)
+                .is_none()
+        })
+    }
+
+    /// The streams that the catalog holds of the function whose main output is `main_output`.
+    pub(crate) fn published_process_streams(&self, main_output: &str) -> Vec<String> {
+        let published = self.process_streams.iter();
+        published
+            .filter(|(_, function)| *function == main_output)
+            .map(|(stream, _)| stream.clone())
+            .collect()
+    }
+
+    /// The output of a process function that the catalog holds as `stream`.
+    pub(crate) fn process_output(
+        &self,
+        stream: &str,
+    ) -> Option<crate::process_function::OutputStream> {
+        let main_output = self.process_function_of(stream)?;
+        let mut outputs = self.process_functions.get(main_output)?.output_streams();
+        outputs.find(|output| output.name == stream)
+    }
+
+    /// What a stream of a process function reads: the function's input, for the main output, or the
+    /// main output, for each other one.
     pub(crate) fn process_stream_input(&self, stream: &str) -> Option<String> {
         let main_output = self.process_function_of(stream)?;
         if stream != main_output {
             return Some(main_output.to_owned());
         }
         let function = self.process_functions.get(main_output)?;
-        Some(function.source_name.clone())
+        Some(function.input_name.clone())
+    }
+
+    /// The sources whose rows reach `input`, itself a source or a stream, and the tables that the
+    /// streams between them read.
+    pub(crate) fn sources_and_tables_below(&self, input: &str) -> BTreeSet<String> {
+        let mut roots = BTreeSet::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut inputs = vec![input.to_owned()];
+        while let Some(input) = inputs.pop() {
+            if !seen.insert(input.clone()) {
+                continue;
+            }
+            if let Some(upstream) = self.process_stream_input(&input) {
+                inputs.push(upstream);
+            } else if let Some(stream) = self.streams.get(&input) {
+                inputs.extend(stream.input_names());
+            } else {
+                roots.insert(input);
+            }
+        }
+        roots
     }
 
     /// Bind the complete replayed inventory to its authoritative order and incarnations.
@@ -619,7 +669,7 @@ impl ConnectorManager {
 
     pub(crate) fn process_functions(
         &self,
-    ) -> &HashMap<String, crate::process_function::ProcessFunctionRegistration> {
+    ) -> &BTreeMap<String, crate::process_function::ProcessFunctionRegistration> {
         &self.process_functions
     }
 }

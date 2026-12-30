@@ -26,6 +26,8 @@ pub(crate) use properties::{
     StreamProperties, GLOBAL_VNODE,
 };
 
+use crate::catalog::SourceEntry;
+use crate::db::LaminarDB;
 use crate::error::DbError;
 
 /// One stream's input ports and the properties of its output.
@@ -35,12 +37,12 @@ pub(crate) struct StreamPlan {
     pub(crate) output: StreamProperties,
 }
 
-/// Plans for every stream of one catalog, by stream name, with the event time each source
-/// declares.
+/// Plans for every stream of one catalog, by stream name, with the event time that each source and
+/// each output of a process function declares.
 #[derive(Debug, Default)]
 pub(crate) struct ExchangePlan {
     streams: BTreeMap<String, StreamPlan>,
-    sources: FxHashMap<String, EventTime>,
+    declared_event_times: FxHashMap<String, EventTime>,
 }
 
 impl ExchangePlan {
@@ -48,7 +50,7 @@ impl ExchangePlan {
     pub(crate) fn from_streams(streams: impl IntoIterator<Item = (String, StreamPlan)>) -> Self {
         Self {
             streams: streams.into_iter().collect(),
-            sources: FxHashMap::default(),
+            declared_event_times: FxHashMap::default(),
         }
     }
 
@@ -119,8 +121,9 @@ impl ExchangePlan {
         depth(self, stream, &mut FxHashMap::default())
     }
 
-    /// What an input port reads from `upstream`: a planned stream's output, otherwise a source,
-    /// which is a weighted changelog when `changelog` names it and carries its declared event time.
+    /// What an input port reads from `upstream`: a planned stream's output, otherwise a source or
+    /// an output of a process function, which is a weighted changelog when `changelog` names it and
+    /// carries its declared event time.
     pub(crate) fn upstream_properties(
         &self,
         upstream: &str,
@@ -134,29 +137,42 @@ impl ExchangePlan {
                 } else {
                     ChangelogKind::AppendOnly
                 },
-                event_time: self.sources.get(upstream).cloned(),
+                event_time: self.declared_event_times.get(upstream).cloned(),
             },
             |stream| stream.output.clone(),
         )
     }
 }
 
-/// Each catalog source's event time.
-pub(crate) fn source_event_times(
-    catalog: &crate::catalog::SourceCatalog,
-) -> FxHashMap<String, EventTime> {
-    catalog
-        .list_sources()
-        .into_iter()
-        .filter_map(|name| {
-            let event_time = source_event_time(&*catalog.get_source(&name)?)?;
-            Some((name, event_time))
-        })
-        .collect()
+impl LaminarDB {
+    /// The event time that each source and each output of a process function declares. In a cluster
+    /// a function's output carries none: its watermark can go back when a key moves to another node,
+    /// and what already closed on it would drop the rows that follow.
+    pub(crate) fn declared_event_times(&self) -> FxHashMap<String, EventTime> {
+        let sources = self.catalog.list_sources().into_iter();
+        let mut declared = sources
+            .filter_map(|name| {
+                let event_time = source_event_time(&*self.catalog.get_source(&name)?)?;
+                Some((name, event_time))
+            })
+            .collect::<FxHashMap<_, _>>();
+        if !self.is_cluster_runtime() {
+            let manager = self.connector_manager.lock();
+            declared.extend(manager.process_stream_names().filter_map(|name| {
+                let event_time = EventTime {
+                    column: manager.process_output(name)?.event_time_column?,
+                    max_out_of_orderness: None,
+                    origin: EventTimeOrigin::ProcessFunction,
+                };
+                Some((name.clone(), event_time))
+            }));
+        }
+        declared
+    }
 }
 
 /// A source's watermark column, unless it orders by processing time.
-pub(crate) fn source_event_time(source: &crate::catalog::SourceEntry) -> Option<EventTime> {
+pub(crate) fn source_event_time(source: &SourceEntry) -> Option<EventTime> {
     if source
         .is_processing_time
         .load(std::sync::atomic::Ordering::Acquire)

@@ -2163,7 +2163,7 @@ fn source_sql_creates_the_source_that_its_process_function_reads() {
         "../../../../examples/process_python/server.toml"
     ))
     .unwrap();
-    let source_sql = &config.process_functions[0].source_sql;
+    let source_sql = config.process_functions[0].source_sql.as_ref().unwrap();
     for (source_sql, reason) in [
         (
             source_sql.replace("events", "other"),
@@ -2177,9 +2177,151 @@ fn source_sql_creates_the_source_that_its_process_function_reads() {
         (String::new(), "one CREATE SOURCE statement"),
     ] {
         let mut config = config.clone();
-        config.process_functions[0].source_sql = source_sql;
+        config.process_functions[0].source_sql = Some(source_sql);
         let error = validate_process_functions(&config).unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
+    }
+}
+
+/// What defines the `source` of a function, and which functions may share one.
+#[cfg(feature = "process-remote")]
+#[test]
+fn a_process_function_reads_what_the_configuration_defines() {
+    const POSITIVE: &str = "[[pipeline]]\nname = 'positive'\nsql = 'SELECT * FROM events'\n";
+    const EVENTS: &str = "[[source]]\nname = 'events'\nconnector = 'kafka'\n";
+    const SOURCE_SQL: &str = "source_sql = 'CREATE SOURCE events (id BIGINT)'";
+    let function = |output: &str, source: &str, source_sql: &str| {
+        format!(
+            "[[process_function]]\noutput = '{output}'\nsource = '{source}'\n{source_sql}\n\
+             manifest = 'manifest.json'\nhandler_file = 'handler.py'\n"
+        )
+    };
+    let second_over_events = function("second", "events", "");
+    const FROM_SQL: &str = "sql = 'CREATE STREAM positive AS SELECT * FROM events'\n";
+    const SINK: &str = "[[sink]]\nname = 'out'\npipeline = 'second'\nconnector = 'kafka'\n";
+    let cases: [(ServerMode, &[&str], Option<&str>); 14] = [
+        (
+            ServerMode::Single,
+            &[EVENTS, POSITIVE, &function("first", "positive", "")],
+            None,
+        ),
+        (
+            ServerMode::Single,
+            &[
+                EVENTS,
+                &function("first", "events", ""),
+                &second_over_events,
+            ],
+            None,
+        ),
+        (
+            ServerMode::Single,
+            &[
+                &function("first", "events", SOURCE_SQL),
+                &second_over_events,
+            ],
+            None,
+        ),
+        (
+            ServerMode::Single,
+            &[
+                EVENTS,
+                &function("first", "events", ""),
+                &function("second", "first_alerts", ""),
+            ],
+            None,
+        ),
+        (
+            ServerMode::Single,
+            &[FROM_SQL, EVENTS, &function("first", "positive", "")],
+            None,
+        ),
+        (
+            ServerMode::Single,
+            &[
+                EVENTS,
+                POSITIVE,
+                SINK,
+                &function("first", "positive", ""),
+                &function("second", "first", ""),
+            ],
+            None,
+        ),
+        (
+            ServerMode::Single,
+            &[
+                FROM_SQL,
+                EVENTS,
+                SINK,
+                &function("first", "positive", ""),
+                &function("second", "first", ""),
+            ],
+            Some("sink 'out' reads 'second', whose process function waits for a stream of `sql`"),
+        ),
+        (
+            ServerMode::Single,
+            &[
+                FROM_SQL,
+                EVENTS,
+                &SINK.replace("second", "second_daily"),
+                &second_over_events,
+                &function("second_daily", "positive", ""),
+            ],
+            Some("sink 'out' reads 'second_daily', whose process function waits"),
+        ),
+        // Either function can have this output, and `second` does not wait for `sql`.
+        (
+            ServerMode::Single,
+            &[
+                FROM_SQL,
+                EVENTS,
+                &SINK.replace("second", "second_daily_late"),
+                &second_over_events,
+                &function("second_daily", "positive", ""),
+            ],
+            None,
+        ),
+        (
+            ServerMode::Single,
+            &[EVENTS, &function("first", "positive", "")],
+            Some("process output 'first': nothing defines its source 'positive'"),
+        ),
+        (
+            ServerMode::Single,
+            &[
+                &function("first", "events", SOURCE_SQL),
+                &function("second", "events", SOURCE_SQL),
+            ],
+            Some("duplicate process source: 'events'"),
+        ),
+        (ServerMode::Cluster, &[EVENTS, &second_over_events], None),
+        (
+            ServerMode::Cluster,
+            &[
+                EVENTS,
+                &function("first", "events", ""),
+                &second_over_events,
+            ],
+            Some("duplicate process source: 'events'"),
+        ),
+        (
+            ServerMode::Cluster,
+            &[EVENTS, POSITIVE, &function("first", "positive", "")],
+            Some("in a cluster 'positive' must be a [[source]]"),
+        ),
+    ];
+    for (mode, sections, refusal) in cases {
+        let sections = sections.concat();
+        let mut config: ServerConfig = toml::from_str(&sections).unwrap();
+        config.server.mode = mode;
+        let error = validate_process_functions(&config)
+            .err()
+            .map(|error| error.to_string());
+        match (refusal, error) {
+            (None, None) => {}
+            (Some(refusal), Some(error)) if error.contains(refusal) => {}
+            (_, error) => panic!("{mode:?}: {error:?}\n{sections}"),
+        }
     }
 }
 

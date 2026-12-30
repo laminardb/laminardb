@@ -24,13 +24,13 @@ mod call;
 mod catalog;
 mod dead_letter;
 mod descriptor;
+mod input_admission;
 mod named_outputs;
 mod operator;
 mod registration;
 #[cfg(feature = "process-remote")]
 pub mod remote;
 mod schema;
-mod source_admission;
 
 #[cfg(all(test, feature = "cluster"))]
 pub(crate) mod cluster_recovery_tests;
@@ -45,6 +45,8 @@ mod migration_tests;
 pub(crate) mod named_output_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod stream_input_tests;
 
 #[cfg(feature = "benchmark-internals")]
 pub mod benchmark;
@@ -59,6 +61,7 @@ pub(crate) use dead_letter::{DeadLetterOperator, DeadLetters};
 pub use descriptor::manifests_sha256;
 pub use descriptor::MANIFEST_VERSION;
 pub use named_outputs::NamedOutput;
+pub(crate) use named_outputs::OutputStream;
 pub(crate) use operator::{DroppedInputCounters, KeyedStateSize, ProcessFunctionOperator};
 pub(crate) use schema::{canonical_fields, CanonicalField};
 
@@ -203,7 +206,8 @@ pub trait NativeProcessFunction: Send + Sync + 'static {
 #[derive(Clone)]
 pub(crate) struct ProcessFunctionRegistration {
     pub(crate) output_name: String,
-    pub(crate) source_name: String,
+    /// The source or the stream that the function reads.
+    pub(crate) input_name: String,
     pub(crate) descriptor: ProcessFunctionDescriptor,
     pub(crate) handler: ProcessHandler,
 }
@@ -222,7 +226,7 @@ pub struct ProcessFunctionInfo {
     pub output_name: String,
     /// Streams of the named outputs, then that of the dead letters if the function writes them.
     pub side_output_names: Vec<String>,
-    /// Input source name.
+    /// The source or the stream that the function reads.
     pub source_name: String,
     /// Validated immutable descriptor.
     pub descriptor: ProcessFunctionDescriptor,

@@ -56,10 +56,13 @@ impl OperatorGraph {
             })?;
             operator.require_cluster_execution(&registration.output_name, runtime, scope)?;
         }
-        let source = self.ensure_source_node(&registration.source_name);
+        // An input that is installed later takes over the source node that stands in for it.
+        let input = self
+            .find_node(&registration.input_name)
+            .unwrap_or_else(|| self.ensure_source_node(&registration.input_name));
         let node =
             self.place_prepared_operator_node(&registration.output_name, Box::new(operator), 1);
-        self.add_edge(source, node, 0);
+        self.add_edge(input, node, 0);
         self.output_map
             .insert(Arc::from(registration.output_name.as_str()), node);
         self.register_intermediate_schema(
@@ -78,13 +81,15 @@ impl OperatorGraph {
         registration: &ProcessFunctionRegistration,
     ) -> Result<(), DbError> {
         for output in registration.side_outputs() {
+            // A source finds late rows itself. Behind a stream only the function does.
             let takes_late_rows = output.is_dead_letter()
-                && registration.descriptor.late_row_policy == LateRowPolicy::DeadLetter;
+                && registration.descriptor.late_row_policy == LateRowPolicy::DeadLetter
+                && self.source_schemas.contains_key(&registration.input_name);
             let node = if takes_late_rows {
                 let letters = DeadLetters::of_function(&registration.descriptor)?;
                 let publisher = Box::new(DeadLetterOperator::new(letters));
                 let node = self.place_prepared_operator_node(&output.name, publisher, 2);
-                let late_rows = self.ensure_late_source_node(&registration.source_name);
+                let late_rows = self.ensure_late_source_node(&registration.input_name);
                 self.add_edge(late_rows, node, DeadLetterOperator::LATE_ROWS_PORT);
                 node
             } else {

@@ -29,11 +29,13 @@ fn config_definitions(config: &ServerConfig) -> Result<Vec<ConfigDefinition>, Se
         definitions.push(definition("source", &source.name, source_to_ddl(source)));
     }
     for function in &config.process_functions {
-        definitions.push(definition(
-            "process source",
-            &function.source,
-            function.source_sql.clone(),
-        ));
+        if let Some(source_sql) = &function.source_sql {
+            definitions.push(definition(
+                "process source",
+                &function.source,
+                source_sql.clone(),
+            ));
+        }
     }
     for lookup in &config.lookups {
         definitions.push(definition("lookup", &lookup.name, lookup_to_ddl(lookup)?));

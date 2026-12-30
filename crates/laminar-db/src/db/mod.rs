@@ -4883,7 +4883,8 @@ impl LaminarDB {
         streams
     }
 
-    /// Build the pipeline topology graph (nodes + edges) from registered sources, streams, and sinks.
+    /// Build the pipeline topology graph (nodes + edges) from registered sources, streams, process
+    /// functions and sinks. The other outputs of a function follow its main one.
     pub fn pipeline_topology(&self) -> crate::handle::PipelineTopology {
         use crate::handle::{PipelineEdge, PipelineNode, PipelineNodeType};
 
@@ -4903,7 +4904,6 @@ impl LaminarDB {
         }
 
         let mgr = self.connector_manager.lock();
-        let stream_names: Vec<String> = mgr.streams().keys().cloned().collect();
         for (name, reg) in mgr.streams() {
             nodes.push(PipelineNode {
                 name: name.clone(),
@@ -4911,26 +4911,25 @@ impl LaminarDB {
                 schema: None,
                 sql: Some(reg.query_sql.clone()),
             });
-
-            // Lightweight heuristic: substring match instead of a full parse.
-            let sql_upper = reg.query_sql.to_uppercase();
-            for src in &source_names {
-                if sql_upper.contains(&src.to_uppercase()) {
-                    edges.push(PipelineEdge {
-                        from: src.clone(),
-                        to: name.clone(),
-                    });
-                }
-            }
-            for other in &stream_names {
-                if other != name && sql_upper.contains(&other.to_uppercase()) {
-                    edges.push(PipelineEdge {
-                        from: other.clone(),
-                        to: name.clone(),
-                    });
-                }
-            }
+            edges.extend(reg.input_names().into_iter().map(|input| PipelineEdge {
+                from: input,
+                to: name.clone(),
+            }));
         }
+        for name in mgr.process_stream_names() {
+            nodes.push(PipelineNode {
+                name: name.clone(),
+                node_type: PipelineNodeType::Stream,
+                schema: mgr.process_output(name).map(|output| output.schema),
+                sql: None,
+            });
+            edges.extend(mgr.process_stream_input(name).map(|input| PipelineEdge {
+                from: input,
+                to: name.clone(),
+            }));
+        }
+        // A query can also read tables, which have no node.
+        edges.retain(|edge| nodes.iter().any(|node| node.name == edge.from));
 
         for (name, reg) in mgr.sinks() {
             nodes.push(PipelineNode {

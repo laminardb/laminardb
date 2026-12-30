@@ -163,6 +163,7 @@ processFunctions: []
 # Example, installed with `--set-file 'processFunctions[0].manifest=handler.manifest.json'`:
 # - output: activity
 #   source: events
+#   # Creates the source. Leave it out when `sources` or, outside a cluster, `pipelines` defines it.
 #   sourceSql: |
 #     CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, ts TIMESTAMP NOT NULL,
 #       WATERMARK FOR ts AS ts - INTERVAL '5' SECOND)

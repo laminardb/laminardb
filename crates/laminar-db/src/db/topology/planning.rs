@@ -372,7 +372,7 @@ impl LaminarDB {
             &self.static_table_names(),
             &interval.joins,
             &routes.changelog,
-            &crate::exchange_plan::source_event_times(&self.catalog),
+            &self.declared_event_times(),
         )
         .await
     }

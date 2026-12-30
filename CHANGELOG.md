@@ -29,6 +29,16 @@ of 0.47.0, which cannot read all of its state. The state continues.
   `[[process_function]]` sections. Such a change cannot drop a function or the source that it reads.
 - Process functions: a later version can add columns at the end of `state_schema`. It names them in
   `added_state_columns`, and they are null in the state that an earlier version saved.
+- Process functions: outside a cluster, a function can read a stream as well as a source: a
+  projection, a `UNION ALL`, an interval join, a closed window or the output of another function. Its
+  outputs carry their event time, so an interval join, a `UNION ALL`, a view with a time-based
+  retention and another function can read them. A window over dead letters is refused, because they are
+  not in event-time order. Several functions can read one source. A `DROP … CASCADE` that reaches a
+  function needs a stopped pipeline. In a cluster a function still reads a source of its own.
+- Server and Helm chart: `source_sql` in `[[process_function]]`, and `sourceSql` in the chart, are
+  optional when something else in the configuration defines the `source`.
+- `GET /api/v1/graph` and `LaminarDB::pipeline_topology` show the streams of process functions, with
+  what they read and what reads them.
 - MongoDB sink: exactly-once delivery with every `write.mode` in embedded and single-node server
   mode, and with `insert` and `upsert` in cluster mode, where the leader publishes the documents of
   every node. The documents of a checkpoint are published after it commits, in a transaction that
@@ -69,6 +79,8 @@ of 0.47.0, which cannot read all of its state. The state continues.
   `added_state_columns`, `ProcessChanges` has `named_outputs`, and `ProcessFunctionInfo` has
   `side_output_names`. A function can be registered before its source is created.
   `LaminarDB::process_function_bootstrap_sql` returns a statement for each output.
+- Process functions: in every mode, state or rows that the engine cannot prepare for a call to a worker
+  stop the pipeline, as they do with a native handler.
 
 ### Removed
 

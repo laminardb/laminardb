@@ -151,7 +151,9 @@ data:
     [[process_function]]
     source = {{ .source | quote }}
     output = {{ .output | quote }}
-    source_sql = {{ .sourceSql | toJson }}
+    {{- with .sourceSql }}
+    source_sql = {{ . | toJson }}
+    {{- end }}
     manifest = {{ include "laminardb.processManifest" . | quote }}
     endpoint = {{ include "laminardb.processEndpoint" . | quote }}
     max_in_flight = {{ include "laminardb.processMaxInFlight" . }}

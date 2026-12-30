@@ -449,6 +449,7 @@ impl LaminarDB {
                 )));
             }
         }
+        self.publish_process_functions_of(name_str).await?;
 
         // Hot-add is acknowledged only after graph admission and wiring complete.
         // The oneshot closes if the pipeline exits, so a rejected/stopped runtime rolls DDL back.
@@ -525,7 +526,7 @@ impl LaminarDB {
             &self.static_table_names(),
             &ordered.joins,
             &changelog_sources,
-            &crate::exchange_plan::source_event_times(&self.catalog),
+            &self.declared_event_times(),
         )
         .await
     }

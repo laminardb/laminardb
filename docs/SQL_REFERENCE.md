@@ -223,9 +223,10 @@ session window or over a window that projects no boundary, which carry no event 
 A `UNION ALL` carries its inputs' event-time column when every branch is a projection or filter
 over one append-only input that forwards that input's event-time column unchanged to the same
 output column, with the same type, and every input's column comes from the same kind of operator
-(a source, an interval join, or a closed window). Its watermark is the lowest of its inputs'
-watermarks; an input that is idle does not hold it back. A window or an interval join may then read
-the union on that column, and an append-only view over it keeps an interval on it.
+(a source, an interval join, a closed window, or a [process function](#process-functions-in-a-pipeline)).
+Its watermark is the lowest of its inputs' watermarks; an input that is idle does not hold it back.
+A window or an interval join may then read the union on that column, and an append-only view over it
+keeps an interval on it.
 
 ```sql
 CREATE STREAM all_trades AS
@@ -242,6 +243,21 @@ CREATE STREAM bars AS
 
 A union that computes the column in any branch, places it in different columns, or mixes kinds of
 operators carries no event time. In cluster mode see [Cluster SQL boundary](#cluster-sql-boundary).
+
+### Process functions in a pipeline
+
+Outside a cluster, a [process function](../crates/laminar-db/README.md#stateful-process-functions)
+reads a source or an append-only stream that carries the function's event-time column: a projection,
+filter or `UNION ALL` that forwards it, an interval join, a closed window, or the output of another
+function. Several functions can read one source or stream.
+
+Each output of a function carries the event-time column that its manifest declares. Windows, interval
+joins, `UNION ALL`, views with a time-based retention and other functions read it like the column of a
+source. The stream of dead letters carries none: its rows are not in event-time order, and a window
+over it is rejected.
+
+In a cluster a function reads a source, and its outputs carry no event time. Windows, interval joins
+and views with a time-based retention cannot read them there.
 
 ---
 
@@ -287,8 +303,9 @@ AND o.ts BETWEEN t.ts AND t.ts + INTERVAL '10' SECOND;
 
 - Each input must carry a watermark on its `TIMESTAMP NOT NULL` event-time column: a source that
   declares it, or an append-only stream that carries it (a projection, filter or `UNNEST` that
-  forwards it unchanged, also through subqueries, another interval join, or a closed window). Append-only pairs use the ordinary path. If either input is a mutable connector, both
-  connectors must expose ordered deterministic row positions and a replayable recovery contract.
+  forwards it unchanged, also through subqueries, another interval join, a closed window, or a
+  [process function](#process-functions-in-a-pipeline)). Append-only pairs use the ordinary path. If
+  either input is a mutable connector, both connectors must expose ordered deterministic row positions and a replayable recovery contract.
 - Append-only bounded intervals retain live hot-add support in a running local checkpoint-disabled
   pipeline; their post-projection is initialised before the first cycle can route or retain input.
   Mutable bounded intervals and consumers of their changelog are fixed startup topology and must be
@@ -957,9 +974,9 @@ other nodes send their rows). Join inputs are named
 `arbitrary`, with its changelog kind: `append-only`, `weighted changelog`, or `running state`
 (an aggregate without `EMIT CHANGES`), and `event time <column>` when the rows carry an
 event-time column: a source's watermark column, one a projection, `UNNEST` or `UNION ALL` forwards unchanged,
-an interval join's time column, or a closed window's boundary (see
-[Windows over windows](#windows-over-windows) and
-[Bounded event-time join](#bounded-event-time-join)).
+an interval join's time column, a closed window's boundary, or the one a process function declares (see
+[Windows over windows](#windows-over-windows), [Bounded event-time join](#bounded-event-time-join) and
+[Process functions in a pipeline](#process-functions-in-a-pipeline)).
 
 For a statement that is split into stages, `EXPLAIN` lists each stage's SQL as a
 `stage.<name>` row, followed by that stage's `stage.<name>.exchange.*` rows. An aggregate that
@@ -1093,9 +1110,9 @@ checkpoints keep:
 - `WITH (retention = '<interval>')`, for example `'2 hours'`: rows whose event time is at or after
   the view's watermark minus the interval. The event-time column is the source's watermark column
   when the query forwards it unchanged (a projection or `UNNEST`, or a `UNION ALL` as described in
-  [`UNION ALL` over event-time inputs](#union-all-over-event-time-inputs)), or an interval join's
-  event-time column. A windowed view keeps rows by the first window column it projects, in
-  `GROUP BY` order:
+  [`UNION ALL` over event-time inputs](#union-all-over-event-time-inputs)), an interval join's
+  event-time column, or the one a [process function](#process-functions-in-a-pipeline) declares. A
+  windowed view keeps rows by the first window column it projects, in `GROUP BY` order:
   - a `TUMBLE` or `HOP` view keeps a window while the window's end is within the interval of the
     watermark its windows close at, less the allowed lateness, whichever boundary it projects;
   - a session view keeps a session while its start is within the interval plus the gap and the
@@ -1104,8 +1121,8 @@ checkpoints keep:
 
   A view that declares nothing keeps 1 hour.
 - `WITH (retention = '<n> rows')`: the latest `n` rows. A view without an event-time column (a
-  `FULL` join, a join that projects neither time column, or a source without a watermark) must
-  declare it.
+  `FULL` join, a join that projects neither time column, a source without a watermark, or in a
+  cluster the output of a process function) must declare it.
 - `WITH (retention = 'unbounded')`: every row. It needs checkpointing, because without it the
   whole log stays in memory.
 - A changelog view rejects `retention`.

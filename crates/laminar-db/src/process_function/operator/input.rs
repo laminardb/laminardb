@@ -17,6 +17,7 @@ use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator_graph::InputFrontier;
 use crate::process_function::batch_budget::BatchBudget;
+use crate::process_function::schema::has_same_columns;
 use crate::process_function::{LateRowPolicy, ProcessFunctionLimits};
 
 /// Input the graph handed over that waits for a later step, with the frontier that arrived
@@ -62,9 +63,13 @@ impl InputBacklog {
 }
 
 impl ProcessFunctionOperator {
-    /// Check one batch against the descriptor. Lateness is decided when a row is applied.
-    fn check_input(&self, batch: &RecordBatch) -> Result<(), DbError> {
-        if batch.schema_ref().as_ref() != self.descriptor.input_schema.as_ref() {
+    /// Check one batch against the descriptor. Lateness is decided when a row is applied. Returns
+    /// whether the batch has the declared schema: that of a stream can differ in which columns may
+    /// hold a null.
+    fn check_input(&self, batch: &RecordBatch) -> Result<bool, DbError> {
+        let declared = &self.descriptor.input_schema;
+        let has_declared_schema = batch.schema_ref() == declared;
+        if !has_declared_schema && !has_same_columns(batch.schema_ref(), declared) {
             return Err(DbError::PipelineTerminal(
                 "process function input schema changed after registration".into(),
             ));
@@ -75,7 +80,7 @@ impl ProcessFunctionOperator {
                 "process function rejects a null key or a null event time".into(),
             ));
         }
-        Ok(())
+        Ok(has_declared_schema)
     }
 
     fn event_times<'a>(&self, rows: &'a RecordBatch) -> &'a TimestampMicrosecondArray {
@@ -111,12 +116,13 @@ impl ProcessFunctionOperator {
         input: &[RecordBatch],
         output: &mut StepOutput,
     ) -> Result<Option<StepRows>, DbError> {
+        let mut have_declared_schema = true;
         for batch in input {
-            self.check_input(batch)?;
+            have_declared_schema &= self.check_input(batch)?;
         }
         let mut rows = match input {
             [] => return Ok(None),
-            [batch] => batch.clone(),
+            [batch] if have_declared_schema => batch.clone(),
             batches => concat_batches(&self.descriptor.input_schema, batches)
                 .map_err(|error| input_error(&error))?,
         };

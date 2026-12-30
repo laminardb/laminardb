@@ -233,7 +233,9 @@ at-least-once into other topics, and exactly-once into topics and into local Del
 publishes the last total of each account, which counts the rows as well as adding their ids: it must
 hold every produced row once. The function also has a named output for samples of the rows, and dead
 letters for rows that its handler refuses, each with its own sink. Exactly-once, every total on the
-way, every sample and every refused row must be published once. A row that is late is dropped and
+way, every sample and every refused row must be published once. In another exactly-once run a second
+function reads the same topic, a third one the named output of the first, and a one-second window the
+totals of the first: each of their rows must be in its Delta table once. A row that is late is dropped and
 counted, and is a dead letter if the function declares it;
 [stateful process functions](../crates/laminar-db/README.md#stateful-process-functions) describes
 which rows can become late on a replay.

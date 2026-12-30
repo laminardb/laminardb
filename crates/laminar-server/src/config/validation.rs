@@ -147,16 +147,18 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
     if !cfg!(feature = "process-remote") {
         errors.push("process functions require the server process-remote feature".to_string());
     }
+    let is_cluster = config.server.mode == ServerMode::Cluster;
     let mut outputs = HashSet::new();
     let mut sources = HashSet::new();
     for entry in &config.process_functions {
         if !outputs.insert(&entry.output) {
             errors.push(format!("duplicate process output: '{}'", entry.output));
         }
-        if !sources.insert(&entry.source) {
+        // A cluster places one function with its source.
+        if (is_cluster || entry.source_sql.is_some()) && !sources.insert(&entry.source) {
             errors.push(format!("duplicate process source: '{}'", entry.source));
         }
-        if let Err(error) = validate_source_sql(entry) {
+        if let Err(error) = validate_process_input(config, entry) {
             errors.push(format!("process output '{}': {error}", entry.output));
         }
         if let Err(error) = entry.worker() {
@@ -175,38 +177,115 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
             ));
         }
     }
+    for sink in &config.sinks {
+        let input = &sink.pipeline;
+        if !process_functions_of(config, input).is_empty() && waits_for_sql(config, input) {
+            errors.push(format!(
+                "sink '{}' reads '{input}', whose process function waits for a stream of `sql`, \
+                 which runs after the sinks: create the sink in `sql` too",
+                sink.name
+            ));
+        }
+    }
 }
 
-fn validate_source_sql(entry: &ProcessFunctionConfig) -> Result<(), String> {
+fn validate_process_input(
+    config: &ServerConfig,
+    entry: &ProcessFunctionConfig,
+) -> Result<(), String> {
+    let ProcessFunctionConfig { source, .. } = entry;
+    if let Some(source_sql) = &entry.source_sql {
+        return validate_source_sql(source, source_sql);
+    }
+    if config.server.mode == ServerMode::Cluster {
+        if config.sources.iter().any(|defined| defined.name == *source) {
+            return Ok(());
+        }
+        return Err(format!(
+            "in a cluster '{source}' must be a [[source]], or source_sql must create it"
+        ));
+    }
+    // The engine reads the statements of `sql`, and refuses to start without the input.
+    if is_section(config, source)
+        || !process_functions_of(config, source).is_empty()
+        || config.sql.is_some()
+    {
+        Ok(())
+    } else {
+        Err(format!("nothing defines its source '{source}'"))
+    }
+}
+
+fn validate_source_sql(source_name: &str, source_sql: &str) -> Result<(), String> {
     const ONE_SOURCE: &str = "source_sql must contain one CREATE SOURCE statement";
-    let statements = laminar_sql::parse_streaming_sql(&entry.source_sql)
+    let statements = laminar_sql::parse_streaming_sql(source_sql)
         .map_err(|error| format!("{ONE_SOURCE}: {error}"))?;
     let [StreamingStatement::CreateSource(source)] = statements.as_slice() else {
         return Err(ONE_SOURCE.into());
     };
-    if source.name.to_string() == entry.source {
+    if source.name.to_string() == source_name {
         Ok(())
     } else {
-        Err(format!("source_sql must create source '{}'", entry.source))
+        Err(format!("source_sql must create source '{source_name}'"))
     }
 }
 
+fn is_pipeline(config: &ServerConfig, name: &str) -> bool {
+    let mut pipelines = config.pipelines.iter();
+    pipelines.any(|pipeline| pipeline.name == name)
+}
+
+/// Whether a section of the configuration defines the source or the pipeline `name`.
+fn is_section(config: &ServerConfig, name: &str) -> bool {
+    let mut functions = config.process_functions.iter();
+    config.sources.iter().any(|source| source.name == name)
+        || functions.any(|function| function.source == name && function.source_sql.is_some())
+        || is_pipeline(config, name)
+}
+
+/// The process functions that can have `name` as an output: the one with that main output, or else
+/// each whose main output begins it. Only a manifest tells which of these names the output.
+fn process_functions_of<'a>(
+    config: &'a ServerConfig,
+    name: &str,
+) -> Vec<&'a ProcessFunctionConfig> {
+    let functions = &config.process_functions;
+    if let Some(function) = functions.iter().find(|function| function.output == name) {
+        return vec![function];
+    }
+    let mut candidates = Vec::new();
+    for function in functions {
+        let suffix = name.strip_prefix(function.output.as_str());
+        if suffix.is_some_and(|suffix| suffix.starts_with('_')) {
+            candidates.push(function);
+        }
+    }
+    candidates
+}
+
+/// Whether `stream` can exist only after a statement of `sql`, which runs after every section.
+fn waits_for_sql(config: &ServerConfig, stream: &str) -> bool {
+    let mut inputs = vec![stream];
+    let mut visited = HashSet::new();
+    let mut reads_sql = false;
+    while let Some(input) = inputs.pop() {
+        if is_section(config, input) {
+            return false;
+        }
+        if visited.insert(input) {
+            let functions = process_functions_of(config, input);
+            reads_sql |= functions.is_empty();
+            inputs.extend(functions.iter().map(|function| function.source.as_str()));
+        }
+    }
+    reads_sql
+}
+
 fn collect_connector_graph_errors(config: &ServerConfig, errors: &mut Vec<String>) {
-    let is_pipeline = |name: &str| {
-        let mut pipelines = config.pipelines.iter();
-        pipelines.any(|pipeline| pipeline.name == name)
-    };
-    // Only the function's manifest tells its named outputs, so the sink's DDL checks the rest of
-    // the name.
-    let is_process_output = |name: &str| {
-        let mut functions = config.process_functions.iter();
-        functions.any(|process| {
-            let suffix = name.strip_prefix(process.output.as_str());
-            suffix.is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('_'))
-        })
-    };
     for sink in &config.sinks {
-        if !is_pipeline(&sink.pipeline) && !is_process_output(&sink.pipeline) {
+        if !is_pipeline(config, &sink.pipeline)
+            && process_functions_of(config, &sink.pipeline).is_empty()
+        {
             errors.push(format!(
                 "sink '{}' references unknown pipeline or process output '{}'",
                 sink.name, sink.pipeline

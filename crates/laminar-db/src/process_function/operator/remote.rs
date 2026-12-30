@@ -286,8 +286,6 @@ impl ProcessFunctionOperator {
         frontier: InputFrontier,
         output: &mut StepOutput,
     ) -> Result<(), DbError> {
-        #[cfg(feature = "cluster")]
-        self.require_execution_current()?;
         let ProcessHandler::Remote(client) = &self.handler else {
             return Err(DbError::Pipeline(
                 "native process entered remote execution".into(),
