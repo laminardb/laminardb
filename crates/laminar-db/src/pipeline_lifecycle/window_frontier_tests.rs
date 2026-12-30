@@ -315,6 +315,26 @@ async fn window_over_late_window_end_keeps_every_row() {
         .assert_lossless(12);
 }
 
+/// `CREATE` cannot tell whether a time computed from an event time stays ahead of the watermark.
+#[tokio::test]
+async fn a_window_counts_the_rows_that_a_computed_time_makes_late() {
+    let mut pipeline = Pipeline::new(&[
+        SOURCE,
+        "CREATE STREAM shifted AS SELECT ts - INTERVAL '2' MINUTE AS earlier FROM src",
+        "CREATE STREAM per_minute AS \
+         SELECT tumble(earlier, INTERVAL '1' MINUTE) AS w, COUNT(*) AS n FROM shifted \
+         GROUP BY tumble(earlier, INTERVAL '1' MINUTE) EMIT ON WINDOW CLOSE",
+    ])
+    .await;
+    for watermark in [T0, T0 + MINUTE, T0 + 2 * MINUTE] {
+        let batch = pipeline.batch("src", &[("ts", &[watermark])]);
+        pipeline
+            .cycle(vec![("src", batch)], &[("src", watermark)])
+            .await;
+    }
+    assert_eq!(pipeline.late_dropped(), 2);
+}
+
 /// The upstream's frontier is held only for the boundary it carries: its end when it projects both,
 /// so a window on its start could close before the upstream emits into it.
 #[tokio::test]

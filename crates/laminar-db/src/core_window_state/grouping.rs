@@ -171,7 +171,7 @@ impl CoreWindowState {
                         })?
                         .start;
                     if self.is_window_closed(ws) {
-                        self.record_late_drop(1);
+                        self.late_rows.count_one();
                         continue;
                     }
                     grouped.entry((vnode, ws, gid)).or_default().push(idx);
@@ -184,7 +184,7 @@ impl CoreWindowState {
                     })?;
                     for wid in windows {
                         if self.is_window_closed(wid.start) {
-                            self.record_late_drop(1);
+                            self.late_rows.count_one();
                             continue;
                         }
                         grouped
