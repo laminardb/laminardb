@@ -126,42 +126,22 @@ impl SinkConnector for DeltaLakeSink {
         }
     }
 
+    #[cfg(feature = "delta-lake")]
+    async fn check_destination(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        self.configure(config).await?;
+        let deadline = self.operation_deadline();
+        if config
+            .schema_binding()
+            .is_some_and(|binding| binding.value.is_none())
+        {
+            return self.check_missing_table(deadline).await;
+        }
+        self.init_delta_table(deadline).await
+    }
+
     async fn open(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
         self.state = ConnectorState::Initializing;
-
-        // Re-parse config if properties provided.
-        if !config.properties().is_empty() {
-            self.config = DeltaLakeSinkConfig::from_config(config)?;
-        }
-        if config.get("_arrow_schema").is_some() {
-            let schema = config.arrow_schema().ok_or_else(|| {
-                ConnectorError::ConfigurationError(
-                    "invalid Delta sink '_arrow_schema' encoding".into(),
-                )
-            })?;
-            self.query_schema = Some(Arc::clone(&schema));
-            self.schema = Some(Self::target_schema(&schema, self.config.write_mode));
-        }
-        if self.query_schema.is_none() {
-            return Err(ConnectorError::ConfigurationError("Delta sink needs its bound input schema before open; supply _arrow_schema or with_schema".into()));
-        }
-        #[cfg(feature = "delta-lake")]
-        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce {
-            super::super::delta_io::validate_coordinated_storage_preflight(
-                &self.config.table_path,
-                &self.config.storage_options,
-            )?;
-        }
-        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce
-            && !self.is_coordinated()
-        {
-            self.state = ConnectorState::Failed;
-            return Err(ConnectorError::ConfigurationError(
-                "Delta exactly-once requires coordinated append mode".into(),
-            ));
-        }
-
-        self.bind_writer_contract(config).await?;
+        self.configure(config).await?;
 
         if self.config.catalog_type == super::super::delta_config::DeltaCatalogType::None {
             let explicit_storage = if config.properties().is_empty() {

@@ -2121,6 +2121,76 @@ async fn coordinated_append_rejects_unenforced_check_constraints() {
     );
 }
 
+/// Storage that overwrites what a conditional create must keep could lose a checkpoint, so an
+/// exactly-once sink is refused there before its table is created.
+#[cfg(feature = "delta-lake-s3")]
+#[tokio::test]
+async fn storage_without_conditional_create_is_refused_before_the_table_is_created() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let no_objects = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+    for (verb, response) in [
+        (
+            "GET",
+            ResponseTemplate::new(200).set_body_string(no_objects),
+        ),
+        ("HEAD", ResponseTemplate::new(404)),
+        (
+            "PUT",
+            ResponseTemplate::new(200).insert_header("ETag", "\"1\""),
+        ),
+        ("DELETE", ResponseTemplate::new(204)),
+    ] {
+        Mock::given(method(verb))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    let mut connector = ConnectorConfig::new("delta-lake");
+    for (key, value) in [
+        ("table.path", "s3://bucket/orders"),
+        ("auto.create", "true"),
+        ("delivery.guarantee", "exactly-once"),
+        ("storage.aws_access_key_id", "key"),
+        ("storage.aws_secret_access_key", "secret"),
+        ("storage.aws_region", "us-east-1"),
+        ("storage.aws_endpoint", &server.uri()),
+        ("storage.aws_allow_http", "true"),
+        (
+            "_arrow_schema",
+            &crate::config::encode_arrow_schema_ipc(&test_schema()),
+        ),
+    ] {
+        connector.set(key, value);
+    }
+    let sink = || DeltaLakeSink::new(DeltaLakeSinkConfig::from_config(&connector).unwrap(), None);
+    let resolved = sink().resolve_schema(&connector, test_schema()).await;
+    let binding = resolved.unwrap();
+    assert!(binding.value.is_none());
+    let mut bound = connector.clone();
+    bound.set_schema_binding(binding).unwrap();
+    let refused = sink().check_destination(&bound).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("conditional-create"),
+        "{refused}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    let written: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "PUT")
+        .map(|request| request.url.path())
+        .collect();
+    assert!(
+        !written.is_empty()
+            && written
+                .iter()
+                .all(|path| path.contains("capability-probes")),
+        "{written:?}"
+    );
+}
+
 /// A Unity Catalog sink writes through `READ_WRITE` vended credentials, renews them before each
 /// flush once they near expiry, and refuses managed tables before any write.
 #[cfg(feature = "delta-lake-unity")]

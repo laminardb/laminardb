@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Utc;
+use laminar_core::cluster::control::TopologyVersion;
 use laminar_db::process_function::{
     LateRowPolicy, NamedOutput, ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime,
     RecordErrorPolicy,
@@ -422,7 +423,13 @@ fn gain_a_sink(
         JoinDelivery::ExactlyOnce => exactly_once_into_sql(brokers, &topic),
     };
     let sink = format!("CREATE SINK gained_out FROM account_ticks {into} FORMAT JSON");
-    let cut = migrate_topology(nodes, &mut || writer.assert_running(), settings, vec![sink]);
+    let cut = migrate_topology(
+        nodes,
+        &mut || writer.assert_running(),
+        settings,
+        TopologyVersion::BASELINE,
+        vec![sink],
+    );
     // Rows carry the time at which they were sent, so the watermark was behind this at the cut.
     let watermark_ms = Utc::now().timestamp_millis() - WATERMARK_DELAY_MS;
     let latest = checkpoints_after_cut(nodes, settings, cut);

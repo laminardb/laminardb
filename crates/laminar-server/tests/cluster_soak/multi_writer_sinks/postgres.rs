@@ -122,6 +122,10 @@ impl Destination for Postgres {
         None
     }
 
+    fn create_option(&self) -> &'static str {
+        "auto.create.table"
+    }
+
     fn name(&self, run_id: &str) -> String {
         format!("soak_sink_{}", run_id.replace('-', "_"))
     }

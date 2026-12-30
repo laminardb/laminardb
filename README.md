@@ -530,7 +530,9 @@ A migration adds, drops or replaces sources, streams, views and sinks, and keeps
 everything else. Reset an incompatible object with an ordered `DROP` and `CREATE` in the same
 request, dependents first; a reset object processes only new input. Recreate an exactly-once sink
 under a new name. A new Kafka source needs `'startup.mode' = 'earliest'` or `'latest'`, and the
-topics of a new Kafka sink must exist. The cluster pauses at a checkpoint and returns an
+topics of a new Kafka sink must exist. A new Delta Lake, Iceberg, PostgreSQL or MongoDB sink can
+create its table with `auto.create` (PostgreSQL: `auto.create.table`). A sink that cannot use its
+target is refused, and the cluster keeps running. The cluster pauses at a checkpoint and returns an
 asynchronous receipt, and every required node must be ready to resume. The vnode owner map then
 stays frozen until the new topology is active and has committed its own checkpoint, so do not
 scale in or out until then. A single node migrates from a script sent to `POST /api/v1/sql` or a

@@ -2315,6 +2315,7 @@ async fn timeseries_insert() {
 
     let mut sink = MongoDbSink::new(Arc::clone(&schema), config, None);
     let connector_config = ConnectorConfig::new("mongodb-sink");
+    sink.check_destination(&connector_config).await.unwrap();
     sink.open(&connector_config).await.unwrap();
 
     let timestamps: Vec<i64> = (0..20).map(|i| 1_704_067_200_000 + i * 60_000).collect();
@@ -2798,10 +2799,10 @@ async fn sink_shared_by_key_requires_one_document_per_key() {
         };
         let mut sink = MongoDbSink::new(sink_test_schema(), config, None);
         sink.share_destination_by_key(destination_writer(1));
-        let opened = sink
-            .open(&ConnectorConfig::new("mongodb-sink"))
-            .await
-            .map_err(|error| error.to_string());
+        let unset = ConnectorConfig::new("mongodb-sink");
+        let checked = sink.check_destination(&unset).await;
+        let opened = sink.open(&unset).await.map_err(|error| error.to_string());
+        assert_eq!(checked.map_err(|error| error.to_string()), opened);
         if opened.is_ok() {
             sink.close().await.unwrap();
         }

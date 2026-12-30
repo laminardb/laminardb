@@ -168,7 +168,9 @@ async fn apply_migrated_definition(
             Box::pin(prepared).await?.map(|(_, binding)| binding)
         }
         (None, StreamingStatement::CreateSink(create)) => {
-            Box::pin(candidate.resolve_migrated_sink(create)).await?
+            Box::pin(candidate.resolve_migrated_sink(create))
+                .await
+                .map_err(|error| TopologyError::Unsupported(error.to_string()))?
         }
         (None, _) => None,
     };
@@ -445,44 +447,4 @@ impl LaminarDB {
         }
         Ok(())
     }
-}
-
-pub(super) fn validate_prepared_targets(
-    candidate: &LaminarDB,
-    target: &CatalogManifest,
-) -> Result<(), DbError> {
-    use laminar_connectors::schema::resolution::SchemaPreparation;
-    for entry in &target.entries {
-        if entry.kind != CatalogObjectKind::Sink {
-            continue;
-        }
-        let Some(binding) = &entry.schema_binding else {
-            continue;
-        };
-        let Some(info) = candidate.connector_registry.sink_info(&binding.connector) else {
-            continue;
-        };
-        let refusal = match info.schema_capabilities.preparation {
-            SchemaPreparation::ExplicitTableCreation if binding.value.is_none() => {
-                "writes to a table, which a running cluster cannot add; declare it before the \
-                 cluster first starts"
-            }
-            SchemaPreparation::ExplicitRegistration
-                if binding
-                    .value
-                    .as_ref()
-                    .is_some_and(|native| !native.identity.contains_key("id")) =>
-            {
-                "registers its own schema, which a running cluster does not do; register the \
-                 schema first and turn automatic registration off"
-            }
-            _ => continue,
-        };
-        return Err(TopologyError::Unsupported(format!(
-            "sink '{}' {refusal}",
-            entry.canonical_name
-        ))
-        .into());
-    }
-    Ok(())
 }

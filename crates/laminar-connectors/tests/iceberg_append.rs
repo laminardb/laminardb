@@ -554,6 +554,8 @@ async fn registered_contracts_preserve_field_ids_map_query_names_and_fence_repla
     );
     config.set("_arrow_schema", encode_arrow_schema_ipc(&query));
     config.set_schema_binding(writer_binding.clone()).unwrap();
+    let mut checked = registry.create_sink(&config, None).unwrap();
+    checked.check_destination(&config).await.unwrap();
     let mut writer = registry.create_sink(&config, None).unwrap();
     writer.open(&config).await.unwrap();
     writer
@@ -626,6 +628,8 @@ async fn registered_contracts_preserve_field_ids_map_query_names_and_fence_repla
         .await
         .is_err());
     let mut recovered_sink = registry.create_sink(&config, None).unwrap();
-    assert!(recovered_sink.open(&config).await.is_err());
+    let refused = recovered_sink.check_destination(&config).await.unwrap_err();
+    let at_open = recovered_sink.open(&config).await.unwrap_err();
+    assert_eq!(refused.to_string(), at_open.to_string());
     catalog.drop_table(&identifier).await.unwrap();
 }

@@ -8,6 +8,13 @@ fn added_sink(options: &str) -> Vec<String> {
     )]
 }
 
+fn added_table(options: &str) -> String {
+    format!(
+        "CREATE SINK added_sink FROM totals INTO \"planning-table\" ('table' = 'totals', \
+         'topic' = 'new-output'{options})"
+    )
+}
+
 fn assert_refused_by_destination(error: &DbError) {
     assert!(
         matches!(error, DbError::Topology(TopologyError::Unsupported(message))
@@ -28,16 +35,28 @@ async fn planning_refuses_an_added_sink_that_cannot_write_its_input() {
 }
 
 #[tokio::test]
-async fn planning_refuses_an_added_sink_that_writes_to_a_table() {
+async fn planning_creates_no_table_and_refuses_a_missing_one_without_auto_create() {
     let fixture = Fixture::new().await;
-    let table = "CREATE SINK added_sink FROM totals INTO \"planning-table\" ('table' = 'totals')";
-    let error = fixture.validate(&[table.into()]).await.unwrap_err();
+    let error = fixture.validate(&[added_table("")]).await.unwrap_err();
     assert!(
         matches!(&error, DbError::Topology(TopologyError::Unsupported(message))
-            if message.contains("'added_sink' writes to a table")),
+            if message.contains("table 'totals' does not exist")),
         "{error}"
     );
-    assert!(error.to_string().contains("LDB-6066"), "{error}");
+    let auto_create = [added_table(", 'auto.create' = 'true'")];
+    fixture.validate(&auto_create).await.unwrap();
+    let refused = [added_table(
+        ", 'auto.create' = 'true', 'destination' = 'missing-topic'",
+    )];
+    let error = fixture.validate(&refused).await.unwrap_err();
+    assert_refused_by_destination(&error);
+    let tables = &fixture.restore_validation.tables;
+    assert!(tables.lock().is_empty());
+
+    tables.lock().push("totals".into());
+    fixture.validate(&[added_table("")]).await.unwrap();
+    let error = fixture.validate(&refused).await.unwrap_err();
+    assert_refused_by_destination(&error);
     fixture.assert_no_effects();
 }
 
@@ -177,11 +196,14 @@ mod kafka {
         assert_eq!(added.unwrap().value.as_ref().unwrap().identity["id"], "73");
 
         let registers = sink(", 'schema.registry.auto.register' = 'true'");
-        let error = compile(&running, &[registers]).await.unwrap_err();
-        assert!(
-            matches!(&error, DbError::Topology(TopologyError::Unsupported(message))
-                if message.contains("register the schema first")),
-            "{error}"
-        );
+        let target = compile(&running, &[registers]).await.unwrap();
+        let planned = target.entries.last().unwrap().schema_binding.as_ref();
+        let schema = planned.unwrap().value.as_ref().unwrap();
+        assert!(!schema.identity.contains_key("id"), "{schema:?}");
+        let requests = registry.received_requests().await.unwrap();
+        let registers = |request: &wiremock::Request| {
+            request.method == "POST" && request.url.path().ends_with("/versions")
+        };
+        assert!(!requests.iter().any(registers), "{requests:?}");
     }
 }

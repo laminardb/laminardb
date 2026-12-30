@@ -68,6 +68,13 @@ impl SinkConnector for MongoDbSink {
         super::schema_resolution::resolve(config, &parsed, input).await
     }
 
+    async fn check_destination(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        self.configure(config)?;
+        self.resolve_bound_target(config).await?;
+        self.connect_to_target().await?;
+        Ok(())
+    }
+
     async fn open(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
         if self.state != ConnectorState::Created {
             return Err(ConnectorError::InvalidState {
@@ -75,20 +82,8 @@ impl SinkConnector for MongoDbSink {
                 actual: self.state.to_string(),
             });
         }
-        if config.properties().is_empty() {
-            self.config.validate()?;
-            Self::validate_schema(&self.schema, &self.config)?;
-        } else {
-            self.apply_connector_config(config)?;
-        }
-        let mut current =
-            super::schema_resolution::resolve(config, &self.config, self.schema.clone()).await?;
-        if config
-            .schema_binding()
-            .is_some_and(|binding| binding.value != current.value)
-        {
-            return Err(ConnectorError::SchemaMismatch("MongoDB collection identity or validator changed before activation; migrate the binding".into()));
-        }
+        self.configure(config)?;
+        let mut current = self.resolve_bound_target(config).await?;
         if config.schema_binding().is_none() {
             self.prepare_target(config, &mut current).await?;
         }

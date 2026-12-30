@@ -780,15 +780,39 @@ async fn an_older_authority_does_not_take_the_marker() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_target_without_transactions_is_refused_at_open() {
+async fn a_target_without_transactions_is_refused_by_the_check_and_at_open() {
     let (_container, uri) = start_mongo().await;
     let target = Target::new(&uri, "eo_open").await;
     let database = target.client.database(target.database);
     let input = rows(0..3, "a");
-    let refusal = async |options: &[(&str, &str)]| {
-        let refused = target.open(&input, options).await.err();
-        refused.expect("the sink opened").to_string()
+    let check_input = async |input: &RecordBatch, options: &[(&str, &str)]| {
+        let config = target.config(input, options);
+        let mut sink = MongoDbSink::from_config(input.schema(), &config)?;
+        sink.check_destination(&config).await
     };
+    let check = async |options: &[(&str, &str)]| check_input(&input, options).await;
+    let refusal = async |options: &[(&str, &str)]| {
+        let refused = check(options).await.err();
+        let refused = refused.expect("the check passed").to_string();
+        let at_open = target.open(&input, options).await.err();
+        assert_eq!(at_open.expect("the sink opened").to_string(), refused);
+        refused
+    };
+    check(&[]).await.expect("the sink creates its collections");
+    let upsert = [("write.mode", "upsert"), ("write.mode.key_fields", "n")];
+    let unindexed = check(&upsert).await.unwrap_err().to_string();
+    assert!(
+        unindexed.contains("starts with the key fields"),
+        "{unindexed}"
+    );
+    let by_id = RecordBatch::try_from_iter([("_id", Arc::clone(input.column(0)))]).unwrap();
+    let id_key = [("write.mode", "upsert"), ("write.mode.key_fields", "_id")];
+    check_input(&by_id, &id_key)
+        .await
+        .expect("a new collection has an index on _id");
+    let created = database.list_collection_names().await.unwrap();
+    assert!(created.is_empty(), "the check created {created:?}");
+
     for (name, options) in [
         (
             "capped",
@@ -809,7 +833,6 @@ async fn a_target_without_transactions_is_refused_at_open() {
     assert!(time_series.contains("time series"), "{time_series}");
 
     // Upserts keep each key's last write, which other unique indexes cannot follow.
-    let upsert = [("write.mode", "upsert"), ("write.mode.key_fields", "n")];
     let unique = |keys: Document| {
         let options = IndexOptions::builder().unique(true).build();
         IndexModel::builder().keys(keys).options(options).build()
@@ -819,6 +842,7 @@ async fn a_target_without_transactions_is_refused_at_open() {
     out.create_index(unique(doc! { "text": 1, "n": 1 }))
         .await
         .unwrap();
+    check(&upsert).await.expect("both hold the key");
     target
         .open(&input, &upsert)
         .await

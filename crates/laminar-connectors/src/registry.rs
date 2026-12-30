@@ -743,6 +743,17 @@ impl ConnectorRegistry {
             .is_some_and(|info| info.schema_capabilities.has_native_schema(config))
     }
 
+    /// Whether the table of the sink that `binding` was resolved for still has to be created, or
+    /// its schema registered, before the sink can start.
+    #[must_use]
+    pub fn sink_needs_preparation(
+        &self,
+        binding: &crate::schema::resolution::SchemaBinding,
+    ) -> bool {
+        self.sink_info(&binding.connector)
+            .is_some_and(|info| info.schema_capabilities.needs_preparation(binding))
+    }
+
     /// Whether the configured source decodes its input with a schema from external metadata.
     #[must_use]
     pub fn source_has_native_schema(&self, config: &ConnectorConfig) -> bool {

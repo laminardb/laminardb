@@ -240,6 +240,21 @@ pub(crate) fn build_sink_config(
     Ok(config)
 }
 
+/// [`build_sink_config`] with the schema of the rows that the sink receives.
+#[cfg(feature = "cluster")]
+pub(crate) fn build_sink_input_config(
+    reg: &SinkRegistration,
+    delivery_guarantee: laminar_connectors::connector::DeliveryGuarantee,
+    input: &arrow_schema::Schema,
+) -> Result<ConnectorConfig, DbError> {
+    let mut config = build_sink_config(reg, delivery_guarantee)?;
+    config.set(
+        "_arrow_schema",
+        crate::pipeline_callback::encode_arrow_schema(input),
+    );
+    Ok(config)
+}
+
 pub(crate) fn build_table_config(reg: &TableRegistration) -> Result<ConnectorConfig, DbError> {
     let mut config = build_connector_config(
         "Table",

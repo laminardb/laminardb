@@ -14,6 +14,21 @@ use crate::schema::resolution::{
 };
 
 impl MongoDbSink {
+    /// The configured collection, which has to be the one that `config` is bound to, if any.
+    pub(super) async fn resolve_bound_target(
+        &self,
+        config: &ConnectorConfig,
+    ) -> Result<SchemaBinding, ConnectorError> {
+        let current = resolve(config, &self.config, Arc::clone(&self.schema)).await?;
+        if config
+            .schema_binding()
+            .is_some_and(|binding| binding.value != current.value)
+        {
+            return Err(ConnectorError::SchemaMismatch("MongoDB collection identity or validator changed before activation; migrate the binding".into()));
+        }
+        Ok(current)
+    }
+
     pub(super) async fn prepare_target(
         &self,
         config: &ConnectorConfig,
@@ -47,9 +62,10 @@ impl MongoDbSink {
                 crate::mongodb::CollectionKind::Standard if self.config.auto_create => {
                     if let Err(error) = database.create_collection(&self.config.collection).await {
                         if !super::is_namespace_exists(&error) {
-                            return Err(ConnectorError::ConnectionFailed(
-                                "authorized MongoDB collection creation failed".into(),
-                            ));
+                            return Err(ConnectorError::ConnectionFailed(format!(
+                                "create MongoDB collection '{}': {error}",
+                                self.config.collection
+                            )));
                         }
                     }
                     self.validate_standard_collection(&database).await?;
