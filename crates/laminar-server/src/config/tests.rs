@@ -2199,7 +2199,7 @@ fn a_process_function_reads_what_the_configuration_defines() {
     let second_over_events = function("second", "events", "");
     const FROM_SQL: &str = "sql = 'CREATE STREAM positive AS SELECT * FROM events'\n";
     const SINK: &str = "[[sink]]\nname = 'out'\npipeline = 'second'\nconnector = 'kafka'\n";
-    let cases: [(ServerMode, &[&str], Option<&str>); 12] = [
+    let cases: [(ServerMode, &[&str], Option<&str>); 14] = [
         (
             ServerMode::Single,
             &[EVENTS, POSITIVE, &function("first", "positive", "")],
@@ -2257,6 +2257,29 @@ fn a_process_function_reads_what_the_configuration_defines() {
                 &function("second", "first", ""),
             ],
             Some("sink 'out' reads 'second', whose process function waits for a stream of `sql`"),
+        ),
+        (
+            ServerMode::Single,
+            &[
+                FROM_SQL,
+                EVENTS,
+                &SINK.replace("second", "second_daily"),
+                &second_over_events,
+                &function("second_daily", "positive", ""),
+            ],
+            Some("sink 'out' reads 'second_daily', whose process function waits"),
+        ),
+        // Either function can have this output, and `second` does not wait for `sql`.
+        (
+            ServerMode::Single,
+            &[
+                FROM_SQL,
+                EVENTS,
+                &SINK.replace("second", "second_daily_late"),
+                &second_over_events,
+                &function("second_daily", "positive", ""),
+            ],
+            None,
         ),
         (
             ServerMode::Single,

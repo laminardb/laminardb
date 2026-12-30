@@ -421,7 +421,7 @@ and restart beside it (`endpoint`). It sends the calls of a lost worker to the n
 |---|---|---|
 | `source` | required | What the function reads: a source, or outside a cluster also an append-only stream that carries the function's event-time column, such as a `[[pipeline]]` or the output of another function. In a cluster only one function can read a source. |
 | `output` | required | Output stream name, which a `[[sink]]` may read. |
-| `source_sql` | none | One `CREATE SOURCE` statement for `source`. Leave it out when a `[[source]]`, a `[[pipeline]]`, another function or, outside a cluster, `sql` defines it. `sql` runs last, so what reads the outputs of such a function belongs in `sql` too. |
+| `source_sql` | none | One `CREATE SOURCE` statement for `source`. Leave it out when a `[[source]]` or, outside a cluster, a `[[pipeline]]`, another function or `sql` defines it. `sql` runs last, so what reads the outputs of such a function belongs in `sql` too. |
 | `manifest` | required | Process manifest path, relative to the configuration file. `laminardb-process build handler.py` writes it. |
 | `handler_file` | none | Python file that the manifest was built from. The server runs it in a worker of its own. Set this or `endpoint`. |
 | `python` | `"python"` | Interpreter for `handler_file`. |

@@ -179,7 +179,7 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
     }
     for sink in &config.sinks {
         let input = &sink.pipeline;
-        if process_function_of(config, input).is_some() && waits_for_sql(config, input) {
+        if !process_functions_of(config, input).is_empty() && waits_for_sql(config, input) {
             errors.push(format!(
                 "sink '{}' reads '{input}', whose process function waits for a stream of `sql`, \
                  which runs after the sinks: create the sink in `sql` too",
@@ -207,7 +207,7 @@ fn validate_process_input(
     }
     // The engine reads the statements of `sql`, and refuses to start without the input.
     if is_section(config, source)
-        || process_function_of(config, source).is_some()
+        || !process_functions_of(config, source).is_empty()
         || config.sql.is_some()
     {
         Ok(())
@@ -243,41 +243,48 @@ fn is_section(config: &ServerConfig, name: &str) -> bool {
         || is_pipeline(config, name)
 }
 
-/// The process function that can have `name` as an output. Only the function's manifest tells its
-/// named outputs, so the engine checks the rest of the name.
-fn process_function_of<'a>(
+/// The process functions that can have `name` as an output: the one with that main output, or else
+/// each whose main output begins it. Only a manifest tells which of these names the output.
+fn process_functions_of<'a>(
     config: &'a ServerConfig,
     name: &str,
-) -> Option<&'a ProcessFunctionConfig> {
-    let functions = config.process_functions.iter();
-    functions
-        .filter(|function| {
-            let suffix = name.strip_prefix(function.output.as_str());
-            suffix.is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('_'))
-        })
-        .max_by_key(|function| function.output.len())
+) -> Vec<&'a ProcessFunctionConfig> {
+    let functions = &config.process_functions;
+    if let Some(function) = functions.iter().find(|function| function.output == name) {
+        return vec![function];
+    }
+    let mut candidates = Vec::new();
+    for function in functions {
+        let suffix = name.strip_prefix(function.output.as_str());
+        if suffix.is_some_and(|suffix| suffix.starts_with('_')) {
+            candidates.push(function);
+        }
+    }
+    candidates
 }
 
-/// Whether `stream` exists only after a statement of `sql`, which runs after every section.
+/// Whether `stream` can exist only after a statement of `sql`, which runs after every section.
 fn waits_for_sql(config: &ServerConfig, stream: &str) -> bool {
-    let mut input = stream;
-    let mut functions = HashSet::new();
-    while !is_section(config, input) {
-        let Some(function) = process_function_of(config, input) else {
-            return true;
-        };
-        if !functions.insert(&function.output) {
+    let mut inputs = vec![stream];
+    let mut visited = HashSet::new();
+    let mut reads_sql = false;
+    while let Some(input) = inputs.pop() {
+        if is_section(config, input) {
             return false;
         }
-        input = &function.source;
+        if visited.insert(input) {
+            let functions = process_functions_of(config, input);
+            reads_sql |= functions.is_empty();
+            inputs.extend(functions.iter().map(|function| function.source.as_str()));
+        }
     }
-    false
+    reads_sql
 }
 
 fn collect_connector_graph_errors(config: &ServerConfig, errors: &mut Vec<String>) {
     for sink in &config.sinks {
         if !is_pipeline(config, &sink.pipeline)
-            && process_function_of(config, &sink.pipeline).is_none()
+            && process_functions_of(config, &sink.pipeline).is_empty()
         {
             errors.push(format!(
                 "sink '{}' references unknown pipeline or process output '{}'",
