@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use laminar_core::cluster::control::{TopologyAdmissionPhase, TopologyVersion};
 
 use super::{
-    admit_migration, checkpoints_after_cut, every_node_runs, finish_migration, migrate_topology,
-    operation_status, AddedSink, Destination, InputProducer, SoakSettings,
+    admit_migration, every_node_runs, finish_migration, migrate_topology, migration_cut,
+    operation_status, two_checkpoints_after, AddedSink, Destination, InputProducer, SoakSettings,
 };
 use crate::kill_rejoin::stable_leader;
 use crate::{has_full_membership, wait_for, DurableCheckpointStatus, Node, NODES};
@@ -31,23 +31,23 @@ enum Kill {
 }
 
 /// Add a sink for each destination, and return them with the latest checkpoint.
-pub(super) fn add_table_sinks(
+pub(super) fn add_table_sinks<'a>(
     nodes: &mut [Node],
     producer: &mut InputProducer,
     settings: &SoakSettings,
-    destinations: &[&dyn Destination],
+    destinations: &[&'a dyn Destination],
     run_id: &str,
-) -> (Vec<AddedSink>, DurableCheckpointStatus) {
+) -> (Vec<AddedSink<'a>>, DurableCheckpointStatus) {
     let mut added = Vec::new();
     let mut latest = None;
     let mut topology = TopologyVersion::BASELINE;
     let kills = [Kill::Follower, Kill::Leader, Kill::EveryNode];
-    for (destination, kill) in destinations.iter().zip(kills.into_iter().cycle()) {
+    for (&destination, kill) in destinations.iter().zip(kills.into_iter().cycle()) {
         let target = destination.name(run_id);
         let sink = format!("added_{}", destination.connector().replace('-', "_"));
         let statement = format!(
             "CREATE SINK {sink} FROM sink_forwarded {}",
-            into_sql(*destination, &target)
+            into_sql(destination, &target)
         );
         let started = Instant::now();
         let cut = add_sink(nodes, producer, settings, topology, &statement, kill);
@@ -57,10 +57,10 @@ pub(super) fn add_table_sinks(
         );
         added.push(AddedSink {
             name: sink,
-            oracle: destination.spawn_oracle(&target),
+            start_oracle: Box::new(move || destination.spawn_oracle(&target)),
             first_id: producer.enqueued(),
         });
-        latest = Some(checkpoints_after_cut(nodes, settings, cut));
+        latest = Some(two_checkpoints_after(nodes, settings, cut));
         topology = topology.successor().expect("a successor topology version");
     }
     (added, latest.expect("the exercise adds a sink"))
@@ -124,17 +124,22 @@ fn add_sink(
         }
         Kill::EveryNode => {}
     }
-    match finish_migration(nodes, live, settings, topology, operation) {
-        Ok(cut) => cut,
-        Err(aborted) => {
-            assert!(
-                matches!(kill, Kill::Follower),
-                "soak: the change aborted: {aborted:?}"
-            );
-            eprintln!("soak: {:?}, adding the sink again", aborted.phase);
-            migrate_topology(nodes, live, settings, topology, vec![statement.into()])
+    let ended = finish_migration(nodes, live, settings, topology, operation);
+    match kill {
+        Kill::Follower if ended.phase != TopologyAdmissionPhase::Active => {
+            eprintln!("soak: {:?}, adding the sink again", ended.phase);
+            return migrate_topology(nodes, live, settings, topology, vec![statement.into()]);
         }
+        Kill::Leader => {
+            let activation = ended.activation.as_ref().expect("the change activated");
+            assert_ne!(
+                activation.leader.owner, ended.admitted_by.owner,
+                "soak: the leader activated the change before it was killed"
+            );
+        }
+        Kill::Follower | Kill::EveryNode => {}
     }
+    migration_cut(&ended)
 }
 
 /// Start the node again if its process gave up, as a supervisor does.

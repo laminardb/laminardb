@@ -163,27 +163,8 @@ and source positions of everything else.
   `expected_parent_version`. The cluster pauses at a checkpoint and returns a receipt;
   `GET /api/v1/cluster/topology/operations/{id}` follows it through `planned`, `preparing`,
   `quiescing`, `cut_prepared`, `committed`, `activating` and `active`. A new Kafka source needs
-  `'startup.mode' = 'earliest'` or `'latest'`.
-- **Sinks added to a running cluster.** A new sink gets the rows after the checkpoint at which the
-  cluster pauses. The leader checks that it can use its target before it accepts the request, and
-  then every node does before the cluster pauses.
-  - If the leader's check fails, the request is refused with `LDB-6066` and nothing changes.
-  - If another node cannot use the target, or stops during its check, the operation waits for up to
-    three minutes and then ends as `aborted`. No checkpoint commits while it waits, so exactly-once
-    sinks publish nothing. The cluster then recovers from its last checkpoint by itself, and
-    at-least-once sinks get the rows of the wait again. Correct the cause and send the change again;
-    an operation then needs a new `operation_id`.
-  - Kafka: the topics must exist, with at least `partition.count` partitions and, for exactly-once, a
-    compacted `commit.topic`.
-  - Delta Lake, Iceberg, PostgreSQL and MongoDB: the table or collection must exist, or the sink must
-    be allowed to create it with `auto.create` (PostgreSQL: `auto.create.table`; a MongoDB time series
-    needs neither).
-  - The leader creates a missing table, and registers the schema of a sink with
-    `schema.registry.auto.register`, once every other check of the request has passed. If the
-    operation fails after that, the empty table stays, and the next attempt uses it.
-  - The check does not write rows, so it does not find a missing right to insert them, or to create
-    the `commit.collection` of an exactly-once MongoDB sink. The cluster then recovers again and again
-    until the account has that right.
+  `'startup.mode' = 'earliest'` or `'latest'`, and a new sink a target that every node can use: see
+  [Adding a sink to a running cluster](#adding-sinks).
 - **Checking a change first.** `POST /api/v1/cluster/topology/validate` makes the leader's checks and
   creates no table and registers no schema. For an exactly-once Delta Lake sink with its own S3
   endpoint, the checks write one small object under the table's path and delete it, to learn whether
@@ -197,6 +178,29 @@ and source positions of everything else.
 - **History.** The cluster keeps up to 64 operation identities, so a retried request returns its
   original outcome, and trims finished ones in the background from 32 on (sooner on large
   clusters). A retry whose identity was trimmed is judged as new.
+
+#### Adding a sink to a running cluster {#adding-sinks}
+
+A new sink gets the rows after the checkpoint at which the cluster pauses. The leader checks that it
+can use its target before it accepts the request, and then every node does before the cluster pauses.
+
+- If the leader's check fails, the request is refused with `LDB-6066` and nothing changes.
+- If another node cannot use the target, or stops during its check, the cluster waits until the
+  operation has made no progress for three minutes. It then recovers from its last checkpoint by
+  itself, and the operation ends as `aborted`. No checkpoint commits during the wait, so exactly-once
+  sinks publish nothing, and at-least-once sinks get the rows of the wait again. Correct the cause
+  and send the change again; an operation then needs a new `operation_id`.
+- Kafka: the topics must exist, with at least `partition.count` partitions and, for exactly-once, a
+  compacted `commit.topic`.
+- Delta Lake, Iceberg, PostgreSQL and MongoDB: the table or collection must exist, or the sink must
+  be allowed to create it with `auto.create` (PostgreSQL: `auto.create.table`; a MongoDB time series
+  needs neither).
+- The leader creates a missing table, and registers the schema of a sink with
+  `schema.registry.auto.register`, once every other check of the request has passed. If the
+  operation fails after that, the empty table stays, and the next attempt uses it.
+- The check does not write rows, so it does not find a missing right to insert them, or to create
+  the `commit.collection` of an exactly-once MongoDB sink. The cluster then recovers again and again
+  until the account has that right.
 
 ### Upgrades {#upgrades}
 
