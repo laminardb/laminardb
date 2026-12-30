@@ -402,6 +402,12 @@ impl LaminarDB {
             };
             self.validate_interval_join_schema(&stream.name, &stream.query_sql, &plan)
                 .await?;
+            if let Some(message) = self
+                .unwatermarked_window_message(&stream.name, &stream.query_sql, &plan)
+                .await
+            {
+                tracing::warn!("{message}");
+            }
             has_ownership_partitioned_state |= self
                 .validate_cluster_query_shape(
                     "persisted stream",

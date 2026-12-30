@@ -35,11 +35,13 @@ mod checkpoint;
 mod close_output;
 mod frontier;
 mod grouping;
+mod late_rows;
 
 use checkpoint::ArchivedCoreWindowVnodeCheckpoint;
 pub(crate) use checkpoint::CoreWindowVnodeCheckpoint;
 use close_output::ClosedRows;
 use grouping::BatchKeyIds;
+use late_rows::LateRows;
 
 fn compile_expr(
     expr: &datafusion_expr::Expr,
@@ -417,7 +419,7 @@ pub(crate) struct CoreWindowState {
     allowed_lateness_ms: i64,
     high_watermark_ms: i64,
     post_projection: Option<PostProjection>,
-    prom: Option<Arc<crate::engine_metrics::EngineMetrics>>,
+    late_rows: LateRows,
     scratch_nogroup: FxHashMap<i64, Vec<u32>>,
     // Group ids are dense within a batch and number scratch_key_ids' keys.
     scratch_grouped: FxHashMap<(u32, i64, u32), Vec<u32>>,
@@ -865,7 +867,7 @@ impl CoreWindowState {
             allowed_lateness_ms,
             high_watermark_ms: i64::MIN,
             post_projection,
-            prom: None,
+            late_rows: LateRows::default(),
             scratch_nogroup: FxHashMap::default(),
             scratch_grouped: FxHashMap::default(),
             scratch_key_ids: BatchKeyIds::default(),
@@ -1205,7 +1207,7 @@ impl CoreWindowState {
                         })?
                         .start;
                     if self.is_window_closed(ws) {
-                        self.record_late_drop(1);
+                        self.late_rows.count_one();
                         continue;
                     }
                     grouped.entry(ws).or_default().push(idx);
@@ -1218,7 +1220,7 @@ impl CoreWindowState {
                     })?;
                     for wid in windows {
                         if self.is_window_closed(wid.start) {
-                            self.record_late_drop(1);
+                            self.late_rows.count_one();
                             continue;
                         }
                         grouped.entry(wid.start).or_default().push(idx);
@@ -1371,7 +1373,7 @@ impl CoreWindowState {
                 })
             });
         if self.is_session_end_closed(candidate_end) {
-            self.record_late_drop(1);
+            self.late_rows.count_one();
             return Ok(());
         }
         let new_group = self.vnode_states[vnode as usize]
@@ -2062,23 +2064,6 @@ impl CoreWindowState {
             }
         }
         Ok(Some(out))
-    }
-
-    pub(crate) fn attach_metrics(
-        &mut self,
-        prom: Option<Arc<crate::engine_metrics::EngineMetrics>>,
-    ) {
-        self.prom = prom;
-    }
-
-    #[inline]
-    fn record_late_drop(&self, n: usize) {
-        if let Some(prom) = &self.prom {
-            if n > 0 {
-                prom.window_late_dropped
-                    .inc_by(u64::try_from(n).unwrap_or(u64::MAX));
-            }
-        }
     }
 
     pub(crate) fn query_fingerprint(&self) -> u64 {
