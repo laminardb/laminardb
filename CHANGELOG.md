@@ -60,7 +60,7 @@ of 0.47.0, which cannot read all of its state. The state continues.
   the change is refused or aborted, and the cluster goes on without the sink. Upgrade every node
   before you add such a sink: a node on 0.47.0 does not check the target, and it does not accept an
   exactly-once MongoDB sink. See
-  [topology changes](https://laminardb.io/docs/#topology-changes).
+  [adding a sink](https://laminardb.io/docs/#adding-sinks).
 - Cluster: a Kafka sink with `FORMAT AVRO` and `schema.registry.auto.register` can be added to a running
   cluster. The leader registers its schema.
 

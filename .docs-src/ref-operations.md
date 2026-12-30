@@ -184,14 +184,16 @@ and source positions of everything else.
 A new sink gets the rows after the checkpoint at which the cluster pauses. The leader checks that it
 can use its target before it accepts the request, and then every node does before the cluster pauses.
 
+- Every node must run a release later than 0.47.0. Earlier ones do not check the target, and do not
+  accept an exactly-once MongoDB sink.
 - If the leader's check fails, the request is refused with `LDB-6066` and nothing changes.
 - If another node cannot use the target, or stops during its check, the cluster waits until the
   operation has made no progress for three minutes. It then recovers from its last checkpoint by
   itself, and the operation ends as `aborted`. No checkpoint commits during the wait, so exactly-once
   sinks publish nothing, and at-least-once sinks get the rows of the wait again. Correct the cause
   and send the change again; an operation then needs a new `operation_id`.
-- Kafka: the topics must exist, with at least `partition.count` partitions and, for exactly-once, a
-  compacted `commit.topic`.
+- Kafka: the output topic must exist, with at least `partition.count` partitions if that is set. For
+  exactly-once, the `commit.topic` must exist too, with the `cleanup.policy` exactly `compact`.
 - Delta Lake, Iceberg, PostgreSQL and MongoDB: the table or collection must exist, or the sink must
   be allowed to create it with `auto.create` (PostgreSQL: `auto.create.table`; a MongoDB time series
   needs neither).

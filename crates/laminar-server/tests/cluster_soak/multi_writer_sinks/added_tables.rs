@@ -77,7 +77,8 @@ fn add_sink(
 ) -> DurableCheckpointStatus {
     let live = &mut || producer.assert_running();
     if matches!(kill, Kill::EveryNode) {
-        restart(nodes, 0..NODES);
+        nodes.iter_mut().for_each(Node::kill9);
+        nodes.iter_mut().for_each(start);
         wait_for(
             "every restarted node to run the changed topology",
             settings.recovery_ceiling,
@@ -92,7 +93,8 @@ fn add_sink(
     match kill {
         Kill::Follower => {
             let killed = (leader + 1) % NODES;
-            restart(nodes, [killed]);
+            nodes[killed].kill9();
+            start(&mut nodes[killed]);
             wait_for(
                 "the change to end and the killed node to be ready",
                 STALLED_CHANGE_TIMEOUT + settings.recovery_ceiling,
@@ -112,32 +114,34 @@ fn add_sink(
         Kill::Leader => {
             let observer = (leader + 1) % NODES;
             wait_for("the change to commit", settings.recovery_ceiling, || {
-                operation_status(&nodes[observer], operation).is_some_and(|status| {
-                    let is_committed = status.commit.is_some();
-                    if is_committed {
-                        eprintln!("soak: leader killed in phase {:?}", status.phase);
-                    }
-                    is_committed
-                })
+                operation_status(&nodes[observer], operation)
+                    .is_some_and(|status| status.commit.is_some())
             });
-            restart(nodes, [leader]);
+            nodes[leader].kill9();
+            let mut last = None;
+            wait_for(
+                "the status after the kill",
+                settings.recovery_ceiling,
+                || {
+                    last = operation_status(&nodes[observer], operation);
+                    last.is_some()
+                },
+            );
+            let phase = last.expect("the operation has a status").phase;
+            eprintln!("soak: phase {phase:?} after the leader was killed");
+            assert_ne!(
+                phase,
+                TopologyAdmissionPhase::Active,
+                "soak: the change may have been active before the leader died"
+            );
+            start(&mut nodes[leader]);
         }
         Kill::EveryNode => {}
     }
     let ended = finish_migration(nodes, live, settings, topology, operation);
-    match kill {
-        Kill::Follower if ended.phase != TopologyAdmissionPhase::Active => {
-            eprintln!("soak: {:?}, adding the sink again", ended.phase);
-            return migrate_topology(nodes, live, settings, topology, vec![statement.into()]);
-        }
-        Kill::Leader => {
-            let activation = ended.activation.as_ref().expect("the change activated");
-            assert_ne!(
-                activation.leader.owner, ended.admitted_by.owner,
-                "soak: the leader activated the change before it was killed"
-            );
-        }
-        Kill::Follower | Kill::EveryNode => {}
+    if matches!(kill, Kill::Follower) && ended.phase != TopologyAdmissionPhase::Active {
+        eprintln!("soak: {:?}, adding the sink again", ended.phase);
+        return migrate_topology(nodes, live, settings, topology, vec![statement.into()]);
     }
     migration_cut(&ended)
 }
@@ -146,20 +150,13 @@ fn add_sink(
 fn start_if_exited(node: &mut Node) {
     let child = node.child.as_mut().expect("the node was started");
     if child.try_wait().expect("inspect the node").is_some() {
-        node.child = None;
-        let executable = node.verify_executable_for_spawn();
-        node.spawn(executable);
+        start(node);
     }
 }
 
-fn restart(nodes: &mut [Node], killed: impl IntoIterator<Item = usize> + Clone) {
-    for id in killed.clone() {
-        nodes[id].kill9();
-    }
-    for id in killed {
-        let executable = nodes[id].verify_executable_for_spawn();
-        nodes[id].spawn(executable);
-    }
+fn start(node: &mut Node) {
+    let executable = node.verify_executable_for_spawn();
+    node.spawn(executable);
 }
 
 /// The `INTO` clause of a sink that writes `name`, which it creates.
