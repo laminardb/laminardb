@@ -1,5 +1,6 @@
 use super::*;
 use crate::error::SerdeError;
+use crate::kafka::metadata_error::invalid_response;
 use crate::serde::Format;
 use arrow_array::{Int64Array, StringArray};
 use arrow_schema::{DataType, Field, Schema};

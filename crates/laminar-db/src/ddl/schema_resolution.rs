@@ -3,13 +3,19 @@
 use std::sync::Arc;
 
 use laminar_connectors::config::ConnectorConfig;
+use laminar_connectors::connector::SinkConnector;
+use laminar_connectors::schema::resolution::validate_prepared_writer;
+#[cfg(feature = "cluster")]
+use laminar_connectors::schema::resolution::SchemaPreparation;
 use laminar_core::schema_binding::{SchemaBinding, SchemaDirection};
-use laminar_sql::parser::{CreateSourceStatement, SinkFrom};
+use laminar_sql::parser::{CreateSinkStatement, CreateSourceStatement, SinkFrom};
 use laminar_sql::translator::streaming_ddl::{self, ColumnDefinition, SourceDefinition};
 
 use crate::db::{canonical_object_name, exact_table_reference, LaminarDB};
 use crate::error::DbError;
 
+#[cfg(feature = "cluster")]
+use super::source_sink::ConnectorKind;
 use super::source_sink::ResolvedConnector;
 
 tokio::task_local! {
@@ -23,6 +29,31 @@ pub(crate) fn supplied_binding() -> Option<SchemaBinding> {
 
 pub(super) fn legacy_schema_replay_active() -> bool {
     RESOLVED_SCHEMA.try_with(|_| ()).is_ok() || crate::db::catalog_manifest_replay_active()
+}
+
+/// Run the external preparation that the sink's options allow, such as registering its schema, and
+/// return the writer schema with its concrete identity.
+pub(crate) async fn prepare_writer(
+    sink: &mut dyn SinkConnector,
+    name: &str,
+    config: &ConnectorConfig,
+    resolved: SchemaBinding,
+) -> Result<SchemaBinding, DbError> {
+    let mut prepared = resolved.clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        sink.prepare_schema(config, &mut prepared),
+    )
+    .await
+    .map_err(|_| {
+        DbError::Connector(format!(
+            "sink '{name}' schema preparation exceeded 30 seconds"
+        ))
+    })??;
+    validate_prepared_writer(config, &resolved, &prepared).map_err(|error| {
+        DbError::Connector(format!("sink '{name}' schema preparation: {error}"))
+    })?;
+    Ok(prepared)
 }
 
 pub(super) fn resolution_config(resolved: &ResolvedConnector) -> Result<ConnectorConfig, DbError> {
@@ -115,9 +146,38 @@ impl LaminarDB {
         Ok((definition, Some(binding)))
     }
 
+    /// The writer schema that a migration commits for a sink it adds or replaces, or `None` for one
+    /// that writes to a table, which a running cluster cannot add.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn resolve_migrated_sink(
+        &self,
+        create: &CreateSinkStatement,
+    ) -> Result<Option<SchemaBinding>, DbError> {
+        let resolved = self.prepare_connector(
+            create.connector_type.as_ref(),
+            &create.connector_options,
+            create.format.as_ref(),
+            ConnectorKind::Sink,
+        )?;
+        let Some(resolved) = resolved else {
+            return Ok(None);
+        };
+        let connector = resolution_config(&resolved)?;
+        let writes_table = self
+            .connector_registry
+            .sink_info(connector.connector_type())
+            .is_some_and(|info| {
+                info.schema_capabilities.preparation == SchemaPreparation::ExplicitTableCreation
+            });
+        if writes_table {
+            return Ok(None);
+        }
+        self.resolve_sink_binding(create, &resolved).await.map(Some)
+    }
+
     pub(super) async fn resolve_sink_binding(
         &self,
-        create: &laminar_sql::parser::CreateSinkStatement,
+        create: &CreateSinkStatement,
         resolved: &ResolvedConnector,
     ) -> Result<SchemaBinding, DbError> {
         let mut config = resolution_config(resolved)?;

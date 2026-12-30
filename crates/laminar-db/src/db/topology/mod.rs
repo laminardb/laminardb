@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use super::{DbError, DbState, LaminarDB};
 
 mod activation;
+mod added_sinks;
 pub(super) mod catalog_changes;
 mod commit;
 pub(crate) use activation::InstalledTopologyRuntime;

@@ -17,7 +17,7 @@ fn sink(name: &str, input: &str) -> String {
 /// A sealed catalog in which [`Triage`] runs over the accounts of `trades`.
 async fn cluster_with_function() -> Fixture {
     let (authority, process, _) = preparation_authority().await;
-    let mut fixture = Fixture::unsealed(authority).await;
+    let mut fixture = Fixture::unsealed(authority, HARNESS_DELIVERY).await;
     fixture.process_lease = Some(process);
     let db = &fixture.db;
     db.register_native_process_function(
@@ -76,6 +76,7 @@ async fn topology_migration_keeps_the_state_of_a_process_function() {
     deliver(&probe, ("a", 3, 1_000), 3);
     deliver(&probe, ("a", 5, 11 * SECOND_US), 4);
     wait_until(|| totals(&received(&probe, "totals")) == [100, 107, 100, 112]).await;
+    wait_until(|| letters(&received(&probe, "letters")).len() == 2).await;
     let failed_timer = Letter {
         error: Some("tick failed".into()),
         timer: Some("tick".into()),
@@ -85,6 +86,7 @@ async fn topology_migration_keeps_the_state_of_a_process_function() {
         letters(&received(&probe, "letters")),
         [failed_timer, Letter::late_row("a", 3, 1_000)]
     );
+    wait_until(|| !received(&probe, "alert_counts_out").is_empty()).await;
     let alerts = received(&probe, "alert_counts_out");
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert_eq!(alerts[0]["account"].as_string::<i32>().value(0), "b");

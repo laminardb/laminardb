@@ -60,6 +60,7 @@ pub(super) fn prepare_old_cut(
     let probe_output_topic = format!("topology-source-output-{probe_id}");
     let probe_group = format!("topology-source-group-{probe_id}");
     super::kafka_create_topic(brokers, &probe_topic, 3);
+    super::kafka_create_topic(brokers, &probe_output_topic, 3);
     let mut probe_config = ConnectorConfig::new("kafka");
     for (key, value) in [
         ("bootstrap.servers", brokers),

@@ -736,6 +736,13 @@ impl ConnectorRegistry {
         )
     }
 
+    /// Whether the configured sink encodes its output with a schema from external metadata.
+    #[must_use]
+    pub fn sink_has_native_schema(&self, config: &ConnectorConfig) -> bool {
+        self.sink_info(config.connector_type())
+            .is_some_and(|info| info.schema_capabilities.has_native_schema(config))
+    }
+
     /// Whether the configured source decodes its input with a schema from external metadata.
     #[must_use]
     pub fn source_has_native_schema(&self, config: &ConnectorConfig) -> bool {

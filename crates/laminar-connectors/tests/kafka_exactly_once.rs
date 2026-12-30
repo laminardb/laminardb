@@ -802,3 +802,41 @@ async fn a_resumed_committer_fences_an_open_successor_but_publishes_nothing_agai
     .unwrap();
     assert_eq!(ids(&topics.read("read_committed")), ["90", "91"]);
 }
+
+#[tokio::test]
+async fn a_destination_check_refuses_what_a_start_would_and_creates_no_topic() {
+    let brokers = brokers_or_skip!();
+    let topics = Topics::create(&brokers).await;
+    let uncompacted = Topics::create(&brokers).await.output;
+    let missing = format!("eo-missing-{}", uuid::Uuid::new_v4());
+    for (option, value, refusal) in [
+        ("partition.count", "3", None),
+        ("partition.count", "4", Some("has 3 partitions")),
+        ("topic", missing.as_str(), Some(missing.as_str())),
+        ("commit.topic", missing.as_str(), Some(missing.as_str())),
+        (
+            "commit.topic",
+            uncompacted.as_str(),
+            Some("cleanup.policy=compact"),
+        ),
+    ] {
+        let mut config = topics.config("append");
+        config.set(option, value);
+        let mut sink = KafkaSink::new(schema(), KafkaSinkConfig::default(), None);
+        let checked = sink.check_destination(&config).await;
+        match refusal {
+            None => checked.unwrap(),
+            Some(refusal) => {
+                let error = checked.unwrap_err().to_string();
+                assert!(error.contains(refusal), "{option} = {value}: {error}");
+            }
+        }
+    }
+    let consumer: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    let topics = consumer.fetch_metadata(None, Duration::from_secs(10));
+    let created = topics.unwrap().topics().iter().any(|t| t.name() == missing);
+    assert!(!created, "the check created '{missing}'");
+}

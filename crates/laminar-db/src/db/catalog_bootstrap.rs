@@ -11,6 +11,7 @@ use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 use super::{
     validate_cluster_catalog_create, CatalogBootstrapGuard, DbState, LaminarDB, CATALOG_BOOTSTRAP,
 };
+use crate::ddl::schema_resolution::prepare_writer;
 use crate::error::DbError;
 use crate::handle::ExecuteResult;
 
@@ -153,35 +154,20 @@ impl LaminarDB {
             let Some(resolved_binding) = &registration.schema_binding else {
                 continue;
             };
-            let mut binding = resolved_binding.clone();
             let mut config = crate::connector_manager::build_sink_config(
                 registration,
                 candidate.config.delivery_guarantee,
             )?;
             config.set(
                 "_arrow_schema",
-                crate::pipeline_callback::encode_arrow_schema(&Arc::new(binding.logical.clone())),
+                crate::pipeline_callback::encode_arrow_schema(&Arc::new(
+                    resolved_binding.logical.clone(),
+                )),
             );
             let mut sink = candidate.connector_registry.create_sink(&config, None)?;
-            tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                sink.prepare_schema(&config, &mut binding),
-            )
-            .await
-            .map_err(|_| {
-                DbError::Connector(format!(
-                    "sink '{name}' schema preparation exceeded 30 seconds"
-                ))
-            })??;
+            let binding =
+                prepare_writer(sink.as_mut(), name, &config, resolved_binding.clone()).await?;
             self.recheck_unsealed_bootstrap(proof)?;
-            laminar_connectors::schema::resolution::validate_prepared_writer(
-                &config,
-                resolved_binding,
-                &binding,
-            )
-            .map_err(|error| {
-                DbError::Connector(format!("sink '{name}' schema preparation: {error}"))
-            })?;
             candidate
                 .connector_manager
                 .lock()
