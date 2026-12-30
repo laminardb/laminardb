@@ -242,6 +242,89 @@ async fn topology_recovery_round_active_root_keeps_original_release_and_fences_o
         .unwrap());
 }
 
+/// The leader starts its next checkpoint while other nodes still consume the Release.
+#[tokio::test]
+async fn topology_recovery_round_accepts_only_work_admitted_after_its_release() {
+    let authority = store(30_000);
+    let (fixture, input) = active(&authority).await;
+    let processes = topology_preparation::processes(&authority);
+    let context = Some((&fixture.assignments, &processes));
+    let round = recovery_round(&authority, &fixture, &input, 1).await;
+    for (index, process) in input.processes().iter().enumerate() {
+        let runtime = 500 + index as u128;
+        certify_recovered(&authority, &fixture, &round, *process, runtime, 1)
+            .await
+            .unwrap();
+    }
+    let held = authority.load_record().await.unwrap().unwrap();
+    publish(&authority, &fixture, &terminal(&round, 1))
+        .await
+        .unwrap();
+    let released = authority.load_record().await.unwrap().unwrap();
+
+    let proof = input.current_leader().unwrap();
+    let mut next_checkpoint = input.operation().cut.as_ref().unwrap().inventory.clone();
+    next_checkpoint.attempt = crate::checkpoint::CheckpointAttempt::canonical(2);
+    next_checkpoint.pipeline_identity = input.descriptor().target_pipeline.clone();
+    let expired = input.outcome().committed_checkpoint.clone().unwrap();
+    let with_work = |record: &LeaderAuthorityRecord| {
+        let mut checkpointing = record.clone();
+        checkpointing.active_checkpoint_artifacts = Some(next_checkpoint.clone());
+        let mut cleaning = record.clone();
+        cleaning.artifact_cleanup = Some(ClusterArtifactCleanupCursor {
+            protected: expired.clone(),
+            current: expired.clone(),
+            next: None,
+            stop_before: None,
+            participant_ids: Vec::new(),
+            phase: ClusterArtifactCleanupPhase::DeleteData,
+        });
+        let mut draining = record.clone();
+        draining.assignment_drain_reservation = Some(AssignmentDrainReservation {
+            proposal: AssignmentSnapshotRef {
+                version: 2,
+                sha256: String::new(),
+                encoded_len: 0,
+            },
+            transition: assignment_drain_transition(&fixture.lease.owner, proof.clone()),
+            authority_sequence: 1,
+        });
+        [
+            ("checkpoint", checkpointing),
+            ("cleanup", cleaning),
+            ("drain", draining),
+        ]
+    };
+    for (record, accepted) in [(&held, false), (&released, true)] {
+        for (work, head) in with_work(record) {
+            let audited = authority
+                .audit_recovery_topology_from(&head, &round, Some(1), context)
+                .await;
+            assert_eq!(audited.is_ok(), accepted, "{work}: {audited:?}");
+        }
+    }
+
+    // The checkpoint starts between the two reads of one audit.
+    let assignment_head = OsPath::from(format!(
+        "control/assignment-snapshots/v{:020}.json",
+        round.assignment_fence.assignment_version
+    ));
+    let (gate, _) = blocking_get_once_with_inner(30_000, authority.store.clone(), assignment_head);
+    let assignments = AssignmentSnapshotStore::new(gate.clone());
+    let audit =
+        authority.audit_recovery_topology(&round, Some(1), Some((&assignments, &processes)));
+    let begin = async {
+        gate.entered.acquire().await.unwrap().forget();
+        authority
+            .begin_cluster_checkpoint_artifacts(&proof, next_checkpoint.clone())
+            .await
+            .unwrap();
+        gate.release.add_permits(1);
+    };
+    let (audited, ()) = tokio::join!(audit, begin);
+    audited.unwrap();
+}
+
 #[tokio::test]
 async fn topology_recovery_round_supersedes_unreleased_installation_in_same_leader_term() {
     let authority = store(30_000);

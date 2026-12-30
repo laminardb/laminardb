@@ -30,12 +30,13 @@ impl LaminarDB {
             if plan.assignment.participant_incarnation(before.participant.node_id) != Some(before.participant.boot_incarnation) {
                 return Err(TopologyError::Fenced.into());
             }
-            let compiled = self.compile_cluster_topology_change(plan.expected_parent, &descriptor.statements, Some(&target)).await?.validation;
-            if compiled != descriptor {
+            let compiled = self.compile_cluster_topology_change(plan.expected_parent, &descriptor.statements, Some(&target)).await?;
+            if compiled.validation != descriptor {
                 return Err(TopologyError::Conflict("this process compiled a divergent candidate; check binary, config, catalog and connector versions".into()).into());
             }
+            compiled.check_added_sinks().await?;
             self.ensure_topology_preparation_available()?;
-            let status = controller.certify_topology_candidate(operation_id, &operation.plan, before, &compiled).await?;
+            let status = controller.certify_topology_candidate(operation_id, &operation.plan, before, &compiled.validation).await?;
             self.ensure_topology_preparation_available()?;
             Ok(status)
         }).await.map_err(|_| TopologyError::Contended)?

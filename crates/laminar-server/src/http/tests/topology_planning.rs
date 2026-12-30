@@ -46,7 +46,7 @@ async fn topology_validation_http_is_local_bounded_authenticated_and_does_not_ad
         panic!("test namespace must admit its leader");
     };
     let catalog = Arc::new(CatalogManifestStore::new(Arc::clone(&authority)));
-    // Deliberately unreachable Kafka address: metadata compilation must not open clients.
+    // The parent's broker is deliberately unreachable: compiling its objects must not open clients.
     let statements = vec![
         "CREATE SOURCE trades (id BIGINT NOT NULL, value BIGINT NOT NULL) FROM KAFKA ('bootstrap.servers' = '127.0.0.1:1', 'group.id' = 'planning', 'topic' = 'parent')".to_owned(),
         "CREATE STREAM totals AS SELECT id, SUM(value) AS total FROM trades GROUP BY id WITH ('retain_history' = '4mb')".to_owned(),
@@ -148,10 +148,19 @@ async fn topology_validation_http_is_local_bounded_authenticated_and_does_not_ad
     let before_authority = authority.load().await.unwrap();
     let before_objects = objects.list(None).try_collect::<Vec<_>>().await.unwrap();
     let app = build_router(Arc::clone(&state));
+    let destination = rdkafka::mocking::MockCluster::new(1).unwrap();
+    let new_sink = |name: &str, input: &str, topic: &str| {
+        destination.create_topic(topic, 1, 1).unwrap();
+        format!(
+            "CREATE SINK {name} FROM {input} INTO KAFKA ('bootstrap.servers' = '{}', 'topic' = '{topic}')",
+            destination.bootstrap_servers()
+        )
+    };
     let additions = serde_json::json!([
         "CREATE STREAM probe AS SELECT id, value FROM trades WHERE value > 0",
-        "CREATE SINK probe_sink FROM probe INTO KAFKA ('bootstrap.servers' = '127.0.0.1:1', 'topic' = 'future-output')",
+        new_sink("probe_sink", "probe", "future-output"),
     ]);
+    let changed_sink = new_sink("totals_sink", "totals", "changed-output");
     let request = serde_json::json!({"expected_parent_version": 1, "statements": additions});
     let response = validate(app.clone(), "wrong-token", request.clone()).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -221,7 +230,7 @@ async fn topology_validation_http_is_local_bounded_authenticated_and_does_not_ad
             "DROP SINK totals_sink",
             "DROP STREAM totals",
             "CREATE STREAM totals AS SELECT value, SUM(id) AS total FROM trades GROUP BY value WITH ('retain_history' = '4mb')",
-            "CREATE SINK totals_sink FROM totals INTO KAFKA ('bootstrap.servers' = '127.0.0.1:1', 'topic' = 'changed-output')",
+            &changed_sink,
         ],
     ] {
         let response = validate(
@@ -267,6 +276,10 @@ async fn topology_validation_http_is_local_bounded_authenticated_and_does_not_ad
         ),
         (
             serde_json::json!({"expected_parent_version": 1, "statements": ["DROP STREAM totals"]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            serde_json::json!({"expected_parent_version": 1, "statements": ["CREATE SINK unreachable FROM totals INTO KAFKA ('bootstrap.servers' = '127.0.0.1:1', 'topic' = 'output')"]}),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (

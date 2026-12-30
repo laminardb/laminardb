@@ -111,19 +111,12 @@ impl KafkaExactCommitter {
         deadline: tokio::time::Instant,
     ) -> Result<FencedWriter, ConnectorError> {
         let connection = self.config.connection_rdkafka_config();
-        let topic_config = crate::kafka::topic_config::describe_topic(
+        super::destination::require_compacted(
             &connection,
             &self.commit_topic,
             remaining_until(deadline)?,
         )
         .await?;
-        if !crate::kafka::topic_config::is_compact_only(&topic_config) {
-            return Err(ConnectorError::ConfigurationError(format!(
-                "Kafka commit topic '{}' must have cleanup.policy=compact so each sink's newest \
-                 marker is never removed",
-                self.commit_topic
-            )));
-        }
         let transactional_id = format!("{TRANSACTIONAL_ID_PREFIX}{namespace_key}");
         let producer_config = self.config.transactional_rdkafka_config(&transactional_id);
         let commit_topic = self.commit_topic.clone();

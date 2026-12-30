@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::message::Message;
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+use tokio::runtime::Runtime;
 
-use super::{setting, Destination, Oracle};
+use super::{setting, Destination, Observed, Oracle};
 use crate::kill_rejoin::EVENTS_INGESTED;
 use crate::{kafka_create_compacted_topic, kafka_create_topic, JoinDelivery};
 
@@ -30,16 +31,80 @@ impl KafkaExactlyOnce {
         }
     }
 
-    /// The `INTO` clause of a `CREATE SINK` that targets `topic`.
-    pub(super) fn sink_into_sql(&self, topic: &str) -> String {
-        exactly_once_into_sql(&self.brokers, topic)
+    /// The `INTO` clause of a `CREATE SINK` that writes Avro to `topic`.
+    pub(super) fn avro_sink_into_sql(&self, topic: &str, registry: &SchemaRegistry) -> String {
+        format!(
+            "INTO KAFKA ({options}, 'schema.registry.url' = '{registry}') FORMAT AVRO",
+            options = exactly_once_options(&self.brokers, topic),
+            registry = registry.url,
+        )
+    }
+
+    pub(super) fn spawn_avro_oracle(&self, topic: &str) -> Oracle {
+        self.spawn_reader(topic, |observed, payload| observed.count(avro_id(payload)))
+    }
+
+    fn spawn_reader(&self, topic: &str, observe: fn(&Observed, &[u8])) -> Oracle {
+        let (brokers, topic) = (self.brokers.clone(), topic.to_owned());
+        Oracle::spawn(move |observed, stop| {
+            read_output(&brokers, &topic, &stop, |payload| {
+                observe(&observed, payload);
+            });
+        })
     }
 }
 
+const SCHEMA_ID: u8 = 1;
+
+/// A schema registry in which every subject holds a record of one `long`, the `id`.
+pub(super) struct SchemaRegistry {
+    url: String,
+    _runtime: Runtime,
+}
+
+impl SchemaRegistry {
+    pub(super) fn serve() -> Self {
+        let runtime = Runtime::new().expect("schema registry runtime");
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("bind the schema registry");
+        let address = listener.local_addr().expect("schema registry address");
+        let row = r#"{"type":"record","name":"row","fields":[{"name":"id","type":"long"}]}"#;
+        let latest =
+            serde_json::json!({"id": SCHEMA_ID, "version": 1, "schemaType": "AVRO", "schema": row});
+        let subjects = axum::Router::new().fallback(move || async move { axum::Json(latest) });
+        runtime.spawn(async move { axum::serve(listener, subjects).await });
+        Self {
+            url: format!("http://{address}"),
+            _runtime: runtime,
+        }
+    }
+}
+
+/// Avro writes a `long` as a zigzag varint, which doubles an id and is odd for a negative number.
+fn avro_id(payload: &[u8]) -> u64 {
+    let varint = payload
+        .strip_prefix(&[0, 0, 0, 0, SCHEMA_ID])
+        .expect("an Avro row begins with its schema id");
+    let (last, rest) = varint.split_last().expect("an Avro row holds an id");
+    assert!(
+        rest.len() < 9 && *last < 0x80 && rest.iter().all(|byte| *byte >= 0x80),
+        "an Avro row holds one id and nothing else: {payload:?}"
+    );
+    let bytes = varint.iter().rev();
+    let zigzag = bytes.fold(0, |value, byte| value << 7 | u64::from(byte & 0x7f));
+    assert_eq!(zigzag % 2, 0, "sink output carries a negative id");
+    zigzag / 2
+}
+
 pub(crate) fn exactly_once_into_sql(brokers: &str, topic: &str) -> String {
+    format!("INTO KAFKA ({})", exactly_once_options(brokers, topic))
+}
+
+fn exactly_once_options(brokers: &str, topic: &str) -> String {
     format!(
-        "INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}', \
-         'commit.topic' = '{commits}', 'partition.count' = '{OUTPUT_PARTITIONS}')",
+        "'bootstrap.servers' = '{brokers}', 'topic' = '{topic}', \
+         'commit.topic' = '{commits}', 'partition.count' = '{OUTPUT_PARTITIONS}'",
         commits = commit_topic(topic),
     )
 }
@@ -100,10 +165,7 @@ topic = "{topic}"
     fn delete(&self, _topic: &str) {}
 
     fn spawn_oracle(&self, topic: &str) -> Oracle {
-        let (brokers, topic) = (self.brokers.clone(), topic.to_owned());
-        Oracle::spawn(move |observed, stop| {
-            read_output(&brokers, &topic, &stop, |payload| observed.add(payload));
-        })
+        self.spawn_reader(topic, Observed::add)
     }
 }
 

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_core::cluster::control::{
     CatalogManifest, CatalogManifestStore, CatalogObjectKind, TopologyCatalogState, TopologyError,
 };
@@ -112,8 +113,43 @@ pub(super) async fn apply_statement(
     Ok(())
 }
 
+/// Whether an object that a migration drops may be created again in the same one.
+fn validate_recreation(
+    candidate: &LaminarDB,
+    parent: &CatalogManifest,
+    name: &str,
+    kind: CatalogObjectKind,
+) -> Result<(), DbError> {
+    let keeps_kind = parent
+        .entries
+        .iter()
+        .any(|entry| entry.canonical_name == name && entry.kind == kind);
+    let refusal = match kind {
+        _ if !keeps_kind => "recreation must retain the catalog kind".into(),
+        // A cut keys a view's committed frontier and log by name, so a view recreated in the same
+        // migration would continue the dropped view's.
+        CatalogObjectKind::MaterializedView => format!(
+            "materialized view '{name}' cannot be dropped and recreated in one migration; drop it \
+             in one migration and create it in a later one"
+        ),
+        // The recreated sink's first commit would look in its own destination for the cut that the
+        // dropped sink published under the same name.
+        CatalogObjectKind::Sink
+            if candidate.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce =>
+        {
+            format!(
+                "exactly-once sink '{name}' cannot be dropped and recreated in one migration; \
+                 create it under a new name in the same migration, which leaves no gap in its \
+                 output, or drop it in one migration and create it in a later one"
+            )
+        }
+        _ => return Ok(()),
+    };
+    Err(TopologyError::Unsupported(refusal).into())
+}
+
 /// Apply a definition under the schema its admitted migration committed, and return that schema.
-/// While the migration is still being planned, a source's connector resolves it.
+/// While the migration is still being planned, the connector resolves it.
 async fn apply_migrated_definition(
     candidate: &LaminarDB,
     sql: &str,
@@ -130,6 +166,9 @@ async fn apply_migrated_definition(
         (None, StreamingStatement::CreateSource(create)) => {
             let prepared = candidate.prepare_source_definition(create, sql, None);
             Box::pin(prepared).await?.map(|(_, binding)| binding)
+        }
+        (None, StreamingStatement::CreateSink(create)) => {
+            Box::pin(candidate.resolve_migrated_sink(create)).await?
         }
         (None, _) => None,
     };
@@ -197,7 +236,7 @@ pub(super) async fn apply_catalog_changes(
         {
             if !replacing || !changed.insert(name.clone()) || entries[index].kind != kind {
                 return Err(TopologyError::Unsupported(format!(
-                    "'{name}' already exists; use CREATE OR REPLACE to preserve compatible state, or ordered DROP/CREATE for an explicit future-only reset"
+                    "'{name}' already exists; use CREATE OR REPLACE to preserve compatible state, or ordered DROP/CREATE for an explicit future-only reset (an exactly-once sink under a new name)"
                 )).into());
             }
             // This private catalog has no actors. The final compiler must prove preservation,
@@ -219,25 +258,8 @@ pub(super) async fn apply_catalog_changes(
                     .checked_add(1)
                     .ok_or_else(|| TopologyError::Invalid("catalog incarnation exhausted".into()))
             })?;
-            if dropped.contains(&name)
-                && parent
-                    .entries
-                    .iter()
-                    .any(|entry| entry.canonical_name == name && entry.kind != kind)
-            {
-                return Err(TopologyError::Unsupported(
-                    "recreation must retain the catalog kind".into(),
-                )
-                .into());
-            }
-            // A cut keys a view's committed frontier and log by name, so a view recreated in the
-            // same migration would continue the dropped view's.
-            if dropped.contains(&name) && kind == CatalogObjectKind::MaterializedView {
-                return Err(TopologyError::Unsupported(format!(
-                    "materialized view '{name}' cannot be dropped and recreated in one migration; \
-                     drop it in one migration and create it in a later one"
-                ))
-                .into());
+            if dropped.contains(&name) {
+                validate_recreation(candidate, parent, &name, kind)?;
             }
             new_objects += 1;
             if parent.entries.len() + new_objects > super::planning::MAX_VALIDATION_OBJECTS {
@@ -440,19 +462,27 @@ pub(super) fn validate_prepared_targets(
         let Some(info) = candidate.connector_registry.sink_info(&binding.connector) else {
             continue;
         };
-        let pending = match info.schema_capabilities.preparation {
-            SchemaPreparation::None => false,
-            SchemaPreparation::ExplicitTableCreation => binding.value.is_none(),
-            SchemaPreparation::ExplicitRegistration => binding
-                .value
-                .as_ref()
-                .is_some_and(|native| !native.identity.contains_key("id")),
+        let refusal = match info.schema_capabilities.preparation {
+            SchemaPreparation::ExplicitTableCreation if binding.value.is_none() => {
+                "writes to a table, which a running cluster cannot add; declare it before the \
+                 cluster first starts"
+            }
+            SchemaPreparation::ExplicitRegistration
+                if binding
+                    .value
+                    .as_ref()
+                    .is_some_and(|native| !native.identity.contains_key("id")) =>
+            {
+                "registers its own schema, which a running cluster does not do; register the \
+                 schema first and turn automatic registration off"
+            }
+            _ => continue,
         };
-        if pending {
-            return Err(TopologyError::Unsupported(format!(
-                "sink '{}' requires external schema preparation; topology validation is read-only. Prepare the table/registry subject separately, then resolve the concrete target",
-                entry.canonical_name)).into());
-        }
+        return Err(TopologyError::Unsupported(format!(
+            "sink '{}' {refusal}",
+            entry.canonical_name
+        ))
+        .into());
     }
     Ok(())
 }

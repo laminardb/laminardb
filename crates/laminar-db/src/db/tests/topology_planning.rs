@@ -343,6 +343,9 @@ struct PlanningSource(
 #[path = "topology_restore.rs"]
 mod restore;
 
+#[path = "topology_added_sinks.rs"]
+mod added_sinks;
+
 fn forbidden_effect(effects: &AtomicUsize) -> ConnectorError {
     effects.fetch_add(1, Ordering::SeqCst);
     ConnectorError::ConfigurationError("validation invoked a connector lifecycle effect".into())
@@ -532,6 +535,26 @@ impl SinkConnector for PlanningSink {
             .get("key")
             .map(|key| key.split(',').map(str::to_owned).collect()))
     }
+    async fn resolve_schema(
+        &mut self,
+        config: &ConnectorConfig,
+        input: arrow_schema::SchemaRef,
+    ) -> Result<laminar_connectors::schema::resolution::SchemaBinding, ConnectorError> {
+        use laminar_connectors::schema::resolution::{
+            logical_binding, SchemaDirection, SchemaOrigin,
+        };
+        if let Some(column) = config.get("subject.column") {
+            input
+                .index_of(column)
+                .map_err(|error| ConnectorError::SchemaMismatch(error.to_string()))?;
+        }
+        logical_binding(config, SchemaDirection::Sink, SchemaOrigin::Query, &input)
+    }
+    async fn check_destination(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        config.get("destination").map_or(Ok(()), |missing| {
+            Err(ConnectorError::ConfigurationError(missing.into()))
+        })
+    }
     async fn open(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
         if let Some(runtime) = self.1.as_mut() {
             return runtime.open(config);
@@ -636,11 +659,15 @@ impl Fixture {
                 .unwrap();
         }
         bootstrap.extend(extra);
-        Self::with_exact_bootstrap(authority, bootstrap).await
+        Self::with_exact_bootstrap(authority, HARNESS_DELIVERY, bootstrap).await
     }
 
-    async fn with_exact_bootstrap(authority: TestCatalogAuthority, bootstrap: Vec<String>) -> Self {
-        let fixture = Self::unsealed(authority).await;
+    async fn with_exact_bootstrap(
+        authority: TestCatalogAuthority,
+        delivery: DeliveryGuarantee,
+        bootstrap: Vec<String>,
+    ) -> Self {
+        let fixture = Self::unsealed(authority, delivery).await;
         fixture
             .db
             .execute_cluster_bootstrap_batch(&bootstrap)
@@ -650,7 +677,7 @@ impl Fixture {
     }
 
     /// A node that has not bootstrapped its catalog yet.
-    async fn unsealed(authority: TestCatalogAuthority) -> Self {
+    async fn unsealed(authority: TestCatalogAuthority, delivery: DeliveryGuarantee) -> Self {
         let effects = Arc::new(AtomicUsize::new(0));
         let factory_effects = Arc::clone(&effects);
         let resolutions = Arc::new(AtomicUsize::new(0));
@@ -676,14 +703,13 @@ impl Fixture {
             )))
             .shuffle_receiver(receiver)
             .vnode_registry(Arc::new(VnodeRegistry::single_owner(8, NodeId(1))))
-            .delivery_guarantee(HARNESS_DELIVERY)
+            .delivery_guarantee(delivery)
             .temporal_join_idle_history_retention(Duration::from_secs(60))
             .checkpoint(laminar_core::streaming::StreamCheckpointConfig {
                 interval_ms: None,
                 ..Default::default()
             })
             .register_connector(move |registry| {
-                let sink_validation = Arc::clone(&factory_validation);
                 let schema = crate::temporal_test_source::schema();
                 for (name, schema, schema_capabilities) in [
                     (
@@ -734,31 +760,41 @@ impl Fixture {
                         }),
                     )?;
                 }
-                registry.register_sink(
-                    "planning-sink",
-                    ConnectorInfo {
-                        schema_capabilities:
-                            laminar_connectors::schema::resolution::SchemaCapabilities::declared(
-                                true,
-                            ),
-                        name: "planning-sink".into(),
-                        display_name: "planning sink".into(),
-                        version: "1".into(),
-                        is_source: false,
-                        is_sink: true,
-                        config_keys: vec![],
-                    },
-                    Arc::new(move |_, _| {
-                        Ok(Box::new(PlanningSink(
-                            Arc::clone(&factory_effects),
-                            sink_validation
-                                .runtime
-                                .lock()
-                                .as_ref()
-                                .map(|probe| runtime_probe::RuntimeSink::new(Arc::clone(probe))),
-                        )))
-                    }),
-                )
+                for (name, schema_capabilities) in [
+                    ("planning-sink", SchemaCapabilities::declared(true)),
+                    (
+                        "planning-table",
+                        SchemaCapabilities::metadata(
+                            &[],
+                            true,
+                            SchemaPreparation::ExplicitTableCreation,
+                        ),
+                    ),
+                ] {
+                    let sink_effects = Arc::clone(&factory_effects);
+                    let sink_validation = Arc::clone(&factory_validation);
+                    registry.register_sink(
+                        name,
+                        ConnectorInfo {
+                            schema_capabilities,
+                            name: name.into(),
+                            display_name: name.into(),
+                            version: "1".into(),
+                            is_source: false,
+                            is_sink: true,
+                            config_keys: vec![],
+                        },
+                        Arc::new(move |_, _| {
+                            Ok(Box::new(PlanningSink(
+                                Arc::clone(&sink_effects),
+                                sink_validation.runtime.lock().as_ref().map(|probe| {
+                                    runtime_probe::RuntimeSink::new(Arc::clone(probe))
+                                }),
+                            )))
+                        }),
+                    )?;
+                }
+                Ok(())
             })
             .build()
             .await
@@ -831,7 +867,7 @@ async fn preparation_fixture_with_bootstrap(
 /// A durable leader whose sealed startup catalog has no objects.
 async fn empty_preparation_fixture() -> Fixture {
     let (authority, process, _) = preparation_authority().await;
-    let mut fixture = Fixture::with_exact_bootstrap(authority, Vec::new()).await;
+    let mut fixture = Fixture::with_exact_bootstrap(authority, HARNESS_DELIVERY, Vec::new()).await;
     fixture.process_lease = Some(process);
     fixture
 }

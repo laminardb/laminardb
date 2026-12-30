@@ -528,8 +528,9 @@ encrypted, so keep the cluster on a private network. Read the
 
 A migration adds, drops or replaces sources, streams, views and sinks, and keeps the progress of
 everything else. Reset an incompatible object with an ordered `DROP` and `CREATE` in the same
-request, dependents first; a reset object processes only new input. A new Kafka source needs
-`'startup.mode' = 'earliest'` or `'latest'`. The cluster pauses at a checkpoint and returns an
+request, dependents first; a reset object processes only new input. Recreate an exactly-once sink
+under a new name. A new Kafka source needs `'startup.mode' = 'earliest'` or `'latest'`, and the
+topics of a new Kafka sink must exist. The cluster pauses at a checkpoint and returns an
 asynchronous receipt, and every required node must be ready to resume. The vnode owner map then
 stays frozen until the new topology is active and has committed its own checkpoint, so do not
 scale in or out until then. A single node migrates from a script sent to `POST /api/v1/sql` or a

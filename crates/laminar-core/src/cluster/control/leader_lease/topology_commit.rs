@@ -2,16 +2,17 @@
 
 use super::topology_admission::{CONTROL_TIMEOUT, MAX_ADMISSION_ATTEMPTS};
 use super::{
-    read_authority_record, AssignmentSnapshotStore, ClusterCheckpointAuthorityError,
-    LeaderAuthorityRecord, LeaderLeaseStore, LeaseError, RecoveryFaultDisposition,
-    TOPOLOGY_COMMIT_RECORD_VERSION,
+    encode_recovery_release_terminal, read_authority_record, AssignmentSnapshotStore,
+    ClusterCheckpointAuthorityError, LeaderAuthorityRecord, LeaderLeaseStore, LeaseError,
+    RecoveryFaultDisposition, TOPOLOGY_COMMIT_RECORD_VERSION,
 };
 use crate::checkpoint::LeaderProof;
 use crate::checkpoint_decision::DecisionError;
 use crate::cluster::control::{
-    CatalogManifestRef, ProcessLeaseAuthority, TopologyAdmissionPhase, TopologyAdmissionPlan,
-    TopologyAdmissionStatus, TopologyBaseline, TopologyCommit, TopologyError, TopologyRestoreInput,
-    TopologyVersion, TOPOLOGY_COMMIT_PROTOCOL_VERSION,
+    CatalogManifestRef, ProcessLeaseAuthority, RecoverPhase, RecoveryAnnouncement, RecoveryRound,
+    TopologyAdmissionPhase, TopologyAdmissionPlan, TopologyAdmissionStatus, TopologyBaseline,
+    TopologyCommit, TopologyError, TopologyRestoreInput, TopologyVersion,
+    TOPOLOGY_COMMIT_PROTOCOL_VERSION,
 };
 
 impl LeaderAuthorityRecord {
@@ -182,12 +183,29 @@ impl LeaderAuthorityRecord {
     /// (no selected epoch) must not fail after an ordinary reassignment.
     pub(super) fn audited_topology_binding<'a>(
         &self,
-        round: &'a crate::cluster::control::RecoveryRound,
+        round: &'a RecoveryRound,
         epoch: Option<u64>,
     ) -> Option<&'a crate::cluster::control::TopologyRecoveryBinding> {
         round
             .topology_binding()
             .filter(|_| epoch.is_some() || self.live_topology_migration().is_some())
+    }
+
+    /// Whether `round` has committed its Release to `epoch`. That commit requires settled
+    /// checkpoint, cleanup and assignment authority, so any such work here was admitted after it.
+    pub(super) fn has_committed_release(
+        &self,
+        round: &RecoveryRound,
+        epoch: u64,
+    ) -> Result<bool, LeaseError> {
+        let Some(release) = &self.recovery_release_head else {
+            return Ok(false);
+        };
+        let (_, terminal) = encode_recovery_release_terminal(&RecoveryAnnouncement {
+            round: round.clone(),
+            phase: RecoverPhase::ReleaseCommitted { epoch },
+        })?;
+        Ok(release.terminal == terminal)
     }
 
     /// An unbound round requires a settled migration and restores target progress, never the

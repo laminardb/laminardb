@@ -175,8 +175,8 @@ impl LeaderLeaseStore {
         }
     }
 
-    /// Audit the target and, when selecting/installing/committing Release, its exact greatest cut.
-    /// Later release-consumption audits use only the immutable target: a healthy released runtime
+    /// Audit the target and, when selecting, installing, releasing or resuming from a cut, that it is
+    /// the exact greatest one. Later audits use only the immutable target: a healthy released runtime
     /// continues checkpointing and must never rewind to its recovery terminal's old epoch.
     pub(crate) async fn audit_recovery_topology(
         &self,
@@ -195,17 +195,22 @@ impl LeaderLeaseStore {
                 .load_record()
                 .await?
                 .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-            // Only a round bound to a topology migration needs this authority settled. During any
-            // other round the leader's own retention may move it between the two reads.
-            let restores_migration_cut = epoch.is_some() && round.topology_binding().is_some();
+            // Only a round bound to a topology migration needs this authority settled, and only
+            // until its Release. Otherwise the leader's own work may move it between the two reads.
+            let work_moved = head.assignment_handoff_pin != after.assignment_handoff_pin
+                || head.active_checkpoint_artifacts != after.active_checkpoint_artifacts
+                || head.artifact_cleanup != after.artifact_cleanup
+                || head.assignment_drain_reservation != after.assignment_drain_reservation;
+            let leaves_migration_cut = match epoch {
+                Some(epoch) if work_moved && round.topology_binding().is_some() => {
+                    !after.has_committed_release(round, epoch)?
+                }
+                _ => false,
+            };
             if !Self::recovery_topology_matches(&after, round)
                 || head.commit_head != after.commit_head
                 || !head.keeps_committed_topology(&after)
-                || (restores_migration_cut
-                    && (head.assignment_handoff_pin != after.assignment_handoff_pin
-                        || head.active_checkpoint_artifacts != after.active_checkpoint_artifacts
-                        || head.artifact_cleanup != after.artifact_cleanup
-                        || head.assignment_drain_reservation != after.assignment_drain_reservation))
+                || leaves_migration_cut
             {
                 return Err(ClusterCheckpointAuthorityError::Fenced);
             }
@@ -288,9 +293,10 @@ impl LeaderLeaseStore {
         let Some(epoch) = epoch else {
             return Ok(());
         };
-        if head.active_checkpoint_artifacts.is_some()
+        if (head.active_checkpoint_artifacts.is_some()
             || head.artifact_cleanup.is_some()
-            || head.assignment_drain_reservation.is_some()
+            || head.assignment_drain_reservation.is_some())
+            && !head.has_committed_release(round, epoch)?
         {
             return Err(DecisionError::Conflict("topology recovery Start/install/Release requires settled checkpoint, cleanup and assignment authority".into()).into());
         }

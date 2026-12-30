@@ -215,15 +215,17 @@ source once, when it records the migration's catalogue version, and later starts
 it from that version. Cluster catalogue entries carry the binding through the existing generation
 and conditional manifest authority. Recovery identities include the contract.
 
-On a running cluster, the leader resolves a new or replaced source once, when it
-admits the migration. Every node prepares the migration from that binding and does
-not contact the external schema again.
+On a running cluster, the leader resolves a new or replaced source or sink once, when it
+admits the migration. Every node prepares the migration from that binding and does not
+contact the external schema again.
+Admission registers no schema.
 
 Releases up to 0.45.1 committed a source added to a running cluster with its declared
-columns only, so a source that also needs native metadata, such as registry-backed Avro,
-could never start. Its first start on a later release reads that metadata as admission
-should have, and stores it in the checkpoint namespace for every node and restart. The
-committed definition does not change.
+columns only, and releases up to 0.47.0 did the same to an added sink. One that also
+needs native metadata, such as registry-backed Avro, could never start. Its first start
+on a later release reads that metadata as admission should have, registers a sink's
+schema where its options ask for that, and stores the result in the checkpoint namespace
+for every node and restart. The committed definition does not change.
 
 Existing explicit legacy catalogue records reconstruct their declared logical
 schema deterministically. Apart from that first start, they do not acquire a new native

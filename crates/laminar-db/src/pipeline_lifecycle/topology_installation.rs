@@ -27,8 +27,12 @@ impl LaminarDB {
     ) -> Result<(), DbError> {
         for source in sources.iter_mut() {
             if let Some(registration) = registrations.get(&source.name) {
-                self.bind_native_schema(registration.catalog_generation, &mut source.config)
-                    .await?;
+                self.bind_native_schema(
+                    &registration.name,
+                    registration.catalog_generation,
+                    &mut source.config,
+                )
+                .await?;
             }
         }
         let Some(metadata) = topology else {

@@ -163,8 +163,15 @@ and source positions of everything else.
   `expected_parent_version`. The cluster pauses at a checkpoint and returns a receipt;
   `GET /api/v1/cluster/topology/operations/{id}` follows it through `planned`, `preparing`,
   `quiescing`, `cut_prepared`, `committed`, `activating` and `active`. A new Kafka source needs
-  `'startup.mode' = 'earliest'` or `'latest'`. Adding or replacing a Delta Lake, Iceberg, PostgreSQL
-  or MongoDB sink is refused with `LDB-6066`: declare it before the cluster first starts.
+  `'startup.mode' = 'earliest'` or `'latest'`.
+- **Sinks added to a running cluster.** The topics of a new Kafka sink must exist, with at least
+  `partition.count` partitions and, for exactly-once, a compacted `commit.topic`. With
+  `FORMAT AVRO` its schema must be registered, without `schema.registry.auto.register`. Otherwise
+  the request is refused and the cluster keeps running. Replace an exactly-once sink with a `DROP`
+  and a `CREATE` under a new name in one request: its output continues without a gap, and the
+  checkpoints are kept. The same name is accepted only in a later request. Adding or replacing a
+  Delta Lake, Iceberg, PostgreSQL or MongoDB sink is refused with `LDB-6066`: declare it before the
+  cluster first starts.
 - **After a cluster migration** the owner map stays frozen until the new topology is active and has
   committed its own checkpoint. Do not scale while `GET /api/v1/cluster/topology` reports
   `live_migration`.

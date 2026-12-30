@@ -8,7 +8,7 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::OwnedHeaders;
-use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
+use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord};
 use tracing::{debug, info, warn};
 
 use crate::config::{ConnectorConfig, ConnectorState};
@@ -20,7 +20,6 @@ use crate::connector::{
 use crate::error::ConnectorError;
 use crate::serde::RecordSerializer;
 
-use super::metadata_error::{fetch_error, invalid_response, topic_error};
 use super::partitioner::{
     KafkaPartitioner, KeyHashPartitioner, RoundRobinPartitioner, StickyPartitioner,
 };
@@ -29,6 +28,7 @@ use super::sink_config::{KafkaSinkConfig, PartitionStrategy, SinkEnvelope};
 use super::sink_metrics::KafkaSinkMetrics;
 
 mod commit_marker;
+mod destination;
 mod exact_commit;
 mod failure;
 mod keyed_writer;
@@ -471,6 +471,10 @@ impl SinkConnector for KafkaSink {
         super::schema_resolution::prepare_sink(config, binding).await
     }
 
+    async fn check_destination(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        destination::check(&self.config_for(config)?, &self.task_owner).await
+    }
+
     async fn open(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
         self.state = ConnectorState::Initializing;
 
@@ -534,66 +538,14 @@ impl SinkConnector for KafkaSink {
             .as_ref()
             .expect("Kafka producer was installed above")
             .clone();
-        let topic = self.config.topic.clone();
-        let metadata_guard = self
-            .task_owner
-            .track()
-            .expect("live Kafka sink must admit its metadata lookup");
-        let metadata = tokio::task::spawn_blocking(move || -> Result<i32, ConnectorError> {
-            let _metadata_guard = metadata_guard;
-            let metadata = producer
-                .client()
-                .fetch_metadata(Some(&topic), Duration::from_secs(5))
-                .map_err(|error| fetch_error(&topic, &error))?;
-            let topic_metadata = metadata
-                .topics()
-                .iter()
-                .find(|candidate| candidate.name() == topic.as_str())
-                .ok_or_else(|| invalid_response(&topic, "metadata response omitted the topic"))?;
-            if let Some(error) = topic_metadata.error() {
-                return Err(topic_error(&topic, error.into()));
-            }
-            i32::try_from(topic_metadata.partitions().len())
-                .ok()
-                .filter(|count| *count > 0)
-                .ok_or_else(|| invalid_response(&topic, "broker returned no partitions"))
-        })
-        .await;
-        match metadata {
-            Ok(Ok(count)) => {
-                let routed = match self.config.partition_count {
-                    Some(pinned) if count < pinned => {
-                        self.retire_producers();
-                        return Err(ConnectorError::ConfigurationError(format!(
-                            "Kafka topic '{}' has {count} partitions but partition.count is \
-                             {pinned}; keyed records would route to partitions that do not exist",
-                            self.config.topic
-                        )));
-                    }
-                    Some(pinned) => pinned,
-                    None => count,
-                };
-                self.topic_partition_count = Some(routed);
-                self.unkeyed_partition = 0;
-                info!(
-                    topic = %self.config.topic,
-                    partitions = count,
-                    routed_partitions = routed,
-                    "queried topic partition count from broker"
-                );
-            }
-            Ok(Err(error)) => {
+        match destination::routed_partitions(&self.config, &self.task_owner, producer).await {
+            Ok(routed) => self.topic_partition_count = Some(routed),
+            Err(error) => {
                 self.retire_producers();
                 return Err(error);
             }
-            Err(error) => {
-                self.retire_producers();
-                return Err(ConnectorError::Internal(format!(
-                    "Kafka metadata worker for topic '{}' failed: {error}",
-                    self.config.topic
-                )));
-            }
         }
+        self.unkeyed_partition = 0;
 
         (self.staged, self.exact) = exactly_once_parts(&self.config, &self.task_owner);
         self.state = ConnectorState::Running;

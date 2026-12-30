@@ -15,7 +15,7 @@ use crate::error::DbError;
 use crate::handle::ExecuteResult;
 
 use super::schema_journal::SchemaJournal;
-use super::schema_resolution::{resolution_config, RESOLVED_SCHEMA};
+use super::schema_resolution::{prepare_writer, resolution_config, RESOLVED_SCHEMA};
 use super::source_sink::ConnectorKind;
 
 impl LaminarDB {
@@ -451,7 +451,7 @@ impl LaminarDB {
             .map(|journal| journal.replay(&name, sql))
             .transpose()?
             .flatten();
-        let mut binding = match cached {
+        let binding = match cached {
             Some(binding) => {
                 RESOLVED_SCHEMA
                     .scope(
@@ -476,21 +476,7 @@ impl LaminarDB {
                 "sink resolver returned a reader contract".into(),
             ));
         }
-        let resolved_binding = binding.clone();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            sink.prepare_schema(&config, &mut binding),
-        )
-        .await
-        .map_err(|_| DbError::Connector("sink schema preparation exceeded 30 seconds".into()))??;
-        laminar_connectors::schema::resolution::validate_prepared_writer(
-            &config,
-            &resolved_binding,
-            &binding,
-        )
-        .map_err(|error| {
-            DbError::Connector(format!("sink '{name}' schema preparation: {error}"))
-        })?;
+        let binding = prepare_writer(sink.as_mut(), &name, &config, binding).await?;
         Ok(Some((name, binding)))
     }
 }
