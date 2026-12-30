@@ -764,21 +764,7 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise<'_
         // A row that an added sink would write twice is there after one more checkpoint.
         let deadline = Instant::now() + settings.recovery_ceiling;
         wait_for_converged_durable_checkpoint(&mut nodes, deadline, "the last rows", None);
-    }
-    for AddedSink {
-        name,
-        oracle,
-        first_id,
-    } in added_sinks
-    {
-        // An added sink reads the source from the migration cut, which precedes activation, so
-        // every id enqueued after activation must reach it.
-        let observed = wait_for_delivery(oracle, first_id..produced, settings.recovery_ceiling);
-        let duplicates = assert_produced_ids_only(&observed, produced, exactly_once);
-        eprintln!(
-            "soak: {name} added by a migration holds ids {first_id}..{produced} \
-             duplicates={duplicates}"
-        );
+        assert_added_sinks_delivered(added_sinks, produced, exactly_once, &settings);
     }
     drop(nodes);
     destination.delete(&name);
@@ -795,6 +781,29 @@ struct AddedSink {
     oracle: Oracle,
     /// The first id enqueued once the migration was active; it and every later id must arrive.
     first_id: u64,
+}
+
+fn assert_added_sinks_delivered(
+    added_sinks: Vec<AddedSink>,
+    produced: u64,
+    exactly_once: bool,
+    settings: &SoakSettings,
+) {
+    for AddedSink {
+        name,
+        oracle,
+        first_id,
+    } in added_sinks
+    {
+        // An added sink reads the source from the migration cut, which precedes activation, so
+        // every id enqueued after activation must reach it.
+        let observed = wait_for_delivery(oracle, first_id..produced, settings.recovery_ceiling);
+        let duplicates = assert_produced_ids_only(&observed, produced, exactly_once);
+        eprintln!(
+            "soak: {name} added by a migration holds ids {first_id}..{produced} \
+             duplicates={duplicates}"
+        );
+    }
 }
 
 /// Require `observed` to hold only produced ids and, under exactly-once, none twice; returns the

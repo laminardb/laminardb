@@ -9,7 +9,6 @@ use mongodb::{IndexModel, Namespace};
 
 use super::bulk::has_simple_collation;
 use super::exact_commit::Publisher;
-use super::is_namespace_exists;
 use super::staged_epoch::StagedEpoch;
 use super::{ConnectorError, MongoDbSink, MongoDbSinkConfig, WriteMode};
 use crate::mongodb::schema_metadata::collection_entry;
@@ -113,21 +112,6 @@ impl MongoDbSink {
             ))),
         }
     }
-}
-
-/// Create the collection of commit markers unless it exists.
-pub(super) async fn create_commit_collection(
-    db: &mongodb::Database,
-    name: &str,
-) -> Result<(), ConnectorError> {
-    if let Err(error) = db.create_collection(name).await {
-        if !is_namespace_exists(&error) {
-            return Err(ConnectorError::ConnectionFailed(format!(
-                "create MongoDB commit collection '{name}': {error}"
-            )));
-        }
-    }
-    Ok(())
 }
 
 async fn require_transactional(db: &mongodb::Database, name: &str) -> Result<(), ConnectorError> {

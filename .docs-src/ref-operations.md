@@ -170,8 +170,9 @@ and source positions of everything else.
   - If the leader's check fails, the request is refused with `LDB-6066` and nothing changes.
   - If another node cannot use the target, or stops during its check, the operation waits for up to
     three minutes and then ends as `aborted`. No checkpoint commits while it waits, so exactly-once
-    sinks publish nothing. The cluster then recovers from its last checkpoint by itself. Correct the
-    cause and send the change again; an operation then needs a new `operation_id`.
+    sinks publish nothing. The cluster then recovers from its last checkpoint by itself, and
+    at-least-once sinks get the rows of the wait again. Correct the cause and send the change again;
+    an operation then needs a new `operation_id`.
   - Kafka: the topics must exist, with at least `partition.count` partitions and, for exactly-once, a
     compacted `commit.topic`.
   - Delta Lake, Iceberg, PostgreSQL and MongoDB: the table or collection must exist, or the sink must

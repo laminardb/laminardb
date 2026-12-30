@@ -10,7 +10,7 @@ use super::super::iceberg_config::{
 };
 use crate::error::ConnectorError;
 
-pub(super) fn build_table_creation(
+pub(in crate::lakehouse) fn build_table_creation(
     config: &IcebergSinkConfig,
     arrow_schema: &SchemaRef,
 ) -> Result<TableCreation, ConnectorError> {

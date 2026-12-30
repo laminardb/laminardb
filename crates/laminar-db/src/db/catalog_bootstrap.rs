@@ -151,7 +151,6 @@ impl LaminarDB {
             candidate
                 .prepare_registered_sink(&registrations[name])
                 .await?;
-            self.recheck_unsealed_bootstrap(proof)?;
         }
         Ok(())
     }

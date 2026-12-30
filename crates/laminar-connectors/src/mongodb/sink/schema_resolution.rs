@@ -4,6 +4,7 @@ use arrow_schema::SchemaRef;
 use mongodb::bson::Document;
 use std::sync::Arc;
 
+use super::bulk::create_collection_if_missing;
 use super::conversion::bson_type;
 use super::{MongoDbSink, WriteMode};
 use crate::config::ConnectorConfig;
@@ -60,14 +61,7 @@ impl MongoDbSink {
                     self.ensure_timeseries_collection(&database, spec).await?;
                 }
                 crate::mongodb::CollectionKind::Standard if self.config.auto_create => {
-                    if let Err(error) = database.create_collection(&self.config.collection).await {
-                        if !super::is_namespace_exists(&error) {
-                            return Err(ConnectorError::ConnectionFailed(format!(
-                                "create MongoDB collection '{}': {error}",
-                                self.config.collection
-                            )));
-                        }
-                    }
+                    create_collection_if_missing(&database, &self.config.collection).await?;
                     self.validate_standard_collection(&database).await?;
                 }
                 crate::mongodb::CollectionKind::Standard => {

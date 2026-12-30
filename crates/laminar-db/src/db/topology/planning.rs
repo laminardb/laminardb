@@ -100,13 +100,12 @@ impl LaminarDB {
             .map_err(|_| TopologyError::PlanningTimedOut)?
     }
 
-    /// The schemas of `admitted` are reused: the target of an admitted change, or of one whose
-    /// sinks have been prepared for its admission.
+    /// The schemas in `resolved` are reused instead of being resolved again.
     pub(in crate::db) async fn compile_cluster_topology_change(
         &self,
         expected_parent: TopologyVersion,
         statements: &[String],
-        admitted: Option<&CatalogManifest>,
+        resolved: Option<&CatalogManifest>,
     ) -> Result<CompiledTopology, DbError> {
         validate_request_bounds(statements)?;
         if !self.is_cluster_runtime() {
@@ -121,7 +120,7 @@ impl LaminarDB {
             .map_err(|_| TopologyError::PlanningBusy)?;
         tokio::time::timeout(
             PLANNING_TIMEOUT,
-            Box::pin(self.validate_topology_candidate(expected_parent, statements, admitted)),
+            Box::pin(self.validate_topology_candidate(expected_parent, statements, resolved)),
         )
         .await
         .map_err(|_| TopologyError::PlanningTimedOut)?
@@ -131,7 +130,7 @@ impl LaminarDB {
         &self,
         expected_parent: TopologyVersion,
         statements: &[String],
-        admitted: Option<&CatalogManifest>,
+        resolved: Option<&CatalogManifest>,
     ) -> Result<CompiledTopology, DbError> {
         let active_inventory = {
             let _catalog_read = self.topology_ddl_lock.read().await;
@@ -202,7 +201,7 @@ impl LaminarDB {
         drop(parent_graph);
         let retired = store.retired_topology_generations().await?;
         let target = super::catalog_changes::apply_catalog_changes(
-            &candidate, &parent, statements, &retired, admitted,
+            &candidate, &parent, statements, &retired, resolved,
         )
         .await?;
         let target_identities = candidate.topology_definition_identities().await?;

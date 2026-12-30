@@ -14,8 +14,8 @@ use super::planning::CompiledTopology;
 use super::{ClusterTopologyObjectPlan, ClusterTopologyObjectTransition, DbError, LaminarDB};
 
 impl CompiledTopology {
-    /// Confirm that every added sink's target accepts it, or can be created as far as that shows
-    /// before.
+    /// Confirm that every added sink's target accepts it or, if it is still to be created, that
+    /// nothing already rules it out.
     pub(super) async fn check_added_sinks(&self, database: &LaminarDB) -> Result<(), DbError> {
         let added = self.added_sinks()?;
         try_join_all(added.iter().map(|sink| self.check_sink(database, sink))).await?;

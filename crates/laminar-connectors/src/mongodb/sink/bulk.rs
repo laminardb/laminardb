@@ -2,7 +2,6 @@
 
 use mongodb::results::CollectionSpecification;
 
-use super::exactly_once::create_commit_collection;
 use super::{
     clamp_client_timeout, classify_mongo_bulk_failure, debug, harden_mongodb_tls, info,
     is_namespace_exists, is_namespace_not_found, validate_existing_timeseries_spec, CollectionKind,
@@ -172,13 +171,28 @@ pub(super) fn has_simple_collation(index: &mongodb::IndexModel) -> bool {
     is_simple(options.and_then(|options| options.collation.as_ref()))
 }
 
+/// Create the collection `name` unless it exists.
+pub(super) async fn create_collection_if_missing(
+    db: &mongodb::Database,
+    name: &str,
+) -> Result<(), ConnectorError> {
+    if let Err(error) = db.create_collection(name).await {
+        if !is_namespace_exists(&error) {
+            return Err(ConnectorError::ConnectionFailed(format!(
+                "create MongoDB collection '{name}': {error}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl MongoDbSink {
     /// Connect to the target, and create the collection of commit markers unless it exists.
     pub(super) async fn connect(&mut self) -> Result<(), ConnectorError> {
         let client = self.connect_to_target().await?;
         let db = client.database(&self.config.database);
         if let Some(options) = &self.config.exactly_once {
-            create_commit_collection(&db, &options.commit_collection).await?;
+            create_collection_if_missing(&db, &options.commit_collection).await?;
         }
         self.collection = Some(db.collection(&self.config.collection));
         self.client = Some(client);

@@ -148,16 +148,16 @@ fn validate_recreation(
     Err(TopologyError::Unsupported(refusal).into())
 }
 
-/// Apply a definition under the schema its admitted migration committed, and return that schema.
-/// While the migration is still being planned, the connector resolves it.
+/// Apply a definition under its schema in `resolved`, and return that schema. Without `resolved` the
+/// connector resolves it.
 async fn apply_migrated_definition(
     candidate: &LaminarDB,
     sql: &str,
     statement: &StreamingStatement,
     name: &str,
-    admitted: Option<&CatalogManifest>,
+    resolved: Option<&CatalogManifest>,
 ) -> Result<Option<SchemaBinding>, DbError> {
-    let binding = match (admitted, statement) {
+    let binding = match (resolved, statement) {
         (Some(target), _) => target
             .entries
             .iter()
@@ -189,7 +189,7 @@ pub(super) async fn apply_catalog_changes(
     parent: &CatalogManifest,
     statements: &[String],
     retired_generations: &BTreeMap<String, u64>,
-    admitted: Option<&CatalogManifest>,
+    resolved: Option<&CatalogManifest>,
 ) -> Result<CatalogManifest, DbError> {
     let mut entries = parent.entries.clone();
     let mut changed = BTreeSet::new();
@@ -245,7 +245,7 @@ pub(super) async fn apply_catalog_changes(
             // including every dependent's unchanged contract, before any admission can occur.
             candidate.rollback_catalog_create(&name, kind, "isolated topology replacement")?;
             entries[index].schema_binding =
-                apply_migrated_definition(candidate, sql, &statement, &name, admitted).await?;
+                apply_migrated_definition(candidate, sql, &statement, &name, resolved).await?;
             entries[index].ddl = create_definition(sql, &statement)?;
         } else {
             changed.insert(name.clone());
@@ -271,7 +271,7 @@ pub(super) async fn apply_catalog_changes(
                 .into());
             }
             let schema_binding =
-                apply_migrated_definition(candidate, sql, &statement, &name, admitted).await?;
+                apply_migrated_definition(candidate, sql, &statement, &name, resolved).await?;
             entries.push(laminar_core::cluster::control::CatalogManifestEntry {
                 schema_binding,
                 canonical_name: name,

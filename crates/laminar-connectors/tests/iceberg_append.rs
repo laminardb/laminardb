@@ -498,6 +498,11 @@ async fn registered_contracts_preserve_field_ids_map_query_names_and_fence_repla
         .await
         .unwrap();
     assert!(pending.value.is_none());
+    let interval = DataType::Interval(arrow_schema::IntervalUnit::DayTime);
+    let unsupported = Arc::new(Schema::new(vec![Field::new("pause", interval, true)]));
+    let refused = registry.resolve_sink_schema(&config, unsupported).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("arrow to Iceberg schema"), "{refused}");
     let parsed = IcebergSinkConfig::from_config(&config).unwrap();
     let catalog = iceberg_io::build_catalog(&parsed.catalog, &parsed.storage)
         .await

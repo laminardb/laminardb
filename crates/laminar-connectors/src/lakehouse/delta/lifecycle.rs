@@ -130,10 +130,7 @@ impl SinkConnector for DeltaLakeSink {
     async fn check_destination(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
         self.configure(config).await?;
         let deadline = self.operation_deadline();
-        if config
-            .schema_binding()
-            .is_some_and(|binding| binding.value.is_none())
-        {
+        if config.binds_missing_table() {
             return self.check_missing_table(deadline).await;
         }
         self.init_delta_table(deadline).await

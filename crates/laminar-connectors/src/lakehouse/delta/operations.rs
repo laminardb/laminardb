@@ -193,27 +193,27 @@ impl DeltaLakeSink {
         use super::super::delta_io;
 
         let resolved = self.resolve_target(deadline).await?;
-        let resolved_path = resolved.location;
-        let merged_options = resolved.storage_options;
-
-        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce {
-            delta_io::validate_coordinated_storage_preflight(&resolved_path, &merged_options)?;
+        let is_exactly_once = self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce;
+        if is_exactly_once {
+            delta_io::validate_coordinated_storage_preflight(
+                &resolved.location,
+                &resolved.storage_options,
+            )?;
         }
 
         // Persist resolved values for reopen_table() on conflict retry.
-        self.resolved_table_path.clone_from(&resolved_path);
-        self.resolved_storage_options.clone_from(&merged_options);
+        self.resolved_table_path = resolved.location;
+        self.resolved_storage_options = resolved.storage_options;
         self.credentials_expire_at = resolved.credentials_expire_at;
+        let (path, options) = (&self.resolved_table_path, &self.resolved_storage_options);
 
         // RECOVERY: retry only the read-only open. Table creation is a mutation and remains a
         // single dispatch so an uncertain create outcome is never duplicated by this layer.
         let table = retry_delta_metadata_until(deadline, "table open", || {
-            delta_io::open_or_create_table(&resolved_path, merged_options.clone(), None)
+            delta_io::open_or_create_table(path, options.clone(), None)
         })
         .await?;
-        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce
-            && delta_io::custom_s3_endpoint_configured(&resolved_path, &merged_options)
-        {
+        if is_exactly_once && delta_io::custom_s3_endpoint_configured(path, options) {
             delta_io::verify_custom_s3_conditional_create(&table, deadline).await?;
         }
         Ok(table)

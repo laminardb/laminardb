@@ -231,6 +231,13 @@ impl ConnectorConfig {
         self.schema_binding.as_deref()
     }
 
+    /// Whether the binding stands for a table that is still to be created.
+    #[cfg(any(feature = "delta-lake", feature = "iceberg-core"))]
+    pub(crate) fn binds_missing_table(&self) -> bool {
+        self.schema_binding()
+            .is_some_and(|binding| binding.value.is_none())
+    }
+
     /// Returns all properties as a reference.
     #[must_use]
     pub fn properties(&self) -> &HashMap<String, String> {

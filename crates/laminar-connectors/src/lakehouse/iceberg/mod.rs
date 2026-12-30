@@ -440,10 +440,8 @@ impl SinkConnector for IcebergSink {
     async fn check_destination(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
         self.config = IcebergSinkConfig::from_config(config)?;
         capabilities::validate_sink(&self.config)?;
-        let is_missing =
-            |binding: &crate::schema::resolution::SchemaBinding| binding.value.is_none();
-        if config.schema_binding().is_some_and(is_missing) {
-            // `prepare_schema` refuses a table that the sink could not write to before it creates it.
+        if config.binds_missing_table() {
+            // `resolve_schema` refused a table that could not be created for this sink.
             return Ok(());
         }
         self.open_target(config).await
