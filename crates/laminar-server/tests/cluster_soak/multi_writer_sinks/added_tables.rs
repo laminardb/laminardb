@@ -1,7 +1,6 @@
 //! Table sinks added to a running cluster one change at a time, while rows arrive. No target
-//! exists yet, so each change has the leader create one. A follower is killed during the first
-//! change and the leader during the second, and every node before the third. Every row from the cut
-//! of its change on has to reach a sink, and exactly-once no row twice.
+//! exists yet, so the leader creates each one, and each change meets the next [`Kill`]. Every row
+//! produced after a change is active has to reach its sink, under exactly-once only once.
 
 use std::time::{Duration, Instant};
 
@@ -113,10 +112,15 @@ fn add_sink(
         }
         Kill::Leader => {
             let observer = (leader + 1) % NODES;
-            wait_for("the change to commit", settings.recovery_ceiling, || {
-                operation_status(&nodes[observer], operation)
-                    .is_some_and(|status| status.commit.is_some())
-            });
+            wait_for(
+                "the change to commit under the same leader",
+                settings.recovery_ceiling,
+                || {
+                    operation_status(&nodes[observer], operation)
+                        .is_some_and(|status| status.commit.is_some())
+                        && nodes[leader].is_leader() == Some(true)
+                },
+            );
             nodes[leader].kill9();
             let mut last = None;
             wait_for(
