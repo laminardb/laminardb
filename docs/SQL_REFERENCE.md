@@ -188,9 +188,9 @@ GROUP BY account_id, SESSION(ts, INTERVAL '2' SECOND)
 ### The time column of a window
 
 A window with `EMIT ON WINDOW CLOSE` or `EMIT FINAL` closes on the watermark of its input, so it has to
-use the event-time column that the watermark is declared on. `CREATE` refuses a window over any other
-column, because the window can close before its rows arrive. Renaming the column in a stream, a
-subquery, a join or one side of a `UNION ALL` does not change that:
+use the event-time column that the watermark is declared on. `CREATE` refuses a window over another
+column, except in the cases listed below, because the window can close before its rows arrive. Renaming
+the column in a stream, a subquery, a join or one side of a `UNION ALL` does not change that:
 
 ```sql
 CREATE SOURCE trades (symbol VARCHAR, booked_at TIMESTAMP, ts TIMESTAMP,
