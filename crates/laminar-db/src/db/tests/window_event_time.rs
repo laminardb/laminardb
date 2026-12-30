@@ -206,6 +206,18 @@ async fn a_window_over_a_quoted_event_time_is_accepted() {
 }
 
 #[tokio::test]
+async fn a_window_over_a_time_that_cannot_be_traced_is_accepted() {
+    for query in [
+        "SELECT k, proctime() AS at FROM events",
+        "SELECT k, (SELECT MAX(since) FROM labels) AS at FROM events",
+    ] {
+        let db = LaminarDB::open().unwrap();
+        let created = create(&db, &over_stamped(query, "at")).await;
+        created.unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+}
+
+#[tokio::test]
 async fn a_window_that_stays_open_may_use_any_time() {
     let db = LaminarDB::open().unwrap();
     let running = windowed("events", "TUMBLE(created, INTERVAL '5' SECOND)", "");

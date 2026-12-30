@@ -207,10 +207,12 @@ EMIT ON WINDOW CLOSE;
 To window the same data by two columns, create a source for each, with its own watermark.
 
 A cluster needs the event-time column itself. An embedded database and a single-node server also accept
-these windows:
+the following windows, so there a successful `CREATE` does not prove that a watermark follows the time:
 
-- A window over a time computed from the event time, such as `ts - INTERVAL '1' HOUR`. Rows are late when
-  the result is further behind `ts` than the watermark is.
+- A window over a time computed from the event time, such as `ts - INTERVAL '1' HOUR`. A row is late when
+  the watermark of `ts` has already closed the window that the computed time falls in.
+- A window over a time that `CREATE` cannot judge: one that reads no column, such as `proctime()`, one
+  from a subquery in the `SELECT` list, or a column of a source without a declared watermark.
 - A window that a checkpoint already holds. The pipeline warns when it starts. A checkpoint on an object
   store records no definitions, so once one has committed there, new windows are accepted too.
 - A stream created before its input. The pipeline warns when it starts, or when the window drops its

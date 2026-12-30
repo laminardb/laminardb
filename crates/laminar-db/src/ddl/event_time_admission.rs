@@ -115,11 +115,15 @@ impl LaminarDB {
         let mut pending = window_time_origins(&self.logical_plan(query_sql).await?)?;
         let mut traced = BTreeSet::new();
         while let Some(mut origins) = pending.pop() {
+            // Processing time reads no column either, so a time without origins is accepted.
+            if origins.is_empty() {
+                continue;
+            }
             let has_event_time = origins.iter().any(|ScanColumn { table, column }| {
                 let event_time = event_times.get(table);
                 event_time.is_some_and(|event_time| event_time.column == *column)
             });
-            if origins.is_empty() || has_event_time || !traced.insert(origins.clone()) {
+            if has_event_time || !traced.insert(origins.clone()) {
                 continue;
             }
             let upstream = origins.iter().find(|ScanColumn { table, .. }| {

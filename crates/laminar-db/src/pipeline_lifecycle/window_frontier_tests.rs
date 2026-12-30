@@ -317,7 +317,7 @@ async fn window_over_late_window_end_keeps_every_row() {
 
 /// `CREATE` cannot tell whether a time computed from an event time stays ahead of the watermark.
 #[tokio::test]
-async fn a_window_counts_the_rows_that_a_computed_time_makes_late() {
+async fn a_window_reports_the_rows_that_a_computed_time_makes_late() {
     let mut pipeline = Pipeline::new(&[
         SOURCE,
         "CREATE STREAM shifted AS SELECT ts - INTERVAL '2' MINUTE AS earlier FROM src",
@@ -326,13 +326,30 @@ async fn a_window_counts_the_rows_that_a_computed_time_makes_late() {
          GROUP BY tumble(earlier, INTERVAL '1' MINUTE) EMIT ON WINDOW CLOSE",
     ])
     .await;
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Arc::new(log.reopen().unwrap()));
+    let logged = tracing::subscriber::set_default(subscriber.finish());
     for watermark in [T0, T0 + MINUTE, T0 + 2 * MINUTE] {
         let batch = pipeline.batch("src", &[("ts", &[watermark])]);
         pipeline
             .cycle(vec![("src", batch)], &[("src", watermark)])
             .await;
     }
+    drop(logged);
     assert_eq!(pipeline.late_dropped(), 2);
+
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    let warnings: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("late rows"))
+        .collect();
+    let [warning] = warnings[..] else {
+        panic!("one warning for both drops: {log}");
+    };
+    assert!(warning.contains("query=\"per_minute\""), "{warning}");
+    assert!(warning.contains("dropped=1"), "{warning}");
 }
 
 /// The upstream's frontier is held only for the boundary it carries: its end when it projects both,

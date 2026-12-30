@@ -49,8 +49,8 @@ impl CoreWindowState {
             query,
             watermark_ms = self.high_watermark_ms,
             dropped = std::mem::take(&mut late_rows.unreported),
-            "dropped rows from windows that had closed; if this goes on, check that the window \
-             uses the column that the watermark is declared on"
+            "dropped late rows, each counted once for every closed window that it belongs to; if \
+             this goes on, check that the window uses the column that the watermark is declared on"
         );
     }
 }
