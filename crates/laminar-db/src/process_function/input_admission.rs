@@ -99,10 +99,11 @@ impl LaminarDB {
             self.require_cataloged_process_outputs()?;
         }
         let kinds = self.catalog_namespace.lock().clone();
-        let (functions, waiting) = {
+        let (running, waiting) = {
             let manager = self.connector_manager.lock();
+            let running = manager.running_process_functions().cloned();
             let waiting = manager.waiting_process_functions().cloned();
-            (manager.process_functions().clone(), Vec::from_iter(waiting))
+            (Vec::from_iter(running), Vec::from_iter(waiting))
         };
         for function in &waiting {
             if kinds.contains_key(&function.input_name) {
@@ -121,7 +122,7 @@ impl LaminarDB {
                 inputs.join(", ")
             )));
         }
-        self.admit_sources_below(functions.values())
+        self.admit_sources_below(&running)
     }
 
     /// Require that every source whose rows reach one of `functions` can serve the delivery
@@ -164,7 +165,7 @@ impl LaminarDB {
     /// Require that the catalog of the cluster defines every output of every function.
     pub(crate) fn require_cataloged_process_outputs(&self) -> Result<(), DbError> {
         let manager = self.connector_manager.lock();
-        let functions = manager.process_functions().values();
+        let functions = manager.registered_process_functions();
         let missing = functions
             .flat_map(|function| {
                 let streams = function.output_streams();

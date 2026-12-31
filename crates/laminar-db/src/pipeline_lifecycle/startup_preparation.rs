@@ -161,10 +161,7 @@ impl LaminarDB {
                 mgr.streams().clone(),
                 mgr.tables().clone(),
                 mgr.has_external_connectors(),
-                mgr.process_functions()
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>(),
+                mgr.running_process_functions().cloned().collect::<Vec<_>>(),
             )
         };
         for (name, reg) in &sources {

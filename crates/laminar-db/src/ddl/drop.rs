@@ -239,7 +239,7 @@ impl LaminarDB {
                     names.insert(stream_name.clone());
                 }
             }
-            for registration in manager.process_functions().values() {
+            for registration in manager.running_process_functions() {
                 if dropped.contains(&registration.input_name) {
                     names.insert(registration.output_name.clone());
                 }

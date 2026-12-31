@@ -478,8 +478,7 @@ impl LaminarDB {
         let process_schemas = self
             .connector_manager
             .lock()
-            .process_functions()
-            .values()
+            .running_process_functions()
             .flat_map(crate::process_function::ProcessFunctionRegistration::output_streams)
             .map(|stream| (stream.name, stream.schema))
             .collect::<Vec<_>>();

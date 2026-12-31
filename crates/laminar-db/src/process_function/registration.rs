@@ -34,8 +34,7 @@ impl LaminarDB {
     pub fn process_functions(&self) -> Vec<ProcessFunctionInfo> {
         let manager = self.connector_manager.lock();
         manager
-            .process_functions()
-            .values()
+            .registered_process_functions()
             .map(|registration| ProcessFunctionInfo {
                 output_name: registration.output_name.clone(),
                 side_output_names: registration
@@ -183,8 +182,7 @@ impl LaminarDB {
         let repeated = self
             .connector_manager
             .lock()
-            .process_functions()
-            .values()
+            .registered_process_functions()
             .flat_map(ProcessFunctionRegistration::output_streams)
             .find(|stream| outputs.iter().any(|output| output.name == stream.name));
         match repeated {
@@ -247,7 +245,7 @@ impl LaminarDB {
     /// The streams that the catalog holds of the functions that read `input`.
     pub(crate) fn published_process_streams_of(&self, input: &str) -> Vec<String> {
         let manager = self.connector_manager.lock();
-        let functions = manager.process_functions().values();
+        let functions = manager.registered_process_functions();
         functions
             .filter(|function| function.input_name == input)
             .flat_map(|function| manager.published_process_streams(&function.output_name))

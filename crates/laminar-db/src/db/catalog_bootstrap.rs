@@ -1,6 +1,6 @@
 //! Resolve and admit a private catalog, seal it, then install its committed contracts.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
@@ -213,7 +213,13 @@ fn parse_bootstrap(db: &LaminarDB, sql: &[String]) -> Result<Vec<BootstrapEntry>
     let mut pending: Vec<_> = sql
         .map(|sql| parse_bootstrap_entry(db, sql))
         .collect::<Result<_, _>>()?;
-    let mut functions = db.connector_manager.lock().process_functions().clone();
+    let mut functions = {
+        let manager = db.connector_manager.lock();
+        let functions = manager.registered_process_functions().cloned();
+        functions
+            .map(|function| (function.output_name.clone(), function))
+            .collect::<BTreeMap<_, _>>()
+    };
     for (_, _, name, _) in &pending {
         functions.remove(name);
     }

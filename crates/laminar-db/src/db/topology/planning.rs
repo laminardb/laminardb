@@ -323,7 +323,7 @@ impl LaminarDB {
                 manager.sources().values(),
                 manager.sinks().values(),
                 manager.streams().values(),
-                manager.process_functions().values(),
+                manager.running_process_functions(),
                 manager.tables().values(),
             ),
             &exchange_plan,

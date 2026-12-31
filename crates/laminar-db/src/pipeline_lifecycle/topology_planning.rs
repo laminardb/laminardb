@@ -114,7 +114,7 @@ impl LaminarDB {
             &self.declared_inputs(),
         )
         .await?;
-        for registration in self.connector_manager.lock().process_functions().values() {
+        for registration in self.connector_manager.lock().running_process_functions() {
             let streams = registration.output_streams();
             resolved
                 .schemas

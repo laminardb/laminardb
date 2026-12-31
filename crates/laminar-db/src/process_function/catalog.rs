@@ -48,8 +48,7 @@ impl LaminarDB {
     ) -> Result<Vec<String>, DbError> {
         let manager = self.connector_manager.lock();
         let registration = manager
-            .process_functions()
-            .get(output_name)
+            .registered_process_function(output_name)
             .ok_or_else(|| DbError::InvalidOperation("process binding does not exist".into()))?;
         registration.catalog_statements()
     }
@@ -61,7 +60,7 @@ impl LaminarDB {
     ) -> Result<Option<ExecuteResult>, DbError> {
         let registered = {
             let manager = self.connector_manager.lock();
-            let mut functions = manager.process_functions().values();
+            let mut functions = manager.registered_process_functions();
             functions.find_map(|function| {
                 let mut outputs = function.output_streams();
                 let output = outputs.find(|output| output.name == stream)?;
