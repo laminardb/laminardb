@@ -14,6 +14,7 @@
 //! function for the keys it owns.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_schema::SchemaRef;
 
@@ -47,6 +48,8 @@ pub(crate) mod named_output_tests;
 mod replay_tests;
 #[cfg(test)]
 mod stream_input_tests;
+#[cfg(test)]
+mod wall_clock_tests;
 
 #[cfg(feature = "benchmark-internals")]
 pub mod benchmark;
@@ -62,12 +65,13 @@ pub use descriptor::manifests_sha256;
 pub use descriptor::MANIFEST_VERSION;
 pub use named_outputs::NamedOutput;
 pub(crate) use named_outputs::OutputStream;
-pub(crate) use operator::{DroppedInputCounters, KeyedStateSize, ProcessFunctionOperator};
+pub(crate) use operator::{FunctionCounters, KeyedStateSize, ProcessFunctionOperator};
 pub(crate) use schema::{canonical_fields, CanonicalField};
 
 pub(crate) const STATE_CODEC_VERSION: u32 = 4;
-/// The codec of a vnode frame that holds waiting rows. Releases before it cannot read such a frame.
-pub(crate) const WAITING_ROWS_CODEC_VERSION: u32 = 5;
+/// The codec of a vnode frame with one of the columns that only some keys or functions need. Releases
+/// before it cannot read such a frame.
+pub(crate) const OPTIONAL_COLUMNS_CODEC_VERSION: u32 = 5;
 
 /// Execution boundary bound by the function manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -139,8 +143,18 @@ pub struct ProcessFunctionDescriptor {
     /// their order there. A checkpoint from before a column holds null in it. Keep a column here
     /// for as long as the state lives.
     pub added_state_columns: Vec<String>,
-    /// Names of supported event-time timers.
+    /// Names of the event-time timers, which fire once the watermark reaches their time.
     pub timer_names: Vec<String>,
+    /// Names of the processing-time timers, which fire once the host's wall clock reaches their time,
+    /// also while no row arrives. A name keeps its clock for as long as a checkpoint holds its timers.
+    pub processing_time_timer_names: Vec<String>,
+    /// How long a key keeps its state and timers after its latest row, by event time. `None` keeps
+    /// them until the handler clears them. A later version may add, change or remove it.
+    ///
+    /// A row that is this much later than the latest one of its key finds no state. An event-time
+    /// timer of the key that is set to the expiry or earlier fires first, and such a row finds the
+    /// state until it has.
+    pub state_ttl: Option<Duration>,
     /// Hard execution and retained-state limits.
     pub limits: ProcessFunctionLimits,
     /// What a record error does.
@@ -172,7 +186,8 @@ pub struct ProcessFunctionLimits {
     /// Maximum Arrow bytes returned by one handler call, over all its outputs. A slice counts its
     /// own rows.
     pub max_output_bytes: usize,
-    /// Maximum timer callbacks in one graph step.
+    /// Maximum callbacks for timers of each clock after the rows of one graph step. Processing-time timers
+    /// that go before a row of their key are not counted.
     pub max_timer_callbacks_per_step: usize,
 }
 

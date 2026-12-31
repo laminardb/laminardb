@@ -27,13 +27,18 @@ pub(super) fn encode_call(
     call: &ProcessCall,
     manifest_sha256: [u8; 32],
 ) -> Result<wire::Call, DbError> {
-    let (activations, state) = match call {
+    let (activations, state, processing_time_us, watermark_us) = match call {
         ProcessCall::Rows(call) => {
             let rows = wire::KeyedRows {
                 input_ipc: encode_batch(&call.rows)?,
                 key_indices: call.key_indices.clone(),
             };
-            (wire::call::Activations::Rows(rows), &call.state)
+            (
+                wire::call::Activations::Rows(rows),
+                &call.state,
+                call.processing_time_us,
+                None,
+            )
         }
         ProcessCall::Timers(call) => {
             let columns = vec![
@@ -46,6 +51,8 @@ pub(super) fn encode_call(
             (
                 wire::call::Activations::TimersIpc(encode_batch(&timers)?),
                 &call.state,
+                call.processing_time_us,
+                call.watermark_us,
             )
         }
     };
@@ -53,6 +60,8 @@ pub(super) fn encode_call(
         manifest_sha256: manifest_sha256.to_vec(),
         state_ipc: encode_batch(state)?,
         activations: Some(activations),
+        processing_time_us,
+        watermark_us,
     })
 }
 
@@ -76,6 +85,7 @@ pub(super) fn decode_call(
                 rows: input,
                 key_indices: rows.key_indices,
                 state,
+                processing_time_us: call.processing_time_us,
             }))
         }
         Some(wire::call::Activations::TimersIpc(ipc)) => {
@@ -91,6 +101,8 @@ pub(super) fn decode_call(
                     .as_primitive::<TimestampMicrosecondType>()
                     .clone(),
                 state,
+                processing_time_us: call.processing_time_us,
+                watermark_us: call.watermark_us,
             }))
         }
         None => Err(invalid("the call has neither rows nor timers")),

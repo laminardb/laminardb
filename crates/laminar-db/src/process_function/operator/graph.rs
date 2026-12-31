@@ -197,7 +197,7 @@ impl GraphOperator for ProcessFunctionOperator {
             ));
         }
         let input = inputs.first().map_or(&[][..], Vec::as_slice);
-        if self.wants_input() {
+        let output = if self.wants_input() {
             self.process_delivery(input, frontiers[0])
         } else if input.is_empty() {
             self.process_earlier_work()
@@ -205,7 +205,14 @@ impl GraphOperator for ProcessFunctionOperator {
             Err(DbError::StatefulOperatorPartialApply(
                 "process function received input while earlier work was pending".into(),
             ))
+        }?;
+        // A drain keeps such work for after the cut, and would spin on the wake.
+        if !self.draining && self.deferred_work_is_runnable() {
+            if let Some(wake) = &self.work_wake {
+                wake.notify_one();
+            }
         }
+        Ok(output)
     }
 
     fn take_side_output(&mut self) -> Vec<Vec<RecordBatch>> {
@@ -236,7 +243,10 @@ impl GraphOperator for ProcessFunctionOperator {
 
     fn deferred_work_is_runnable(&self) -> bool {
         if !self.step_pending() {
-            return !self.backlog.is_empty() || self.has_due_work();
+            return !self.backlog.is_empty()
+                || self.has_due_work()
+                || self.has_due_processing_timer()
+                || self.has_expiry_check_due();
         }
         #[cfg(feature = "cluster")]
         if self
@@ -420,12 +430,13 @@ impl GraphOperator for ProcessFunctionOperator {
         let available_bytes = self.graph_budget.saturating_sub(self.keyed_bytes());
         #[cfg(feature = "cluster")]
         let available_bytes = available_bytes.saturating_sub(self.cluster_retained_bytes());
-        let restored = self.decode_vnode(vnode, bytes, available_bytes)?;
+        let restored = self.decode_vnode(vnode, bytes, available_bytes, self.watermark_us)?;
         let state_bytes = self.state_bytes + restored.state_bytes;
         let key_count = self.key_count + restored.keys.state.len();
         let timer_count = self.timer_count + restored.timer_count;
         self.check_restored_limits(state_bytes, key_count, timer_count)?;
-        self.due.extend(restored.due);
+        self.timers.extend(restored.timers);
+        self.expiry_checks.extend(restored.expiry_checks);
         self.ready_keys.extend(restored.ready_keys);
         self.arrivals.add_all(restored.arrivals);
         self.vnodes[vnode as usize] = restored.keys;
@@ -524,6 +535,9 @@ impl ProcessFunctionOperator {
         frontier: InputFrontier,
     ) -> Result<Vec<RecordBatch>, DbError> {
         let mut output = self.begin_output();
+        if !self.descriptor.processing_time_timer_names.is_empty() {
+            self.step_time_us = Some(self.clock.now_us());
+        }
         let rows = if self.is_applying() {
             None
         } else if let Some(arrived) = self.on_time_rows(input, &mut output)? {
@@ -538,10 +552,12 @@ impl ProcessFunctionOperator {
             self.require_execution_current()?;
             self.process_remote(rows, frontier, &mut output)
                 .map_err(|error| halt_unless_recoverable(error, "process worker step failed"))?;
+            self.remove_expired_keys();
             return self.finish_output(output);
         }
         self.apply_native_step(rows, frontier, &mut output)
             .map_err(|error| halt_unless_recoverable(error, "process function rejected a call"))?;
+        self.remove_expired_keys();
         self.finish_output(output)
     }
 

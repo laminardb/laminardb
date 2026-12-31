@@ -842,7 +842,10 @@ pub trait PipelineCallback: Send + 'static {
     }
 
     /// Demote sources idle past their timeout so a quiet input doesn't pin the combined watermark.
-    fn tick_idle_watermark(&mut self) {}
+    /// Returns whether event time can have moved, which takes a cycle to reach the operators.
+    fn tick_idle_watermark(&mut self) -> bool {
+        false
+    }
 
     /// Service a cluster follower announcement observed from the leader.
     ///

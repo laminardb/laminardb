@@ -51,11 +51,13 @@ def _encode_batch(batch: pa.RecordBatch) -> bytes:
 
 def _decode_call(call: wire.Call, manifest: Manifest) -> KeyedRows | DueTimers:
     state = _decode_batch(call.state_ipc, manifest.state_schema)
+    processing_time_us = call.processing_time_us if call.HasField("processing_time_us") else None
     if call.HasField("rows"):
         rows = _decode_batch(call.rows.input_ipc, manifest.input_schema)
-        return KeyedRows(rows, pa.array(call.rows.key_indices, pa.uint32()), state)
+        return KeyedRows(rows, pa.array(call.rows.key_indices, pa.uint32()), state, processing_time_us)
     keys, names, times = _decode_batch(call.timers_ipc, _TIMER_SCHEMA).columns
-    return DueTimers(keys, names, times, state)
+    watermark_us = call.watermark_us if call.HasField("watermark_us") else None
+    return DueTimers(keys, names, times, state, processing_time_us, watermark_us)
 
 
 def _encode_rows(rows: ActivationRows | None) -> wire.ActivationRows | None:

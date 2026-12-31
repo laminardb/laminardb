@@ -63,7 +63,7 @@ async fn a_failed_record_changes_nothing_and_becomes_a_dead_letter() {
             [failed_timer],
             "{runtime}"
         );
-        assert_eq!(subject.dropped.skipped_records.get(), 3, "{runtime}");
+        assert_eq!(subject.counters.skipped_records.get(), 3, "{runtime}");
     }
 }
 
@@ -83,7 +83,7 @@ async fn a_late_row_becomes_a_dead_letter_if_the_function_declares_it() {
                 .await
                 .unwrap();
             assert_eq!(totals(&output), [1], "{runtime}");
-            assert_eq!(subject.dropped.late_rows.get(), 1, "{runtime}");
+            assert_eq!(subject.counters.late_rows.get(), 1, "{runtime}");
             let late_row = Letter::late_row("a", 2, SECOND_US - 1);
             let is_declared = late_row_policy == LateRowPolicy::DeadLetter;
             let expected = is_declared.then_some(late_row);

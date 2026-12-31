@@ -7,6 +7,7 @@ use arrow::row::{RowConverter, RowParser, Rows, SortField};
 use arrow_schema::{ArrowError, SchemaRef};
 use rustc_hash::FxHashMap;
 
+use super::expiry::KeyExpiry;
 use super::timers::KeyTimers;
 use super::waiting_rows::VnodeWaitingRows;
 use crate::error::DbError;
@@ -14,6 +15,8 @@ use crate::error::DbError;
 /// Map entries of a key, and its share of the columns that a checkpoint frame holds.
 pub(super) const KEY_CHARGE: usize = 96;
 pub(super) const TIMER_CHARGE: usize = 96;
+/// The entry of a key in the index of a function whose state expires.
+pub(super) const EXPIRY_CHARGE: usize = 64;
 
 /// Everything that the engine keeps for one key.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -21,6 +24,8 @@ pub(super) struct KeyState {
     /// The state columns in Arrow's row format, or empty for a key without state.
     pub(super) value: Vec<u8>,
     pub(super) timers: KeyTimers,
+    /// Set when the function's state expires, unless no row or watermark has said yet from when.
+    pub(super) expiry: Option<KeyExpiry>,
 }
 
 impl KeyState {
@@ -124,13 +129,19 @@ impl RowCodec {
 }
 
 /// What a key counts against the state budget.
-pub(super) fn charged_bytes(key: &[u8], value: &[u8], timers: &KeyTimers) -> usize {
+pub(super) fn charged_bytes(key: &[u8], value: &[u8], timers: &KeyTimers, expires: bool) -> usize {
     if value.is_empty() && timers.is_empty() {
         return 0;
     }
+    let expiry = if expires {
+        EXPIRY_CHARGE + key.len()
+    } else {
+        0
+    };
     KEY_CHARGE
         + key.len()
         + value.len()
+        + expiry
         + timers
             .keys()
             .map(|name| TIMER_CHARGE + name.len())

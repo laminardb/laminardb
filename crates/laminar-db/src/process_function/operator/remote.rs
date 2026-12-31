@@ -8,9 +8,10 @@ use laminar_core::state::PartitionKeyCodecV1;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 
-use super::open_call::{OpenCall, StepRows};
+use super::open_call::{OpenCall, RowsProgress, StepRows};
 use super::results::halt_unless_recoverable;
 use super::step_output::StepOutput;
+use super::timers::TimerClock;
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
 use crate::operator_graph::InputFrontier;
@@ -19,7 +20,7 @@ use crate::process_function::{ProcessChanges, ProcessHandler};
 
 struct RunningCall {
     open: OpenCall,
-    /// The lane whose rows it covers, or `None` for a timer call.
+    /// The lane whose rows or keys it covers, or `None` for a timer call between two steps.
     lane: Option<usize>,
 }
 
@@ -59,7 +60,7 @@ impl Drop for CompletionGuard {
 /// one left.
 struct Lane {
     rows: StepRows,
-    next_row: usize,
+    progress: RowsProgress,
     is_running: bool,
 }
 
@@ -75,8 +76,11 @@ pub(super) struct RemoteExecution {
     runtime: tokio::runtime::Handle,
     wake: Arc<Notify>,
     max_in_flight: usize,
-    /// Set until every row of the step is applied. No timer fires meanwhile.
+    /// Set until every row of the step is applied. Only timers that go before a row fire meanwhile.
     rows: Option<RowsPhase>,
+    /// Whether processing-time timers have the next turn. They get one for each step, so that many
+    /// overdue ones do not hold back input, and one after each call for event-time timers.
+    processing_timers_next: bool,
     completed_tx: mpsc::Sender<CompletedCall>,
     completed_rx: mpsc::Receiver<CompletedCall>,
     tasks: JoinSet<()>,
@@ -96,6 +100,7 @@ impl RemoteExecution {
             wake,
             max_in_flight,
             rows: None,
+            processing_timers_next: false,
             completed_tx,
             completed_rx,
             tasks: JoinSet::new(),
@@ -141,17 +146,13 @@ impl RemoteExecution {
         let Some(mut phase) = self.rows.take() else {
             return Ok(());
         };
-        let max_rows = operator.descriptor.limits.max_batch_rows;
         for (index, lane) in phase.lanes.iter_mut().enumerate() {
-            let row_count = lane.rows.rows.num_rows();
-            if lane.is_running || lane.next_row == row_count {
+            if lane.is_running || lane.progress.is_complete(&lane.rows) {
                 continue;
             }
-            let end = row_count.min(lane.next_row.saturating_add(max_rows));
-            let open = operator.open_rows(&lane.rows, lane.next_row..end)?;
-            self.spawn_call(client, open, Some(index));
-            lane.next_row = end;
+            let open = operator.open_next_call(&lane.rows, &mut lane.progress)?;
             lane.is_running = true;
+            self.spawn_call(client, open, Some(index));
         }
         if phase.lanes.iter().any(|lane| lane.is_running) {
             self.rows = Some(phase);
@@ -164,23 +165,30 @@ impl RemoteExecution {
     /// Start a call for the timers that fire next, unless another call still runs.
     fn run_timers(
         &mut self,
-        operator: &ProcessFunctionOperator,
+        operator: &mut ProcessFunctionOperator,
         client: &Arc<RemoteProcessClient>,
     ) -> Result<(), DbError> {
         if self.is_pending() {
             return Ok(());
         }
         let limits = operator.descriptor.limits;
-        let timers = operator.next_timers(
-            limits
-                .max_batch_rows
-                .min(limits.max_timer_callbacks_per_step),
-        );
-        if timers.is_empty() {
-            return Ok(());
+        let limit = limits
+            .max_batch_rows
+            .min(limits.max_timer_callbacks_per_step);
+        let clocks = if std::mem::take(&mut self.processing_timers_next) {
+            &[TimerClock::ProcessingTime, TimerClock::EventTime][..]
+        } else {
+            &[TimerClock::EventTime]
+        };
+        for &clock in clocks {
+            let timers = operator.next_timers(clock, limit);
+            if !timers.is_empty() {
+                self.processing_timers_next = clock == TimerClock::EventTime;
+                let open = operator.open_timers(clock, timers)?;
+                self.spawn_call(client, open, None);
+                break;
+            }
         }
-        let open = operator.open_timers(timers)?;
-        self.spawn_call(client, open, None);
         Ok(())
     }
 
@@ -254,7 +262,7 @@ impl ProcessFunctionOperator {
         let lane_count = call_count.min(max_lanes);
         let lane = |rows| Lane {
             rows,
-            next_row: 0,
+            progress: RowsProgress::default(),
             is_running: false,
         };
         if lane_count < 2 {
@@ -300,6 +308,7 @@ impl ProcessFunctionOperator {
         let result = (|| {
             let was_idle = !remote.is_pending();
             if was_idle {
+                remote.processing_timers_next = true;
                 remote.begin_rows(self, rows, frontier)?;
             }
             remote.apply_completed(self, output)?;

@@ -3,11 +3,12 @@
 use prometheus::{IntCounterVec, IntGaugeVec, Registry};
 
 use super::{labelled_counter, labelled_gauge};
-use crate::process_function::{DroppedInputCounters, KeyedStateSize};
+use crate::process_function::{FunctionCounters, KeyedStateSize};
 
 pub(crate) struct ProcessFlowMetrics {
     late_rows: IntCounterVec,
     skipped_records: IntCounterVec,
+    expired_keys: IntCounterVec,
     keys: IntGaugeVec,
     timers: IntGaugeVec,
 }
@@ -27,6 +28,12 @@ impl ProcessFlowMetrics {
                 "Rows and timers a process function skipped because its handler reported an error",
                 "operator",
             ),
+            expired_keys: labelled_counter(
+                registry,
+                "process_expired_keys_total",
+                "Keys whose state and timers a process function dropped after its state TTL",
+                "operator",
+            ),
             keys: labelled_gauge(
                 registry,
                 "process_keys",
@@ -42,10 +49,11 @@ impl ProcessFlowMetrics {
         }
     }
 
-    pub(crate) fn dropped_input(&self, operator: &str) -> DroppedInputCounters {
-        DroppedInputCounters {
+    pub(crate) fn counters(&self, operator: &str) -> FunctionCounters {
+        FunctionCounters {
             late_rows: self.late_rows.with_label_values(&[operator]),
             skipped_records: self.skipped_records.with_label_values(&[operator]),
+            expired_keys: self.expired_keys.with_label_values(&[operator]),
         }
     }
 

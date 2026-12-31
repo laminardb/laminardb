@@ -19,6 +19,15 @@ pub(crate) struct Activation {
     /// The amount of a row, or `None` for a timer.
     pub(crate) amount: Option<i64>,
     pub(crate) state: Option<i64>,
+    pub(crate) timer: Option<FiredTimer>,
+    pub(crate) processing_time_us: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FiredTimer {
+    pub(crate) name: String,
+    /// The time that it was set to, on its own clock.
+    pub(crate) at_us: i64,
 }
 
 /// What a handler proposes for one activation.
@@ -57,17 +66,27 @@ pub(crate) fn activations(call: &ProcessCall) -> Vec<Activation> {
                     event_time_us: times.value(row),
                     amount: Some(amounts.value(row)),
                     state: state_of(&call.state, call.key_indices[row] as usize),
+                    timer: None,
+                    processing_time_us: call.processing_time_us,
                 })
                 .collect()
         }
-        ProcessCall::Timers(call) => (0..call.keys.len())
-            .map(|timer| Activation {
-                key: call.keys.value(timer).to_owned(),
-                event_time_us: call.times.value(timer),
-                amount: None,
-                state: state_of(&call.state, timer),
-            })
-            .collect(),
+        ProcessCall::Timers(call) => {
+            let event_times = call.event_times();
+            (0..call.keys.len())
+                .map(|timer| Activation {
+                    key: call.keys.value(timer).to_owned(),
+                    event_time_us: event_times.value(timer),
+                    amount: None,
+                    state: state_of(&call.state, timer),
+                    timer: Some(FiredTimer {
+                        name: call.names.value(timer).to_owned(),
+                        at_us: call.times.value(timer),
+                    }),
+                    processing_time_us: call.processing_time_us,
+                })
+                .collect()
+        }
     }
 }
 

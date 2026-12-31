@@ -134,8 +134,8 @@ impl ProcessFunctionOperator {
         {
             let watermark = TimestampMicrosecondArray::new_scalar(self.watermark_us);
             let is_on_time = gt_eq(event_times, &watermark).map_err(|error| input_error(&error))?;
-            if let Some(dropped) = &self.dropped_input {
-                dropped.late_rows.inc_by(is_on_time.false_count() as u64);
+            if let Some(counters) = &self.counters {
+                counters.late_rows.inc_by(is_on_time.false_count() as u64);
             }
             let writes_letters = self.descriptor.late_row_policy == LateRowPolicy::DeadLetter;
             if let Some(letters) = self.dead_letters.as_ref().filter(|_| writes_letters) {

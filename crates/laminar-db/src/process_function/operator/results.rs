@@ -7,7 +7,8 @@ use arrow::datatypes::TimestampMicrosecondType;
 use arrow::row::Rows;
 use arrow_schema::Schema;
 
-use super::keyed_state::{charged_bytes, KeyState};
+use super::expiry::KeyExpiry;
+use super::keyed_state::KeyState;
 use super::open_call::{OpenCall, OpenKey};
 use super::record_errors::SkippedRecords;
 use super::step_output::StepOutput;
@@ -56,7 +57,7 @@ impl ProcessFunctionOperator {
         let staged = self.stage_changes(&open, changes)?;
         #[cfg(feature = "cluster")]
         self.require_execution_current()?;
-        self.commit_changes(open.keys, staged, output)
+        self.commit_changes(open, staged, output)
     }
 
     fn stage_changes(
@@ -196,16 +197,14 @@ impl ProcessFunctionOperator {
             let timers = change.timers.as_ref().unwrap_or(&before.timers);
             let is_kept = !value.is_empty() || !timers.is_empty();
             staged.state_bytes = staged.state_bytes
-                - charged_bytes(&open.key, &before.value, &before.timers)
-                + charged_bytes(&open.key, value, timers);
+                - self.charged_bytes(&open.key, &before.value, &before.timers)
+                + self.charged_bytes(&open.key, value, timers);
             staged.key_count =
                 staged.key_count - usize::from(!before.is_empty()) + usize::from(is_kept);
             staged.timer_count = staged.timer_count - before.timers.len() + timers.len();
         }
         let limits = &self.descriptor.limits;
-        let waiting_bytes = self.charged_waiting_bytes();
-        let graph_budget = self.graph_budget.saturating_sub(waiting_bytes);
-        if staged.state_bytes > limits.max_state_bytes.min(graph_budget)
+        if staged.state_bytes > self.state_byte_limit()
             || staged.key_count > limits.max_keys
             || staged.timer_count > limits.max_timers
         {
@@ -216,6 +215,14 @@ impl ProcessFunctionOperator {
         Ok(())
     }
 
+    /// The bytes of state that the function may hold beside its waiting rows.
+    pub(super) fn state_byte_limit(&self) -> usize {
+        let budget = self
+            .graph_budget
+            .saturating_sub(self.charged_waiting_bytes());
+        self.descriptor.limits.max_state_bytes.min(budget)
+    }
+
     fn changed_value<'a>(&self, change: &KeyChange, state: Option<&'a Rows>) -> Option<&'a [u8]> {
         let row = state?.row(change.state_row?);
         Some(self.state_codec.value(row.data()))
@@ -223,7 +230,7 @@ impl ProcessFunctionOperator {
 
     fn commit_changes(
         &mut self,
-        keys: Vec<OpenKey>,
+        call: OpenCall,
         staged: StagedChanges,
         output: &mut StepOutput,
     ) -> Result<(), DbError> {
@@ -242,7 +249,7 @@ impl ProcessFunctionOperator {
                 output.append_dead_letters(letters)?;
             }
         }
-        for (open, change) in keys.into_iter().zip(staged.keys) {
+        for (index, (open, change)) in call.keys.into_iter().zip(staged.keys).enumerate() {
             if let Some(timers) = &change.timers {
                 self.index_timers(&open, timers);
             }
@@ -259,7 +266,21 @@ impl ProcessFunctionOperator {
                 state.timers = timers;
             }
             if state.is_empty() {
-                entry.remove();
+                let (key, state) = entry.remove_entry();
+                if let Some(expiry) = state.expiry {
+                    self.expiry_checks.remove(&expiry.check(key));
+                }
+                continue;
+            }
+            let latest_row_us = call.latest_rows.get(index).copied();
+            if let (Some(ttl_us), Some(latest_row_us)) = (self.state_ttl_us, latest_row_us) {
+                if let Some(expiry) = &mut state.expiry {
+                    expiry.latest_row_us = latest_row_us;
+                } else {
+                    let expiry = KeyExpiry::new(latest_row_us, ttl_us);
+                    state.expiry = Some(expiry);
+                    self.expiry_checks.insert(expiry.check(entry.key().clone()));
+                }
             }
         }
         Ok(())

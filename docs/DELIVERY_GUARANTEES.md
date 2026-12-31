@@ -230,9 +230,11 @@ writes to another system itself can repeat.
 partitions while a child process sums them per account, and kills the child four times. It runs
 at-least-once into other topics, and exactly-once into topics and into local Delta tables. A timer
 publishes the last total of each account, which counts the rows as well as adding their ids: it must
-hold every produced row once. The function also has a named output for samples of the rows, and dead
-letters for rows that its handler refuses, each with its own sink. Exactly-once, every total on the
-way, every sample and every refused row must be published once. In another exactly-once run a second
+hold every produced row once. The function also has a named output for samples of the rows, one for
+reports that a timer by the wall clock writes, and dead letters for rows that its handler refuses, each
+with its own sink. Exactly-once, every total on the way, every sample and every refused row must be
+published once. The last total of each account must be reported although no row arrives any more, and
+exactly-once no total may be reported twice. In another exactly-once run a second
 function reads the same topic, a third one the named output of the first, and a one-second window the
 totals of the first: each of their rows must be in its Delta table once. A row that is late is dropped and
 counted, and is a dead letter if the function declares it;
@@ -254,8 +256,9 @@ full stop. Every account must have ticked for each second of event time, and its
 every produced row once.
 `three_node_exactly_once_process_function_kill9_soak` runs the first soak exactly-once into Kafka
 topics and also freezes a leader that is about to publish a checkpoint. The main topic must hold the
-output of every row and every tick once. A second topic must hold every sampled row once, and a
-third every row that the handler refused and every late row.
+output of every row and every tick once. A second topic must hold every sampled row once, a third every
+row that the handler refused and every late row, and a fourth the last total of each account, which a
+timer by the wall clock reports, and no total twice. Its state has a TTL that is longer than the run.
 
 ## Evidence for cluster at-least-once sinks
 

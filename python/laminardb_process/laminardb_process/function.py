@@ -6,6 +6,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from typing import ClassVar, Literal
 
 import pyarrow as pa
@@ -87,6 +88,12 @@ class ProcessFunction(ABC):
     named_outputs: ClassVar[Mapping[str, NamedOutput]] = {}
     """Further outputs by their names, which are lowercase SQL identifiers."""
     timer_names: ClassVar[Sequence[str]] = ()
+    """Timers that fire once the watermark reaches their time."""
+    processing_time_timer_names: ClassVar[Sequence[str]] = ()
+    """Timers that fire once the engine's wall clock reaches their time, also while no row arrives."""
+    state_ttl: ClassVar[timedelta | None] = None
+    """How long a key keeps its state and its timers after its latest row, by event time. ``None`` keeps
+    them until the handler clears them."""
     record_error_policy: ClassVar[Literal["fail", "skip", "dead_letter"]] = "fail"
     """Whether a :class:`RecordError` stops the pipeline, or the engine counts and skips the record.
     With ``"dead_letter"`` it also writes the record to the output ``dead_letter``."""
@@ -131,11 +138,9 @@ def check_contract(function: type[ProcessFunction]) -> None:
             or function.state_schema.names[len(function.state_schema) - len(added):] != added:
         raise ValueError("added_state_columns must name the last columns of state_schema in their order, "
                          "and not all of them")
-    if isinstance(function.timer_names, str) or len(set(function.timer_names)) != len(function.timer_names) \
-            or not all(function.timer_names):
-        raise ValueError("timer_names must be a sequence of different names")
-    if function.timer_names and function.on_timers is ProcessFunction.on_timers:
-        raise ValueError(f"{function.__name__} has timer_names but no on_timers")
+    _check_timers(function)
+    if function.state_ttl is not None and function.state_ttl <= timedelta():
+        raise ValueError("state_ttl must be positive")
     if function.record_error_policy not in ("fail", "skip", "dead_letter"):
         raise ValueError("record_error_policy must be 'fail', 'skip' or 'dead_letter'")
     if function.late_row_policy not in ("drop", "dead_letter"):
@@ -148,6 +153,15 @@ def check_contract(function: type[ProcessFunction]) -> None:
         raise ValueError("max_timers must not be negative")
     if function.limits.max_batch_rows >= 2**32:
         raise ValueError("max_batch_rows must be less than 2**32")
+
+
+def _check_timers(function: type[ProcessFunction]) -> None:
+    declared = (function.timer_names, function.processing_time_timer_names)
+    names = [name for names in declared for name in names]
+    if any(isinstance(names, str) for names in declared) or len(set(names)) != len(names) or not all(names):
+        raise ValueError("timer_names and processing_time_timer_names must be sequences of names, all different")
+    if names and function.on_timers is ProcessFunction.on_timers:
+        raise ValueError(f"{function.__name__} has timers but no on_timers")
 
 
 def writes_dead_letters(function: type[ProcessFunction]) -> bool:

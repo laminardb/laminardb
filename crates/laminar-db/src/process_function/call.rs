@@ -25,19 +25,38 @@ pub struct KeyedRows {
     /// The state of each key before the call, with the columns of the descriptor's state schema. All
     /// columns are null for a key without state.
     pub state: RecordBatch,
+    /// The host's wall clock in UTC microseconds, for a function with processing-time timers. A
+    /// replay has another one.
+    pub processing_time_us: Option<i64>,
 }
 
-/// Timers that fired, at most one of each key. Row `i` of `state` belongs to timer `i`.
+/// Timers of one clock that fired, at most one of each key. Row `i` of `state` belongs to timer `i`.
 #[derive(Clone, Debug)]
 pub struct DueTimers {
     /// Key of each timer.
     pub keys: StringArray,
     /// Declared name of each timer.
     pub names: StringArray,
-    /// UTC time that each timer was set to.
+    /// UTC time that each timer was set to, on its own clock.
     pub times: TimestampMicrosecondArray,
     /// The state of each key before the call, as in [`KeyedRows::state`].
     pub state: RecordBatch,
+    /// As in [`KeyedRows::processing_time_us`].
+    pub processing_time_us: Option<i64>,
+    /// The watermark if these are processing-time timers, and `None` for event-time timers.
+    pub watermark_us: Option<i64>,
+}
+
+impl DueTimers {
+    /// The event time of each timer, which its output may not precede: its own time, or the watermark
+    /// for a processing-time timer.
+    #[must_use]
+    pub fn event_times(&self) -> TimestampMicrosecondArray {
+        match self.watermark_us {
+            Some(watermark_us) => vec![watermark_us; self.times.len()].into(),
+            None => self.times.clone(),
+        }
+    }
 }
 
 /// What a handler proposes for one call. The engine applies all of it, or nothing when any part is
@@ -162,13 +181,13 @@ pub struct TimerChange {
     pub operation: TimerOperation,
 }
 
-/// What to do with a named event-time timer.
+/// What to do with a named timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerOperation {
-    /// Set or replace the timer. A row may set any time; one behind the watermark becomes the
-    /// watermark. A timer that fired may set only a time later than its own.
+    /// Set or replace the timer. A timer that fired may set one of its own clock only to a time later
+    /// than its own. Any other event time behind the watermark becomes the watermark.
     Set {
-        /// UTC firing time in microseconds.
+        /// UTC firing time in microseconds, on the timer's clock.
         at_us: i64,
     },
     /// Cancel the timer, if it is set.

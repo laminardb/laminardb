@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
@@ -138,11 +139,11 @@ fn batches_of(rows: &[Row], rows_per_batch: usize) -> Vec<RecordBatch> {
 
 /// The rows that each of `steps` publishes, when one pipeline runs all of them.
 async fn run(
+    db: Arc<LaminarDB>,
     sources: &BTreeMap<&str, Vec<Row>>,
     steps: &[Step],
     rows_per_batch: usize,
 ) -> Vec<Vec<Row>> {
-    let db = LaminarDB::open().unwrap();
     for source in sources.keys() {
         db.execute(&source_ddl(source)).await.unwrap();
     }
@@ -224,13 +225,20 @@ async fn assert_equals_a_pipeline_per_step(steps: &[Step]) {
     for step in steps {
         let mut inputs = known.clone();
         inputs.retain(|name, _| step.inputs.contains(name));
-        let published = run(&inputs, std::slice::from_ref(step), 1).await.remove(0);
+        let published = run(
+            LaminarDB::open().unwrap(),
+            &inputs,
+            std::slice::from_ref(step),
+            1,
+        )
+        .await
+        .remove(0);
         assert_eq!(published.len(), step.rows, "{}: {published:?}", step.name);
         known.insert(step.name, published.clone());
         expected.push(published);
     }
     for rows_per_batch in [1, 4, 100] {
-        let published = run(&sources, steps, rows_per_batch).await;
+        let published = run(LaminarDB::open().unwrap(), &sources, steps, rows_per_batch).await;
         for (step, (published, expected)) in steps.iter().zip(published.iter().zip(&expected)) {
             let name = step.name;
             assert_eq!(published, expected, "{name}, {rows_per_batch} rows a batch");
@@ -758,4 +766,24 @@ async fn the_topology_shows_functions_between_their_inputs_and_readers() {
         ("triage_alerts", "large"),
     ];
     assert_eq!(edges, expected);
+}
+
+/// Only the idle timeout lets `events` take the watermark past the row of `others`.
+#[tokio::test]
+async fn event_time_that_an_idle_source_held_back_closes_windows_and_fires_timers() {
+    let db = LaminarDB::builder().source_idle_timeout(Duration::from_millis(200));
+    let row = |account: &str, amount, at_ms| (account.to_owned(), amount, at_ms);
+    let sources = BTreeMap::from([
+        ("events", vec![row("a", 2, 200), row("end", 3, 60_000)]),
+        ("others", vec![row("b", 1, 100)]),
+    ]);
+    let union = "SELECT * FROM events UNION ALL SELECT * FROM others";
+    let steps = [
+        query("united", &["events", "others"], union, 3),
+        query("per_second", &["united"], per_second("united"), 2),
+        running_total("totals", &["united"], 5_000, 5),
+    ];
+    let published = run(db.build().await.unwrap(), &sources, &steps, 100).await;
+    assert_eq!(published[1], [row("a", 2, 1_000), row("b", 1, 1_000)]);
+    assert_eq!(published[2][2..4], [row("a", 2, 5_000), row("b", 1, 5_000)]);
 }

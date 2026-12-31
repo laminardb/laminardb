@@ -5,8 +5,10 @@
 //! times. A total counts its rows as well as their ids, and a timer publishes the last total of each
 //! account: it must hold every produced row once, although rows are replayed after a kill. The
 //! function also copies some rows to a named output, and refuses others, which become dead letters.
+//! A timer of the wall clock reports the total of each account a moment after it changed, the last
+//! ones while no row arrives any more.
 //! At-least-once into Kafka topics, output rows may repeat. Exactly-once, into Kafka topics and
-//! into Delta tables, each may be committed once only, to each of the three outputs. That also holds
+//! into Delta tables, each may be committed once only, to each of the four outputs. That also holds
 //! for a second function over the topic, a third one over the named output of the first, and a
 //! window over the totals.
 //!
@@ -80,11 +82,16 @@ const FIRST_EVENT_MS: i64 = 1_700_000_000_000;
 const DAY_MS: i64 = 86_400_000;
 /// Its rows only take the watermark past every other row.
 const CLOSING_ACCOUNT: &str = "closing";
-/// The streams of the function: its main output, its named output and its dead letters.
+/// The streams of the function: its main output, its named outputs and its dead letters.
 const TOTALS: &str = "totals";
 const SAMPLES: &str = "totals_samples";
+const REPORTS: &str = "totals_reports";
 const DEAD_LETTERS: &str = "totals_dead_letter";
-const STREAMS: [&str; 3] = [TOTALS, SAMPLES, DEAD_LETTERS];
+const STREAMS: [&str; 4] = [TOTALS, SAMPLES, REPORTS, DEAD_LETTERS];
+/// The timer of the wall clock.
+const REPORT_TIMER: &str = "report";
+/// An account that changed is reported when the wall clock next reaches a multiple of this.
+const REPORT_INTERVAL_US: i64 = 100_000;
 
 /// The function copies these rows to its named output too.
 fn is_sampled(id: i64) -> bool {
@@ -135,25 +142,35 @@ fn descriptor() -> ProcessFunctionDescriptor {
         )])),
         added_state_columns: Vec::new(),
         timer_names: vec!["close".into()],
+        processing_time_timer_names: vec![REPORT_TIMER.into()],
+        state_ttl: None,
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::DeadLetter,
         late_row_policy: LateRowPolicy::DeadLetter,
-        named_outputs: vec![NamedOutput {
-            name: "samples".into(),
-            schema: input_schema(),
-            event_time_column: "ts".into(),
-        }],
+        named_outputs: vec![
+            NamedOutput {
+                name: "samples".into(),
+                schema: input_schema(),
+                event_time_column: "ts".into(),
+            },
+            NamedOutput {
+                name: "reports".into(),
+                schema: output_schema(),
+                event_time_column: "ts".into(),
+            },
+        ],
     }
 }
 
-/// Adds each row to its account's total, and closes the total once the watermark reaches the last
-/// row.
+/// Adds each row to its account's total, closes the total once the watermark reaches the last row, and
+/// reports it by the wall clock.
 struct AccountTotals;
 
 impl NativeProcessFunction for AccountTotals {
     fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
         Ok(match call {
             ProcessCall::Rows(call) => add_rows(call),
+            ProcessCall::Timers(call) if call.names.value(0) == REPORT_TIMER => report(call),
             ProcessCall::Timers(call) => close(call),
         })
     }
@@ -185,6 +202,13 @@ fn add_rows(call: &KeyedRows) -> ProcessChanges {
     let times = accepted["ts"].as_primitive::<TimestampMicrosecondType>();
     let state = RecordBatch::try_new(call.state.schema(), vec![Arc::clone(&new_totals)]);
     let accounts = Arc::clone(&accepted["account"]);
+    let now_us = call.processing_time_us.expect("the wall clock");
+    let report_at_us = (now_us / REPORT_INTERVAL_US + 1) * REPORT_INTERVAL_US;
+    let set = |row, name: &str, at_us| TimerChange {
+        activation: row,
+        name: name.into(),
+        operation: TimerOperation::Set { at_us },
+    };
     ProcessChanges {
         output: Some(ActivationRows::new(
             totals_rows(accounts, new_totals, false, times),
@@ -201,10 +225,11 @@ fn add_rows(call: &KeyedRows) -> ProcessChanges {
         timers: accepted_rows
             .iter()
             .zip(times.values())
-            .map(|(&row, &at_us)| TimerChange {
-                activation: row,
-                name: "close".into(),
-                operation: TimerOperation::Set { at_us },
+            .flat_map(|(&row, &at_us)| {
+                [
+                    set(row, "close", at_us),
+                    set(row, REPORT_TIMER, report_at_us),
+                ]
             })
             .collect(),
         errors: rows_where(&is_refused)
@@ -228,6 +253,19 @@ fn close(call: &DueTimers) -> ProcessChanges {
             true,
             &call.times,
         ))),
+        ..ProcessChanges::default()
+    }
+}
+
+fn report(call: &DueTimers) -> ProcessChanges {
+    let accounts = Arc::new(call.keys.clone());
+    let totals = Arc::clone(&call.state["total"]);
+    let reports = totals_rows(accounts, totals, false, &call.event_times());
+    ProcessChanges {
+        named_outputs: vec![NamedOutputRows {
+            name: "reports".into(),
+            rows: ActivationRows::one_each(reports),
+        }],
         ..ProcessChanges::default()
     }
 }
@@ -284,7 +322,7 @@ struct PublishedTotal {
     closed: bool,
 }
 
-/// Where the sinks of the three streams write.
+/// Where the sinks of the function's streams write.
 enum Destination<'a> {
     /// A topic for each stream, which the sinks commit to in transactions if `commits` is set.
     Topics { topics: &'a Topics, commits: bool },
@@ -377,6 +415,15 @@ impl Destination<'_> {
         if let Some(open) = first_open(&totals, &expected.totals) {
             return Some(open);
         }
+        let reports = self.totals(REPORTS).await;
+        let mut expected_reports = expected.totals.iter();
+        let unreported = expected_reports.find(|(account, total)| {
+            let mut totals = reports.iter().filter(|report| report.account == **account);
+            !totals.any(|report| report.total == **total)
+        });
+        if let Some((account, total)) = unreported {
+            return Some(format!("the report of {account} at {total}"));
+        }
         let lacks = |published: Vec<i64>, ids: &[i64]| {
             let mut ids = ids.iter().copied();
             ids.find(|id| published.binary_search(id).is_err())
@@ -392,6 +439,7 @@ impl Destination<'_> {
         Published {
             totals: self.totals(TOTALS).await,
             sampled_ids: self.sampled_ids().await,
+            reports: self.totals(REPORTS).await,
             refused_ids: self.refused_ids().await,
         }
     }
@@ -427,10 +475,11 @@ fn sorted(ids: impl Iterator<Item = i64>) -> Vec<i64> {
     ids
 }
 
-/// The contents of the three outputs.
+/// The contents of the function's outputs.
 struct Published {
     totals: Vec<PublishedTotal>,
     sampled_ids: Vec<i64>,
+    reports: Vec<PublishedTotal>,
     refused_ids: Vec<i64>,
 }
 
@@ -438,11 +487,13 @@ impl Published {
     fn assert_each_once(&self, expected: &Expected) {
         assert_totals_published_once(&self.totals, &expected.totals);
         assert_eq!(self.sampled_ids, expected.sampled_ids);
+        // A report follows a change, so no two are the same.
+        assert!(!hold_a_replay(&self.reports), "a total was reported twice");
         assert_eq!(self.refused_ids, expected.refused_ids);
     }
 }
 
-/// What the three outputs must hold of the rows that were produced.
+/// What the function's outputs must hold of the rows that were produced.
 struct Expected {
     /// The last total of each account.
     totals: BTreeMap<String, i64>,
@@ -630,9 +681,10 @@ async fn publish_across_kills(
     kill_once_complete(child, async || destination.first_missing(&expected).await).await;
     let published = destination.published().await;
     eprintln!(
-        "published {} additions, {} samples and {} dead letters",
+        "published {} additions, {} samples, {} reports and {} dead letters",
         additions(&published.totals),
         published.sampled_ids.len(),
+        published.reports.len(),
         published.refused_ids.len()
     );
     (expected, published)

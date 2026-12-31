@@ -7,7 +7,7 @@ use arrow::array::{
     Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, StringArray,
     TimestampMicrosecondArray,
 };
-use arrow::datatypes::Int64Type;
+use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use prost::Message;
 use tokio::net::TcpListener;
@@ -62,6 +62,8 @@ fn descriptor() -> ProcessFunctionDescriptor {
         )])),
         added_state_columns: Vec::new(),
         timer_names: vec!["flush".into()],
+        processing_time_timer_names: Vec::new(),
+        state_ttl: None,
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Skip,
         late_row_policy: LateRowPolicy::Drop,
@@ -93,6 +95,7 @@ fn rows_call(rows: &[(&str, i64)], keys: &[(&str, Option<i64>)]) -> ProcessCall 
             .map(|row| u32::try_from(key_of(row)).unwrap())
             .collect(),
         state: totals(&keys.iter().map(|key| key.1).collect::<Vec<_>>()),
+        processing_time_us: None,
     })
 }
 
@@ -181,12 +184,7 @@ async fn assert_accumulates(client: &RemoteProcessClient) {
     let errors = errors.map(|error| (error.activation, error.message.as_str()));
     assert_eq!(errors.collect::<Vec<_>>(), [(2, "negative amount")]);
 
-    let call = ProcessCall::Timers(DueTimers {
-        keys: StringArray::from(vec!["alpha", "beta"]),
-        names: StringArray::from(vec!["flush", "flush"]),
-        times: TimestampMicrosecondArray::from_value(TIME_US + 100, 2),
-        state: totals(&[Some(7), None]),
-    });
+    let call = two_timers_call(None, None);
     let changes = client.invoke(&call).await.unwrap();
     assert!(numbers(changes.output.as_ref(), 1).is_empty());
     assert_eq!(numbers(changes.state.as_ref(), 0), [(0, None), (1, None)]);
@@ -196,6 +194,65 @@ async fn assert_accumulates(client: &RemoteProcessClient) {
         operation: TimerOperation::Cancel,
     };
     assert_eq!(changes.timers, [cancel(0), cancel(1)]);
+}
+
+fn two_timers_call(processing_time_us: Option<i64>, watermark_us: Option<i64>) -> ProcessCall {
+    ProcessCall::Timers(DueTimers {
+        keys: StringArray::from(vec!["alpha", "beta"]),
+        names: StringArray::from(vec!["flush", "flush"]),
+        times: TimestampMicrosecondArray::from_value(TIME_US + 100, 2),
+        state: totals(&[Some(7), None]),
+        processing_time_us,
+        watermark_us,
+    })
+}
+
+/// The handler that `conformance_handlers.tell_times` implements in Python.
+struct TellTimes;
+
+impl NativeProcessFunction for TellTimes {
+    fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
+        let (keys, now_us, event_times): (ArrayRef, _, ArrayRef) = match call {
+            ProcessCall::Rows(call) => (
+                Arc::clone(&call.rows["key"]),
+                call.processing_time_us,
+                Arc::clone(&call.rows["ts"]),
+            ),
+            ProcessCall::Timers(call) => (
+                Arc::new(call.keys.clone()),
+                call.processing_time_us,
+                Arc::new(call.event_times()),
+            ),
+        };
+        let now = Int64Array::from(vec![now_us; keys.len()]);
+        let rows = RecordBatch::try_new(numbered("total"), vec![keys, Arc::new(now), event_times]);
+        Ok(ProcessChanges {
+            output: Some(ActivationRows::one_each(rows.unwrap())),
+            ..ProcessChanges::default()
+        })
+    }
+}
+
+/// Every worker that runs [`TellTimes`] gets the wall clock, and the watermark of a timer that fires
+/// by it.
+async fn assert_tells_times(client: &RemoteProcessClient) {
+    const NOW_US: i64 = 1_800_000_000_000_001;
+    let ProcessCall::Rows(mut rows) = one_row_call("alpha") else {
+        unreachable!("the fixture makes rows");
+    };
+    rows.processing_time_us = Some(NOW_US);
+    for (call, event_times) in [
+        (ProcessCall::Rows(rows), vec![TIME_US]),
+        (two_timers_call(Some(NOW_US), None), vec![TIME_US + 100; 2]),
+        // An epoch watermark is one too.
+        (two_timers_call(Some(NOW_US), Some(0)), vec![0; 2]),
+    ] {
+        let output = client.invoke(&call).await.unwrap().output.unwrap().rows;
+        let now = output["total"].as_primitive::<Int64Type>().values();
+        assert_eq!(*now, vec![NOW_US; event_times.len()]);
+        let at = output["ts"].as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(*at.values(), event_times);
+    }
 }
 
 /// Every worker refuses another manifest and calls that do not hold what the manifest says.
@@ -298,6 +355,13 @@ impl RustWorker {
 async fn rust_reference_worker_exchanges_state_outputs_and_timers() {
     let worker = RustWorker::start(Arc::new(Accumulate), 2).await;
     assert_accumulates(&worker.connect().await).await;
+    worker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_reference_worker_gets_the_times_of_a_call() {
+    let worker = RustWorker::start(Arc::new(TellTimes), 2).await;
+    assert_tells_times(&worker.connect().await).await;
     worker.stop().await;
 }
 

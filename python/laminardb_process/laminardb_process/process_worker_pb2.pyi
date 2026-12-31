@@ -17,16 +17,20 @@ class CheckReply(_message.Message):
     def __init__(self) -> None: ...
 
 class Call(_message.Message):
-    __slots__ = ("manifest_sha256", "rows", "timers_ipc", "state_ipc")
+    __slots__ = ("manifest_sha256", "rows", "timers_ipc", "state_ipc", "processing_time_us", "watermark_us")
     MANIFEST_SHA256_FIELD_NUMBER: _ClassVar[int]
     ROWS_FIELD_NUMBER: _ClassVar[int]
     TIMERS_IPC_FIELD_NUMBER: _ClassVar[int]
     STATE_IPC_FIELD_NUMBER: _ClassVar[int]
+    PROCESSING_TIME_US_FIELD_NUMBER: _ClassVar[int]
+    WATERMARK_US_FIELD_NUMBER: _ClassVar[int]
     manifest_sha256: bytes
     rows: KeyedRows
     timers_ipc: bytes
     state_ipc: bytes
-    def __init__(self, manifest_sha256: _Optional[bytes] = ..., rows: _Optional[_Union[KeyedRows, _Mapping]] = ..., timers_ipc: _Optional[bytes] = ..., state_ipc: _Optional[bytes] = ...) -> None: ...
+    processing_time_us: int
+    watermark_us: int
+    def __init__(self, manifest_sha256: _Optional[bytes] = ..., rows: _Optional[_Union[KeyedRows, _Mapping]] = ..., timers_ipc: _Optional[bytes] = ..., state_ipc: _Optional[bytes] = ..., processing_time_us: _Optional[int] = ..., watermark_us: _Optional[int] = ...) -> None: ...
 
 class KeyedRows(_message.Message):
     __slots__ = ("input_ipc", "key_indices")
