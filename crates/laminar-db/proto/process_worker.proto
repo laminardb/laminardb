@@ -22,12 +22,18 @@ message Call {
   bytes manifest_sha256 = 1;
   oneof activations {
     KeyedRows rows = 2;
-    // Arrow IPC with the columns key, name and at: at most one timer of each key. Row i of the state
-    // belongs to timer i.
+    // Arrow IPC with the columns key, name and at: timers of one clock, at most one of each key. Row i
+    // of the state belongs to timer i.
     bytes timers_ipc = 3;
   }
   // Arrow IPC with the state columns, one row per key.
   bytes state_ipc = 4;
+  // The host's wall clock in UTC microseconds. Set only when the manifest declares processing-time
+  // timers.
+  optional int64 processing_time_us = 5;
+  // The watermark in UTC microseconds, the event time of each timer. Set only when the call has
+  // processing-time timers.
+  optional int64 watermark_us = 6;
 }
 
 message KeyedRows {

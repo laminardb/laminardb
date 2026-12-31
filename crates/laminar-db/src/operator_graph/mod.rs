@@ -489,7 +489,8 @@ pub(crate) trait GraphOperator: Send {
         false
     }
 
-    /// Whether retained operator work can progress without an external wake.
+    /// Whether retained operator work can progress without an external wake. The answer must not depend
+    /// on the execution mode: after a drain it decides whether the graph runs again.
     fn deferred_work_is_runnable(&self) -> bool {
         !self.wants_input()
             || self.checkpoint_aligned_replay_pending()
@@ -1152,7 +1153,6 @@ pub(crate) struct OperatorGraph {
     ai_runtime: Option<Arc<crate::ai::AiRuntime>>,
     // Must be the main multi-threaded runtime; Ring-1 workers (AI, lookup-enrich) spawn here.
     main_runtime_handle: Option<tokio::runtime::Handle>,
-    #[cfg(feature = "process-remote")]
     process_work_wake: Option<Arc<tokio::sync::Notify>>,
     // Lookup table name → column names; routes lookup-enrich joins to the async operator.
     partial_lookup_tables: FxHashMap<String, Vec<String>>,
@@ -1293,7 +1293,6 @@ impl OperatorGraph {
             live_handles: FxHashMap::default(),
             ai_runtime: None,
             main_runtime_handle: None,
-            #[cfg(feature = "process-remote")]
             process_work_wake: None,
             partial_lookup_tables: FxHashMap::default(),
             changelog_tables: FxHashSet::default(),

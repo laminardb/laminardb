@@ -181,11 +181,11 @@ row older than its own watermark counts it in `process_late_rows_total{operator}
 apply it after all, write it to the source again with a new event time.
 [Dead letters](../../python/laminardb_process/README.md#dead-letters) lists the columns.
 
-The timers of a key fire in event-time order once the watermark reaches them. Those that are due fire before the
-next step takes rows. A checkpoint does not wait for them: it keeps them in the state, and they fire
-after it or after a restart from it. A row that the function had already taken is applied before the
-checkpoint, unless a timer of its key is due: the checkpoint then keeps the row too, and it is applied
-after that timer.
+The timers of a key in `timer_names` fire in event-time order once the watermark reaches them. Those
+that are due fire before the next step takes rows. A checkpoint does not wait for them: it keeps
+them in the state, and they fire after it or after a restart from it. A row that the function had
+already taken is applied before the checkpoint, unless a timer of its key is due: the checkpoint
+then keeps the row too, and it is applied after that timer.
 
 - A row may set a timer at any time. A time behind the watermark becomes the watermark. The timer
   fires after the rows of the same step, so a later one of them can still replace or cancel it.
@@ -198,6 +198,20 @@ after that timer.
   callbacks that are left take longer than a checkpoint's interval and timeout together. Keep
   `event_time_max_future_skew` above zero: zero lets a single row with a wrong, far-future time start
   a catch-up that hardly ends.
+
+The timers in `processing_time_timer_names` fire once the engine's wall clock reaches them, also while
+no row arrives. Those that are due fire before the next row of their key, unless a checkpoint kept that
+row waiting. While their key has no new row they hold back neither rows nor the watermark nor a
+checkpoint. One that came due while the pipeline was stopped fires soon after it starts. Their output
+cannot be before the watermark, which `DueTimers::event_times` returns for them. A replay fires them at
+another time.
+
+With `state_ttl` a key loses its state and its timers that long after its latest row, by event time.
+The time of a row decides whether it still finds the state, so a replay gives the same answer, unless an
+event-time timer of the key that is set to the expiry or earlier has yet to fire. Such a timer keeps the
+state until it has. Expired keys leave memory once the watermark passes them, and `process_expired_keys_total{operator}` counts
+them. [State that expires](../../python/laminardb_process/README.md#state-that-expires) has the rules. A
+later version may add, change or remove the TTL.
 
 The watermark of a function in a cluster is the lowest of all nodes that read the source. A node whose
 partitions are all idle does not hold it back. When keys move between running nodes, the function

@@ -79,7 +79,7 @@ fn with_added_columns(names: &[&str]) -> ProcessFunctionDescriptor {
 }
 
 /// Runs one version of the function over the next batch, and checkpoints.
-async fn run(
+pub(super) async fn run_version(
     path: &std::path::Path,
     probe: &Arc<Probe>,
     version: ProcessFunctionDescriptor,
@@ -116,7 +116,8 @@ async fn versions_that_add_state_columns_continue_the_committed_state() {
         input_batch(&[("a", 1, 100_100), ("b", 1, 100_100)]),
     ];
     let probe = Arc::new(Probe::with_batches(SourceConsistency::Replayable, batches));
-    let run = |version, batches, rows| run(directory.path(), &probe, version, batches, rows);
+    let run =
+        |version, batches, rows| run_version(directory.path(), &probe, version, batches, rows);
 
     assert_eq!(run(binding(), 1, 2).await.unwrap(), [60, 5]);
     let second = with_added_columns(&["rows_v2"]);

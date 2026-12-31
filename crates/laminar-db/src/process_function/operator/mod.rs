@@ -6,11 +6,14 @@ use arrow::array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
 use laminar_core::state::PartitionKeyCodecV1;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
+use self::clock::WallClock;
+use self::expiry::ExpiryCheck;
 use self::input::InputBacklog;
-use self::keyed_state::{KeyState, RowCodec, VnodeKeys};
-use self::open_call::{OpenCall, OpenKey, StepRows};
-pub(crate) use self::record_errors::DroppedInputCounters;
+use self::keyed_state::{charged_bytes, KeyState, RowCodec, VnodeKeys};
+use self::open_call::{OpenCall, OpenKey, RowsProgress, StepRows};
+pub(crate) use self::record_errors::FunctionCounters;
 use self::record_errors::SKIP_WARNING_INTERVAL;
 use self::step_output::{MergedRows, StepOutput};
 use self::timers::{DueTimer, KeyTimers};
@@ -88,7 +91,16 @@ pub(crate) struct ProcessFunctionOperator {
     finished_side_output: Vec<Vec<RecordBatch>>,
     vnode_count: NonZeroU32,
     vnodes: Vec<VnodeKeys>,
-    due: BTreeSet<DueTimer>,
+    timers: BTreeSet<DueTimer>,
+    /// When to look whether keys have expired. Empty without a `state_ttl`.
+    expiry_checks: BTreeSet<ExpiryCheck>,
+    state_ttl_us: Option<i64>,
+    clock: WallClock,
+    /// Starts the next cycle while no input does.
+    work_wake: Option<Arc<Notify>>,
+    /// The wall clock at the start of this step. Read only for a function with processing-time
+    /// timers.
+    step_time_us: Option<i64>,
     ready_keys: BTreeSet<ReadyKey>,
     arrivals: ArrivalWatermarks,
     backlog: InputBacklog,
@@ -96,7 +108,7 @@ pub(crate) struct ProcessFunctionOperator {
     draining: bool,
     /// Set for good by the first on-time row.
     has_applied_rows: bool,
-    dropped_input: Option<DroppedInputCounters>,
+    counters: Option<FunctionCounters>,
     skip_warnings: LogThrottle,
     watermark_us: i64,
     state_bytes: usize,
@@ -137,7 +149,7 @@ impl ProcessFunctionOperator {
         descriptor: ProcessFunctionDescriptor,
         client: &Arc<crate::process_function::remote::RemoteProcessClient>,
         runtime: tokio::runtime::Handle,
-        wake: Arc<tokio::sync::Notify>,
+        wake: Arc<Notify>,
         vnode_count: u32,
     ) -> Result<Self, DbError> {
         if descriptor.runtime == super::ProcessRuntime::NativeRust {
@@ -177,6 +189,7 @@ impl ProcessFunctionOperator {
             .then(|| DeadLetters::of_function(&descriptor))
             .transpose()?;
         let state_contract_sha256 = descriptor.state_contract_sha256()?;
+        let state_ttl_us = descriptor.state_ttl_us()?;
         let state_codec = RowCodec::new(Arc::clone(&descriptor.state_schema))?;
         let input_codec = RowCodec::new(Arc::clone(&descriptor.input_schema))?;
         let count = usize::try_from(vnode_count.get()).map_err(|_| {
@@ -201,13 +214,18 @@ impl ProcessFunctionOperator {
             descriptor,
             vnode_count,
             vnodes: (0..count).map(|_| VnodeKeys::default()).collect(),
-            due: BTreeSet::new(),
+            timers: BTreeSet::new(),
+            expiry_checks: BTreeSet::new(),
+            state_ttl_us,
+            clock: WallClock::System,
+            work_wake: None,
+            step_time_us: None,
             ready_keys: BTreeSet::new(),
             arrivals: ArrivalWatermarks::default(),
             backlog: InputBacklog::default(),
             draining: false,
             has_applied_rows: false,
-            dropped_input: None,
+            counters: None,
             skip_warnings: LogThrottle::every(SKIP_WARNING_INTERVAL),
             watermark_us: i64::MIN,
             state_bytes: 0,
@@ -228,8 +246,12 @@ impl ProcessFunctionOperator {
         })
     }
 
-    pub(crate) fn set_dropped_input_counters(&mut self, counters: DroppedInputCounters) {
-        self.dropped_input = Some(counters);
+    pub(crate) fn set_work_wake(&mut self, wake: Arc<Notify>) {
+        self.work_wake = Some(wake);
+    }
+
+    pub(crate) fn set_counters(&mut self, counters: FunctionCounters) {
+        self.counters = Some(counters);
     }
 
     #[cfg(feature = "process-remote")]
@@ -249,6 +271,11 @@ impl ProcessFunctionOperator {
         state.get(&open.key).unwrap_or(&NO_STATE)
     }
 
+    /// What a key counts against the state budget.
+    fn charged_bytes(&self, key: &[u8], value: &[u8], timers: &KeyTimers) -> usize {
+        charged_bytes(key, value, timers, self.state_ttl_us.is_some())
+    }
+
     fn vnode_for(&self, key: &[u8]) -> usize {
         PartitionKeyCodecV1::vnode_for_encoded(key, self.vnode_count) as usize
     }
@@ -259,6 +286,8 @@ impl ProcessFunctionOperator {
             state: &self.state_codec,
             input: &self.input_codec,
             schema: &self.frame_schema,
+            state_expires: self.state_ttl_us.is_some(),
+            has_processing_timers: !self.descriptor.processing_time_timer_names.is_empty(),
         }
     }
 
@@ -290,11 +319,9 @@ impl ProcessFunctionOperator {
     }
 
     fn process_rows(&mut self, step: &StepRows, output: &mut StepOutput) -> Result<(), DbError> {
-        let row_count = step.rows.num_rows();
-        let max_rows = self.descriptor.limits.max_batch_rows;
-        for start in (0..row_count).step_by(max_rows) {
-            let open =
-                self.open_rows(step, start..row_count.min(start.saturating_add(max_rows)))?;
+        let mut progress = RowsProgress::default();
+        while !progress.is_complete(step) {
+            let open = self.open_next_call(step, &mut progress)?;
             self.run_native(open, output)?;
         }
         Ok(())
@@ -319,6 +346,7 @@ impl ProcessFunctionOperator {
 static NO_STATE: KeyState = KeyState {
     value: Vec::new(),
     timers: KeyTimers::new(),
+    expiry: None,
 };
 
 fn is_python_identifier(value: &str) -> bool {
@@ -450,13 +478,15 @@ pub(super) fn validate_descriptor(
         super::dead_letter::validate(descriptor)?;
     }
     let mut timer_names = BTreeSet::new();
-    for name in &descriptor.timer_names {
+    let declared = descriptor.timer_names.iter();
+    for name in declared.chain(&descriptor.processing_time_timer_names) {
         if name.is_empty() || !timer_names.insert(name) {
             return Err(DbError::InvalidOperation(
-                "process timer names must be nonempty and unique".into(),
+                "process timer names must be nonempty, and unique over both clocks".into(),
             ));
         }
     }
+    descriptor.state_ttl_us()?;
     Ok(ValidatedColumns {
         key_codec,
         key_indices,
@@ -484,8 +514,10 @@ fn validate_time_column(schema: &arrow_schema::Schema, name: &str) -> Result<usi
     Ok(index)
 }
 
+mod clock;
 #[cfg(feature = "cluster")]
 mod execution;
+mod expiry;
 mod graph;
 mod input;
 mod keyed_state;

@@ -81,6 +81,8 @@ pub(crate) fn descriptor() -> ProcessFunctionDescriptor {
         state_schema: total_schema(),
         added_state_columns: Vec::new(),
         timer_names: vec!["inactive".into()],
+        processing_time_timer_names: Vec::new(),
+        state_ttl: None,
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,
         late_row_policy: LateRowPolicy::Drop,
@@ -160,6 +162,47 @@ fn only_a_python_manifest_names_its_handler_function() {
 }
 
 #[test]
+fn a_manifest_holds_the_ttl_and_the_timers_of_both_clocks() {
+    let earlier: serde_json::Value =
+        serde_json::from_slice(&descriptor().to_manifest_json().unwrap()).unwrap();
+    assert_eq!(earlier["version"], 2);
+    assert!(earlier.get("state_ttl_us").is_none());
+    assert!(earlier.get("processing_time_timer_names").is_none());
+
+    let with_both = ProcessFunctionDescriptor {
+        processing_time_timer_names: vec!["retry".into()],
+        state_ttl: Some(Duration::from_secs(90)),
+        ..descriptor()
+    };
+    let bytes = with_both.to_manifest_json().unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(manifest["version"], 3);
+    assert_eq!(manifest["state_ttl_us"], 90_000_000);
+    let restored = ProcessFunctionDescriptor::from_manifest_json(&bytes).unwrap();
+    assert_eq!(restored.state_ttl, with_both.state_ttl);
+    assert_eq!(restored.processing_time_timer_names, ["retry"]);
+    assert_eq!(restored.to_manifest_json().unwrap(), bytes);
+
+    let of_both_clocks = ProcessFunctionDescriptor {
+        processing_time_timer_names: vec!["inactive".into()],
+        ..descriptor()
+    };
+    let error = of_both_clocks.to_manifest_json().unwrap_err();
+    assert!(
+        error.to_string().contains("unique over both clocks"),
+        "{error}"
+    );
+    for ttl in [Duration::ZERO, Duration::from_nanos(999), Duration::MAX] {
+        let refused = ProcessFunctionDescriptor {
+            state_ttl: Some(ttl),
+            ..descriptor()
+        };
+        let error = refused.to_manifest_json().unwrap_err();
+        assert!(error.to_string().contains("state_ttl"), "{error}");
+    }
+}
+
+#[test]
 fn state_contract_covers_the_state_and_not_the_handler() {
     let original = descriptor();
     let contract = original.state_contract_sha256().unwrap();
@@ -170,6 +213,10 @@ fn state_contract_covers_the_state_and_not_the_handler() {
     };
     upgraded.implementation_digest = "b".repeat(64);
     upgraded.timer_names.push("another_timer".into());
+    upgraded
+        .processing_time_timer_names
+        .push("a_third_timer".into());
+    upgraded.state_ttl = Some(Duration::from_secs(1));
     upgraded.limits.max_output_rows -= 1;
     upgraded.record_error_policy = RecordErrorPolicy::Skip;
     assert_eq!(upgraded.state_contract_sha256().unwrap(), contract);
@@ -511,7 +558,7 @@ pub(crate) fn build_graph(
     graph
 }
 
-fn source(rows: &[(&str, i64, i64)]) -> FxHashMap<Arc<str>, Vec<RecordBatch>> {
+pub(super) fn source(rows: &[(&str, i64, i64)]) -> FxHashMap<Arc<str>, Vec<RecordBatch>> {
     let mut source = FxHashMap::default();
     source.insert(Arc::from("events"), vec![input_batch(rows)]);
     source
@@ -1660,14 +1707,19 @@ mod vnode_transition {
 
     impl Fixture {
         async fn new(binding: ProcessFunctionDescriptor) -> Self {
+            Self::with_handler(binding, Arc::new(AccountActivity)).await
+        }
+
+        async fn with_handler(
+            binding: ProcessFunctionDescriptor,
+            handler: Arc<dyn NativeProcessFunction>,
+        ) -> Self {
             assert_ne!(vnode("a"), vnode("b"));
             assert_ne!(vnode("a"), vnode("c"));
             assert_ne!(vnode("b"), vnode("c"));
             let mut donor =
-                ProcessFunctionOperator::new(binding.clone(), Arc::new(AccountActivity), 256)
-                    .unwrap();
-            let mut acquired =
-                ProcessFunctionOperator::new(binding, Arc::new(AccountActivity), 256).unwrap();
+                ProcessFunctionOperator::new(binding.clone(), Arc::clone(&handler), 256).unwrap();
+            let mut acquired = ProcessFunctionOperator::new(binding, handler, 256).unwrap();
             let frontier = [InputFrontier {
                 watermark: Some(105),
                 idle: false,
@@ -1801,6 +1853,72 @@ mod vnode_transition {
                 .contains("no longer declares timer 'inactive'"),
             "{error}"
         );
+    }
+
+    /// Also has a timer of the wall clock that never comes due.
+    struct AuditedActivity;
+
+    impl EachActivation for AuditedActivity {
+        fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+            let mut proposal = AccountActivity.activate(activation)?;
+            if activation.amount.is_some() {
+                let audit = TimerOperation::Set { at_us: i64::MAX };
+                proposal.timers.push(("audit", audit));
+            }
+            Ok(proposal)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_moved_key_keeps_its_expiry_and_the_timers_of_both_clocks() {
+        let binding = ProcessFunctionDescriptor {
+            processing_time_timer_names: vec!["audit".into()],
+            state_ttl: Some(Duration::from_millis(10)),
+            ..descriptor()
+        };
+        let fixture = Fixture::with_handler(binding.clone(), Arc::new(AuditedActivity)).await;
+        let mut operator =
+            ProcessFunctionOperator::new(binding, Arc::new(AuditedActivity), 256).unwrap();
+        for step in [Fixture::bootstrap, Fixture::transfer] {
+            step(&fixture, &mut operator).unwrap();
+            operator.publish_vnode_transition();
+            operator.finish_vnode_transition();
+        }
+        let size = |operator: &ProcessFunctionOperator| {
+            let size = operator.process_state_size().unwrap();
+            (size.keys, size.timers)
+        };
+        assert_eq!(size(&operator), (2, 4));
+        let frame_of = |frames: &[(u32, Vec<u8>)], key: &str| {
+            let frame = frames.iter().find(|(slot, _)| *slot == vnode(key));
+            frame.unwrap().1.clone()
+        };
+        let (_, frames) = image(&mut operator);
+        assert_eq!(frame_of(&frames, "a"), frame_of(&fixture.original, "a"));
+        assert_eq!(frame_of(&frames, "c"), fixture.acquired);
+
+        // The timer at the expiry still finds the state. The key is gone in the step after it.
+        let mut output = Vec::new();
+        for watermark in [111, 112, 113] {
+            let frontier = InputFrontier {
+                watermark: Some(watermark),
+                idle: false,
+            };
+            let step = operator.process_with_frontiers(&[], &[frontier]).await;
+            output.extend(step.unwrap());
+        }
+        let mut fired = activity_rows(&output);
+        fired.sort();
+        assert_eq!(
+            fired,
+            [
+                ("a".into(), "inactive".into(), 110, false, 112_000),
+                ("c".into(), "inactive".into(), 9, false, 112_000),
+            ]
+        );
+        assert_eq!(size(&operator), (0, 0));
+        let live = operator.managed_state_accounting().unwrap().live;
+        assert!(live < 1_024, "{live} bytes are left");
     }
 
     #[tokio::test]
@@ -4163,6 +4281,7 @@ def handle(call):
             rows: python_input("a", 50, 100_000),
             key_indices: vec![0],
             state: RecordBatch::try_new(state_schema, vec![no_total]).unwrap(),
+            processing_time_us: None,
         })
     }
 
@@ -4597,7 +4716,8 @@ def handle(call):
         };
         let reached = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                if root.join(marker).exists() {
+                // The file exists before its content does.
+                if std::fs::metadata(root.join(marker)).is_ok_and(|file| file.len() > 0) {
                     return;
                 }
                 if let Some(status) = child.try_wait().unwrap() {

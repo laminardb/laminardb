@@ -199,12 +199,11 @@ impl StreamingCoordinator {
                     false
                 }
             };
-            if watermarks_valid {
-                callback.tick_idle_watermark();
-            }
+            let event_time_advanced = watermarks_valid && callback.tick_idle_watermark();
             if watermarks_valid
                 && (!self.source_batches_buf.is_empty()
                     || staged_source_progress
+                    || event_time_advanced
                     || self.replay_pending
                     || callback.has_deferred_input())
             {

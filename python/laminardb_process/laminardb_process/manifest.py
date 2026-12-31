@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from hashlib import sha256
 from typing import Any
 
@@ -12,8 +13,8 @@ import pyarrow as pa
 from .function import COLUMN_TYPES, ProcessFunction, check_contract, writes_dead_letters
 
 _VERSION = 3
-# A function without named outputs, dead letters and added state columns, which the engine and the
-# workers of release 0.47 can read.
+# A function without named outputs, dead letters, added state columns, processing-time timers and a
+# state_ttl, which the engine and the workers of release 0.47 can read.
 _OLDEST_VERSION = 2
 _PROTOCOL_VERSION = 2
 # How the engine spreads keys over a cluster.
@@ -81,7 +82,12 @@ def build_manifest(function: type[ProcessFunction], implementation_digest: bytes
         for name, output in function.named_outputs.items()
     ]
     added_state_columns = list(function.added_state_columns)
-    needs_latest_version = named_outputs or writes_dead_letters(function) or added_state_columns
+    processing_time_timer_names = list(function.processing_time_timer_names)
+    ttl = function.state_ttl
+    state_ttl = {} if ttl is None else {"state_ttl_us": ttl // timedelta(microseconds=1)}
+    needs_latest_version = (
+        named_outputs or writes_dead_letters(function) or added_state_columns or processing_time_timer_names
+        or state_ttl)
     manifest = json.dumps({
         "version": _VERSION if needs_latest_version else _OLDEST_VERSION,
         "protocol_version": _PROTOCOL_VERSION,
@@ -101,7 +107,9 @@ def build_manifest(function: type[ProcessFunction], implementation_digest: bytes
         **({} if function.late_row_policy == "drop" else {"late_row_policy": function.late_row_policy}),
         "state_schema": _canonical_fields(function.state_schema),
         **({"added_state_columns": added_state_columns} if added_state_columns else {}),
+        **state_ttl,
         "timer_names": list(function.timer_names),
+        **({"processing_time_timer_names": processing_time_timer_names} if processing_time_timer_names else {}),
         "limits": asdict(function.limits),
     }, ensure_ascii=False, separators=(",", ":")).encode()
     if len(manifest) > _MAX_BYTES:

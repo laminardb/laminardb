@@ -5364,15 +5364,17 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
         self.graph.work_arrival_wake()
     }
 
-    fn tick_idle_watermark(&mut self) {
+    fn tick_idle_watermark(&mut self) -> bool {
         #[cfg(feature = "cluster")]
         let cluster_frontiers = self
             .cluster_controller
             .as_ref()
             .map(|_| Arc::clone(&self.committed_source_watermarks_snapshot));
         let Some(ref mut trk) = self.tracker else {
-            return;
+            return false;
         };
+        let active_before = trk.active_source_count();
+        let mut has_advanced = false;
         for (name, state) in &mut self.watermark_states {
             let source_id = self.source_ids.get(name).copied();
             #[cfg(feature = "cluster")]
@@ -5414,6 +5416,7 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
                 }
             }
             advanced = periodic.or(advanced);
+            has_advanced |= advanced.is_some();
             if let Some(id) = source_id {
                 #[cfg(feature = "cluster")]
                 let visible_watermark = cluster_frontiers.as_ref().map_or_else(
@@ -5460,6 +5463,8 @@ impl crate::pipeline::PipelineCallback for ConnectorPipelineCallback {
                 .with_label_values(&[name.as_str()])
                 .set(i64::from(trk.is_idle(id)));
         }
+        // A source that went idle no longer holds back what else feeds its readers.
+        has_advanced || trk.active_source_count() != active_before
     }
 
     /// Service follower announcements observed from the cluster leader.

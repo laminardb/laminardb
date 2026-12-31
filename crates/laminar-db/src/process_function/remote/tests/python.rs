@@ -10,7 +10,8 @@ use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
 
 use super::{
-    assert_accumulates, assert_refuses_invalid_calls, descriptor, every_type, one_row_call, TIMEOUT,
+    assert_accumulates, assert_refuses_invalid_calls, assert_tells_times, descriptor, every_type,
+    one_row_call, TIMEOUT,
 };
 use crate::error::DbError;
 use crate::process_function::remote::{read_manifest, RemoteProcessClient};
@@ -170,6 +171,9 @@ async fn a_manifest_built_in_python_has_the_outputs_that_the_engine_publishes() 
     assert_eq!(descriptor.added_state_columns, ["largest"]);
     assert_eq!(descriptor.record_error_policy, RecordErrorPolicy::Skip);
     assert_eq!(descriptor.late_row_policy, LateRowPolicy::DeadLetter);
+    assert_eq!(descriptor.timer_names, ["close"]);
+    assert_eq!(descriptor.processing_time_timer_names, ["retry"]);
+    assert_eq!(descriptor.state_ttl, Some(Duration::from_secs(300)));
     assert_eq!(descriptor.named_outputs[0].name, "letters");
     let outputs = descriptor.side_outputs("activity").collect::<Vec<_>>();
     let [letters, dead_letters] = &outputs[..] else {
@@ -187,6 +191,17 @@ async fn python_worker_exchanges_state_outputs_and_timers() {
     let descriptor = python_descriptor("accumulate");
     let worker = PythonWorker::start(&python, &descriptor, 2, None).await;
     assert_accumulates(&worker.connect(&descriptor).await).await;
+    worker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_worker_gets_the_times_of_a_call() {
+    let Ok(python) = std::env::var("LAMINAR_PROCESS_PYTHON") else {
+        return;
+    };
+    let descriptor = python_descriptor("tell_times");
+    let worker = PythonWorker::start(&python, &descriptor, 2, None).await;
+    assert_tells_times(&worker.connect(&descriptor).await).await;
     worker.stop().await;
 }
 
@@ -220,6 +235,7 @@ async fn python_worker_returns_every_type_and_null_unchanged() {
         rows: rows.clone(),
         key_indices,
         state,
+        processing_time_us: None,
     });
     let changes = worker.connect(&descriptor).await.invoke(&call).await;
     let changes = changes.unwrap();

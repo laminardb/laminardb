@@ -35,6 +35,13 @@ of 0.47.0, which cannot read all of its state. The state continues.
   retention and another function can read them. A window over dead letters is refused, because they are
   not in event-time order. Several functions can read one source. A `DROP … CASCADE` that reaches a
   function needs a stopped pipeline. In a cluster a function still reads a source of its own.
+- Process functions: timers by the wall clock, in every mode. The timers in
+  `processing_time_timer_names` fire while no row arrives too, and those that came due while the
+  pipeline was stopped fire soon after it starts. `processing_time_us` in a call is the engine's clock.
+- Process functions: `state_ttl` removes the state and the timers of a key that long after its latest
+  row, by event time, in every mode. `process_expired_keys_total` counts such keys. A later version can
+  add, change or remove it and keeps the state, in a cluster after a full stop. See
+  [the guide](python/laminardb_process/README.md#state-that-expires).
 - Server and Helm chart: `source_sql` in `[[process_function]]`, and `sourceSql` in the chart, are
   optional when something else in the configuration defines the `source`.
 - `GET /api/v1/graph` and `LaminarDB::pipeline_topology` show the streams of process functions, with
@@ -69,16 +76,19 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Process functions: a checkpoint saves the rows that wait for due timers of their keys, in place of
   running those timers first. A long timer catch-up on a key with new rows no longer skips
   checkpoints (`timer_catch_up`), or makes a cluster recover. 0.47.0 reads the state that this release
-  writes, except while such rows wait: to go back to it, let a checkpoint complete after the catch-up
-  before you stop the pipeline.
-- Process functions: a manifest with named outputs, dead letters or added state columns has version 3,
-  which 0.47.0 does not read. Every other manifest keeps version 2 and its digest, and the worker
-  protocol is the same. On one node a later version can add, change or remove an output that nothing
-  reads. In a cluster, start the pipeline with a new checkpoint location for that.
-- Process functions, in Rust: `ProcessFunctionDescriptor` has `named_outputs`, `late_row_policy` and
-  `added_state_columns`, `ProcessChanges` has `named_outputs`, and `ProcessFunctionInfo` has
-  `side_output_names`. A function can be registered before its source is created.
-  `LaminarDB::process_function_bootstrap_sql` returns a statement for each output.
+  writes, except while such rows wait, and except that of a function with timers by the wall clock or a
+  `state_ttl`. To go back to it, let a checkpoint complete after the catch-up before you stop the
+  pipeline.
+- Process functions: a manifest with named outputs, dead letters, added state columns, timers by the
+  wall clock or a `state_ttl` has version 3, which 0.47.0 does not read. Every other manifest keeps
+  version 2 and its digest, and the worker protocol is the same. On one node a later version can add,
+  change or remove an output that nothing reads. In a cluster, start the pipeline with a new checkpoint
+  location for that.
+- Process functions, in Rust: `ProcessFunctionDescriptor` has `named_outputs`, `late_row_policy`,
+  `added_state_columns`, `processing_time_timer_names` and `state_ttl`, `ProcessChanges` has
+  `named_outputs`, `KeyedRows` and `DueTimers` have `processing_time_us`, `DueTimers` has
+  `watermark_us`, and `ProcessFunctionInfo` has `side_output_names`. A function can be registered before
+  its source is created. `LaminarDB::process_function_bootstrap_sql` returns a statement for each output.
 - Process functions: in every mode, state or rows that the engine cannot prepare for a call to a worker
   stop the pipeline, as they do with a native handler.
 - SQL: on one node, `CREATE` refuses a window with `EMIT ON WINDOW CLOSE` or `EMIT FINAL` over a column
@@ -88,6 +98,8 @@ of 0.47.0, which cannot read all of its state. The state continues.
   the window. A pipeline that has a checkpoint still starts with such a window and warns. See
   [the time column of a window](docs/SQL_REFERENCE.md#the-time-column-of-a-window).
 - A window that drops late rows reports it with a warning in the log, in every mode.
+- Process functions: a native function runs a timer catch-up without a pause of up to 100 ms between
+  its steps, in every mode.
 
 ### Removed
 
@@ -110,6 +122,9 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Cluster: a topology change that was committed but could not start for three minutes, because of a sink
   for example, comes back in one recovery once the cause is removed. Recovery could fail again and
   again because a checkpoint of the recovering cluster started before the recovery had finished.
+- A window, a join or an event-time timer that only an idle source held back goes on as soon as
+  `source_idle_timeout` has passed. Without another row it could wait for ever, for example a window
+  over a `UNION ALL` of two sources.
 - Process functions: a worker can return as many small output rows as `max_output_rows` and
   `max_output_bytes` allow. The limit of one message left out what names the activation of each row.
 - Kafka sink: a restart after a crash no longer waits for `transaction.timeout.ms`, 60 seconds by

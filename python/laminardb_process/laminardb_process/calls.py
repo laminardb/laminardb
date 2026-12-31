@@ -17,6 +17,9 @@ class KeyedRows:
     """For each input row, the row of its key in ``state``."""
     state: pa.RecordBatch
     """The state of each key before the call. All columns are null for a key without state."""
+    processing_time_us: int | None = None
+    """The engine's wall clock, in UTC microseconds. Set only for a function with
+    ``processing_time_timer_names``. A replay has another one."""
 
 
 @dataclass(frozen=True)
@@ -26,7 +29,21 @@ class DueTimers:
     keys: pa.StringArray
     names: pa.StringArray
     times: pa.TimestampArray
+    """The time that each timer was set to, on its own clock."""
     state: pa.RecordBatch
+    processing_time_us: int | None = None
+    """As in :class:`KeyedRows`."""
+    watermark_us: int | None = None
+    """The watermark, when these are processing-time timers. ``None`` for event-time timers. One call has
+    timers of one clock."""
+
+    @property
+    def event_times(self) -> pa.TimestampArray:
+        """The event time of each timer, before which its output may not be: its own time, or the
+        watermark for a processing-time timer."""
+        if self.watermark_us is None:
+            return self.times
+        return pa.array([self.watermark_us] * len(self.times), pa.timestamp("us"))
 
 
 @dataclass(frozen=True)

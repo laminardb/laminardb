@@ -19,9 +19,10 @@
 //! totals: they count the rows from before the change too.
 //!
 //! Exactly-once, the topic must also hold the addition of every row and every tick once only, and a
-//! second leader is frozen while it publishes a checkpoint. There the function has two more outputs,
-//! each with its own topic: one for samples of the rows, and one for the dead letters of rows that
-//! the handler refuses and of late rows. Both topics must hold each of their rows once only.
+//! second leader is frozen while it publishes a checkpoint. There the function has three more
+//! outputs, each with its own topic: samples of the rows, the dead letters of rows that the handler
+//! refuses and of late rows, and reports of the totals by a timer of the wall clock. The topics must
+//! hold each of their rows once only, and the last total of each account must be reported.
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
@@ -102,15 +103,24 @@ from laminardb_process import ActivationRows, Changes, DueTimers, RecordError, T
 
 ONE_ROW = 1 << 40
 TICK_US = 1_000_000
+REPORT_US = 500_000
 OUTPUT = pa.schema([
     pa.field("account", pa.utf8(), nullable=False),
     pa.field("total", pa.int64(), nullable=False),
     pa.field("ticked", pa.bool_(), nullable=False),
     pa.field("ts", pa.timestamp("us"), nullable=False),
 ])
+REPORTS = pa.schema([
+    pa.field("account", pa.utf8(), nullable=False),
+    pa.field("id", pa.int64(), nullable=False),
+    pa.field("ts", pa.timestamp("us"), nullable=False),
+])
 
 
 def handle(call):
+    if isinstance(call, DueTimers) and call.names[0].as_py() == "report":
+        reports = [call.keys, call.state.column("total"), call.event_times]
+        return Changes(named_outputs={"reports": ActivationRows(pa.record_batch(reports, schema=REPORTS))})
     if isinstance(call, DueTimers):
         times = call.times.cast(pa.int64()).to_pylist()
         return Changes(output=_publish(call.keys, call.state.column("total"), True, call.times),
@@ -127,6 +137,8 @@ def handle(call):
             samples.append(row)
         if totals_by_account[account] is None:
             timers.append(_next_tick(row, at_us))
+        if HAS_SIDE_OUTPUTS:
+            timers.append(TimerChange(row, "report", (call.processing_time_us // REPORT_US + 1) * REPORT_US))
         totals_by_account[account] = (totals_by_account[account] or 0) + ONE_ROW + id
         added.append(row)
         totals.append(totals_by_account[account])
@@ -217,7 +229,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     kafka_create_topic(&topics.brokers, &topics.input, topics.input_partitions);
     let mut outputs = vec![topics.output.clone(), topics.gained()];
     if topics.has_side_outputs() {
-        outputs.extend([topics.samples(), topics.dead_letters()]);
+        outputs.extend([topics.samples(), topics.dead_letters(), topics.reports()]);
     }
     for output in &outputs {
         kafka_create_topic(&topics.brokers, output, OUTPUT_PARTITIONS);
@@ -878,6 +890,10 @@ impl Topics {
         format!("{}-dead-letters", self.output)
     }
 
+    fn reports(&self) -> String {
+        format!("{}-reports", self.output)
+    }
+
     /// The sinks of one checkpoint do not commit at the same moment, so these topics can be behind
     /// the ticks.
     fn require_side_outputs_once(&self, written: &Written, window: Duration) {
@@ -896,21 +912,37 @@ impl Topics {
         ] {
             let mut rows = Vec::new();
             wait_for(&format!("every row of {topic}"), window, || {
-                rows = self.sorted_rows(&topic);
+                rows = self.sorted_rows(&topic, "dead_letter_reason");
                 rows.len() >= expected.len()
             });
             assert!(rows == expected, "{topic} must hold each row once");
             eprintln!("soak: {topic} holds each of its {} rows once", rows.len());
         }
+
+        let topic = self.reports();
+        let mut reports = Vec::new();
+        wait_for("a report of every last total", window, || {
+            reports = self.sorted_rows(&topic, "account");
+            let mut last_totals = written.totals.iter();
+            last_totals.all(|(account, &total)| {
+                let report = (account.clone(), total);
+                reports.binary_search(&report).is_ok()
+            })
+        });
+        assert!(
+            reports.windows(2).all(|pair| pair[0] < pair[1]),
+            "{topic} must hold each total once"
+        );
+        eprintln!("soak: {topic} holds {} totals, each once", reports.len());
     }
 
-    /// The reason and the id of each row of a side output.
-    fn sorted_rows(&self, topic: &str) -> Vec<(String, i64)> {
+    /// The text in `column` and the id of each row of a side output.
+    fn sorted_rows(&self, topic: &str, column: &str) -> Vec<(String, i64)> {
         let mut rows = Vec::new();
         read_output(&self.brokers, topic, &AtomicBool::new(true), |payload| {
             let row: serde_json::Value = serde_json::from_slice(payload).expect("a JSON row");
-            let reason = row["dead_letter_reason"].as_str().unwrap_or("sample");
-            rows.push((reason.to_owned(), row["id"].as_i64().expect("an id")));
+            let text = row[column].as_str().unwrap_or("sample");
+            rows.push((text.to_owned(), row["id"].as_i64().expect("an id")));
         });
         rows.sort_unstable();
         rows
@@ -958,17 +990,24 @@ fn write_handler(
             .map(ToString::to_string)
             .collect(),
         timer_names: vec!["tick".into()],
+        processing_time_timer_names: Vec::new(),
+        state_ttl: None,
         limits: ProcessFunctionLimits::default(),
         named_outputs: Vec::new(),
         record_error_policy: RecordErrorPolicy::Fail,
         late_row_policy: LateRowPolicy::Drop,
     };
     if topics.has_side_outputs() {
-        descriptor.named_outputs.push(NamedOutput {
-            name: "samples".into(),
-            schema: Arc::clone(&descriptor.input_schema),
-            event_time_column: "ts".into(),
-        });
+        descriptor.named_outputs = ["samples", "reports"]
+            .map(|name| NamedOutput {
+                name: name.into(),
+                schema: Arc::clone(&descriptor.input_schema),
+                event_time_column: "ts".into(),
+            })
+            .into();
+        descriptor.processing_time_timer_names.push("report".into());
+        // Longer than the soak, so a total that is lost to it is an error.
+        descriptor.state_ttl = Some(Duration::from_secs(24 * 60 * 60));
         descriptor.record_error_policy = RecordErrorPolicy::DeadLetter;
         descriptor.late_row_policy = LateRowPolicy::DeadLetter;
     }
@@ -1010,6 +1049,7 @@ topic = "{topic}"
     let mut sinks = sink(SINK, "account_ticks", output);
     if topics.has_side_outputs() {
         sinks += &sink("samples_out", "account_ticks_samples", &topics.samples());
+        sinks += &sink("reports_out", "account_ticks_reports", &topics.reports());
         sinks += &sink(
             "dead_letters_out",
             "account_ticks_dead_letter",

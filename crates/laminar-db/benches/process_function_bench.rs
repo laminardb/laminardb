@@ -73,7 +73,7 @@ impl NativeProcessFunction for RunningTotal {
     }
 }
 
-/// Every key has one timer, which fires each second and publishes a row.
+/// Every key has one timer, which fires each second of its clock and publishes a row.
 #[cfg(feature = "benchmark-internals")]
 struct Ticks;
 
@@ -110,7 +110,7 @@ impl NativeProcessFunction for Ticks {
                     vec![
                         Arc::new(call.keys.clone()),
                         Arc::new(Int64Array::from(vec![0; call.state.num_rows()])),
-                        Arc::new(call.times.clone()),
+                        Arc::new(call.event_times()),
                     ],
                 )
                 .map_err(|error| DbError::InvalidOperation(error.to_string()))?;
@@ -170,6 +170,8 @@ fn running_total_descriptor(input_schema: Arc<Schema>) -> ProcessFunctionDescrip
         state_schema: state_schema(),
         added_state_columns: Vec::new(),
         timer_names: Vec::new(),
+        processing_time_timer_names: Vec::new(),
+        state_ttl: None,
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,
         late_row_policy: LateRowPolicy::Drop,
@@ -447,24 +449,32 @@ fn native_operator_timers(criterion: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    for (name, keys) in [
-        ("native_operator_one_timer", 1),
-        ("native_operator_64_timers", 64),
+    for (name, keys, is_by_clock) in [
+        ("native_operator_one_timer", 1, false),
+        ("native_operator_64_timers", 64, false),
+        // The timers are set to 1970, so they are always due.
+        ("native_operator_one_processing_timer", 1, true),
+        ("native_operator_64_processing_timers", 64, true),
     ] {
+        let mut descriptor = running_total_descriptor(input_schema());
+        if is_by_clock {
+            descriptor.processing_time_timer_names = vec![Ticks::TIMER.into()];
+            descriptor.limits.max_timer_callbacks_per_step = keys;
+        } else {
+            descriptor.timer_names = vec![Ticks::TIMER.into()];
+        }
         let mut fixture = runtime
             .block_on(NativeProcessBenchmark::new(
-                ProcessFunctionDescriptor {
-                    timer_names: vec![Ticks::TIMER.into()],
-                    ..running_total_descriptor(input_schema())
-                },
+                descriptor,
                 Arc::new(Ticks),
                 NativeProcessBenchmarkMode::Local,
             ))
             .unwrap();
         let rows = input_rows(&input_schema(), keys, keys);
         runtime.block_on(fixture.step(&rows)).unwrap();
-        // The rows are of the first second.
+        // The rows are of the first second. No timer by the clock fires before the first watermark.
         let mut watermark_ms = 1_000;
+        runtime.block_on(fixture.advance(watermark_ms)).unwrap();
         criterion.bench_function(name, |bench| {
             bench.iter(|| {
                 watermark_ms += Ticks::INTERVAL_US / 1_000;
@@ -477,6 +487,118 @@ fn native_operator_timers(criterion: &mut Criterion) {
             });
         });
     }
+}
+
+/// Each iteration fires the due timer of every key before the key's row.
+#[cfg(feature = "benchmark-internals")]
+fn native_operator_timers_before_rows(criterion: &mut Criterion) {
+    use laminar_db::process_function::benchmark::{
+        NativeProcessBenchmark, NativeProcessBenchmarkMode,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut descriptor = running_total_descriptor(input_schema());
+    descriptor.processing_time_timer_names = vec![Ticks::TIMER.into()];
+    descriptor.limits.max_timer_callbacks_per_step = 1;
+    let fixture = NativeProcessBenchmark::new(
+        descriptor,
+        Arc::new(Ticks),
+        NativeProcessBenchmarkMode::Local,
+    );
+    let mut fixture = runtime.block_on(fixture).unwrap();
+    let rows = input_rows(&input_schema(), 64, 64);
+    runtime.block_on(fixture.step(&rows)).unwrap();
+    runtime.block_on(fixture.advance(0)).unwrap();
+    criterion.bench_function("native_operator_64_rows_after_due_timers", |bench| {
+        bench.iter(|| {
+            let output = runtime.block_on(fixture.step(black_box(&rows))).unwrap();
+            // One timer more fires after the rows.
+            assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 65);
+            black_box(output)
+        });
+    });
+}
+
+/// One row for each of `keys`, all at one event time.
+#[cfg(feature = "benchmark-internals")]
+fn rows_of_keys(keys: std::ops::Range<usize>, at_ms: i64) -> RecordBatch {
+    let row_count = keys.len();
+    let accounts = keys.map(|key| format!("account-{key}"));
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from_iter_values(accounts)),
+        Arc::new(Int64Array::from(vec![1; row_count])),
+        Arc::new(TimestampMicrosecondArray::from(vec![
+            at_ms * 1_000;
+            row_count
+        ])),
+    ];
+    RecordBatch::try_new(input_schema(), columns).unwrap()
+}
+
+#[cfg(feature = "benchmark-internals")]
+fn native_operator_expiry(criterion: &mut Criterion) {
+    use criterion::BatchSize::PerIteration;
+    use laminar_db::process_function::benchmark::{
+        NativeProcessBenchmark, NativeProcessBenchmarkMode,
+    };
+    const TTL_MS: i64 = 10;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let start = || {
+        let descriptor = ProcessFunctionDescriptor {
+            state_ttl: Some(std::time::Duration::from_millis(TTL_MS.unsigned_abs())),
+            ..running_total_descriptor(input_schema())
+        };
+        let handler = Arc::new(RunningTotal::new());
+        let mode = NativeProcessBenchmarkMode::Local;
+        runtime
+            .block_on(NativeProcessBenchmark::new(descriptor, handler, mode))
+            .unwrap()
+    };
+
+    let mut fixture = start();
+    let mut steps = 0..;
+    criterion.bench_function("native_operator_64_keys_expire_as_64_arrive", |bench| {
+        bench.iter_batched(
+            || {
+                let step = steps.next().unwrap();
+                let at_ms = i64::try_from(step).unwrap();
+                (at_ms, rows_of_keys(step * 64..(step + 1) * 64, at_ms))
+            },
+            |(at_ms, rows)| {
+                runtime.block_on(async {
+                    let output = fixture.step(&rows).await.unwrap();
+                    fixture.advance(at_ms).await.unwrap();
+                    black_box(output)
+                })
+            },
+            PerIteration,
+        );
+    });
+
+    // Removes keys until the function is half full. Each later step takes a share of the rest.
+    let keys = ProcessFunctionLimits::default().max_keys;
+    let rows = input_rows(&input_schema(), keys, keys);
+    criterion.bench_function("native_operator_100k_keys_expire", |bench| {
+        bench.iter_batched(
+            || {
+                let mut fixture = start();
+                for first in (0..keys).step_by(4_000) {
+                    let rows = rows.slice(first, 4_000);
+                    runtime.block_on(fixture.step(&rows)).unwrap();
+                }
+                fixture
+            },
+            |mut fixture| {
+                // The rows are of the first second.
+                black_box(runtime.block_on(fixture.advance(1_000 + TTL_MS)).unwrap());
+                fixture
+            },
+            PerIteration,
+        );
+    });
 }
 
 fn native_handler_only(criterion: &mut Criterion) {
@@ -495,6 +617,7 @@ fn native_handler_only(criterion: &mut Criterion) {
             rows: input_rows(&schema, row_count, row_count),
             key_indices: (0..).take(row_count).collect(),
             state,
+            processing_time_us: None,
         });
         criterion.bench_function(name, |bench| {
             bench.iter(|| black_box(handler.invoke(black_box(&call)).unwrap()))
@@ -512,6 +635,12 @@ fn native_operator_routing(_: &mut Criterion) {}
 fn native_operator_timers(_: &mut Criterion) {}
 
 #[cfg(not(feature = "benchmark-internals"))]
+fn native_operator_timers_before_rows(_: &mut Criterion) {}
+
+#[cfg(not(feature = "benchmark-internals"))]
+fn native_operator_expiry(_: &mut Criterion) {}
+
+#[cfg(not(feature = "benchmark-internals"))]
 fn native_operator_checkpoint(_: &mut Criterion) {}
 
 criterion_group!(
@@ -521,6 +650,8 @@ criterion_group!(
     native_handler_only,
     native_operator_routing,
     native_operator_timers,
+    native_operator_timers_before_rows,
+    native_operator_expiry,
     native_operator_checkpoint,
     python_end_to_end,
     native_idle_named_outputs,

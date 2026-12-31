@@ -1,6 +1,7 @@
 """The harness holds a function to the engine's rules."""
 
 import unittest
+from datetime import timedelta
 
 import pyarrow as pa
 from laminardb_process import (
@@ -47,6 +48,24 @@ class Scripted(ProcessFunction):
         self.calls.append(call)
         answer = self.answers[type(call)]
         return answer(call) if callable(answer) else answer or Changes()
+
+
+class ByClock(Scripted):
+    processing_time_timer_names = ("retry",)
+
+
+class Expiring(ByClock):
+    """Counts the rows of each key, and forgets a key after 10 µs without one."""
+
+    state_ttl = timedelta(microseconds=10)
+
+    def process_rows(self, call):
+        counts = [count or 0 for count in call.state.column("seen").to_pylist()]
+        key_indices = call.key_indices.to_pylist()
+        for key in key_indices:
+            counts[key] += 1
+        first_rows = [key_indices.index(key) for key in range(len(counts))]
+        return Changes(state=ActivationRows(seen(*counts), first_rows), timers=self.answer(call).timers)
 
 
 class Sorted(Scripted):
@@ -220,7 +239,7 @@ class HarnessTests(unittest.TestCase):
             (Changes(output=ActivationRows(pa.record_batch([pa.nulls(1, pa.utf8()), output(("a", 5)).column("ts")],
                                                            schema=ROWS), [0])), "'key' has a null"),
             (Changes(output=ActivationRows(output(("a", 4)), [0])), "older than its activation"),
-            (Changes(timers=[TimerChange(0, "wake", 9)]), "'wake' is not one of timer_names"),
+            (Changes(timers=[TimerChange(0, "wake", 9)]), "timer 'wake' is not declared"),
             (Changes(state=ActivationRows(seen(1), [1]), errors=[error]), "comes together with"),
             (Changes(timers=[TimerChange(1, "flush", 9)], errors=[error]), "comes together with"),
             (Changes(state=ActivationRows(seen(1, 1))), "max_keys"),
@@ -246,6 +265,76 @@ class HarnessTests(unittest.TestCase):
         harness.process_rows(rows(("a", 1)))
         with self.assertRaisesRegex(ValueError, "not later than the timer that set it"):
             harness.advance_watermark(10)
+
+    def test_a_timer_of_the_wall_clock_fires_while_no_row_arrives(self):
+        function = ByClock(
+            on_rows=Changes(timers=[TimerChange(0, "retry", 50)]),
+            on_timers=lambda call: Changes(output=ActivationRows(
+                pa.record_batch([call.keys, call.event_times], schema=ROWS))))
+        harness = ProcessHarness(function)
+        harness.process_rows(rows(("a", 7)))
+        self.assertEqual(harness.advance_clock(60).num_rows, 0)
+        fired = harness.advance_watermark(7)
+        self.assertEqual(fired.to_batches(), [output(("a", 7))])
+        of_rows, of_timers = function.calls
+        self.assertEqual((of_rows.processing_time_us, of_timers.processing_time_us), (0, 60))
+        self.assertEqual(of_timers.times.cast(pa.int64()).to_pylist(), [50])
+        self.assertEqual(of_timers.watermark_us, 7)
+
+    def test_a_timer_may_be_earlier_than_the_one_of_the_other_clock_that_set_it(self):
+        function = ByClock(on_rows=Changes(timers=[TimerChange(0, "flush", 10)]))
+        function.answers[DueTimers] = lambda call: Changes(timers={
+            "flush": [TimerChange(0, "retry", 3)],
+            "retry": [TimerChange(0, "expire", 4)],
+        }.get(call.names[0].as_py(), []))
+        harness = ProcessHarness(function)
+        harness.process_rows(rows(("a", 1)))
+        harness.advance_watermark(20)
+        self.assertEqual(harness.timers("a"), {"retry": 3})
+        harness.advance_clock(3)
+        fired = [(call.names[0].as_py(), call.times.cast(pa.int64())[0].as_py()) for call in function.calls[1:]]
+        self.assertEqual(fired, [("flush", 10), ("retry", 3), ("expire", 20)])
+
+    def test_no_row_puts_off_a_due_timer_of_the_wall_clock(self):
+        class OneRowACall(Expiring):
+            limits = Limits(max_batch_rows=1)
+
+        # Each row sets the timer again: the first to a time that has come, the others to a later one.
+        # The last row also expires the key.
+        function = OneRowACall(on_rows=lambda call: Changes(timers=[
+            TimerChange(0, "retry", 0 if len(function.calls) == 1 else 10)]))
+        harness = ProcessHarness(function)
+        harness.advance_watermark(0)
+        harness.process_rows(rows(("a", 1), ("b", 2), ("a", 30)))
+        self.assertEqual([type(call) for call in function.calls], [KeyedRows, KeyedRows, DueTimers, KeyedRows])
+        self.assertEqual(function.calls[2].keys.to_pylist(), ["a"])
+        self.assertEqual((harness.timers("a"), harness.expired_keys), ({"retry": 10}, 1))
+
+    def test_a_row_decides_whether_the_state_of_its_key_has_expired(self):
+        for watermark_us in (5, 12):
+            with self.subTest(watermark_us=watermark_us):
+                harness = ProcessHarness(Expiring())
+                harness.process_rows(rows(("a", 1), ("b", 3)))
+                harness.advance_watermark(watermark_us)
+                harness.process_rows(rows(("a", 12), ("b", 12), ("b", 14)))
+                self.assertEqual((harness.state("a"), harness.state("b")), ({"seen": 1}, {"seen": 3}))
+
+    def test_a_key_expires_between_the_rows_of_one_batch(self):
+        function = Expiring()
+        harness = ProcessHarness(function)
+        harness.process_rows(rows(("a", 1), ("a", 5), ("a", 3), ("a", 14), ("a", 24), ("b", 1)))
+        self.assertEqual([call.rows.num_rows for call in function.calls], [4, 2])
+        self.assertEqual((harness.state("a"), harness.expired_keys), ({"seen": 1}, 1))
+
+    def test_an_event_timer_until_the_expiry_still_finds_the_state(self):
+        function = Expiring(
+            on_rows=Changes(timers=[TimerChange(0, "flush", 11), TimerChange(0, "expire", 12)]))
+        harness = ProcessHarness(function)
+        harness.process_rows(rows(("a", 1)))
+        harness.advance_watermark(30)
+        self.assertEqual([(call.names.to_pylist(), call.state) for call in function.calls[1:]], [(["flush"], seen(1))])
+        self.assertIsNone(harness.state("a"))
+        self.assertEqual((harness.timers("a"), harness.expired_keys), ({}, 1))
 
 
 if __name__ == "__main__":

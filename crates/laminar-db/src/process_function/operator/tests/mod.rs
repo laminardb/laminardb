@@ -1,7 +1,10 @@
 //! One operator behaves the same with a native handler and with a worker.
 
+mod expiry;
 mod named_outputs;
+mod processing_time;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +12,8 @@ use arrow::array::{Int64Array, RecordBatch};
 use arrow::compute::concat_batches;
 use prometheus::IntCounter;
 
-use super::{DroppedInputCounters, ProcessFunctionOperator};
+use super::timers::due_timers;
+use super::{FunctionCounters, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator_graph::{GraphExecutionMode, GraphOperator, InputFrontier, OperatorCheckpoint};
 use crate::process_function::each_activation::{Activation, EachActivation, Proposal};
@@ -63,22 +67,23 @@ fn ticking_descriptor(limits: ProcessFunctionLimits) -> ProcessFunctionDescripto
     }
 }
 
-pub(in crate::process_function::operator) fn count_dropped_input(
+pub(in crate::process_function::operator) fn install_counters(
     operator: &mut ProcessFunctionOperator,
-) -> DroppedInputCounters {
-    let dropped = DroppedInputCounters {
+) -> FunctionCounters {
+    let counters = FunctionCounters {
         late_rows: IntCounter::new("late_rows", "late rows").unwrap(),
         skipped_records: IntCounter::new("skipped_records", "skipped records").unwrap(),
+        expired_keys: IntCounter::new("expired_keys", "expired keys").unwrap(),
     };
-    operator.set_dropped_input_counters(dropped.clone());
-    dropped
+    operator.set_counters(counters.clone());
+    counters
 }
 
 /// An operator under test. A worker, when there is one, stops with the test's runtime.
 struct Subject {
     runtime: &'static str,
     operator: ProcessFunctionOperator,
-    dropped: DroppedInputCounters,
+    counters: FunctionCounters,
     published_ms: i64,
     /// What the operator wrote to each named output, then to the dead letters.
     side_output: Vec<Vec<RecordBatch>>,
@@ -86,12 +91,12 @@ struct Subject {
 
 impl Subject {
     fn new(runtime: &'static str, mut operator: ProcessFunctionOperator) -> Self {
-        let dropped = count_dropped_input(&mut operator);
+        let counters = install_counters(&mut operator);
         let output_count = operator.descriptor.side_outputs("").count();
         Self {
             runtime,
             operator,
-            dropped,
+            counters,
             published_ms: i64::MIN,
             side_output: vec![Vec::new(); output_count],
         }
@@ -101,9 +106,8 @@ impl Subject {
     async fn step(
         &mut self,
         batches: Vec<RecordBatch>,
-        watermark_ms: i64,
+        frontier: InputFrontier,
     ) -> Result<Vec<RecordBatch>, DbError> {
-        let frontier = active(watermark_ms);
         let output = self
             .operator
             .process_with_frontiers(&[batches], &[frontier])
@@ -167,16 +171,20 @@ impl Subject {
         )
     }
 
-    /// Deliver input, then step until neither input nor a due timer is left.
-    async fn deliver(
+    /// Step with this input, then without any until `is_done`. The operator keeps the mode afterwards,
+    /// as in the graph.
+    async fn step_until(
         &mut self,
+        mode: GraphExecutionMode,
         batches: Vec<RecordBatch>,
-        watermark_ms: i64,
+        frontier: InputFrontier,
+        is_done: impl Fn(&ProcessFunctionOperator) -> bool,
     ) -> Result<Vec<RecordBatch>, DbError> {
-        let mut output = self.step(batches, watermark_ms).await?;
+        self.operator.set_execution_mode(mode);
+        let mut output = self.step(batches, frontier).await?;
         tokio::time::timeout(STEP_DEADLINE, async {
-            while !self.operator.wants_input() {
-                output.extend(self.step(Vec::new(), watermark_ms).await?);
+            while !is_done(&self.operator) {
+                output.extend(self.step(Vec::new(), frontier).await?);
                 tokio::task::yield_now().await;
             }
             Ok(output)
@@ -185,37 +193,140 @@ impl Subject {
         .unwrap()
     }
 
+    /// Deliver input, then step until neither input nor a due timer is left.
+    async fn deliver(
+        &mut self,
+        batches: Vec<RecordBatch>,
+        watermark_ms: i64,
+    ) -> Result<Vec<RecordBatch>, DbError> {
+        self.step_until(
+            GraphExecutionMode::Normal,
+            batches,
+            active(watermark_ms),
+            ProcessFunctionOperator::wants_input,
+        )
+        .await
+    }
+
+    async fn deliver_before_watermark(&mut self, rows: RecordBatch) -> Vec<RecordBatch> {
+        let no_watermark = InputFrontier::default();
+        self.step_until(
+            GraphExecutionMode::Normal,
+            vec![rows],
+            no_watermark,
+            ProcessFunctionOperator::wants_input,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Step until nothing is left to do at this watermark and this time.
+    async fn settle(&mut self, watermark_ms: i64) -> Vec<RecordBatch> {
+        let settled = self.step_until(
+            GraphExecutionMode::Normal,
+            Vec::new(),
+            active(watermark_ms),
+            is_settled,
+        );
+        settled.await.unwrap()
+    }
+
     /// Deliver input, then step as a checkpoint's drain does.
     async fn drain(&mut self, batches: Vec<RecordBatch>, watermark_ms: i64) -> Vec<RecordBatch> {
-        self.operator
-            .set_execution_mode(GraphExecutionMode::CheckpointDrain);
-        let mut output = self.step(batches, watermark_ms).await.unwrap();
-        tokio::time::timeout(STEP_DEADLINE, async {
-            while self.operator.checkpoint_drain_pending() {
-                output.extend(self.step(Vec::new(), watermark_ms).await.unwrap());
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        self.operator.set_execution_mode(GraphExecutionMode::Normal);
-        output
+        let drained = self.step_until(
+            GraphExecutionMode::CheckpointDrain,
+            batches,
+            active(watermark_ms),
+            |operator| !operator.checkpoint_drain_pending(),
+        );
+        drained.await.unwrap()
+    }
+
+    /// The frame of each vnode.
+    fn capture_vnodes(&mut self) -> Vec<(u32, Vec<u8>)> {
+        let captured = self
+            .operator
+            .checkpoint_vnodes(&[0, 1, 2, 3], 4, u64::MAX)
+            .unwrap()
+            .unwrap();
+        let frames = captured.into_iter().map(|captured| {
+            let frame = captured.state.unwrap();
+            let frame = frame.materialize(&mut 0, u64::MAX).unwrap();
+            (captured.vnode, frame.to_vec())
+        });
+        frames.collect()
     }
 
     /// Continue another subject's state.
     fn restore(&mut self, from: &mut Self) {
         let OperatorCheckpoint { data } = from.operator.checkpoint().unwrap().unwrap();
         self.operator.restore(OperatorCheckpoint { data }).unwrap();
-        let vnodes = from
-            .operator
-            .checkpoint_vnodes(&[0, 1, 2, 3], 4, u64::MAX)
-            .unwrap()
-            .unwrap();
-        for vnode in vnodes {
-            let frame = vnode.state.unwrap().materialize(&mut 0, u64::MAX).unwrap();
-            self.operator.restore_vnode(vnode.vnode, 4, &frame).unwrap();
+        for (vnode, frame) in from.capture_vnodes() {
+            self.operator.restore_vnode(vnode, 4, &frame).unwrap();
         }
     }
+}
+
+fn is_settled(operator: &ProcessFunctionOperator) -> bool {
+    operator.wants_input() && !operator.deferred_work_is_runnable()
+}
+
+/// Counts the rows of each key and writes the count at every activation. The test picks the timers.
+struct Counting(fn(&Activation) -> Vec<(&'static str, TimerOperation)>);
+
+impl EachActivation for Counting {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let is_row = activation.amount.is_some();
+        let count = activation.state.unwrap_or(0) + i64::from(is_row);
+        let kind = activation.timer.as_ref().map_or("row", |timer| &timer.name);
+        let (key, at_us) = (&activation.key, activation.event_time_us);
+        Ok(Proposal {
+            output: vec![output_row(key, kind, count, false, at_us)],
+            state: is_row.then_some(Some(count)),
+            timers: self.0(activation),
+            ..Proposal::default()
+        })
+    }
+}
+
+fn set(name: &'static str, at_us: i64) -> (&'static str, TimerOperation) {
+    (name, TimerOperation::Set { at_us })
+}
+
+/// What wrote each output row, with the key, its count and the time.
+fn counted(output: &[RecordBatch]) -> Vec<(String, String, i64, i64)> {
+    let rows = activity_rows(output).into_iter();
+    rows.map(|(key, kind, count, _, at_us)| (key, kind, count, at_us))
+        .collect()
+}
+
+/// The indexes and the counts of an operator are those that its keys call for.
+fn assert_consistent(subject: &Subject) {
+    let operator = &subject.operator;
+    let (mut timers, mut checks) = (BTreeSet::new(), BTreeSet::new());
+    let (mut bytes, mut key_count, mut timer_count) = (0, 0, 0);
+    for (key, state) in operator.vnodes.iter().flat_map(|keys| &keys.state) {
+        assert!(!state.is_empty(), "{}", subject.runtime);
+        timers.extend(due_timers(key, &state.timers));
+        checks.extend(state.expiry.map(|expiry| expiry.check(key.clone())));
+        bytes += operator.charged_bytes(key, &state.value, &state.timers);
+        key_count += 1;
+        timer_count += state.timers.len();
+    }
+    assert_eq!(
+        (&operator.timers, &operator.expiry_checks),
+        (&timers, &checks)
+    );
+    assert_eq!(
+        (
+            operator.state_bytes,
+            operator.key_count,
+            operator.timer_count
+        ),
+        (bytes, key_count, timer_count),
+        "{}",
+        subject.runtime
+    );
 }
 
 const STEP_DEADLINE: Duration = Duration::from_secs(5);
@@ -396,7 +507,7 @@ async fn rows_behind_the_watermark_are_dropped_and_counted() {
             "{}",
             subject.runtime
         );
-        assert_eq!(subject.dropped.late_rows.get(), 2, "{}", subject.runtime);
+        assert_eq!(subject.counters.late_rows.get(), 2, "{}", subject.runtime);
         assert_eq!(subject.operator.key_count, 1);
     }
 }
@@ -564,7 +675,7 @@ async fn a_drain_applies_rows_at_once_but_those_behind_due_timers() {
             );
             assert_eq!(counts_of(&output, "quiet"), []);
             assert_eq!(continued.operator.waiting_bytes, 0);
-            assert_eq!(continued.dropped.late_rows.get(), 0);
+            assert_eq!(continued.counters.late_rows.get(), 0);
             assert_eq!(
                 continued.operator.output_frontier(active(6_500)),
                 active(6_500)
@@ -630,8 +741,10 @@ async fn the_output_watermark_moves_on_while_later_rows_wait() {
             assert!(subject.drain(row, watermark_ms).await.is_empty());
         }
         let mut published = Vec::new();
+        let operator = &mut subject.operator;
+        operator.set_execution_mode(GraphExecutionMode::Normal);
         while !subject.operator.wants_input() {
-            subject.step(Vec::new(), 4_500).await.unwrap();
+            subject.step(Vec::new(), active(4_500)).await.unwrap();
             published.push(subject.published_ms);
             tokio::task::yield_now().await;
         }
@@ -673,7 +786,7 @@ async fn a_row_that_waits_overtakes_no_timer_of_the_watermarks_before_it() {
                 drained.runtime
             );
         }
-        assert_eq!(drained.dropped.late_rows.get(), 0);
+        assert_eq!(drained.counters.late_rows.get(), 0);
     }
 }
 
@@ -797,7 +910,6 @@ async fn a_drain_takes_no_input_above_a_quarter_of_the_free_budget_and_no_cut_ab
         let row = vec![input_batch(&[("late", 0, 5_600_000)])];
         assert!(subject.drain(row, 5_500).await.is_empty());
         let operator = &mut subject.operator;
-        operator.set_execution_mode(GraphExecutionMode::CheckpointDrain);
         let (state, waiting) = (operator.state_bytes, operator.waiting_bytes);
         for (free, takes_input, may_cut) in [
             (3 * waiting, true, true),
@@ -943,14 +1055,14 @@ async fn a_skipped_record_changes_nothing_and_is_counted() {
         let rows = [("a", 5, 0), ("b", -1, 0), ("a", -2, 0), ("a", 1, 0)];
         let output = subject.deliver(vec![input_batch(&rows)], 0).await.unwrap();
         assert_eq!(totals(&output), [5, 6], "{}", subject.runtime);
-        assert_eq!(subject.dropped.skipped_records.get(), 2);
+        assert_eq!(subject.counters.skipped_records.get(), 2);
         assert_eq!(subject.operator.key_count, 1, "{}", subject.runtime);
         assert_eq!(subject.operator.timer_count, 1, "{}", subject.runtime);
 
         // A tick that fails is used up, or it would fire again in every step.
         let output = subject.deliver(Vec::new(), 1_000).await.unwrap();
         assert!(output.is_empty(), "{}", subject.runtime);
-        assert_eq!(subject.dropped.skipped_records.get(), 3);
+        assert_eq!(subject.counters.skipped_records.get(), 3);
         assert_eq!(subject.operator.timer_count, 0, "{}", subject.runtime);
         let rows = [("a", 1, SECOND_US)];
         let output = subject
@@ -1006,7 +1118,7 @@ async fn a_record_error_that_also_changes_state_is_an_invalid_response() {
                 "{}: {error}",
                 subject.runtime
             );
-            assert_eq!(subject.dropped.skipped_records.get(), 0);
+            assert_eq!(subject.counters.skipped_records.get(), 0);
         }
     }
 }

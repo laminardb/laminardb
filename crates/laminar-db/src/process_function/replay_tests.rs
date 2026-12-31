@@ -18,6 +18,7 @@ use laminar_connectors::registry::ConnectorRegistry;
 
 use super::each_activation::{Activation, EachActivation, Proposal};
 use super::named_output_tests::{letters, subscribe, Letter};
+use super::state_column_tests::run_version;
 use super::tests::{
     descriptor, input_batch, received_rows, rename_state, wait_for_fault, wait_until, SlowTicks,
     TICK_US,
@@ -456,6 +457,32 @@ async fn a_changed_handler_continues_the_committed_state() {
     probe.available.store(2, Ordering::Release);
     assert_eq!(next_total(&mut portal).await, 160);
     second.shutdown().await.unwrap();
+}
+
+/// A key counts from its latest row, or from the checkpoint when that was taken without a TTL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ttl_is_added_changed_and_removed_over_the_committed_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let runs = [
+        (None, ("a", 1, 100_000), 1),
+        (Some(10), ("a", 2, 109_000), 3),
+        (Some(20), ("a", 4, 120_000), 7),
+        (Some(10), ("a", 8, 130_000), 8),
+        (None, ("a", 16, 900_000), 24),
+    ];
+    let batches = runs.iter().map(|(_, row, _)| input_batch(&[*row]));
+    let probe = Arc::new(Probe::with_batches(
+        SourceConsistency::Replayable,
+        batches.collect(),
+    ));
+    for (run, (ttl_ms, _, total)) in (1..).zip(runs) {
+        let version = ProcessFunctionDescriptor {
+            state_ttl: ttl_ms.map(Duration::from_millis),
+            ..binding()
+        };
+        let totals = run_version(directory.path(), &probe, version, run, 1).await;
+        assert_eq!(totals.unwrap(), [total], "run {run}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

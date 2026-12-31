@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x14process_worker.proto\x12\x12laminar.process.v2\"\'\n\x0c\x43heckRequest\x12\x17\n\x0fmanifest_sha256\x18\x01 \x01(\x0c\"\x0c\n\nCheckReply\"\x86\x01\n\x04\x43\x61ll\x12\x17\n\x0fmanifest_sha256\x18\x01 \x01(\x0c\x12-\n\x04rows\x18\x02 \x01(\x0b\x32\x1d.laminar.process.v2.KeyedRowsH\x00\x12\x14\n\ntimers_ipc\x18\x03 \x01(\x0cH\x00\x12\x11\n\tstate_ipc\x18\x04 \x01(\x0c\x42\r\n\x0b\x61\x63tivations\"3\n\tKeyedRows\x12\x11\n\tinput_ipc\x18\x01 \x01(\x0c\x12\x13\n\x0bkey_indices\x18\x02 \x03(\r\"U\n\x05Reply\x12.\n\x07\x63hanges\x18\x01 \x01(\x0b\x32\x1b.laminar.process.v2.ChangesH\x00\x12\x11\n\x07\x66\x61ilure\x18\x02 \x01(\tH\x00\x42\t\n\x07outcome\"\x8a\x02\n\x07\x43hanges\x12\x32\n\x06output\x18\x01 \x01(\x0b\x32\".laminar.process.v2.ActivationRows\x12\x31\n\x05state\x18\x02 \x01(\x0b\x32\".laminar.process.v2.ActivationRows\x12/\n\x06timers\x18\x03 \x03(\x0b\x32\x1f.laminar.process.v2.TimerChange\x12/\n\x06\x65rrors\x18\x04 \x03(\x0b\x32\x1f.laminar.process.v2.RecordError\x12\x36\n\rnamed_outputs\x18\x05 \x03(\x0b\x32\x1f.laminar.process.v2.NamedOutput\"M\n\x0bNamedOutput\x12\x0c\n\x04name\x18\x01 \x01(\t\x12\x30\n\x04rows\x18\x02 \x01(\x0b\x32\".laminar.process.v2.ActivationRows\"Y\n\x0e\x41\x63tivationRows\x12\x11\n\tarrow_ipc\x18\x01 \x01(\x0c\x12\x34\n\x0b\x61\x63tivations\x18\x02 \x01(\x0b\x32\x1f.laminar.process.v2.Activations\" \n\x0b\x41\x63tivations\x12\x11\n\tpositions\x18\x01 \x03(\r\"M\n\x0bTimerChange\x12\x12\n\nactivation\x18\x01 \x01(\r\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x12\n\x05\x61t_us\x18\x03 \x01(\x03H\x00\x88\x01\x01\x42\x08\n\x06_at_us\"2\n\x0bRecordError\x12\x12\n\nactivation\x18\x01 \x01(\r\x12\x0f\n\x07message\x18\x02 \x01(\t2\x99\x01\n\rProcessWorker\x12I\n\x05\x43heck\x12 .laminar.process.v2.CheckRequest\x1a\x1e.laminar.process.v2.CheckReply\x12=\n\x06Invoke\x12\x18.laminar.process.v2.Call\x1a\x19.laminar.process.v2.Replyb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x14process_worker.proto\x12\x12laminar.process.v2\"\'\n\x0c\x43heckRequest\x12\x17\n\x0fmanifest_sha256\x18\x01 \x01(\x0c\"\x0c\n\nCheckReply\"\xea\x01\n\x04\x43\x61ll\x12\x17\n\x0fmanifest_sha256\x18\x01 \x01(\x0c\x12-\n\x04rows\x18\x02 \x01(\x0b\x32\x1d.laminar.process.v2.KeyedRowsH\x00\x12\x14\n\ntimers_ipc\x18\x03 \x01(\x0cH\x00\x12\x11\n\tstate_ipc\x18\x04 \x01(\x0c\x12\x1f\n\x12processing_time_us\x18\x05 \x01(\x03H\x01\x88\x01\x01\x12\x19\n\x0cwatermark_us\x18\x06 \x01(\x03H\x02\x88\x01\x01\x42\r\n\x0b\x61\x63tivationsB\x15\n\x13_processing_time_usB\x0f\n\r_watermark_us\"3\n\tKeyedRows\x12\x11\n\tinput_ipc\x18\x01 \x01(\x0c\x12\x13\n\x0bkey_indices\x18\x02 \x03(\r\"U\n\x05Reply\x12.\n\x07\x63hanges\x18\x01 \x01(\x0b\x32\x1b.laminar.process.v2.ChangesH\x00\x12\x11\n\x07\x66\x61ilure\x18\x02 \x01(\tH\x00\x42\t\n\x07outcome\"\x8a\x02\n\x07\x43hanges\x12\x32\n\x06output\x18\x01 \x01(\x0b\x32\".laminar.process.v2.ActivationRows\x12\x31\n\x05state\x18\x02 \x01(\x0b\x32\".laminar.process.v2.ActivationRows\x12/\n\x06timers\x18\x03 \x03(\x0b\x32\x1f.laminar.process.v2.TimerChange\x12/\n\x06\x65rrors\x18\x04 \x03(\x0b\x32\x1f.laminar.process.v2.RecordError\x12\x36\n\rnamed_outputs\x18\x05 \x03(\x0b\x32\x1f.laminar.process.v2.NamedOutput\"M\n\x0bNamedOutput\x12\x0c\n\x04name\x18\x01 \x01(\t\x12\x30\n\x04rows\x18\x02 \x01(\x0b\x32\".laminar.process.v2.ActivationRows\"Y\n\x0e\x41\x63tivationRows\x12\x11\n\tarrow_ipc\x18\x01 \x01(\x0c\x12\x34\n\x0b\x61\x63tivations\x18\x02 \x01(\x0b\x32\x1f.laminar.process.v2.Activations\" \n\x0b\x41\x63tivations\x12\x11\n\tpositions\x18\x01 \x03(\r\"M\n\x0bTimerChange\x12\x12\n\nactivation\x18\x01 \x01(\r\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x12\n\x05\x61t_us\x18\x03 \x01(\x03H\x00\x88\x01\x01\x42\x08\n\x06_at_us\"2\n\x0bRecordError\x12\x12\n\nactivation\x18\x01 \x01(\r\x12\x0f\n\x07message\x18\x02 \x01(\t2\x99\x01\n\rProcessWorker\x12I\n\x05\x43heck\x12 .laminar.process.v2.CheckRequest\x1a\x1e.laminar.process.v2.CheckReply\x12=\n\x06Invoke\x12\x18.laminar.process.v2.Call\x1a\x19.laminar.process.v2.Replyb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -36,23 +36,23 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_CHECKREPLY']._serialized_start=85
   _globals['_CHECKREPLY']._serialized_end=97
   _globals['_CALL']._serialized_start=100
-  _globals['_CALL']._serialized_end=234
-  _globals['_KEYEDROWS']._serialized_start=236
-  _globals['_KEYEDROWS']._serialized_end=287
-  _globals['_REPLY']._serialized_start=289
-  _globals['_REPLY']._serialized_end=374
-  _globals['_CHANGES']._serialized_start=377
-  _globals['_CHANGES']._serialized_end=643
-  _globals['_NAMEDOUTPUT']._serialized_start=645
-  _globals['_NAMEDOUTPUT']._serialized_end=722
-  _globals['_ACTIVATIONROWS']._serialized_start=724
-  _globals['_ACTIVATIONROWS']._serialized_end=813
-  _globals['_ACTIVATIONS']._serialized_start=815
-  _globals['_ACTIVATIONS']._serialized_end=847
-  _globals['_TIMERCHANGE']._serialized_start=849
-  _globals['_TIMERCHANGE']._serialized_end=926
-  _globals['_RECORDERROR']._serialized_start=928
-  _globals['_RECORDERROR']._serialized_end=978
-  _globals['_PROCESSWORKER']._serialized_start=981
-  _globals['_PROCESSWORKER']._serialized_end=1134
+  _globals['_CALL']._serialized_end=334
+  _globals['_KEYEDROWS']._serialized_start=336
+  _globals['_KEYEDROWS']._serialized_end=387
+  _globals['_REPLY']._serialized_start=389
+  _globals['_REPLY']._serialized_end=474
+  _globals['_CHANGES']._serialized_start=477
+  _globals['_CHANGES']._serialized_end=743
+  _globals['_NAMEDOUTPUT']._serialized_start=745
+  _globals['_NAMEDOUTPUT']._serialized_end=822
+  _globals['_ACTIVATIONROWS']._serialized_start=824
+  _globals['_ACTIVATIONROWS']._serialized_end=913
+  _globals['_ACTIVATIONS']._serialized_start=915
+  _globals['_ACTIVATIONS']._serialized_end=947
+  _globals['_TIMERCHANGE']._serialized_start=949
+  _globals['_TIMERCHANGE']._serialized_end=1026
+  _globals['_RECORDERROR']._serialized_start=1028
+  _globals['_RECORDERROR']._serialized_end=1078
+  _globals['_PROCESSWORKER']._serialized_start=1081
+  _globals['_PROCESSWORKER']._serialized_end=1234
 # @@protoc_insertion_point(module_scope)

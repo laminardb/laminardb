@@ -18,12 +18,12 @@ use laminar_core::state::{NodeId as StateNodeId, VnodeRegistry};
 use super::each_activation::{Activation, EachActivation, Proposal};
 use super::named_output_tests::{letters, triage_descriptor, Triage};
 use super::tests::{
-    activity_rows, descriptor, input_batch, received_rows, wait_until, AccountActivity, SlowTicks,
-    TICK_US,
+    activity_rows, descriptor, input_batch, output_row, received_rows, wait_until, AccountActivity,
+    SlowTicks, TICK_US,
 };
 #[cfg(feature = "process-remote")]
 use super::ProcessRuntime;
-use super::{NativeProcessFunction, ProcessFunctionDescriptor, ProcessHandler};
+use super::{NativeProcessFunction, ProcessFunctionDescriptor, ProcessHandler, TimerOperation};
 use crate::{DbError, LaminarDB};
 
 mod runtime;
@@ -508,4 +508,65 @@ async fn a_cluster_checkpoint_does_not_wait_for_a_timer_catch_up() {
         assert!(handler.times_of(key).into_iter().eq(expected), "{key}");
     }
     assert_eq!(rig.close().await, Vec::<String>::new());
+}
+
+/// Counts the rows of a key, and publishes the count once the wall clock is 300 ms past each.
+struct Reporting;
+
+impl EachActivation for Reporting {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let count = activation.state.unwrap_or(0);
+        if activation.amount.is_some() {
+            let at_us = activation.processing_time_us.unwrap() + 300_000;
+            return Ok(Proposal {
+                state: Some(Some(count + 1)),
+                timers: vec![("report", TimerOperation::Set { at_us })],
+                ..Proposal::default()
+            });
+        }
+        let (key, at_us) = (&activation.key, activation.event_time_us);
+        Ok(Proposal {
+            output: vec![output_row(key, "report", count, false, at_us)],
+            ..Proposal::default()
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_owner_fires_timers_of_the_wall_clock_while_the_source_is_silent() {
+    for remote in [false, true] {
+        if remote && !cfg!(feature = "process-remote") {
+            continue;
+        }
+        let mut rig = runtime::Rig::new(&[7, 8]);
+        let accounts = [key_for(0, "a"), key_for(1, "b")];
+        let [first, second] = accounts.each_ref().map(String::as_str);
+        rig.batches = Arc::from(vec![
+            input_batch(&[(first, 1, 100_000), (second, 1, 100_000)]),
+            // Both keys have expired by the time of these rows.
+            input_batch(&[(first, 1, 150_000), (second, 1, 150_000)]),
+        ]);
+        let binding = ProcessFunctionDescriptor {
+            processing_time_timer_names: vec!["report".into()],
+            state_ttl: Some(Duration::from_millis(20)),
+            ..descriptor()
+        };
+        rig.setup_handler(binding, Arc::new(Reporting), remote)
+            .await;
+        for (batch, watermark) in [(1, 99), (2, 149)] {
+            rig.available(batch);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // A cluster moves event time on with a checkpoint.
+            rig.commit_source_cut(&batch.to_string(), watermark).await;
+            wait_until(|| rig.output_ready(2)).await;
+            let mut reports = std::mem::take(&mut rig.output);
+            reports.sort();
+            let report = |account: &str| {
+                let at_us = watermark * 1_000;
+                (account.to_owned(), "report".to_owned(), 1, false, at_us)
+            };
+            assert_eq!(reports, [report(first), report(second)], "remote: {remote}");
+        }
+        assert_eq!(rig.close().await, Vec::<String>::new());
+    }
 }

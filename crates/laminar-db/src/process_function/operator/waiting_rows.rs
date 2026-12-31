@@ -10,7 +10,7 @@ use arrow::compute::{filter_record_batch, not};
 use super::input::input_error;
 use super::keyed_state::{VnodeKeys, KEY_CHARGE};
 use super::open_call::{OpenKey, StepRows};
-use super::timers::{has_timer_by, DueTimer, KeyTimers};
+use super::timers::{has_event_timer_by, DueTimer, KeyTimers};
 use super::{ProcessFunctionOperator, NO_STATE};
 use crate::error::DbError;
 
@@ -92,20 +92,20 @@ pub(super) fn ready_key(
     timers: &KeyTimers,
 ) -> Option<ReadyKey> {
     let behind_us = rows.front()?.behind_us;
-    (!has_timer_by(timers, behind_us)).then(|| ReadyKey {
+    (!has_event_timer_by(timers, behind_us)).then(|| ReadyKey {
         behind_us,
         key: key.to_vec(),
     })
 }
 
 impl ProcessFunctionOperator {
-    /// Whether due timers or waiting rows go before any new row.
+    /// Whether due event-time timers or waiting rows go before any new row.
     pub(super) fn due_work_goes_first(&self) -> bool {
         self.has_due_work() && !self.defers_due_work()
     }
 
     pub(super) fn has_due_work(&self) -> bool {
-        self.next_due_timer().is_some() || !self.ready_keys.is_empty()
+        self.next_due_event_timer().is_some() || !self.ready_keys.is_empty()
     }
 
     /// Whether a checkpoint's drain leaves due work for later, so that a long catch-up does not use
@@ -134,7 +134,7 @@ impl ProcessFunctionOperator {
     pub(super) fn due_work_hold_ms(&self) -> Option<i64> {
         // Below a timer's own time, so that a timer downstream cannot fire ahead of its output.
         let timer = self
-            .next_due_timer()
+            .next_due_event_timer()
             .map(|timer| timer.at_us.saturating_sub(1));
         let hold_us = timer.into_iter().chain(self.arrivals.lowest()).min();
         hold_us.map(|at_us| at_us.div_euclid(1_000))
@@ -151,6 +151,24 @@ impl ProcessFunctionOperator {
                 .is_some_and(|row| row.behind_us < timer.at_us)
     }
 
+    /// Whether some key can have due event-time timers or waiting rows.
+    fn may_block_rows(&self) -> bool {
+        self.waiting_bytes != 0 || self.next_due_event_timer().is_some()
+    }
+
+    /// Whether a key has due event-time timers or waiting rows, which go before its new rows and its
+    /// processing-time timers.
+    pub(super) fn has_event_time_work(&self, key: &[u8]) -> bool {
+        // PERF: hash the key only while some key has such work.
+        if !self.may_block_rows() {
+            return false;
+        }
+        let VnodeKeys { state, waiting } = &self.vnodes[self.vnode_for(key)];
+        let timers = state.get(key).map(|state| &state.timers);
+        waiting.contains_key(key)
+            || timers.is_some_and(|timers| has_event_timer_by(timers, self.watermark_us))
+    }
+
     /// Update the index of ready keys for a key whose timers become `timers`.
     pub(super) fn index_ready_key(&mut self, open: &OpenKey, timers: &KeyTimers) {
         let waiting = &self.vnodes[open.vnode].waiting;
@@ -161,7 +179,7 @@ impl ProcessFunctionOperator {
             behind_us: front.behind_us,
             key: open.key.clone(),
         };
-        if has_timer_by(timers, front.behind_us) {
+        if has_event_timer_by(timers, front.behind_us) {
             self.ready_keys.remove(&ready);
         } else {
             self.ready_keys.insert(ready);
@@ -173,18 +191,13 @@ impl ProcessFunctionOperator {
         &mut self,
         step: StepRows,
     ) -> Result<Option<StepRows>, DbError> {
-        if self.waiting_bytes == 0 && self.next_due_timer().is_none() {
+        if !self.may_block_rows() {
             return Ok(Some(step));
         }
         let waits = step
             .keys
             .iter()
-            .map(|key| {
-                let key = key.data();
-                let VnodeKeys { state, waiting } = &self.vnodes[self.vnode_for(key)];
-                let timers = &state.get(key).unwrap_or(&NO_STATE).timers;
-                Some(waiting.contains_key(key) || has_timer_by(timers, self.watermark_us))
-            })
+            .map(|key| Some(self.has_event_time_work(key.data())))
             .collect::<BooleanArray>();
         if waits.true_count() == 0 {
             return Ok(Some(step));

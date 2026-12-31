@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from datetime import timedelta
 from typing import Any
 
 import pyarrow as pa
@@ -25,7 +26,7 @@ class ProcessHarness:
     """Holds the state and the timers of a function, and applies its changes by the engine's rules.
 
     Changes that the engine would refuse raise ``ValueError``. The byte limits are not checked. Times
-    are UTC microseconds.
+    are UTC microseconds. The wall clock starts at 0 and moves only with :meth:`advance_clock`.
     """
 
     def __init__(self, function: ProcessFunction) -> None:
@@ -33,25 +34,27 @@ class ProcessHarness:
         check_contract(self._contract)
         self._function = function
         self.watermark_us: int | None = None
+        self.clock_us = 0
         self.late_rows = 0
         self.skipped_records = 0
+        self.expired_keys = 0
         self._state: dict[str, pa.RecordBatch] = {}
         self._timers: dict[str, dict[str, int]] = {}
+        self._latest_rows: dict[str, int] = {}
         self._schemas = {name: output.schema for name, output in self._contract.named_outputs.items()}
         if writes_dead_letters(self._contract):
             self._schemas[DEAD_LETTER_OUTPUT] = dead_letter_schema(self._contract)
         self._side_output: dict[str, list[pa.RecordBatch]] = {name: [] for name in self._schemas}
 
     def process_rows(self, rows: pa.RecordBatch | Sequence[Mapping[str, Any]]) -> pa.Table:
-        """Apply input rows, and the timers that they set at or before the watermark. Returns the main output."""
+        """Apply input rows, and the timers that they set and that are due. Returns the main output."""
         contract, limits = self._contract, self._contract.limits
         if not isinstance(rows, pa.RecordBatch):
             rows = pa.RecordBatch.from_pylist(list(rows), schema=contract.input_schema)
         _check_rows("input", rows, contract.input_schema)
         output: list[pa.RecordBatch] = []
         for step in _slices(self._on_time(rows), limits.max_input_rows):
-            for batch in _slices(step, limits.max_batch_rows):
-                output += self._call_rows(batch)
+            output += self._call_step(step)
             output += self._fire_due_timers()
         return pa.Table.from_batches(output, contract.output_schema)
 
@@ -59,6 +62,12 @@ class ProcessHarness:
         """Move the watermark, which never goes back, and fire the timers that it reaches. Returns the main output."""
         if self.watermark_us is None or to_us > self.watermark_us:
             self.watermark_us = to_us
+        return pa.Table.from_batches(list(self._fire_due_timers()), self._contract.output_schema)
+
+    def advance_clock(self, to_us: int) -> pa.Table:
+        """Move the wall clock and fire the processing-time timers that it reaches, which need a watermark too.
+        Returns the main output."""
+        self.clock_us = to_us
         return pa.Table.from_batches(list(self._fire_due_timers()), self._contract.output_schema)
 
     def take_output(self, name: str) -> pa.Table:
@@ -87,48 +96,133 @@ class ProcessHarness:
             self._write_dead_letters("late_row", late_rows, messages=absent, timers=absent)
         return rows.filter(pc.invert(is_late))
 
+    def _call_step(self, rows: pa.RecordBatch) -> Iterator[pa.RecordBatch]:
+        """Call the function with the rows of a step, each time after the due processing-time timers of their
+        keys. A row whose key has expired starts it anew, and one that would find the state of an earlier row of
+        its call expired goes into the next call."""
+        keys = rows.column(self._contract.key_columns[0]).to_pylist()
+        times = _times(rows, self._contract.event_time_column)
+        start = 0
+        while start < rows.num_rows:
+            end = min(start + self._contract.limits.max_batch_rows, rows.num_rows)
+            yield from self._fire_timers_before_rows(dict.fromkeys(keys[start:end]))
+            latest_of_call: dict[str, int] = {}
+            for row in range(start, end):
+                key, at_us = keys[row], times[row]
+                if key not in latest_of_call:
+                    self._expire(key, at_us)
+                elif self._expires_at(latest_of_call[key]) <= at_us:
+                    end = row
+                    break
+                latest_of_call[key] = max(at_us, latest_of_call.get(key, self._latest_rows.get(key, at_us)))
+            yield from self._call_rows(rows.slice(start, end - start))
+            start = end
+
+    def _expires_at(self, latest_row_us: int) -> float:
+        ttl = self._contract.state_ttl
+        return float("inf") if ttl is None else latest_row_us + ttl // timedelta(microseconds=1)
+
+    def _holds(self, key: str) -> bool:
+        return key in self._state or key in self._timers
+
+    def _expire(self, key: str, by_us: int) -> None:
+        """Drop what a key holds if it expires by this time. Its event-time timers until then fire first."""
+        if not self._holds(key):
+            self._latest_rows.pop(key, None)
+            return
+        expires_at = self._expires_at(self._latest_rows[key])
+        timers = self._timers.get(key, {})
+        if expires_at <= by_us and not any(
+                at_us <= expires_at for name, at_us in timers.items() if name in self._contract.timer_names):
+            self._state.pop(key, None)
+            self._timers.pop(key, None)
+            del self._latest_rows[key]
+            self.expired_keys += 1
+
     def _call_rows(self, rows: pa.RecordBatch) -> list[pa.RecordBatch]:
         row_keys = rows.column(self._contract.key_columns[0]).to_pylist()
         keys = list(dict.fromkeys(row_keys))
         positions = {key: position for position, key in enumerate(keys)}
         key_indices = pa.array([positions[key] for key in row_keys], pa.uint32())
-        changes = self._function(KeyedRows(rows, key_indices, self._state_of(keys)))
-        return self._apply(changes, rows, fired=None)
+        changes = self._function(KeyedRows(rows, key_indices, self._state_of(keys), self._processing_time()))
+        output = self._apply(changes, rows, fired=None)
+        for key, at_us in zip(row_keys, _times(rows, self._contract.event_time_column)):
+            if self._holds(key):
+                self._latest_rows[key] = max(at_us, self._latest_rows.get(key, at_us))
+        return output
 
     def _fire_due_timers(self) -> Iterator[pa.RecordBatch]:
         while due := self._next_timers():
-            keys = [key for _, key, _ in due]
-            times = [at_us for at_us, _, _ in due]
-            names = [name for _, _, name in due]
-            changes = self._function(DueTimers(
-                pa.array(keys, pa.utf8()), pa.array(names, pa.utf8()), pa.array(times, pa.timestamp("us")),
-                self._state_of(keys)))
-            yield from self._apply(changes, self._timer_records(keys, times), fired=names)
+            yield from self._call_timers(due)
 
-    def _timer_records(self, keys: list[str], times: list[int]) -> pa.RecordBatch:
-        """Timers as input rows, of which only the key and the time are set."""
+    def _fire_timers_before_rows(self, keys: Iterable[str]) -> Iterator[pa.RecordBatch]:
+        """Fire each due processing-time timer of these keys once, so that their rows cannot put it off."""
+        if self.watermark_us is None:
+            return
+        due_of_keys: list[list[tuple[int, str, str]]] = []
+        for key in keys:
+            self._expire(key, self.watermark_us)
+            due_of_keys.append(sorted(
+                (at_us, key, name) for name, at_us in self._timers.get(key, {}).items()
+                if name in self._contract.processing_time_timer_names and at_us <= self.clock_us))
+        while True:
+            first_of_keys = []
+            for due in due_of_keys:
+                while due:
+                    at_us, key, name = timer = due.pop(0)
+                    # A callback may have changed the key's others.
+                    if self._timers.get(key, {}).get(name) == at_us:
+                        first_of_keys.append(timer)
+                        break
+            if not first_of_keys:
+                return
+            yield from self._call_timers(first_of_keys)
+
+    def _call_timers(self, due: list[tuple[int, str, str]]) -> list[pa.RecordBatch]:
+        times, keys, names = zip(*due)
+        is_event_time = names[0] in self._contract.timer_names
+        call = DueTimers(
+            pa.array(keys, pa.utf8()), pa.array(names, pa.utf8()), pa.array(times, pa.timestamp("us")),
+            self._state_of(keys), self._processing_time(), None if is_event_time else self.watermark_us)
+        return self._apply(self._function(call), self._timer_records(call), fired=call)
+
+    def _processing_time(self) -> int | None:
+        return self.clock_us if self._contract.processing_time_timer_names else None
+
+    def _timer_records(self, call: DueTimers) -> pa.RecordBatch:
+        """Timers as input rows, of which only the key and the event time are set."""
         key, event_time = self._contract.key_columns[0], self._contract.event_time_column
         schema = pa.schema([field.with_nullable(True) for field in self._contract.input_schema])
-        return pa.RecordBatch.from_pylist([{key: of, event_time: at_us} for of, at_us in zip(keys, times)], schema)
+        records = zip(call.keys.to_pylist(), call.event_times.cast(pa.int64()).to_pylist())
+        return pa.RecordBatch.from_pylist([{key: of, event_time: at_us} for of, at_us in records], schema)
 
     def _next_timers(self) -> list[tuple[int, str, str]]:
-        """The time, key and name of the timers to fire next, at most one of each key."""
+        """The time, key and name of the timers to fire next: of one clock, and at most one of each key."""
         if self.watermark_us is None:
             return []
-        first_of_keys = (
-            min((at_us, key, name) for name, at_us in timers.items()) for key, timers in self._timers.items())
-        due = sorted(timer for timer in first_of_keys if timer[0] <= self.watermark_us)
-        limits = self._contract.limits
-        return due[:min(limits.max_batch_rows, limits.max_timer_callbacks_per_step)]
+        for key in list(self._latest_rows):
+            self._expire(key, self.watermark_us)
+        clocks = (
+            (self._contract.timer_names, self.watermark_us),
+            (self._contract.processing_time_timer_names, self.clock_us))
+        for declared, now_us in clocks:
+            due_of_keys = [
+                [(at_us, key, name) for name, at_us in timers.items() if name in declared and at_us <= now_us]
+                for key, timers in self._timers.items()]
+            due = sorted(min(of_key) for of_key in due_of_keys if of_key)
+            if due:
+                limits = self._contract.limits
+                return due[:min(limits.max_batch_rows, limits.max_timer_callbacks_per_step)]
+        return []
 
-    def _state_of(self, keys: list[str]) -> pa.RecordBatch:
+    def _state_of(self, keys: Sequence[str]) -> pa.RecordBatch:
         schema = self._contract.state_schema
         absent = pa.record_batch([pa.nulls(1, field.type) for field in schema], schema=schema)
         states = pa.Table.from_batches([self._state.get(key, absent) for key in keys], schema)
         return states.combine_chunks().to_batches()[0]
 
-    def _apply(self, changes: Changes, records: pa.RecordBatch, fired: list[str] | None) -> list[pa.RecordBatch]:
-        """Check a call's changes, then apply all of them. ``fired`` names the timers of a timer call."""
+    def _apply(self, changes: Changes, records: pa.RecordBatch, fired: DueTimers | None) -> list[pa.RecordBatch]:
+        """Check a call's changes, then apply all of them. ``fired`` holds the timers of a timer call."""
         contract = self._contract
         keys = records.column(contract.key_columns[0]).to_pylist()
         times = _times(records, contract.event_time_column)
@@ -141,7 +235,7 @@ class ProcessHarness:
         if failed and contract.record_error_policy == "fail":
             raise ValueError(f"the function could not process a record: {changes.errors[0].message}")
         states = self._changed_states(changes.state, [keys[activation] for activation in state_of])
-        timers = self._changed_timers(changes, keys, times, fired)
+        timers = self._changed_timers(changes, keys, fired)
         self._check_limits(states, timers)
         self._state, self._timers = states, timers
         self.skipped_records += len(failed)
@@ -152,7 +246,7 @@ class ProcessHarness:
                 "row_error" if fired is None else "timer_error",
                 records.take(pa.array(failed)),
                 messages=[_bounded(error.message) for error in changes.errors],
-                timers=[None if fired is None else fired[activation] for activation in failed])
+                timers=[None if fired is None else fired.names[activation].as_py() for activation in failed])
         return [] if changes.output is None else [changes.output.rows]
 
     def _activations_of_outputs(self, changes: Changes, times: list[int]) -> list[int]:
@@ -194,24 +288,28 @@ class ProcessHarness:
         return states
 
     def _changed_timers(
-        self, changes: Changes, keys: list[str], times: list[int], fired: list[str] | None,
+        self, changes: Changes, keys: list[str], fired: DueTimers | None,
     ) -> dict[str, dict[str, int]]:
         timers = self._timers | {key: dict(self._timers.get(key, {})) for key in keys}
-        for key, name in zip(keys, fired or ()):
-            del timers[key][name]
+        fired_at: list[int] = []
+        if fired is not None:
+            fired_at = fired.times.cast(pa.int64()).to_pylist()
+            for key, name in zip(keys, fired.names.to_pylist()):
+                del timers[key][name]
         for change in changes.timers:
-            if change.name not in self._contract.timer_names:
-                raise ValueError(f"timer '{change.name}' is not one of timer_names")
-            of_key = timers[keys[change.activation]]
-            if change.at_us is None:
+            is_event_time = change.name in self._contract.timer_names
+            if not is_event_time and change.name not in self._contract.processing_time_timer_names:
+                raise ValueError(f"timer '{change.name}' is not declared")
+            of_key, at_us = timers[keys[change.activation]], change.at_us
+            if at_us is None:
                 of_key.pop(change.name, None)
-            elif fired is None:
-                of_key[change.name] = change.at_us if self.watermark_us is None else max(
-                    change.at_us, self.watermark_us)
-            elif change.at_us > times[change.activation]:
-                of_key[change.name] = change.at_us
-            else:
-                raise ValueError(f"timer '{change.name}' is not later than the timer that set it")
+                continue
+            if fired is not None and is_event_time == (fired.watermark_us is None):
+                if at_us <= fired_at[change.activation]:
+                    raise ValueError(f"timer '{change.name}' is not later than the timer that set it")
+            elif is_event_time and self.watermark_us is not None:
+                at_us = max(at_us, self.watermark_us)
+            of_key[change.name] = at_us
         return {key: of_key for key, of_key in timers.items() if of_key}
 
     def _check_limits(self, states: dict[str, pa.RecordBatch], timers: dict[str, dict[str, int]]) -> None:

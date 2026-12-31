@@ -245,7 +245,8 @@ fn state_image(operator: &ProcessFunctionOperator) -> String {
     let image = (
         state,
         waiting.collect::<Vec<_>>(),
-        &operator.due,
+        &operator.timers,
+        &operator.expiry_checks,
         &operator.ready_keys,
         &operator.arrivals,
         operator.state_bytes,
@@ -302,7 +303,7 @@ async fn graph_routes_single_owner_input_to_canonical_vnodes_and_preserves_key_o
             .frame_codec()
             .decode(vnode, &frame.2, usize::MAX)
             .unwrap();
-        assert!(keys.state.iter().any(|(name, _)| name == key.data()));
+        assert!(keys.keys.iter().any(|restored| restored.key == key.data()));
     }
     let (restored, count) = fixture
         .graph(

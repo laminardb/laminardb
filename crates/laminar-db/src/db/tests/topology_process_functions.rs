@@ -92,8 +92,8 @@ async fn topology_migration_keeps_the_state_of_a_process_function() {
     assert_eq!(alerts[0]["account"].as_string::<i32>().value(0), "b");
     assert_eq!(alerts[0]["alerts"].as_primitive::<Int64Type>().value(0), 1);
     let metrics = fixture.db.engine_metrics().unwrap();
-    let dropped = metrics.flow.process.dropped_input("activity");
-    assert_eq!(dropped.skipped_records.get(), 1);
+    let counters = metrics.flow.process.counters("activity");
+    assert_eq!(counters.skipped_records.get(), 1);
 
     assert!(Box::pin(fixture.db.checkpoint()).await.unwrap().success);
     let prior_starts = probe.starts.lock().len();

@@ -3,11 +3,12 @@ use std::collections::BTreeSet;
 use laminar_core::state::PARTITIONING_ABI_VERSION;
 use rustc_hash::FxHashMap;
 
-use super::keyed_state::{charged_bytes, VnodeKeys};
-use super::timers::due_timers;
-use super::vnode_frame::DecodedKeys;
+use super::expiry::{ExpiryCheck, KeyExpiry};
+use super::keyed_state::VnodeKeys;
+use super::timers::{due_timers, DueTimer, KeyTimers};
+use super::vnode_frame::{DecodedKey, DecodedKeys};
 use super::waiting_rows::{ready_key, ArrivalWatermarks, ReadyKey};
-use super::{DueTimer, OperatorFrame, ProcessFunctionOperator};
+use super::{OperatorFrame, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::process_function::STATE_CODEC_VERSION;
 
@@ -20,7 +21,8 @@ pub(super) const MAX_OPERATOR_FRAME_BYTES: usize = MAX_LOCAL_METADATA_FRAME_BYTE
 
 pub(super) struct RestoredVnode {
     pub(super) keys: VnodeKeys,
-    pub(super) due: BTreeSet<DueTimer>,
+    pub(super) timers: BTreeSet<DueTimer>,
+    pub(super) expiry_checks: BTreeSet<ExpiryCheck>,
     pub(super) ready_keys: BTreeSet<ReadyKey>,
     pub(super) arrivals: ArrivalWatermarks,
     pub(super) timer_count: usize,
@@ -107,15 +109,34 @@ impl ProcessFunctionOperator {
         Ok(())
     }
 
+    /// Refuse a timer that this version declares for the other clock, or no longer.
+    fn check_restored_timers(&self, timers: &KeyTimers) -> Result<(), DbError> {
+        for (name, timer) in timers {
+            let change = match self.timer_clock(name) {
+                Some(clock) if clock == timer.clock => continue,
+                Some(_) => "changed the clock of",
+                None => "no longer declares",
+            };
+            return Err(DbError::Checkpoint(format!(
+                "process function '{}' {change} timer '{name}', which the checkpoint still holds; \
+                 declare it as before until it has fired",
+                self.descriptor.function_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// `watermark_us` is that of the cut.
     pub(super) fn decode_vnode(
         &self,
         vnode: u32,
         bytes: &[u8],
         available_bytes: usize,
+        watermark_us: i64,
     ) -> Result<RestoredVnode, DbError> {
-        let DecodedKeys { state, waiting } =
+        let DecodedKeys { keys, waiting } =
             self.frame_codec().decode(vnode, bytes, available_bytes)?;
-        if !state.is_sorted_by(|left, right| left.0 < right.0) {
+        if !keys.is_sorted_by(|left, right| left.key < right.key) {
             return Err(DbError::Checkpoint(
                 "process vnode keys are repeated or out of order".into(),
             ));
@@ -125,14 +146,20 @@ impl ProcessFunctionOperator {
             waiting_bytes: self.waiting_charge(&waiting),
             ready_keys: BTreeSet::new(),
             keys: VnodeKeys {
-                state: FxHashMap::with_capacity_and_hasher(state.len(), rustc_hash::FxBuildHasher),
+                state: FxHashMap::with_capacity_and_hasher(keys.len(), rustc_hash::FxBuildHasher),
                 waiting,
             },
-            due: BTreeSet::new(),
+            timers: BTreeSet::new(),
+            expiry_checks: BTreeSet::new(),
             timer_count: 0,
             state_bytes: 0,
         };
-        for (key, state) in state {
+        for DecodedKey {
+            key,
+            mut state,
+            latest_row_us,
+        } in keys
+        {
             let has_state = !state.is_empty();
             let rows = restored.keys.waiting.get(&key);
             if self.vnode_for(&key) != vnode as usize || !(has_state || rows.is_some()) {
@@ -140,23 +167,25 @@ impl ProcessFunctionOperator {
                     "process vnode holds an empty key or a key of another vnode".into(),
                 ));
             }
-            for name in state.timers.keys() {
-                if !self.descriptor.timer_names.contains(name) {
-                    return Err(DbError::Checkpoint(format!(
-                        "process function '{}' no longer declares timer '{name}', which the \
-                         checkpoint still holds; declare it until it has fired",
-                        self.descriptor.function_id
-                    )));
-                }
-            }
-            restored.state_bytes += charged_bytes(&key, &state.value, &state.timers);
+            self.check_restored_timers(&state.timers)?;
+            restored.state_bytes += self.charged_bytes(&key, &state.value, &state.timers);
             restored.timer_count += state.timers.len();
-            restored.due.extend(due_timers(&key, &state.timers));
+            restored.timers.extend(due_timers(&key, &state.timers));
             let ready = rows.and_then(|rows| ready_key(&key, rows, &state.timers));
             restored.ready_keys.extend(ready);
-            if has_state {
-                restored.keys.state.insert(key, state);
+            if !has_state {
+                continue;
             }
+            // Without a time in the checkpoint, the function had no TTL. Its keys then start one at the
+            // watermark, or at the first one that comes.
+            let latest_row_us =
+                latest_row_us.or((watermark_us != i64::MIN).then_some(watermark_us));
+            if let (Some(ttl_us), Some(latest_row_us)) = (self.state_ttl_us, latest_row_us) {
+                let expiry = KeyExpiry::new(latest_row_us, ttl_us);
+                state.expiry = Some(expiry);
+                restored.expiry_checks.insert(expiry.check(key.clone()));
+            }
+            restored.keys.state.insert(key, state);
         }
         if restored.state_bytes.saturating_add(restored.waiting_bytes) > available_bytes {
             return Err(DbError::Checkpoint(

@@ -15,11 +15,12 @@ use crate::process_function::{
 
 pub(super) const SKIP_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Input that one function dropped, by reason.
+/// Input and keys that one function dropped, by reason.
 #[derive(Clone)]
-pub(crate) struct DroppedInputCounters {
+pub(crate) struct FunctionCounters {
     pub(crate) late_rows: IntCounter,
     pub(crate) skipped_records: IntCounter,
+    pub(crate) expired_keys: IntCounter,
 }
 
 /// Records of one call that the handler could not process and the function skips.
@@ -84,8 +85,8 @@ impl ProcessFunctionOperator {
     }
 
     pub(super) fn count_skipped_records(&self, skipped: &SkippedRecords) {
-        if let Some(dropped) = &self.dropped_input {
-            dropped.skipped_records.inc_by(skipped.count);
+        if let Some(counters) = &self.counters {
+            counters.skipped_records.inc_by(skipped.count);
         }
         if self.skip_warnings.allow() {
             tracing::warn!(

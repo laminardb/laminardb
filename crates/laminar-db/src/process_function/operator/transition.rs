@@ -4,10 +4,12 @@ use laminar_core::checkpoint::{CheckpointAssignmentFence, CheckpointParticipant}
 use laminar_core::state::PartitionKeyCodecV1;
 
 use super::execution::{shuffle::ShuffleState, ProcessExecution};
-use super::keyed_state::{charged_bytes, KeyState, VnodeKeys, KEY_CHARGE, TIMER_CHARGE};
+use super::expiry::ExpiryCheck;
+use super::keyed_state::{KeyState, VnodeKeys, EXPIRY_CHARGE, KEY_CHARGE, TIMER_CHARGE};
 use super::restoration::MAX_LOCAL_METADATA_FRAME_BYTES;
+use super::timers::DueTimer;
 use super::waiting_rows::{ArrivalWatermarks, ReadyKey};
-use super::{DueTimer, OperatorFrame, ProcessFunctionOperator};
+use super::{OperatorFrame, ProcessFunctionOperator};
 use crate::error::DbError;
 use crate::operator_graph::{InputFrontier, ManagedVnodeTransition, ManagedVnodeTransitionMode};
 
@@ -20,7 +22,8 @@ pub(super) enum ProcessVnodeTransition {
 
 pub(super) struct PreparedProcessTransition {
     slots: Vec<VnodeSlot>,
-    due: BTreeSet<DueTimer>,
+    timers: BTreeSet<DueTimer>,
+    expiry_checks: BTreeSet<ExpiryCheck>,
     ready_keys: BTreeSet<ReadyKey>,
     arrivals: ArrivalWatermarks,
     watermark_us: i64,
@@ -72,6 +75,10 @@ impl ProcessVnodeTransition {
 }
 
 impl ProcessFunctionOperator {
+    fn index_charge(&self) -> usize {
+        index_charge(&self.timers, &self.expiry_checks, &self.ready_keys)
+    }
+
     fn validate_transition(&self, transition: &ManagedVnodeTransition<'_>) -> Result<(), DbError> {
         if !self.vnode_transition.is_idle() || self.has_unfinished_step() {
             return Err(DbError::Checkpoint(
@@ -260,7 +267,7 @@ impl ProcessFunctionOperator {
                         .saturating_mul(std::mem::size_of::<(Vec<u8>, KeyState)>()),
                 )
             })
-            .saturating_add(index_charge(&self.due, &self.ready_keys))
+            .saturating_add(self.index_charge())
             .saturating_add(self.cluster_retained_bytes());
         // Bound the replacement channel tree and its temporary decoded frontier roster.
         let topology_bytes = if self.execution.local_id().is_some() {
@@ -307,7 +314,7 @@ impl ProcessFunctionOperator {
             .saturating_add(shuffle.retained_bytes());
         self.check_transition_budget(retained_live_bytes.saturating_add(fixed_bytes))?;
         let retired_bytes = scaffold_bytes
-            .saturating_add(index_charge(&self.due, &self.ready_keys))
+            .saturating_add(self.index_charge())
             .saturating_add(self.shuffle.retained_bytes())
             .saturating_add(
                 execution
@@ -316,7 +323,8 @@ impl ProcessFunctionOperator {
             );
         let mut prepared = PreparedProcessTransition {
             slots: Vec::with_capacity(slot_count),
-            due: BTreeSet::new(),
+            timers: BTreeSet::new(),
+            expiry_checks: BTreeSet::new(),
             ready_keys: BTreeSet::new(),
             arrivals: self.arrivals.clone(),
             watermark_us: frontier
@@ -337,17 +345,24 @@ impl ProcessFunctionOperator {
             let vnode = PartitionKeyCodecV1::vnode_for_encoded(key, self.vnode_count);
             !transition.revoked.contains(&vnode)
         };
-        let due = || self.due.iter().filter(|timer| is_retained(&timer.key));
+        let timers = || self.timers.iter().filter(|timer| is_retained(&timer.key));
+        let expiry_checks = || {
+            let checks = self.expiry_checks.iter();
+            checks.filter(|check| is_retained(&check.key))
+        };
         let ready_keys = || {
             self.ready_keys
                 .iter()
                 .filter(|ready| is_retained(&ready.key))
         };
-        prepared.prepared_bytes = prepared
-            .prepared_bytes
-            .saturating_add(index_charge(due(), ready_keys()));
+        prepared.prepared_bytes = prepared.prepared_bytes.saturating_add(index_charge(
+            timers(),
+            expiry_checks(),
+            ready_keys(),
+        ));
         self.check_transition_budget(retained_live_bytes.saturating_add(prepared.prepared_bytes))?;
-        prepared.due.extend(due().cloned());
+        prepared.timers.extend(timers().cloned());
+        prepared.expiry_checks.extend(expiry_checks().cloned());
         prepared.ready_keys.extend(ready_keys().cloned());
         self.stage_acquired_vnodes(transition, retained_live_bytes, &mut prepared)?;
         self.check_transition_budget(
@@ -372,7 +387,7 @@ impl ProcessFunctionOperator {
                     .saturating_mul(std::mem::size_of::<(Vec<u8>, KeyState)>()),
             );
             for (key, state) in state {
-                let bytes = charged_bytes(key, &state.value, &state.timers);
+                let bytes = self.charged_bytes(key, &state.value, &state.timers);
                 prepared.state_bytes -= bytes;
                 prepared.timer_count -= state.timers.len();
                 prepared.retired_bytes = prepared.retired_bytes.saturating_add(bytes);
@@ -399,7 +414,12 @@ impl ProcessFunctionOperator {
             let available_bytes = self
                 .graph_budget
                 .saturating_sub(prepared.state_bytes.saturating_add(prepared.waiting_bytes));
-            let restored = self.decode_vnode(restore.vnode, restore.state, available_bytes)?;
+            let restored = self.decode_vnode(
+                restore.vnode,
+                restore.state,
+                available_bytes,
+                prepared.watermark_us,
+            )?;
             prepared.state_bytes += restored.state_bytes;
             prepared.waiting_bytes += restored.waiting_bytes;
             prepared.key_count += restored.keys.state.len();
@@ -420,11 +440,16 @@ impl ProcessFunctionOperator {
                         .capacity()
                         .saturating_mul(std::mem::size_of::<(Vec<u8>, KeyState)>()),
                 )
-                .saturating_add(index_charge(&restored.due, &restored.ready_keys));
+                .saturating_add(index_charge(
+                    &restored.timers,
+                    &restored.expiry_checks,
+                    &restored.ready_keys,
+                ));
             self.check_transition_budget(
                 retained_live_bytes.saturating_add(prepared.prepared_bytes),
             )?;
-            prepared.due.extend(restored.due);
+            prepared.timers.extend(restored.timers);
+            prepared.expiry_checks.extend(restored.expiry_checks);
             prepared.ready_keys.extend(restored.ready_keys);
             prepared.arrivals.add_all(restored.arrivals);
             prepared.slots.push(VnodeSlot {
@@ -457,7 +482,8 @@ impl ProcessFunctionOperator {
         for slot in &mut prepared.slots {
             std::mem::swap(&mut self.vnodes[slot.vnode], &mut slot.keys);
         }
-        std::mem::swap(&mut self.due, &mut prepared.due);
+        std::mem::swap(&mut self.timers, &mut prepared.timers);
+        std::mem::swap(&mut self.expiry_checks, &mut prepared.expiry_checks);
         std::mem::swap(&mut self.ready_keys, &mut prepared.ready_keys);
         std::mem::swap(&mut self.arrivals, &mut prepared.arrivals);
         std::mem::swap(&mut self.assignment_fence, &mut prepared.assignment_fence);
@@ -476,14 +502,19 @@ impl ProcessFunctionOperator {
 }
 
 fn index_charge<'a>(
-    due: impl IntoIterator<Item = &'a DueTimer>,
+    timers: impl IntoIterator<Item = &'a DueTimer>,
+    expiry_checks: impl IntoIterator<Item = &'a ExpiryCheck>,
     ready_keys: impl IntoIterator<Item = &'a ReadyKey>,
 ) -> usize {
-    let timers = due
+    let timers = timers
         .into_iter()
         .map(|timer| TIMER_CHARGE + timer.key.len() + timer.name.len());
+    let checks = expiry_checks
+        .into_iter()
+        .map(|check| EXPIRY_CHARGE + check.key.len());
     let keys = ready_keys
         .into_iter()
         .map(|ready| KEY_CHARGE + ready.key.len());
-    timers.chain(keys).fold(0, usize::saturating_add)
+    let charges = timers.chain(checks).chain(keys);
+    charges.fold(0, usize::saturating_add)
 }

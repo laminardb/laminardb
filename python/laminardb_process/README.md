@@ -1,8 +1,8 @@
 # laminardb-process
 
 Stateful process functions for [LaminarDB](https://github.com/laminardb/laminardb), written in Python.
-A function gets the rows of a source by key, keeps state for each key and sets event-time timers.
-LaminarDB owns the state, the timers, the checkpoints and the output. The function runs in a worker
+A function gets the rows of a source by key, keeps state for each key and sets timers, by event time or
+by the wall clock. LaminarDB owns the state, the timers, the checkpoints and the output. The function runs in a worker
 process beside the database and works on PyArrow columns.
 
 ```bash
@@ -145,7 +145,9 @@ A handler is a subclass of `ProcessFunction`. Its attributes are the contract:
 | `key_columns` | The one input column to key by, a `utf8` column that is not nullable |
 | `event_time_column`, `output_event_time_column` | A `timestamp("us")` column in UTC that is not nullable |
 | `named_outputs` | [Further outputs](#more-than-one-output) by their names. Default: none |
-| `timer_names` | The timers that a key can have. Default: none |
+| `timer_names` | The [timers](#timers) that a key can have by event time. Default: none |
+| `processing_time_timer_names` | The [timers](#timers) that a key can have by the wall clock. Default: none |
+| `state_ttl` | A `timedelta` after which [a key without rows expires](#state-that-expires). Default: none, so keys stay |
 | `record_error_policy` | `"fail"` (default), `"skip"` or `"dead_letter"`, see below |
 | `late_row_policy` | `"drop"` (default) or `"dead_letter"`, see below |
 | `limits` | A `Limits`, whose fields have the engine's defaults |
@@ -161,8 +163,8 @@ def on_timers(self, call: DueTimers) -> Changes:
 - `KeyedRows` holds up to `max_batch_rows` input rows of any number of keys. The rows of a key are in
   the order in which they arrived. `state` has one row for each key of the call, and
   `key_indices[i]` is the state row of input row `i`.
-- `DueTimers` holds timers that fired, at most one for each key. Row `i` of `keys`, `names`, `times`
-  and `state` belongs to timer `i`.
+- `DueTimers` holds timers that fired, at most one for each key and all of one clock. Row `i` of `keys`,
+  `names`, `times` and `state` belongs to timer `i`.
 
 `state` has the columns of `state_schema`. All of them are null for a key that has no state.
 
@@ -187,14 +189,9 @@ row of nulls clears the state, and a key without a state row in the response kee
 Work on whole columns where you can: a loop in Python over the rows is the slow part of most
 handlers.
 
-A row may set a timer at any time; a time behind the watermark becomes the
-watermark, and the timer fires after the rows of the same engine step. A timer
-callback must set a later timer than its own time, otherwise the engine rejects
-the result. A periodic timer therefore fires once for every
-period that the watermark passes. Rows older than the watermark do not reach the
-handler. The engine counts them in `events_dropped_total` when they are late at
-the source, and in `process_late_rows_total` when they are late at the function.
-With `late_row_policy = "dead_letter"` it also writes them to the
+Rows older than the watermark do not reach the handler. The engine counts them in
+`events_dropped_total` when they are late at the source, and in `process_late_rows_total` when they
+are late at the function. With `late_row_policy = "dead_letter"` it also writes them to the
 [dead letters](#dead-letters).
 
 Put `RecordError(activation, "reason")` in `errors` for a record that the handler cannot process, and
@@ -221,6 +218,54 @@ delivery takes several. `max_output_rows` and `max_output_bytes` bound the resul
 of one handler call over all its outputs, so size them for the output of `max_batch_rows` rows. The
 output of a call is published as soon as the call has finished, together with that of others that
 finished meanwhile.
+
+### Timers
+
+`TimerChange(activation, name, at_us)` sets a timer of the activation's key, and `at_us=None` cancels
+it. A key has at most one timer of each name. The name decides the clock:
+
+| | `timer_names` | `processing_time_timer_names` |
+|---|---|---|
+| Fires when its time is reached by | the watermark | the engine's wall clock |
+| While no row arrives | only if the watermark moves on | yes, up to about 100 ms late |
+| `call.times` | event times | times of the wall clock |
+| `call.event_times`, the earliest that its output can have | the same as `call.times` | the watermark |
+| On a replay | sees the same time | sees another time, and perhaps other rows |
+
+- A row may set a timer at any time. An event time behind the watermark becomes the watermark, and that
+  timer fires after the rows of the same engine step.
+- A timer callback must set a timer of its own clock later than its own time, otherwise the engine
+  rejects the result. A periodic timer by event time therefore fires once for every period that the
+  watermark passes.
+- `call.processing_time_us` is the engine's wall clock, in UTC microseconds, when the function declares
+  such timers. Count from it: `TimerChange(row, "retry", call.processing_time_us + 30_000_000)`. A
+  periodic timer that counts from `call.times` fires once for every period of an outage.
+- The due timers of a key fire before its next row, so a row cannot put one off by setting it again. One
+  by the wall clock that a callback sets to a time that has passed too can fire after that row. A row
+  that a checkpoint kept waiting for a timer by event time can go before those by the wall clock.
+- Of the due timers of a key, those by event time go first, and can cancel one by the wall clock. While
+  many timers by event time catch up, those by the wall clock can be later than usual.
+- A due timer by the wall clock holds back no rows, no watermark and no checkpoint while its key has no
+  new row. Timers that came due while the pipeline was stopped fire soon after it starts. None fires
+  before the function has its first watermark.
+- While the source is idle, what else a window, a join or a `UNION ALL` reads can take event time past
+  the function's watermark. Output that a timer by the wall clock writes then is late there.
+
+### State that expires
+
+With `state_ttl = timedelta(days=1)` a key loses its state and its timers a day after its latest row, by
+event time:
+
+- A row decides with its own event time. One that is a day or more after the latest row of its key finds
+  no state, wherever the watermark is, so a replay gives the same answer.
+- A timer by event time that is set to the expiry or earlier fires first, and still finds the state. Until
+  it has fired, a row past the expiry finds the state too, so for such a key a replay can give another
+  answer. All other timers of the key go with the state.
+- Only rows keep a key, also those that the handler reports a `RecordError` for. Timers do not.
+- The engine frees the memory of expired keys once the watermark passes them, so the function can see
+  many more keys than `max_keys` over time. `process_expired_keys_total` counts them.
+- In a cluster the watermark of a function can go back when a key moves to another node. A row that the
+  first node would have dropped as late can then be on time, and find that its key has expired.
 
 ## More than one output
 
@@ -267,7 +312,7 @@ more, whose names an input column then cannot have:
 | `dead_letter_error` | The handler's message, up to 512 bytes. Null for a late row |
 | `dead_letter_timer` | The name of the timer that failed. Null for a row |
 
-A timer that failed has its key and, as event time, the time that it was set to. Its other input
+A timer that failed has its key and its event time in `call.event_times`. Its other input
 columns are null, so all of them but these two are nullable in this stream. The rows are not in
 event-time order. They do not count against `max_output_rows` and `max_output_bytes`, and the metrics
 count the records as before.
@@ -328,12 +373,13 @@ engine's rules. It splits rows into calls, drops late rows, and fires timers whe
 them. Changes that the engine would refuse, such as an output row with a null in a column that takes
 none, raise `ValueError`.
 
-- `process_rows` takes a record batch or a list of dictionaries, and `advance_watermark` a time in
-  microseconds. Both return the output rows as a `pyarrow.Table`.
+- `process_rows` takes a record batch or a list of dictionaries, `advance_watermark` a time in
+  microseconds, and `advance_clock` one of the wall clock, which starts at 0. All return the output
+  rows as a `pyarrow.Table`.
 - `take_output(name)` returns the rows of a named output, or of `"dead_letter"`, since it was last
   called for that output.
 - `state(key)` and `timers(key)` return what the function keeps for a key.
-- `late_rows` and `skipped_records` count what the engine would count.
+- `late_rows`, `skipped_records` and `expired_keys` count what the engine would count.
 
 The harness does not check the limits in bytes, and it calls the function from one thread.
 
@@ -411,6 +457,7 @@ These metrics have the label `operator`, the name of the function's output. The 
 | `process_worker_resent_calls_total` | Calls sent again because the worker was lost |
 | `process_worker_restarts_total` | Workers that the server replaced; 0 with `endpoint` |
 | `process_keys`, `process_timers` | Keys and timers that this node holds |
+| `process_expired_keys_total` | Keys that [`state_ttl`](#state-that-expires) removed |
 
 `managed_state_accounted_bytes` holds the size of the state.
 
@@ -427,7 +474,8 @@ of LaminarDB list the certified sources and sinks.
 After a failure, both restore state and timers from the last checkpoint and replay the input that
 followed it. Each input row that is not late changes the state once. At-least-once, output rows can
 be published again, and a handler whose results depend on more than the rows and their state, such
-as the clock, a random number or an external service, can publish a different row the second time.
+as the clock, a timer by the wall clock, a random number or an external service, can publish a
+different row the second time.
 Exactly-once, the sinks publish the output of a checkpoint once it has committed, and never what a
 failed attempt produced. That covers what the handler returns. What it writes to another system
 itself can repeat after a failure.
@@ -453,12 +501,14 @@ manifest. The new version continues the state and the timers of the last checkpo
 `pipeline_state_id`, key, event-time columns and the input, output and state schemas must stay the
 same. To change one of them, start with a new checkpoint location.
 
-The new version may change the name of the class, `limits`, `timer_names`, `record_error_policy` and
-`late_row_policy`. It may also [add state columns](#adding-state-columns) and
+The new version may change the name of the class, `limits`, the names of the timers, `state_ttl`,
+`record_error_policy` and `late_row_policy`. It may also [add state columns](#adding-state-columns) and
 [change its other outputs](#changing-the-other-outputs).
 The database refuses to start when the stored state is above the new limits, or when a stored timer
-has a name that `timer_names` no longer lists. To retire a periodic timer, first deploy a
-version that lists it but no longer sets it, and remove the name once the last one has fired.
+has a name that is no longer declared, or is now declared for the other clock. To retire a periodic
+timer, first deploy a version that declares it but no longer sets it, and remove the name once the
+last one has fired. Keys that were saved without a `state_ttl` count from the watermark of that
+checkpoint, or from the function's first watermark if there was none yet.
 
 Imported modules and installed packages are not part of the digest. Pin them in the image or the
 virtual environment that the worker runs in.
@@ -477,7 +527,7 @@ class RunningTotal(ProcessFunction):
 Keep the name in `added_state_columns` for as long as the state lives, and put the columns of later
 versions after it. A column cannot be removed, renamed or given another type, and once the new version
 has saved a checkpoint, the earlier one no longer starts over that state. A manifest with added
-columns has version 3, which release 0.47 cannot read.
+columns, timers by the wall clock or a `state_ttl` has version 3, which release 0.47 cannot read.
 
 ### Changing the other outputs
 

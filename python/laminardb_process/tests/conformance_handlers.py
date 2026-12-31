@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import pyarrow as pa
@@ -69,6 +70,16 @@ def echo(call: KeyedRows) -> Changes:
     return Changes(output=ActivationRows(call.rows), state=ActivationRows(call.state.take(call.key_indices)))
 
 
+def tell_times(call: KeyedRows | DueTimers) -> Changes:
+    """Return the wall clock of the call as the total of each activation, at the activation's event time."""
+    if isinstance(call, DueTimers):
+        keys, event_times = call.keys, call.event_times
+    else:
+        keys, event_times = call.rows.column("key"), call.rows.column("ts")
+    now = pa.array([call.processing_time_us] * len(keys), pa.int64())
+    return Changes(output=ActivationRows(pa.record_batch([keys, now, event_times], schema=OUTPUT_SCHEMA)))
+
+
 def null_total(call: KeyedRows) -> Changes:
     """Return a null in a column that takes none, which only the engine notices."""
     totals = pa.nulls(call.rows.num_rows, pa.int64())
@@ -97,8 +108,14 @@ class DeadLetters(ProcessFunction):
     event_time_column = output_event_time_column = "ts"
     record_error_policy = "skip"
     late_row_policy = "dead_letter"
+    timer_names = ("close",)
+    processing_time_timer_names = ("retry",)
+    state_ttl = timedelta(minutes=5)
 
     def process_rows(self, call: KeyedRows) -> Changes:
+        return Changes()
+
+    def on_timers(self, call: DueTimers) -> Changes:
         return Changes()
 
 

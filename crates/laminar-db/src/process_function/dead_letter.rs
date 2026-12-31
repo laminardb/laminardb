@@ -23,8 +23,8 @@ use crate::operator_graph::{GraphOperator, OperatorCheckpoint};
 /// - `dead_letter_error`: the handler's message, or null for a late row;
 /// - `dead_letter_timer`: the name of the timer, or null for a row.
 ///
-/// A timer has its key and, as the event time, the time that it was set to. The rows are not in
-/// event-time order.
+/// A timer has its key and, as the event time, the time that it was set to, or the watermark for a
+/// processing-time timer. The rows are not in event-time order.
 pub const DEAD_LETTER_OUTPUT: &str = "dead_letter";
 
 const REASON: &str = "dead_letter_reason";
@@ -131,7 +131,7 @@ impl DeadLetters {
                 let take = |column: &dyn Array| {
                     take(column, &failed, None).map_err(|error| letter_error(&error))
                 };
-                let columns = self.timer_columns(&take(&call.keys)?, &take(&call.times)?);
+                let columns = self.timer_columns(&take(&call.keys)?, &take(&call.event_times())?);
                 self.letters(
                     columns,
                     "timer_error",

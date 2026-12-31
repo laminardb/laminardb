@@ -231,7 +231,7 @@ mod tests {
         ] {
             gauge.with_label_values(&["agg"]).set(0);
         }
-        let _ = flow.process.dropped_input("process");
+        let _ = flow.process.counters("process");
         flow.process.observe_state(
             "process",
             crate::process_function::KeyedStateSize::default(),

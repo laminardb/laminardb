@@ -11,6 +11,9 @@ impl OperatorGraph {
         &mut self,
         registration: &ProcessFunctionRegistration,
     ) -> Result<(), DbError> {
+        let wake = self
+            .work_arrival_wake()
+            .unwrap_or_else(|| Arc::clone(self.process_work_wake.insert(Arc::default())));
         let mut operator = match &registration.handler {
             crate::process_function::ProcessHandler::Native(handler) => {
                 crate::process_function::ProcessFunctionOperator::new(
@@ -24,21 +27,18 @@ impl OperatorGraph {
                 let runtime = self.main_runtime_handle.clone().ok_or_else(|| {
                     DbError::Config("process worker requires a main runtime handle".into())
                 })?;
-                let wake = self
-                    .work_arrival_wake()
-                    .unwrap_or_else(|| Arc::clone(self.process_work_wake.insert(Arc::default())));
                 crate::process_function::ProcessFunctionOperator::new_remote(
                     registration.descriptor.clone(),
                     client,
                     runtime,
-                    wake,
+                    Arc::clone(&wake),
                     u32::from(self.key_group_count),
                 )?
             }
         };
+        operator.set_work_wake(wake);
         if let Some(prom) = &self.prom {
-            let dropped_input = prom.flow.process.dropped_input(&registration.output_name);
-            operator.set_dropped_input_counters(dropped_input);
+            operator.set_counters(prom.flow.process.counters(&registration.output_name));
             #[cfg(feature = "process-remote")]
             if let crate::process_function::ProcessHandler::Remote(client) = &registration.handler {
                 let worker = &prom.flow.process_worker;
@@ -108,16 +108,14 @@ impl OperatorGraph {
         Ok(())
     }
 
-    /// The one wake for work that arrives between cycles: shuffle input and finished worker calls.
+    /// The one wake for work between cycles: shuffle input, finished worker calls, and what a step of
+    /// a process function left for the next one.
     pub(crate) fn work_arrival_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
         #[cfg(feature = "cluster")]
         if let Some(shuffle) = &self.cluster_shuffle {
             return Some(shuffle.receiver.work_ready_notify());
         }
-        #[cfg(feature = "process-remote")]
-        return self.process_work_wake.clone();
-        #[cfg(not(feature = "process-remote"))]
-        None
+        self.process_work_wake.clone()
     }
 }
 

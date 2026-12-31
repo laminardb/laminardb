@@ -116,7 +116,9 @@ impl StreamingCoordinator {
                 }
                 None
             },
-            () = std::future::ready(()), if replay_ready => None,
+            // Deferred work can be ready at every turn. The runtime's timers and other tasks, such as
+            // those of a checkpoint, need one in between.
+            () = tokio::task::yield_now(), if replay_ready => None,
             () = std::future::ready(()), if parked_ready => self.parked_source_msg.take(),
             msg = self.rx.recv(), if fifo_open => {
                 if let Ok(message) = msg {
@@ -140,12 +142,12 @@ impl StreamingCoordinator {
                     return CoordinatorWait::stop();
                 }
             }
-            () = async {
-                match state.shuffle_work_wake.as_ref() {
-                    Some(wake) => wake.notified().await,
-                    None => std::future::pending().await,
-                }
-            }, if !gates.external_output_backpressured => None,
+            () = work_without_input(state.shuffle_work_wake.as_deref()),
+                if !gates.external_output_backpressured =>
+            {
+                tokio::task::yield_now().await;
+                None
+            }
             authority_lost = wait_coordinator_delay(
                 IDLE_TIMEOUT,
                 #[cfg(feature = "cluster")]
@@ -513,14 +515,13 @@ impl StreamingCoordinator {
                 break;
             }
 
-            if !self.replay_pending {
-                callback.tick_idle_watermark();
-            }
+            let event_time_advanced = !self.replay_pending && callback.tick_idle_watermark();
 
-            // Run empty cycles for filtered source progress and deferred operator work so cursors,
-            // watermarks, and retained data do not stall when a source goes quiet.
+            // Run empty cycles for filtered source progress, idle sources and deferred operator work
+            // so cursors, watermarks, and retained data do not stall when a source goes quiet.
             if !self.source_batches_buf.is_empty()
                 || staged_source_progress
+                || event_time_advanced
                 || self.replay_pending
                 || callback.has_deferred_input()
             {
@@ -642,5 +643,13 @@ impl StreamingCoordinator {
 
         self.finish_run(&mut callback, state.fault, state.halted, state.halt_reason)
             .await
+    }
+}
+
+/// Wait until an operator has work that comes with no message.
+async fn work_without_input(wake: Option<&tokio::sync::Notify>) {
+    match wake {
+        Some(wake) => wake.notified().await,
+        None => std::future::pending().await,
     }
 }

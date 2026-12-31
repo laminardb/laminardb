@@ -93,6 +93,8 @@ fn descriptor() -> ProcessFunctionDescriptor {
         state_schema: Arc::new(Schema::new(vec![count])),
         added_state_columns: Vec::new(),
         timer_names: vec!["close".into()],
+        processing_time_timer_names: Vec::new(),
+        state_ttl: None,
         limits: ProcessFunctionLimits::default(),
         record_error_policy: RecordErrorPolicy::Fail,
         late_row_policy: LateRowPolicy::DeadLetter,

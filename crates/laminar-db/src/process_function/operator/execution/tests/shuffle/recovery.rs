@@ -242,7 +242,7 @@ async fn graph_barrier_alignment_retains_pre_cut_input_until_the_existing_drain_
     let bytes = &vnodes.iter().find(|(_, vnode, _)| *vnode == 0).unwrap().2;
     let reader = ProcessFunctionOperator::new(descriptor(), Arc::new(AccountActivity), 4).unwrap();
     let keys = reader.frame_codec().decode(0, bytes, usize::MAX).unwrap();
-    let (_, state) = &keys.state[0];
+    let state = &keys.keys[0].state;
     let values = [state.value.as_slice()].into_iter();
     let total = reader.state_codec.columns(values).unwrap();
     assert_eq!(total.column(0).as_primitive::<Int64Type>().values(), &[7]);

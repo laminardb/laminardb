@@ -1,5 +1,6 @@
 #[cfg(feature = "cluster")]
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use laminar_core::checkpoint::canonical_json_sha256;
 use laminar_core::state::PARTITIONING_ABI_VERSION;
@@ -12,8 +13,8 @@ use super::{
 };
 use crate::error::DbError;
 
-/// Latest version of the canonical manifest, which a function with named outputs, dead letters or
-/// added state columns has.
+/// Latest version of the canonical manifest, which a function has that uses more than release 0.47
+/// knows: named outputs, dead letters, added state columns, processing-time timers or a state TTL.
 pub const MANIFEST_VERSION: u32 = 3;
 /// The version of every other function, which the workers of release 0.47 can read.
 const OLDEST_MANIFEST_VERSION: u32 = 2;
@@ -52,7 +53,11 @@ struct Manifest {
     state_schema: Vec<CanonicalField>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     added_state_columns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_ttl_us: Option<u64>,
     timer_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    processing_time_timer_names: Vec<String>,
     limits: ProcessFunctionLimits,
 }
 
@@ -136,7 +141,9 @@ impl Manifest {
             late_row_policy: descriptor.late_row_policy,
             state_schema: canonical_fields(&descriptor.state_schema)?,
             added_state_columns: descriptor.added_state_columns.clone(),
+            state_ttl_us: descriptor.state_ttl_us()?.map(i64::unsigned_abs),
             timer_names: descriptor.timer_names.clone(),
+            processing_time_timer_names: descriptor.processing_time_timer_names.clone(),
             limits: descriptor.limits,
         })
     }
@@ -180,7 +187,9 @@ impl Manifest {
             output_event_time_column: self.output_event_time_column,
             state_schema: schema_from_canonical_fields(self.state_schema)?,
             added_state_columns: self.added_state_columns,
+            state_ttl: self.state_ttl_us.map(Duration::from_micros),
             timer_names: self.timer_names,
+            processing_time_timer_names: self.processing_time_timer_names,
             limits: self.limits,
             named_outputs: self
                 .named_outputs
@@ -193,7 +202,8 @@ impl Manifest {
         if self.version != descriptor.manifest_version() {
             return Err(DbError::InvalidOperation(format!(
                 "a process manifest has version {MANIFEST_VERSION} exactly when its function has \
-                 named outputs, dead letters or added state columns"
+                 named outputs, dead letters, added state columns, processing-time timers or a \
+                 state TTL"
             )));
         }
         super::operator::validate_descriptor(&descriptor)?;
@@ -208,6 +218,8 @@ impl ProcessFunctionDescriptor {
         if self.named_outputs.is_empty()
             && !self.writes_dead_letters()
             && self.added_state_columns.is_empty()
+            && self.processing_time_timer_names.is_empty()
+            && self.state_ttl.is_none()
         {
             OLDEST_MANIFEST_VERSION
         } else {
@@ -259,6 +271,21 @@ impl ProcessFunctionDescriptor {
             .into_descriptor()
     }
 
+    /// The state TTL in the unit of event times.
+    pub(super) fn state_ttl_us(&self) -> Result<Option<i64>, DbError> {
+        let Some(ttl) = self.state_ttl else {
+            return Ok(None);
+        };
+        match i64::try_from(ttl.as_micros()) {
+            Ok(ttl_us) if ttl_us > 0 => Ok(Some(ttl_us)),
+            _ => Err(DbError::InvalidOperation(
+                "the state_ttl of a process function must be at least a microsecond and fit into \
+                 64 bits of them"
+                    .into(),
+            )),
+        }
+    }
+
     /// How many columns of the state every stored frame has.
     pub(super) fn first_state_columns(&self) -> usize {
         let columns = self.state_schema.fields().len();
@@ -300,7 +327,7 @@ pub fn manifests_sha256<'a>(
         .into_iter()
         .map(|(output_name, descriptor)| Ok((output_name, Manifest::from_descriptor(descriptor)?)))
         .collect::<Result<BTreeMap<_, _>, DbError>>()?;
-    canonical_json_sha256(&(super::WAITING_ROWS_CODEC_VERSION, manifests))
+    canonical_json_sha256(&(super::OPTIONAL_COLUMNS_CODEC_VERSION, manifests))
         .map_err(|error| DbError::InvalidOperation(format!("encode process manifests: {error}")))
 }
 

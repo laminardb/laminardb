@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 
 import pyarrow as pa
@@ -51,7 +52,8 @@ class ManifestTests(unittest.TestCase):
 
         one_output = built()
         self.assertEqual(one_output["version"], 2)
-        self.assertFalse({"named_outputs", "late_row_policy", "added_state_columns"} & one_output.keys())
+        self.assertFalse(one_output.keys() & {
+            "named_outputs", "late_row_policy", "added_state_columns", "state_ttl_us", "processing_time_timer_names"})
         alerts = built(named_outputs={"alerts": NamedOutput(Contract.output_schema, "ts")})
         self.assertEqual(alerts["version"], 3)
         self.assertEqual(alerts["named_outputs"], [
@@ -61,6 +63,10 @@ class ManifestTests(unittest.TestCase):
         added = built(state_schema=Contract.state_schema.append(pa.field("count", pa.int64())),
                       added_state_columns=("count",))
         self.assertEqual((added["version"], added["added_state_columns"]), (3, ["count"]))
+        expiring = built(state_ttl=timedelta(minutes=1))
+        self.assertEqual((expiring["version"], expiring["state_ttl_us"]), (3, 60_000_000))
+        by_clock = built(processing_time_timer_names=("retry",), on_timers=Contract.process_rows)
+        self.assertEqual((by_clock["version"], by_clock["processing_time_timer_names"]), (3, ["retry"]))
 
     def test_dead_letters_have_the_input_columns_and_the_reason(self):
         self.assertEqual(dead_letter_schema(Contract), pa.schema([
@@ -99,8 +105,12 @@ class ManifestTests(unittest.TestCase):
             ({"added_state_columns": "größe"}, "must name the last columns"),
             ({"added_state_columns": ("a", "b"), "state_schema": pa.schema([(c, pa.int64()) for c in "cba"])},
              "in their order"),
-            ({"timer_names": "flush"}, "sequence of different names"),
+            ({"timer_names": "flush"}, "sequences of names, all different"),
+            ({"timer_names": ("flush",), "processing_time_timer_names": ("flush",)}, "all different"),
             ({"timer_names": ("flush",)}, "no on_timers"),
+            ({"processing_time_timer_names": ("retry",)}, "no on_timers"),
+            ({"state_ttl": timedelta()}, "state_ttl must be positive"),
+            ({"state_ttl": timedelta(microseconds=2**63)}, "fit into 64 bits of microseconds"),
             ({"record_error_policy": "ignore"}, "'fail', 'skip' or 'dead_letter'"),
             ({"late_row_policy": "skip"}, "'drop' or 'dead_letter'"),
             ({"late_row_policy": "dead_letter", "input_schema": with_letter_column}, "dead letters: column names"),

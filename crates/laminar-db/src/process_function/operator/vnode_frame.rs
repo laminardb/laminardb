@@ -1,12 +1,11 @@
 //! Checkpoint encoding of one vnode's keyed state.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::ops::Range;
+use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
-    new_null_array, AsArray, Int64Array, Int64Builder, ListArray, RecordBatch, StringBuilder,
-    StructArray,
+    new_null_array, Array, ArrayRef, AsArray, Int64Array, ListArray, RecordBatch, StringArray,
+    StringBuilder, StructArray,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{ArrowNativeType, Int64Type};
@@ -18,12 +17,12 @@ use laminar_core::serialization::{
 use laminar_core::state::PartitionKeyCodecV1;
 
 use super::keyed_state::{KeyState, RowCodec, VnodeKeys, KEY_CHARGE};
-use super::timers::KeyTimers;
+use super::timers::{KeyTimers, SetTimer, TimerClock};
 use super::waiting_rows::{VnodeWaitingRows, WaitingRow};
 use super::NO_STATE;
 use crate::error::DbError;
 use crate::process_function::schema::null_row_bytes;
-use crate::process_function::{STATE_CODEC_VERSION, WAITING_ROWS_CODEC_VERSION};
+use crate::process_function::{OPTIONAL_COLUMNS_CODEC_VERSION, STATE_CODEC_VERSION};
 
 /// What a frame can hold besides its keys: the envelope, the Arrow schema with up to 64 KiB of names
 /// from the manifest, and the padding of up to 256 state columns and as many input columns.
@@ -43,9 +42,20 @@ struct VnodeFrame {
 /// What a frame holds.
 pub(super) struct DecodedKeys {
     /// Every key in frame order, also one that has only waiting rows.
-    pub(super) state: Vec<(Vec<u8>, KeyState)>,
+    pub(super) keys: Vec<DecodedKey>,
     pub(super) waiting: VnodeWaitingRows,
 }
+
+pub(super) struct DecodedKey {
+    pub(super) key: Vec<u8>,
+    pub(super) state: KeyState,
+    /// Event time of the key's latest row, if the function's state expired when it was saved.
+    pub(super) latest_row_us: Option<i64>,
+}
+
+const WAITING_ROWS: &str = "waiting_rows";
+const LATEST_ROW: &str = "latest_row_us";
+const PROCESSING_TIME_TIMERS: &str = "processing_time_timers";
 
 static TIMER_FIELDS: LazyLock<Fields> = LazyLock::new(|| {
     Fields::from(vec![
@@ -75,7 +85,7 @@ fn waiting_row_item(input_schema: &Schema) -> Arc<Field> {
     Arc::new(Field::new("waiting_row", row, false))
 }
 
-/// Columns of a frame: a key, its state columns as one struct, and its timers.
+/// Columns of every frame: a key, its state columns as one struct, and its event-time timers.
 pub(super) fn frame_schema(state_schema: &Schema) -> SchemaRef {
     let state = DataType::Struct(state_schema.fields().clone());
     Arc::new(Schema::new(vec![
@@ -91,6 +101,9 @@ pub(super) struct VnodeFrameCodec<'a> {
     pub(super) state: &'a RowCodec,
     pub(super) input: &'a RowCodec,
     pub(super) schema: &'a SchemaRef,
+    /// Whether the function has a `state_ttl`, so that a frame holds the latest row of each key.
+    pub(super) state_expires: bool,
+    pub(super) has_processing_timers: bool,
 }
 
 impl VnodeFrameCodec<'_> {
@@ -103,35 +116,51 @@ impl VnodeFrameCodec<'_> {
         let budget_error = |error: &dyn std::fmt::Display| {
             DbError::Checkpoint(format!("process vnode capture budget exceeded: {error}"))
         };
-        let keys_ipc = if keys.is_empty() {
-            Vec::new()
-        } else {
+        let mut frame = VnodeFrame {
+            codec: STATE_CODEC_VERSION,
+            vnode,
+            keys_ipc: Vec::new(),
+        };
+        if !keys.is_empty() {
             let batch = self
                 .keys_batch(keys)
                 .map_err(|error| DbError::Checkpoint(format!("process vnode: {error}")))?;
-            serialize_batches_stream_bounded(batch.schema_ref(), [&batch], max_bytes)
-                .map_err(|error| budget_error(&error))?
-        };
-        let frame = VnodeFrame {
-            codec: if keys.waiting.is_empty() {
-                STATE_CODEC_VERSION
-            } else {
-                WAITING_ROWS_CODEC_VERSION
-            },
-            vnode,
-            keys_ipc,
-        };
+            if batch.num_columns() > self.schema.fields().len() {
+                frame.codec = OPTIONAL_COLUMNS_CODEC_VERSION;
+            }
+            frame.keys_ipc =
+                serialize_batches_stream_bounded(batch.schema_ref(), [&batch], max_bytes)
+                    .map_err(|error| budget_error(&error))?;
+        }
         let writer = rkyv::ser::writer::IoWriter::new(BoundedBytesWriter::new(max_bytes));
         rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(&frame, writer)
             .map(|writer| writer.into_inner().into_vec())
             .map_err(|error| budget_error(&error))
     }
 
-    fn schema_with_waiting_rows(&self) -> SchemaRef {
+    /// The columns of a frame that has these optional ones.
+    fn schema_with<'n>(
+        &self,
+        optional: impl IntoIterator<Item = &'n str>,
+    ) -> Result<SchemaRef, ArrowError> {
         let mut fields = self.schema.fields().to_vec();
-        let rows = DataType::List(waiting_row_item(self.input.schema()));
-        fields.push(Arc::new(Field::new("waiting_rows", rows, false)));
-        Arc::new(Schema::new(fields))
+        for name in optional {
+            let field = match name {
+                WAITING_ROWS => {
+                    let rows = DataType::List(waiting_row_item(self.input.schema()));
+                    Field::new(name, rows, false)
+                }
+                LATEST_ROW => Field::new(name, DataType::Int64, true),
+                PROCESSING_TIME_TIMERS => Field::new(name, DataType::List(timer_item()), false),
+                _ => {
+                    return Err(ArrowError::SchemaError(format!(
+                        "the frame has the unknown column '{name}'"
+                    )))
+                }
+            };
+            fields.push(Arc::new(field));
+        }
+        Ok(Arc::new(Schema::new(fields)))
     }
 
     fn keys_batch(&self, keys: &VnodeKeys) -> Result<RecordBatch, ArrowError> {
@@ -152,14 +181,33 @@ impl VnodeFrameCodec<'_> {
             .columns(entries.iter().map(|(_, state)| state.value.as_slice()))?;
         columns.push(Arc::new(StructArray::from(state)));
         let timers = entries.iter().map(|(_, state)| &state.timers);
-        columns.push(Arc::new(timers_column(timers)?));
-        if waiting.is_empty() {
+        columns.push(Arc::new(timers_column(
+            timers.clone(),
+            TimerClock::EventTime,
+        )?));
+
+        let mut optional = Vec::new();
+        if !waiting.is_empty() {
+            let waiting = entries.iter().map(|(key, _)| waiting.get(*key));
+            let waiting = waiting.collect::<Vec<_>>();
+            optional.push(WAITING_ROWS);
+            columns.push(Arc::new(self.waiting_rows_column(&waiting)?));
+        }
+        if self.state_expires {
+            let latest_rows = entries
+                .iter()
+                .map(|(_, state)| state.expiry.map(|expiry| expiry.latest_row_us));
+            optional.push(LATEST_ROW);
+            columns.push(Arc::new(latest_rows.collect::<Int64Array>()));
+        }
+        if self.has_processing_timers {
+            optional.push(PROCESSING_TIME_TIMERS);
+            columns.push(Arc::new(timers_column(timers, TimerClock::ProcessingTime)?));
+        }
+        if optional.is_empty() {
             return RecordBatch::try_new(Arc::clone(self.schema), columns);
         }
-        let waiting = entries.iter().map(|(key, _)| waiting.get(*key));
-        let waiting = waiting.collect::<Vec<_>>();
-        columns.push(Arc::new(self.waiting_rows_column(&waiting)?));
-        RecordBatch::try_new(self.schema_with_waiting_rows(), columns)
+        RecordBatch::try_new(self.schema_with(optional)?, columns)
     }
 
     fn waiting_rows_column(
@@ -207,11 +255,13 @@ impl VnodeFrameCodec<'_> {
             rkyv::from_bytes::<VnodeFrame, rkyv::rancor::Error>(bytes)
                 .map_err(|error| decode_error(&error))
         })?;
-        let schema = match frame.codec {
-            STATE_CODEC_VERSION => Arc::clone(self.schema),
-            WAITING_ROWS_CODEC_VERSION => self.schema_with_waiting_rows(),
-            codec => return Err(decode_error(&format!("unknown state codec {codec}"))),
-        };
+        if !matches!(
+            frame.codec,
+            STATE_CODEC_VERSION | OPTIONAL_COLUMNS_CODEC_VERSION
+        ) {
+            let codec = frame.codec;
+            return Err(decode_error(&format!("unknown state codec {codec}")));
+        }
         if frame.vnode != vnode {
             return Err(decode_error(&format!(
                 "the frame is of vnode {}",
@@ -220,12 +270,20 @@ impl VnodeFrameCodec<'_> {
         }
         if frame.keys_ipc.is_empty() {
             return Ok(DecodedKeys {
-                state: Vec::new(),
+                keys: Vec::new(),
                 waiting: VnodeWaitingRows::new(),
             });
         }
         let batch =
             deserialize_batch_stream(&frame.keys_ipc).map_err(|error| decode_error(&error))?;
+        let schema = if frame.codec == STATE_CODEC_VERSION {
+            Arc::clone(self.schema)
+        } else {
+            let names = batch.schema_ref().fields().iter().map(|field| field.name());
+            let optional = names.skip(self.schema.fields().len());
+            self.schema_with(optional.map(String::as_str))
+                .map_err(|error| decode_error(&error))?
+        };
         let batch = if *batch.schema_ref() == schema {
             batch
         } else {
@@ -278,27 +336,40 @@ impl VnodeFrameCodec<'_> {
             .state
             .encode(&RecordBatch::from(batch.column(1).as_struct()))
             .map_err(encode_error)?;
-        let timers = batch.column(2).as_list::<i32>();
-        let timer_entries = timers.values().as_struct();
-        let state = keys
-            .iter()
-            .zip(&values)
-            .zip(timers.value_offsets().windows(2))
-            .map(|((key, value), range)| {
-                let state = KeyState {
+        let by_event_time = StoredTimers::new(TimerClock::EventTime, batch.column(2));
+        let by_processing_time = batch
+            .column_by_name(PROCESSING_TIME_TIMERS)
+            .map(|column| StoredTimers::new(TimerClock::ProcessingTime, column));
+        let latest_rows = batch.column_by_name(LATEST_ROW);
+        let latest_rows = latest_rows.map(AsArray::as_primitive::<Int64Type>);
+        let mut decoded = Vec::with_capacity(batch.num_rows());
+        for (row, (key, value)) in keys.iter().zip(&values).enumerate() {
+            let mut timers = KeyTimers::new();
+            for stored in std::iter::once(&by_event_time).chain(&by_processing_time) {
+                stored.add_to(&mut timers, row)?;
+            }
+            decoded.push(DecodedKey {
+                key: key.data().to_vec(),
+                state: KeyState {
                     value: self.state.value(value.data()).to_vec(),
-                    timers: key_timers(timer_entries, range[0].as_usize()..range[1].as_usize())?,
-                };
-                Ok((key.data().to_vec(), state))
-            })
-            .collect::<Result<_, DbError>>()?;
-        let waiting = match batch.columns().get(3) {
+                    timers,
+                    expiry: None,
+                },
+                latest_row_us: latest_rows
+                    .filter(|column| column.is_valid(row))
+                    .map(|column| column.value(row)),
+            });
+        }
+        let waiting = match batch.column_by_name(WAITING_ROWS) {
             Some(column) => self
                 .waiting_rows(&keys, column.as_list())
                 .map_err(encode_error)?,
             None => VnodeWaitingRows::new(),
         };
-        Ok(DecodedKeys { state, waiting })
+        Ok(DecodedKeys {
+            keys: decoded,
+            waiting,
+        })
     }
 
     fn waiting_rows(
@@ -338,50 +409,82 @@ fn column_bytes(lengths: impl Iterator<Item = usize>) -> Result<usize, ArrowErro
     Ok(bytes)
 }
 
+/// The timers of each key that wait for `clock`.
 fn timers_column<'a>(
-    keys: impl Iterator<Item = &'a KeyTimers> + Clone,
+    keys: impl ExactSizeIterator<Item = &'a KeyTimers> + Clone,
+    clock: TimerClock,
 ) -> Result<ListArray, ArrowError> {
-    let name_bytes = column_bytes(keys.clone().flat_map(BTreeMap::keys).map(String::len))?;
-    let timer_count = keys.clone().map(BTreeMap::len).sum();
-    let mut names = StringBuilder::with_capacity(timer_count, name_bytes);
-    let mut firing_times = Int64Builder::with_capacity(timer_count);
-    for (name, at_us) in keys.clone().flatten() {
-        names.append_value(name);
-        firing_times.append_value(*at_us);
+    let of_clock = |timers: &'a KeyTimers| timers.iter().filter(move |(_, set)| set.clock == clock);
+    let names = keys.clone().flat_map(of_clock).map(|(name, _)| name.len());
+    let mut names = StringBuilder::with_capacity(keys.len(), column_bytes(names)?);
+    let mut firing_times = Vec::with_capacity(keys.len());
+    let mut lengths = Vec::with_capacity(keys.len());
+    for timers in keys {
+        let of_earlier_keys = firing_times.len();
+        for (name, set) in of_clock(timers) {
+            names.append_value(name);
+            firing_times.push(set.at_us);
+        }
+        lengths.push(firing_times.len() - of_earlier_keys);
     }
     let timers = StructArray::try_new(
         TIMER_FIELDS.clone(),
-        vec![Arc::new(names.finish()), Arc::new(firing_times.finish())],
+        vec![
+            Arc::new(names.finish()),
+            Arc::new(Int64Array::from(firing_times)),
+        ],
         None,
     )?;
     ListArray::try_new(
         timer_item(),
-        OffsetBuffer::from_lengths(keys.map(BTreeMap::len)),
+        OffsetBuffer::from_lengths(lengths),
         Arc::new(timers),
         None,
     )
 }
 
-fn key_timers(entries: &StructArray, range: Range<usize>) -> Result<KeyTimers, DbError> {
-    let names = entries.column(0).as_string::<i32>();
-    let firing_times = entries.column(1).as_primitive::<Int64Type>();
-    let timer_count = range.len();
-    let timers = range
-        .map(|entry| (names.value(entry).to_string(), firing_times.value(entry)))
-        .collect::<KeyTimers>();
-    if timers.len() != timer_count {
-        return Err(DbError::Checkpoint(
-            "process vnode frame repeats a timer of one key".into(),
-        ));
+/// The timers of one clock in a frame, by the row of their key.
+struct StoredTimers<'a> {
+    clock: TimerClock,
+    offsets: &'a [i32],
+    names: &'a StringArray,
+    firing_times: &'a [i64],
+}
+
+impl<'a> StoredTimers<'a> {
+    fn new(clock: TimerClock, column: &'a ArrayRef) -> Self {
+        let column = column.as_list::<i32>();
+        let timers = column.values().as_struct();
+        Self {
+            clock,
+            offsets: column.value_offsets(),
+            names: timers.column(0).as_string(),
+            firing_times: timers.column(1).as_primitive::<Int64Type>().values(),
+        }
     }
-    Ok(timers)
+
+    fn add_to(&self, timers: &mut KeyTimers, row: usize) -> Result<(), DbError> {
+        for timer in self.offsets[row].as_usize()..self.offsets[row + 1].as_usize() {
+            let set = SetTimer {
+                clock: self.clock,
+                at_us: self.firing_times[timer],
+            };
+            let name = self.names.value(timer);
+            if timers.insert(name.to_string(), set).is_some() {
+                return Err(DbError::Checkpoint(format!(
+                    "process vnode frame repeats timer '{name}' of one key"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ArrayRef, StringArray};
     use rustc_hash::FxHashMap;
 
+    use super::super::expiry::KeyExpiry;
     use super::super::keyed_state::charged_bytes;
     use super::*;
 
@@ -434,6 +537,8 @@ mod tests {
                 state: &self.state,
                 input: &self.input,
                 schema: &self.schema,
+                state_expires: false,
+                has_processing_timers: false,
             }
         }
 
@@ -479,11 +584,12 @@ mod tests {
                     let value = self.state.encode(&value).unwrap();
                     let timers = timers
                         .iter()
-                        .map(|&(name, at_us)| (name.to_string(), at_us))
+                        .map(|&(name, at_us)| (name.to_string(), event_timer(at_us)))
                         .collect();
                     let state = KeyState {
                         value: self.state.value(value.row(0).data()).to_vec(),
                         timers,
+                        expiry: None,
                     };
                     (self.key(key), state)
                 })
@@ -495,6 +601,19 @@ mod tests {
             let keys = self.keys.encode_columns(&[key]).unwrap();
             keys.row(0).data().to_vec()
         }
+    }
+
+    fn event_timer(at_us: i64) -> SetTimer {
+        SetTimer {
+            clock: TimerClock::EventTime,
+            at_us,
+        }
+    }
+
+    fn states(decoded: DecodedKeys) -> FxHashMap<Vec<u8>, KeyState> {
+        let keys = decoded.keys.into_iter();
+        keys.map(|restored| (restored.key, restored.state))
+            .collect()
     }
 
     fn recorded_state(fixture: &Fixture) -> FxHashMap<Vec<u8>, KeyState> {
@@ -521,12 +640,12 @@ mod tests {
         let budget = keys
             .state
             .iter()
-            .map(|(key, state)| charged_bytes(key, &state.value, &state.timers))
+            .map(|(key, state)| charged_bytes(key, &state.value, &state.timers, false))
             .sum();
         let codec = fixture.codec();
         let frame = codec.encode(0, &keys, usize::MAX).unwrap();
         let restored = codec.decode(0, &frame, budget).unwrap();
-        assert_eq!(restored.state.len(), keys.state.len());
+        assert_eq!(restored.keys.len(), keys.state.len());
     }
 
     #[test]
@@ -536,9 +655,9 @@ mod tests {
         let codec = fixture.codec();
         let frame = codec.encode(3, &kept, usize::MAX).unwrap();
         let keys = codec.decode(3, &frame, usize::MAX).unwrap();
-        assert!(keys.state.is_sorted_by(|left, right| left.0 < right.0));
+        assert!(keys.keys.is_sorted_by_key(|restored| &restored.key));
         assert!(keys.waiting.is_empty());
-        assert_eq!(FxHashMap::from_iter(keys.state), kept.state);
+        assert_eq!(states(keys), kept.state);
     }
 
     #[test]
@@ -551,7 +670,7 @@ mod tests {
         // codec and the decoded batches instead.
         assert_eq!(frame, FRAME_0_47_0);
         let keys = codec.decode(3, FRAME_0_47_0, usize::MAX).unwrap();
-        assert_eq!(FxHashMap::from_iter(keys.state), kept.state);
+        assert_eq!(states(keys), kept.state);
     }
 
     #[test]
@@ -571,11 +690,68 @@ mod tests {
         let frame = codec.encode(3, &kept, usize::MAX).unwrap();
         let keys = codec.decode(3, &frame, usize::MAX).unwrap();
         let names = ["a", "b", "c", "d"].map(|key| fixture.key(key));
-        assert!(keys.state.iter().map(|(key, _)| key).eq(&names));
-        for (key, state) in &keys.state {
+        assert!(keys.keys.iter().map(|restored| &restored.key).eq(&names));
+        for DecodedKey { key, state, .. } in &keys.keys {
             assert_eq!(state, kept.state.get(key).unwrap_or(&NO_STATE));
         }
         assert_eq!(keys.waiting, kept.waiting);
+    }
+
+    #[test]
+    fn a_frame_has_only_the_optional_columns_that_it_needs() {
+        let fixture = Fixture::new();
+        let stored = |frame: &[u8]| {
+            let frame = rkyv::from_bytes::<VnodeFrame, rkyv::rancor::Error>(frame).unwrap();
+            let batch = deserialize_batch_stream(&frame.keys_ipc).unwrap();
+            let schema = batch.schema();
+            let names = schema.fields().iter().skip(3).map(|field| field.name());
+            (frame.codec, names.cloned().collect::<Vec<_>>())
+        };
+        for optional in 0..8 {
+            let [waits, expires, has_processing_timers] = [1, 2, 4].map(|bit| optional & bit != 0);
+            let mut state = recorded_state(&fixture);
+            let of_key = state.get_mut(&fixture.key("timers only")).unwrap();
+            of_key.expiry = expires.then(|| KeyExpiry::new(-3, 10));
+            if has_processing_timers {
+                let clock = TimerClock::ProcessingTime;
+                let timer = SetTimer { clock, at_us: 9 };
+                of_key.timers.insert("aa".into(), timer);
+            }
+            let waiting = if waits {
+                fixture.waiting(&[("no state", &[(5, None)])])
+            } else {
+                VnodeWaitingRows::new()
+            };
+            let kept = VnodeKeys { state, waiting };
+            let codec = VnodeFrameCodec {
+                state_expires: expires,
+                has_processing_timers,
+                ..fixture.codec()
+            };
+            let frame = codec.encode(3, &kept, usize::MAX).unwrap();
+            let columns = [
+                (waits, "waiting_rows"),
+                (expires, "latest_row_us"),
+                (has_processing_timers, "processing_time_timers"),
+            ];
+            let columns = columns.iter().filter(|column| column.0);
+            let columns = Vec::from_iter(columns.map(|column| column.1.to_string()));
+            assert_eq!(stored(&frame), (4 + u32::from(optional != 0), columns));
+
+            let keys = codec.decode(3, &frame, usize::MAX).unwrap();
+            assert_eq!(keys.waiting, kept.waiting);
+            for DecodedKey {
+                key,
+                state,
+                latest_row_us,
+            } in &keys.keys
+            {
+                let kept = kept.state.get(key).unwrap_or(&NO_STATE);
+                assert_eq!((&state.value, &state.timers), (&kept.value, &kept.timers));
+                let kept_row_us = kept.expiry.map(|expiry| expiry.latest_row_us);
+                assert_eq!(*latest_row_us, kept_row_us);
+            }
+        }
     }
 
     #[test]
@@ -597,7 +773,7 @@ mod tests {
             for version in [&next, &after] {
                 let keys = version.codec().decode(3, frame, usize::MAX).unwrap();
                 assert_eq!(keys.waiting, stored.waiting);
-                for (key, state) in &keys.state {
+                for DecodedKey { key, state, .. } in &keys.keys {
                     let kept = stored.state.get(key).unwrap_or(&NO_STATE);
                     assert_eq!(state.timers, kept.timers);
                     assert_eq!(state.is_empty(), kept.is_empty());
@@ -623,7 +799,8 @@ mod tests {
             state,
             KeyState {
                 value: Vec::new(),
-                timers: KeyTimers::from([("tick".into(), 1)]),
+                timers: KeyTimers::from([("tick".into(), event_timer(1))]),
+                expiry: None,
             },
         )]);
         let keys = without_waiting_rows(state);
@@ -646,7 +823,7 @@ mod tests {
         let frame = codec.encode(0, &VnodeKeys::default(), usize::MAX);
         let frame = frame.unwrap();
         assert!(frame.len() <= 64, "{} bytes", frame.len());
-        assert!(codec.decode(0, &frame, 0).unwrap().state.is_empty());
+        assert!(codec.decode(0, &frame, 0).unwrap().keys.is_empty());
     }
 
     #[test]
@@ -667,7 +844,8 @@ mod tests {
             .map(|key| {
                 let state = KeyState {
                     value: Vec::new(),
-                    timers: KeyTimers::from([("tick".into(), 1)]),
+                    timers: KeyTimers::from([("tick".into(), event_timer(1))]),
+                    expiry: None,
                 };
                 (wide.key(key), state)
             })
