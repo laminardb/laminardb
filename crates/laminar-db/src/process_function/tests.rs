@@ -558,7 +558,7 @@ pub(crate) fn build_graph(
     graph
 }
 
-fn source(rows: &[(&str, i64, i64)]) -> FxHashMap<Arc<str>, Vec<RecordBatch>> {
+pub(super) fn source(rows: &[(&str, i64, i64)]) -> FxHashMap<Arc<str>, Vec<RecordBatch>> {
     let mut source = FxHashMap::default();
     source.insert(Arc::from("events"), vec![input_batch(rows)]);
     source

@@ -88,10 +88,10 @@ impl ProcessFunctionOperator {
     fn due_timers(&self, clock: TimerClock, limit: usize) -> Vec<DueTimer> {
         let due_by_us = match clock {
             TimerClock::EventTime => (!self.defers_due_work()).then_some(self.watermark_us),
-            TimerClock::ProcessingTime => {
-                let can_fire = self.can_fire_processing_timers();
-                self.step_time_us.filter(|_| can_fire)
-            }
+            // In a checkpoint's drain, only `due_timers_before` fires these.
+            TimerClock::ProcessingTime => self
+                .step_time_us
+                .filter(|_| self.has_watermark() && !self.draining),
         };
         let Some(due_by_us) = due_by_us else {
             return Vec::new();
@@ -126,17 +126,16 @@ impl ProcessFunctionOperator {
         (first.clock == TimerClock::EventTime && first.at_us <= self.watermark_us).then_some(first)
     }
 
-    /// Processing-time timers wait for a watermark, the event time of what they write. A checkpoint's
-    /// drain leaves them in the state, except those that go before its rows.
-    fn can_fire_processing_timers(&self) -> bool {
-        self.watermark_us != i64::MIN && !self.draining
+    /// Processing-time timers wait for a watermark, the event time of what they write.
+    fn has_watermark(&self) -> bool {
+        self.watermark_us != i64::MIN
     }
 
+    /// Whether a processing-time timer is due, also if a drain has to leave it: without input, nothing
+    /// else starts the next cycle after the checkpoint.
     pub(super) fn has_due_processing_timer(&self) -> bool {
         let first = self.timers_of(TimerClock::ProcessingTime).next();
-        first.is_some_and(|timer| {
-            self.can_fire_processing_timers() && timer.at_us <= self.clock.now_us()
-        })
+        first.is_some_and(|timer| self.has_watermark() && timer.at_us <= self.clock.now_us())
     }
 
     /// The due processing-time timers of the keys that `rows` has, key after key, those of a key in firing
@@ -152,7 +151,7 @@ impl ProcessFunctionOperator {
         };
         let first = self.timers_of(TimerClock::ProcessingTime).next();
         if first.is_none_or(|timer| timer.at_us > now_us)
-            || self.watermark_us == i64::MIN
+            || !self.has_watermark()
             || step.watermark_us != self.watermark_us
         {
             return Vec::new();

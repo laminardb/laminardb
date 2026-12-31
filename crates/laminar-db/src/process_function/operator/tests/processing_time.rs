@@ -93,6 +93,12 @@ async fn a_checkpoint_leaves_due_timers_which_a_restart_fires_once() {
             "{}",
             subject.runtime
         );
+        // Without input, nothing else tells the graph to run after the checkpoint.
+        assert!(
+            subject.operator.deferred_work_is_runnable(),
+            "{}",
+            subject.runtime
+        );
 
         restored.restore(&mut subject);
         assert_consistent(&restored);
@@ -310,8 +316,7 @@ async fn a_timer_must_be_later_than_the_one_of_its_clock_that_set_it() {
     for (mut subject, clock) in each_at(of_both_clocks(limits), again, 0).await {
         subject.deliver(vec![row("a", 0)], 0).await.unwrap();
         clock.store(5, Ordering::Relaxed);
-        let settled = subject.step_until(Vec::new(), active(0), is_settled);
-        let error = settled.await.unwrap_err();
+        let error = subject.deliver(Vec::new(), 0).await.unwrap_err();
         assert!(
             error
                 .to_string()

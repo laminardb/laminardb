@@ -171,13 +171,16 @@ impl Subject {
         )
     }
 
-    /// Step with this input, then without any until `is_done`.
+    /// Step with this input, then without any until `is_done`. The operator keeps the mode afterwards,
+    /// as in the graph.
     async fn step_until(
         &mut self,
+        mode: GraphExecutionMode,
         batches: Vec<RecordBatch>,
         frontier: InputFrontier,
         is_done: impl Fn(&ProcessFunctionOperator) -> bool,
     ) -> Result<Vec<RecordBatch>, DbError> {
+        self.operator.set_execution_mode(mode);
         let mut output = self.step(batches, frontier).await?;
         tokio::time::timeout(STEP_DEADLINE, async {
             while !is_done(&self.operator) {
@@ -197,6 +200,7 @@ impl Subject {
         watermark_ms: i64,
     ) -> Result<Vec<RecordBatch>, DbError> {
         self.step_until(
+            GraphExecutionMode::Normal,
             batches,
             active(watermark_ms),
             ProcessFunctionOperator::wants_input,
@@ -207,6 +211,7 @@ impl Subject {
     async fn deliver_before_watermark(&mut self, rows: RecordBatch) -> Vec<RecordBatch> {
         let no_watermark = InputFrontier::default();
         self.step_until(
+            GraphExecutionMode::Normal,
             vec![rows],
             no_watermark,
             ProcessFunctionOperator::wants_input,
@@ -217,20 +222,24 @@ impl Subject {
 
     /// Step until nothing is left to do at this watermark and this time.
     async fn settle(&mut self, watermark_ms: i64) -> Vec<RecordBatch> {
-        let settled = self.step_until(Vec::new(), active(watermark_ms), is_settled);
+        let settled = self.step_until(
+            GraphExecutionMode::Normal,
+            Vec::new(),
+            active(watermark_ms),
+            is_settled,
+        );
         settled.await.unwrap()
     }
 
     /// Deliver input, then step as a checkpoint's drain does.
     async fn drain(&mut self, batches: Vec<RecordBatch>, watermark_ms: i64) -> Vec<RecordBatch> {
-        self.operator
-            .set_execution_mode(GraphExecutionMode::CheckpointDrain);
-        let drained = self.step_until(batches, active(watermark_ms), |operator| {
-            !operator.checkpoint_drain_pending()
-        });
-        let output = drained.await.unwrap();
-        self.operator.set_execution_mode(GraphExecutionMode::Normal);
-        output
+        let drained = self.step_until(
+            GraphExecutionMode::CheckpointDrain,
+            batches,
+            active(watermark_ms),
+            |operator| !operator.checkpoint_drain_pending(),
+        );
+        drained.await.unwrap()
     }
 
     /// The frame of each vnode.
@@ -732,6 +741,8 @@ async fn the_output_watermark_moves_on_while_later_rows_wait() {
             assert!(subject.drain(row, watermark_ms).await.is_empty());
         }
         let mut published = Vec::new();
+        let operator = &mut subject.operator;
+        operator.set_execution_mode(GraphExecutionMode::Normal);
         while !subject.operator.wants_input() {
             subject.step(Vec::new(), active(4_500)).await.unwrap();
             published.push(subject.published_ms);
@@ -899,7 +910,6 @@ async fn a_drain_takes_no_input_above_a_quarter_of_the_free_budget_and_no_cut_ab
         let row = vec![input_batch(&[("late", 0, 5_600_000)])];
         assert!(subject.drain(row, 5_500).await.is_empty());
         let operator = &mut subject.operator;
-        operator.set_execution_mode(GraphExecutionMode::CheckpointDrain);
         let (state, waiting) = (operator.state_bytes, operator.waiting_bytes);
         for (free, takes_input, may_cut) in [
             (3 * waiting, true, true),

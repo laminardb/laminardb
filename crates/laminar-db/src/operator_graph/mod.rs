@@ -489,7 +489,8 @@ pub(crate) trait GraphOperator: Send {
         false
     }
 
-    /// Whether retained operator work can progress without an external wake.
+    /// Whether retained operator work can progress without an external wake. The answer must not depend
+    /// on the execution mode: after a drain it decides whether the graph runs again.
     fn deferred_work_is_runnable(&self) -> bool {
         !self.wants_input()
             || self.checkpoint_aligned_replay_pending()
