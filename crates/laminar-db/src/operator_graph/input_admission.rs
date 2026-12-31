@@ -11,6 +11,8 @@ use super::{
     Arc, BackpressurePolicy, DbError, FxHashMap, GateDecision, InputFrontier, OperatorGraph,
     OperatorImplementation, Ordering, RecordBatch,
 };
+#[cfg(feature = "cluster")]
+use crate::operator::capability::ManagedStateContract;
 
 /// A node and the stateless forwards and sources below it whose node-local frontiers it carries.
 #[cfg(feature = "cluster")]
@@ -421,8 +423,6 @@ impl OperatorGraph {
         node_id: usize,
         current_watermark: i64,
     ) -> smallvec::SmallVec<[InputFrontier; 2]> {
-        #[cfg(feature = "cluster")]
-        use crate::operator::capability::ManagedStateContract;
         let port_count = self.nodes[node_id].input_port_count;
         #[cfg(feature = "cluster")]
         let managed_state = self.nodes[node_id].capability.managed_state;
@@ -439,8 +439,9 @@ impl OperatorGraph {
                 )
             );
         // A managed stage's idle output can revive below the frontier its peers merged to: an
-        // interval join matches a stored row against a revived input. A cluster window or interval
-        // join that merges that output across nodes must wait for it rather than exclude it.
+        // interval join matches a stored row against a revived input. A cluster window, interval
+        // join or process function that merges that output across nodes must wait for it rather than
+        // exclude it.
         #[cfg(feature = "cluster")]
         let stage_output_never_idle = self.cluster_shuffle.is_some()
             && matches!(
@@ -448,6 +449,7 @@ impl OperatorGraph {
                 Some(
                     ManagedStateContract::CoreWindowV1
                         | ManagedStateContract::BoundedIntervalJoinV3
+                        | ManagedStateContract::ProcessFunctionV1
                 )
             );
         #[cfg(not(feature = "cluster"))]
@@ -521,12 +523,22 @@ impl OperatorGraph {
 
     /// Per topology: for every node, the chain whose node-local source frontiers it carries (a
     /// source alone; a stateless event-time forward, itself and the chains of all its inputs;
-    /// empty otherwise), and the remote exchange depth.
+    /// empty otherwise) and whether it follows a process function; and the remote exchange depth.
     #[cfg(feature = "cluster")]
     pub(super) fn compute_cluster_routing(&mut self) {
         let mut chains = vec![SourceFrontierChain::new(); self.nodes.len()];
         let mut depths = vec![0_u64; self.nodes.len()];
+        let mut follows_function = vec![false; self.nodes.len()];
         for &node in &self.topo_order {
+            follows_function[node] = match self.nodes[node].capability.managed_state {
+                Some(state) => state == ManagedStateContract::ProcessFunctionV1,
+                None => {
+                    let upstream = self.input_sources[node].iter();
+                    upstream
+                        .copied()
+                        .any(|node| follows_function.get(node) == Some(&true))
+                }
+            };
             depths[node] = self.input_sources[node]
                 .iter()
                 .filter_map(|&upstream| depths.get(upstream).copied())
@@ -542,6 +554,7 @@ impl OperatorGraph {
             };
         }
         self.event_time_chains = chains;
+        self.follows_function = follows_function;
         self.remote_exchange_depth = depths.into_iter().max().unwrap_or(0);
     }
 

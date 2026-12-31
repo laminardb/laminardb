@@ -6,6 +6,7 @@ mod node_loss;
 mod ordering;
 #[cfg(not(target_arch = "wasm32"))]
 mod peers;
+mod readers;
 #[cfg(feature = "process-remote")]
 mod remote;
 mod replay;
@@ -52,7 +53,8 @@ async fn progress(graphs: &mut [OperatorGraph], watermark: i64) -> Vec<Vec<Recor
 
 fn captured_metadata(graph: &mut OperatorGraph) -> serde_json::Value {
     let (whole, _) = materialize(graph.capture_state(u64::MAX).unwrap());
-    serde_json::from_slice(&whole[0].1).unwrap()
+    let (_, metadata) = whole.iter().find(|(name, _)| name == "activity").unwrap();
+    serde_json::from_slice(metadata).unwrap()
 }
 
 fn captured_watermark_us(graph: &mut OperatorGraph) -> i64 {
@@ -131,6 +133,12 @@ async fn populated(
     handler: ProcessHandler,
 ) -> Vec<OperatorGraph> {
     let mut graphs = bound_graphs(pair, &binding, &handler);
+    take_a_row_of_each_key(&mut graphs).await;
+    graphs
+}
+
+/// Each of two nodes reads the rows of two keys, by 105 ms. The keys have timers at 110 to 113 ms.
+async fn take_a_row_of_each_key(graphs: &mut [OperatorGraph]) {
     let keys = [key_for(0), key_for(1), key_for(2), key_for(3)];
     run_cycle(
         &mut graphs[0],
@@ -146,7 +154,7 @@ async fn populated(
     )
     .await
     .unwrap();
-    let emitted = progress(&mut graphs, 105).await;
+    let emitted = progress(graphs, 105).await;
     assert_eq!(
         emitted
             .iter()
@@ -155,7 +163,6 @@ async fn populated(
             .sum::<usize>(),
         4
     );
-    graphs
 }
 
 const ACCOUNTS: usize = 40;

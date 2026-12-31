@@ -238,6 +238,11 @@ impl GraphOperator for ProcessFunctionOperator {
         };
         let mut output = input.with_watermark_ceiling(Some(reached_ms));
         output.idle &= self.wants_input();
+        // Behind an idle output, a node that keys move to could still write below this watermark.
+        #[cfg(feature = "cluster")]
+        {
+            output.idle &= matches!(self.execution, super::execution::ProcessExecution::Local);
+        }
         output.held_at(self.due_work_hold_ms())
     }
 

@@ -6,20 +6,24 @@ use crate::vnode_transition_staging::{
 use laminar_core::checkpoint::StateFrameKey;
 
 /// Moves vnodes between running graphs from a committed cut.
-struct LiveTransfer<'a> {
+pub(super) struct LiveTransfer<'a> {
     cut: &'a SharedCut,
     target: &'a CheckpointAssignmentFence,
     owners: [u64; 4],
     rotation: Arc<tokio::sync::RwLock<()>>,
 }
 
-struct StagedTransfer {
+pub(super) struct StagedTransfer {
     installed: InstalledVnodeStateHandle,
     pending: PendingVnodeTransitionHandle,
 }
 
 impl<'a> LiveTransfer<'a> {
-    fn new(cut: &'a SharedCut, target: &'a CheckpointAssignmentFence, owners: [u64; 4]) -> Self {
+    pub(super) fn new(
+        cut: &'a SharedCut,
+        target: &'a CheckpointAssignmentFence,
+        owners: [u64; 4],
+    ) -> Self {
         Self {
             cut,
             target,
@@ -29,7 +33,7 @@ impl<'a> LiveTransfer<'a> {
     }
 
     /// `installed` is what the node held at the cut: nothing for a node that joins.
-    fn stage(
+    pub(super) fn stage(
         &self,
         node: &Fixture,
         graph: &mut OperatorGraph,
@@ -62,7 +66,7 @@ impl<'a> LiveTransfer<'a> {
     }
 
     /// Give every node that held vnodes at the cut the target assignment.
-    async fn rotate(&self, nodes: &[Fixture]) {
+    pub(super) async fn rotate(&self, nodes: &[Fixture]) {
         let _rotation = self.rotation.write().await;
         for node in nodes {
             node.scope
@@ -480,11 +484,9 @@ async fn rows_behind_due_timers_move_between_running_nodes() {
     }
 }
 
-/// Two nodes whose sources are silent, and which heard of different committed cuts: node 7 has the
-/// keys 0 and 2 and is at 105 ms, node 8 has the keys 1 and 3 and is at 112 ms.
-async fn at_different_watermarks(pair: &Pair) -> (Vec<OperatorGraph>, Vec<RecordBatch>) {
-    let handler = ProcessHandler::Native(Arc::new(AccountActivity));
-    let mut graphs = populated(pair, descriptor(), handler).await;
+/// The sources of both nodes go silent, and the nodes hear of different committed cuts: node 7, with
+/// the keys 0 and 2, stays at 105 ms, and node 8, with the keys 1 and 3, gets to 112 ms.
+pub(super) async fn reach_different_watermarks(graphs: &mut [OperatorGraph]) -> Vec<RecordBatch> {
     let mut output = Vec::new();
     tokio::time::timeout(DEADLINE, async {
         loop {
@@ -516,7 +518,7 @@ async fn at_different_watermarks(pair: &Pair) -> (Vec<OperatorGraph>, Vec<Record
     })
     .await
     .expect("each node reaches its own watermark");
-    (graphs, output)
+    output
 }
 
 /// Key 1 fired its timer at 111 ms, before the move. A node that went back to 105 ms with it would
@@ -524,7 +526,9 @@ async fn at_different_watermarks(pair: &Pair) -> (Vec<OperatorGraph>, Vec<Record
 #[tokio::test]
 async fn a_late_row_stays_late_after_its_key_moved_to_a_node_behind() {
     let pair = Pair::new().await;
-    let (mut graphs, fired) = at_different_watermarks(&pair).await;
+    let handler = ProcessHandler::Native(Arc::new(AccountActivity));
+    let mut graphs = populated(&pair, descriptor(), handler).await;
+    let fired = reach_different_watermarks(&mut graphs).await;
     assert_eq!(totals(&fired), [11]);
     let cut = SharedCut::persist(&pair, &mut graphs).await;
     // Each node keeps one of its keys and takes over one of the other's.

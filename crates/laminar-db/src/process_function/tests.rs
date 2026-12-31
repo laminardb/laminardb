@@ -640,13 +640,14 @@ pub(crate) fn materialize(
     Vec<(String, bytes::Bytes)>,
     Vec<(String, u32, bytes::Bytes)>,
 ) {
+    let mut staged = capture.retained_bytes();
     let whole = capture
         .whole
         .into_iter()
         .map(|frame| {
             (
                 frame.operator_id,
-                frame.state.materialize(&mut 0, u64::MAX).unwrap(),
+                frame.state.materialize(&mut staged, u64::MAX).unwrap(),
             )
         })
         .collect();
@@ -654,10 +655,11 @@ pub(crate) fn materialize(
         .vnodes
         .into_iter()
         .map(|(name, frame)| {
+            let state = frame.state.unwrap();
             (
                 name,
                 frame.vnode,
-                frame.state.unwrap().materialize(&mut 0, u64::MAX).unwrap(),
+                state.materialize(&mut staged, u64::MAX).unwrap(),
             )
         })
         .collect();

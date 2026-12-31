@@ -152,6 +152,12 @@ impl SharedCut {
                 .unwrap();
             assert!(graph.checkpoint_is_quiescent());
         }
+        Self::write(pair, graphs).await
+    }
+
+    /// Commit the state of graphs that took everything their peers sent.
+    pub(super) async fn write(pair: &Pair, graphs: &mut [OperatorGraph]) -> Self {
+        let fence = pair.nodes[0].binding.assignment().clone();
         let writer = CheckpointWriter::begin(Arc::clone(&pair.objects), fence).await;
         let mut manifests = Vec::new();
         for (graph, node) in graphs.iter_mut().zip(&pair.nodes) {
@@ -424,7 +430,8 @@ pub(super) fn capture(
         idle: false,
     });
     manifest.checkpoint_watermark = Some(105);
-    let (whole, vnodes) = materialize(graph.capture_state(1024 * 1024).unwrap());
+    graph.force_full_vnode_capture();
+    let (whole, vnodes) = materialize(graph.capture_state(4 * 1024 * 1024).unwrap());
     let mut entries = whole
         .into_iter()
         .map(|(name, payload)| {
