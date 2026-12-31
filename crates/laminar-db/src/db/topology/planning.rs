@@ -21,11 +21,12 @@ use crate::pipeline_identity::{
 use crate::pipeline_lifecycle::PlannedTopologyGraph;
 
 use super::migration_root::is_new_source;
+use super::preparation::PreparationError;
 
 const VALIDATION_FORMAT_VERSION: u16 = 3;
 pub(super) const MAX_VALIDATION_OBJECTS: usize = 256;
 const MAX_VALIDATION_STATEMENTS: usize = 64;
-const PLANNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const PLANNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_VALIDATION_SQL_BYTES: usize = 256 * 1024;
 
 pub use laminar_core::cluster::control::topology::{
@@ -106,7 +107,7 @@ impl LaminarDB {
         expected_parent: TopologyVersion,
         statements: &[String],
         resolved: Option<&CatalogManifest>,
-    ) -> Result<CompiledTopology, DbError> {
+    ) -> Result<CompiledTopology, PreparationError> {
         validate_request_bounds(statements)?;
         if !self.is_cluster_runtime() {
             return Err(TopologyError::Unsupported(
@@ -131,7 +132,7 @@ impl LaminarDB {
         expected_parent: TopologyVersion,
         statements: &[String],
         resolved: Option<&CatalogManifest>,
-    ) -> Result<CompiledTopology, DbError> {
+    ) -> Result<CompiledTopology, PreparationError> {
         let active_inventory = {
             let _catalog_read = self.topology_ddl_lock.read().await;
             self.ensure_validation_catalog_available()?;
@@ -200,26 +201,17 @@ impl LaminarDB {
         )?;
         drop(parent_graph);
         let retired = store.retired_topology_generations().await?;
-        let target = super::catalog_changes::apply_catalog_changes(
-            &candidate, &parent, statements, &retired, resolved,
-        )
-        .await?;
-        let target_identities = candidate.topology_definition_identities().await?;
-        let target_graph = candidate.plan_topology_graph().await?;
-        let objects = describe_catalog(
+        let target = plan_target(
             &candidate,
-            &target,
-            &target_identities,
-            &target_graph,
             &parent,
-        )?;
-        if parent_identities.environment_sha256 != target_identities.environment_sha256 {
-            return Err(TopologyError::Unsupported(
-                "candidate changes the global state/routing/delivery ABI".into(),
-            )
-            .into());
-        }
-        let objects = classify_object_transitions(&parent_objects, objects, statements)?;
+            &parent_identities,
+            &parent_objects,
+            statements,
+            &retired,
+            resolved,
+        )
+        .await
+        .map_err(PreparationError::Refused)?;
         // No stale response can masquerade as validation against a newer parent. Normal lease
         // renewals/checkpoints do not invalidate a read-only plan; the exact catalog must match.
         if store.topology_state().await? != state
@@ -231,7 +223,7 @@ impl LaminarDB {
         self.validate_bound_parent_pipeline(&active_identities.pipeline)
             .await?;
         let target_version = expected_parent.successor()?;
-        let target_manifest = target.reference().map_err(TopologyError::from)?;
+        let target_manifest = target.manifest.reference().map_err(TopologyError::from)?;
         let mut validation = ClusterTopologyValidation {
             validation_format_version: VALIDATION_FORMAT_VERSION,
             scope: TopologyValidationScope::LocalCandidatePlan,
@@ -244,11 +236,11 @@ impl LaminarDB {
             ),
             target_manifest,
             parent_pipeline: parent_identities.pipeline,
-            target_pipeline: target_identities.pipeline,
+            target_pipeline: target.pipeline,
             environment_sha256: parent_identities.environment_sha256,
             compatibility_sha256: String::new(),
             statements: statements.to_vec(),
-            objects,
+            objects: target.objects,
             requires_processing_pause: true,
             required_before_activation: vec![
                 TopologyActivationRequirement::ParticipantPlanAgreement,
@@ -260,12 +252,12 @@ impl LaminarDB {
             ],
         };
         validation.compatibility_sha256 = validation.descriptor_digest()?;
-        validation.validate_catalogs(&parent, &target)?;
+        validation.validate_catalogs(&parent, &target.manifest)?;
         Ok(CompiledTopology {
             validation,
-            target,
+            target: target.manifest,
             catalog: candidate,
-            schemas: target_graph.schemas,
+            schemas: target.schemas,
         })
     }
 
@@ -658,6 +650,44 @@ fn object_definition(
         .map(|stage| Ok((stage, definition(stage)?, graph.operators.get(stage))))
         .collect::<Result<Vec<_>, DbError>>()?;
     compatibility_digest(&("laminardb-split-stream-definition-v1", owner, stages))
+}
+
+struct TargetPlan {
+    manifest: CatalogManifest,
+    pipeline: PipelineIdentity,
+    schemas: BTreeMap<String, arrow_schema::SchemaRef>,
+    objects: Vec<ClusterTopologyObjectPlan>,
+}
+
+/// Apply `statements` to `candidate`, an isolated replay of `parent`, and plan the result.
+async fn plan_target(
+    candidate: &LaminarDB,
+    parent: &CatalogManifest,
+    parent_identities: &PipelineCompatibilityIdentities,
+    parent_objects: &BTreeMap<String, ClusterTopologyObjectPlan>,
+    statements: &[String],
+    retired: &BTreeMap<String, u64>,
+    resolved: Option<&CatalogManifest>,
+) -> Result<TargetPlan, DbError> {
+    let manifest = super::catalog_changes::apply_catalog_changes(
+        candidate, parent, statements, retired, resolved,
+    )
+    .await?;
+    let identities = candidate.topology_definition_identities().await?;
+    let graph = candidate.plan_topology_graph().await?;
+    let objects = describe_catalog(candidate, &manifest, &identities, &graph, parent)?;
+    if parent_identities.environment_sha256 != identities.environment_sha256 {
+        return Err(TopologyError::Unsupported(
+            "candidate changes the global state/routing/delivery ABI".into(),
+        )
+        .into());
+    }
+    Ok(TargetPlan {
+        manifest,
+        pipeline: identities.pipeline,
+        schemas: graph.schemas,
+        objects: classify_object_transitions(parent_objects, objects, statements)?,
+    })
 }
 
 fn classify_object_transitions(

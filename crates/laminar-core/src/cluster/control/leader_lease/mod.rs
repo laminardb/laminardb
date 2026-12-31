@@ -22,6 +22,7 @@ mod topology_restore;
 mod topology_retention;
 mod topology_subscription;
 mod topology_target_preparation;
+mod topology_withdrawal;
 
 mod checkpoint_publication;
 mod handoff_cut;

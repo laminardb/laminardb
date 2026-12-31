@@ -329,6 +329,8 @@ struct RestoreValidationControl {
     schema_discoveries: AtomicUsize,
     /// Tables of the `planning-table` sinks, in the order of their creation.
     tables: parking_lot::Mutex<Vec<String>>,
+    /// Destinations that a sink can use.
+    topics: parking_lot::Mutex<Vec<String>>,
 }
 
 #[path = "topology_installation_probe.rs"]
@@ -347,6 +349,8 @@ mod restore;
 
 #[path = "topology_added_sinks.rs"]
 mod added_sinks;
+#[path = "topology_withdrawal.rs"]
+mod withdrawal;
 
 fn forbidden_effect(effects: &AtomicUsize) -> ConnectorError {
     effects.fetch_add(1, Ordering::SeqCst);
@@ -609,9 +613,12 @@ impl SinkConnector for PlanningSink {
             .schema_binding()
             .and_then(|bound| bound.value.clone());
         assert_eq!(bound, self.existing_table(config));
-        config.get("destination").map_or(Ok(()), |missing| {
-            Err(ConnectorError::ConfigurationError(missing.into()))
-        })
+        match config.get("destination") {
+            None => Ok(()),
+            Some("silent-topic") => std::future::pending().await,
+            Some(topic) if self.2.topics.lock().iter().any(|name| name == topic) => Ok(()),
+            Some(missing) => Err(ConnectorError::ConfigurationError(missing.into())),
+        }
     }
     async fn open(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
         if let Some(runtime) = self.1.as_mut() {
@@ -1053,15 +1060,23 @@ async fn admit_preparation_statements(
     assignments: &laminar_core::cluster::control::AssignmentSnapshotStore,
     statements: Vec<String>,
 ) -> laminar_core::cluster::control::TopologyAdmissionStatus {
-    use laminar_core::cluster::control::{
-        TopologyAdmissionPlan, TOPOLOGY_PREPARATION_PROTOCOL_VERSION,
-    };
     let compiled = fixture
         .db
         .compile_cluster_topology_change(TopologyVersion::BASELINE, &statements, None)
         .await
         .unwrap();
-    let (descriptor, target) = (compiled.validation, compiled.target);
+    admit_preparation_descriptor(fixture, assignments, compiled.validation, compiled.target).await
+}
+
+async fn admit_preparation_descriptor(
+    fixture: &Fixture,
+    assignments: &laminar_core::cluster::control::AssignmentSnapshotStore,
+    descriptor: ClusterTopologyValidation,
+    target: laminar_core::cluster::control::CatalogManifest,
+) -> laminar_core::cluster::control::TopologyAdmissionStatus {
+    use laminar_core::cluster::control::{
+        TopologyAdmissionPlan, TOPOLOGY_PREPARATION_PROTOCOL_VERSION,
+    };
     let compatibility = fixture
         .authority
         .lease_store

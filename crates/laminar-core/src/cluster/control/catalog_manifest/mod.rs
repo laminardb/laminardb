@@ -219,6 +219,17 @@ impl CatalogManifestStore {
         self.authority.topology_operation_status(operation_id).await
     }
 
+    /// Read why a node withdrew the topology change of `status`.
+    ///
+    /// # Errors
+    /// Fails for an unreadable reason or after 5 seconds.
+    pub async fn topology_withdrawal(
+        &self,
+        status: &super::topology::TopologyAdmissionStatus,
+    ) -> Result<Option<super::topology::TopologyWithdrawal>, super::topology::TopologyError> {
+        self.authority.topology_withdrawal(status).await
+    }
+
     /// Share the exact append-only authority used by the leader lease manager.
     #[must_use]
     pub fn new(authority: Arc<LeaderLeaseStore>) -> Self {

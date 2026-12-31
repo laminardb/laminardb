@@ -64,12 +64,14 @@ of 0.47.0, which cannot read all of its state. The state continues.
   the delivery guarantees that they have when they are there at the first start. This was refused with
   `LDB-6066`. With `auto.create`, or `auto.create.table` for PostgreSQL, the leader creates a missing
   table or collection. The leader and every node check the target first; if one of them cannot use it,
-  the change is refused or aborted, and the cluster goes on without the sink. Upgrade every node
+  the change is refused or withdrawn, and the cluster goes on without the sink. Upgrade every node
   before you add such a sink: a node on 0.47.0 does not check the target, and it does not accept an
   exactly-once MongoDB sink. See
   [adding a sink](https://laminardb.io/docs/#adding-sinks).
 - Cluster: a Kafka sink with `FORMAT AVRO` and `schema.registry.auto.register` can be added to a running
   cluster. The leader registers its schema.
+- Cluster: `GET /api/v1/cluster/topology/operations/{operation_id}` names the node that withdrew a
+  topology change, and its error, in `withdrawal`.
 
 ### Changed
 
@@ -122,6 +124,9 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Cluster: a topology change that was committed but could not start for three minutes, because of a sink
   for example, comes back in one recovery once the cause is removed. Recovery could fail again and
   again because a checkpoint of the recovering cluster started before the recovery had finished.
+- Cluster: a topology change that one node cannot make ends after about 30 seconds and restarts
+  nothing. The node cannot use the target of a new sink, for example, or lacks an environment
+  variable. Such a change held back every checkpoint for three minutes, and then every node recovered.
 - Cluster: a node that stops before a topology change commits is replaced as at any other time, which
   aborts the change. The cluster waited for three minutes first.
 - A window, a join or an event-time timer that only an idle source held back goes on as soon as

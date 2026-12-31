@@ -100,7 +100,37 @@ pub(super) async fn fixture(
     (lease, assignments, plan, target)
 }
 
-async fn identity(
+/// [`fixture`], with a second process in the frozen roster.
+pub(super) async fn two_process_fixture(
+    authority: &LeaderLeaseStore,
+) -> (
+    LeaderLease,
+    AssignmentSnapshotStore,
+    TopologyAdmissionPlan,
+    CatalogManifest,
+) {
+    let (lease, assignments, mut plan, target) = fixture(authority).await;
+    let prior = assignments.load().await.unwrap().unwrap();
+    let mut participants = prior.participants.clone();
+    participants.push(crate::checkpoint::CheckpointParticipant {
+        node_id: 2,
+        boot_incarnation: Uuid::from_u128(22),
+    });
+    let next = prior
+        .next_for_participants(
+            AssignmentSnapshot::vnodes_from_vec(&[lease.owner.node, NodeId(2)]),
+            participants,
+        )
+        .unwrap();
+    assignments
+        .save_if_version(&next, prior.version)
+        .await
+        .unwrap();
+    plan.assignment = next.assignment_fence().unwrap();
+    (lease, assignments, plan, target)
+}
+
+pub(super) async fn identity(
     authority: &LeaderLeaseStore,
     participant: crate::checkpoint::CheckpointParticipant,
 ) -> LocalProcessAuthorityIdentity {
@@ -231,24 +261,7 @@ async fn public_topology_plan_requires_complete_protocol_before_cut_and_gates_ol
 #[tokio::test]
 async fn complete_roster_is_required_and_certificates_survive_reopen_and_abort() {
     let authority = store(30_000);
-    let (lease, assignments, mut plan, target) = fixture(&authority).await;
-    let prior = assignments.load().await.unwrap().unwrap();
-    let mut participants = prior.participants.clone();
-    participants.push(crate::checkpoint::CheckpointParticipant {
-        node_id: 2,
-        boot_incarnation: Uuid::from_u128(22),
-    });
-    let next = prior
-        .next_for_participants(
-            AssignmentSnapshot::vnodes_from_vec(&[lease.owner.node, NodeId(2)]),
-            participants,
-        )
-        .unwrap();
-    assignments
-        .save_if_version(&next, prior.version)
-        .await
-        .unwrap();
-    plan.assignment = next.assignment_fence().unwrap();
+    let (lease, assignments, plan, target) = two_process_fixture(&authority).await;
     let admitted = authority
         .admit_topology_plan(&lease.proof(), &assignments, &plan, &target)
         .await

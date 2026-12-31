@@ -88,7 +88,8 @@ impl TopologyAdmissionPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TopologyAbortReason {
-    /// Explicit coordinator cancellation before quiescence.
+    /// Explicit cancellation before quiescence, by the leader or by a node that cannot make the
+    /// change.
     Requested,
     /// Current leader term changed before cutover.
     LeaderChanged,
@@ -96,6 +97,16 @@ pub enum TopologyAbortReason {
     Recovery,
     /// The bound old-topology checkpoint received a definitive Abort.
     CheckpointAborted,
+}
+
+/// Why a node withdrew a change before its cut. Kept beside the change's status, whose format every
+/// node of a cluster has to read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyWithdrawal {
+    /// Node that cannot make the change.
+    pub node_id: u64,
+    /// What this node found, shortened to 4 KiB.
+    pub reason: String,
 }
 
 /// Old-topology preparation states. No state here authorizes the candidate graph.

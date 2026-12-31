@@ -6,7 +6,7 @@ use super::topology_admission::{
 use super::topology_audit::{read_roster, AuditedTopologyOperation};
 use super::{
     read_authority_record, AssignmentSnapshotStore, CatalogManifest, CheckpointAssignmentFence,
-    LeaderLeaseStore, LeaseError, NodeId, OsPath,
+    LeaderAuthorityRecord, LeaderLeaseStore, LeaseError, NodeId, OsPath,
 };
 use crate::cluster::control::topology::{
     ClusterTopologyValidation, TopologyAdmissionPhase, TopologyAdmissionPlan,
@@ -198,6 +198,52 @@ impl LeaderLeaseStore {
         .await
     }
 
+    /// Require an uncommitted change with `identity` as a live process of its frozen roster, under
+    /// the leader and the assignment that admitted it. Returns the plan of the change.
+    pub(super) async fn require_preparing_participant(
+        &self,
+        current: &LeaderAuthorityRecord,
+        operation: &TopologyAdmissionStatus,
+        expected_plan: &TopologyPlanRef,
+        assignments: &AssignmentSnapshotStore,
+        processes: &ProcessLeaseAuthority,
+        identity: LocalProcessAuthorityIdentity,
+    ) -> Result<TopologyAdmissionPlan, TopologyError> {
+        if operation.plan != *expected_plan {
+            return Err(TopologyError::Conflict(
+                "participant request payload differs".into(),
+            ));
+        }
+        if !current.lease.matches_proof(&operation.admitted_by) || !operation.is_preparing() {
+            return Err(TopologyError::Fenced);
+        }
+        let plan = self.audit_topology_operation(operation).await?.plan;
+        if plan
+            .assignment
+            .participant_incarnation(identity.participant.node_id)
+            != Some(identity.participant.boot_incarnation)
+        {
+            return Err(TopologyError::Fenced);
+        }
+        self.require_topology_process(processes, identity).await?;
+        let assignment = assignments
+            .load()
+            .await
+            .map_err(topology_assignment_error)?
+            .ok_or(TopologyError::Fenced)?;
+        if assignment.draining
+            || assignment
+                .assignment_fence()
+                .map_err(|error| TopologyError::Invalid(error.to_string()))?
+                != plan.assignment
+        {
+            return Err(TopologyError::Conflict(
+                "participant assignment or frozen roster changed".into(),
+            ));
+        }
+        Ok(plan)
+    }
+
     /// Persist one participant's independently compiled descriptor using the operation's leader
     /// and exact frozen assignment. Call through the local controller after checking live process
     /// authority around compilation. A certificate does not authorize restore or target output.
@@ -235,44 +281,21 @@ impl LeaderLeaseStore {
                     .position(|entry| entry.operation_id == operation_id)
                     .ok_or_else(|| TopologyError::Conflict("unknown topology operation".into()))?;
                 let operation = &current.topology_operations[index];
-                if operation.plan != *expected_plan {
-                    return Err(TopologyError::Conflict(
-                        "certificate request payload differs".into(),
-                    ));
-                }
-                if !current.lease.matches_proof(&operation.admitted_by) || !operation.is_preparing()
-                {
-                    return Err(TopologyError::Fenced);
-                }
-                let plan = self.audit_topology_operation(operation).await?.plan;
+                let plan = self
+                    .require_preparing_participant(
+                        &current,
+                        operation,
+                        expected_plan,
+                        assignments,
+                        processes,
+                        identity,
+                    )
+                    .await?;
                 if plan.compatibility.as_ref() != Some(&compiled_ref)
                     || plan.protocol_version != protocol_version
                 {
                     return Err(TopologyError::Conflict(
                         "participant compiled a divergent candidate descriptor".into(),
-                    ));
-                }
-                if plan
-                    .assignment
-                    .participant_incarnation(identity.participant.node_id)
-                    != Some(identity.participant.boot_incarnation)
-                {
-                    return Err(TopologyError::Fenced);
-                }
-                self.require_topology_process(processes, identity).await?;
-                let assignment = assignments
-                    .load()
-                    .await
-                    .map_err(topology_assignment_error)?
-                    .ok_or(TopologyError::Fenced)?;
-                if assignment.draining
-                    || assignment
-                        .assignment_fence()
-                        .map_err(|error| TopologyError::Invalid(error.to_string()))?
-                        != plan.assignment
-                {
-                    return Err(TopologyError::Conflict(
-                        "participant assignment or frozen roster changed".into(),
                     ));
                 }
                 self.reject_consumed_checkpoint_assignment(&current, &plan.assignment)

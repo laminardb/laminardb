@@ -4248,6 +4248,52 @@ async fn topology_status_reads_uninitialized_and_sealed_baseline_without_activat
     assert_eq!(status["admitted_sequence"], admitted.admitted_sequence);
     assert_eq!(status["state"]["phase"], "aborted");
     assert_eq!(status["state"]["reason"], "requested");
+
+    let mut plan = plan;
+    plan.operation_id = uuid::Uuid::from_u128(45).try_into().unwrap();
+    let open = authority
+        .admit_topology_plan(&lease.proof(), &snapshot_store, &plan, &target)
+        .await
+        .unwrap();
+    let processes = laminar_core::cluster::control::ProcessLeaseAuthority::new(
+        Arc::clone(&objects),
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    let laminar_core::cluster::control::ProcessLeaseOutcome::Acquired(process) = processes
+        .store_for(node)
+        .try_acquire(boot, 0)
+        .await
+        .unwrap()
+    else {
+        panic!("the test process must acquire its term");
+    };
+    let withdrawn = authority
+        .withdraw_topology_plan(
+            &snapshot_store,
+            &processes,
+            plan.operation_id,
+            &open.plan,
+            laminar_core::cluster::control::LocalProcessAuthorityIdentity {
+                participant,
+                process_term: process.term,
+            },
+            "sink 'orders' cannot start",
+        )
+        .await
+        .unwrap();
+    let mut expected = serde_json::to_value(&withdrawn).unwrap();
+    expected["withdrawal"] =
+        serde_json::json!({"node_id": node.0, "reason": "sink 'orders' cannot start"});
+    let withdrawn_uri = format!(
+        "/api/v1/cluster/topology/operations/{}",
+        plan.operation_id.get()
+    );
+    assert_eq!(
+        read_status_at(app.clone(), &token, &withdrawn_uri).await,
+        expected
+    );
+
     for (identity, expected) in [
         ("bad-id", StatusCode::BAD_REQUEST),
         (
