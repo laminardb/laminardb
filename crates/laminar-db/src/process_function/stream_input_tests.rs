@@ -603,13 +603,8 @@ async fn a_migration_beside_a_chain_keeps_the_state_of_every_function() {
     assert_eq!(next_total(&mut second).await, 2);
     assert!(db.checkpoint().await.unwrap().success);
 
-    for change in ["DROP STREAM positive", "DROP STREAM positive CASCADE"] {
-        let refused = db.execute(change).await.unwrap_err().to_string();
-        assert!(
-            refused.contains("cannot be dropped while checkpoints"),
-            "{change}: {refused}"
-        );
-    }
+    let refused = db.execute("DROP STREAM positive").await.unwrap_err();
+    assert!(refused.to_string().contains("use CASCADE"), "{refused}");
     db.execute("CREATE STREAM copy AS SELECT * FROM second")
         .await
         .unwrap();

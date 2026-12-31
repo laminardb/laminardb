@@ -88,7 +88,7 @@ async fn a_catalog_that_lacks_a_process_output_is_not_sealed() {
     removed_later.push(complete[alerts].replace("activity_alerts", "activity_removed"));
     let refused = db.execute_cluster_bootstrap_batch(&removed_later).await;
     let error = refused.unwrap_err().to_string();
-    assert!(error.contains("publishes 'activity_removed'"), "{error}");
+    assert!(error.contains("names 'activity_removed'"), "{error}");
     let other_source = [process_source("other")];
     let refused = db.execute_cluster_bootstrap_batch(&other_source).await;
     let error = refused.unwrap_err().to_string();

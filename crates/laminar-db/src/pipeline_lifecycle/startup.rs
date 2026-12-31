@@ -788,7 +788,9 @@ impl LaminarDB {
         #[cfg(not(feature = "cluster"))]
         let _ = deadline;
         self.install_latest_local_catalog(crate::ddl::Restated::OneVersion)
-            .await
+            .await?;
+        self.warn_about_functions_that_do_not_run();
+        Ok(())
     }
 
     fn fail_catalog_bootstrap_start(&self, error: DbError) -> Result<(), DbError> {

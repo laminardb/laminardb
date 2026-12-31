@@ -92,18 +92,18 @@ impl LaminarDB {
         Ok(event_time)
     }
 
-    /// Check the registered functions as a start does: each of them has its input, and the sources
-    /// below it can serve the delivery guarantee.
+    /// Check the functions as a start does: none waits for an input that nothing creates, and the
+    /// sources below those that run can serve the delivery guarantee.
     pub(crate) fn admit_registered_process_functions(&self) -> Result<(), DbError> {
         if self.is_cluster_runtime() {
             self.require_cataloged_process_outputs()?;
         }
         let kinds = self.catalog_namespace.lock().clone();
-        let (running, waiting) = {
+        let waiting = self.functions_waiting_for_input();
+        let running = {
             let manager = self.connector_manager.lock();
-            let running = manager.running_process_functions().cloned();
-            let waiting = manager.waiting_process_functions().cloned();
-            (Vec::from_iter(running), Vec::from_iter(waiting))
+            let running = manager.running_process_functions();
+            running.cloned().collect::<Vec<_>>()
         };
         for function in &waiting {
             if kinds.contains_key(&function.input_name) {

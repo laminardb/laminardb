@@ -32,6 +32,7 @@ mod registration;
 #[cfg(feature = "process-remote")]
 pub mod remote;
 mod schema;
+mod statement;
 
 #[cfg(all(test, feature = "cluster"))]
 pub(crate) mod cluster_recovery_tests;
@@ -40,6 +41,8 @@ pub(crate) mod cluster_recovery_tests;
 mod channel_replay_tests;
 #[cfg(test)]
 pub(crate) mod each_activation;
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod migration_tests;
 #[cfg(test)]
@@ -67,6 +70,7 @@ pub use named_outputs::NamedOutput;
 pub(crate) use named_outputs::OutputStream;
 pub(crate) use operator::{FunctionCounters, KeyedStateSize, ProcessFunctionOperator};
 pub(crate) use schema::{canonical_fields, CanonicalField};
+pub(crate) use statement::{defines_process_stream, definition_without_contract};
 
 pub(crate) const STATE_CODEC_VERSION: u32 = 4;
 /// The codec of a vnode frame with a part that only some keys or functions need. Releases before it
@@ -224,7 +228,9 @@ pub(crate) struct ProcessFunctionRegistration {
     /// The source or the stream that the function reads.
     pub(crate) input_name: String,
     pub(crate) descriptor: ProcessFunctionDescriptor,
-    pub(crate) handler: ProcessHandler,
+    /// `None` for a function that only the catalog holds. A topology change can drop it, and
+    /// nothing can run it.
+    pub(crate) handler: Option<ProcessHandler>,
 }
 
 #[derive(Clone)]

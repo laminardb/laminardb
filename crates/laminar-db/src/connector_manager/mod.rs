@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use laminar_connectors::config::ConnectorConfig;
 
-use self::process_functions::ProcessStream;
+pub(crate) use self::process_functions::FunctionStart;
+use self::process_functions::{ProcessStream, RegisteredFunction};
 use crate::error::DbError;
 
 #[derive(Debug, Clone)]
@@ -278,7 +279,7 @@ pub struct ConnectorManager {
     sources: HashMap<String, SourceRegistration>,
     sinks: HashMap<String, SinkRegistration>,
     streams: HashMap<String, StreamRegistration>,
-    process_functions: BTreeMap<String, crate::process_function::ProcessFunctionRegistration>,
+    process_functions: BTreeMap<String, RegisteredFunction>,
     /// Streams of process functions that the catalog holds.
     process_streams: HashMap<String, ProcessStream>,
     tables: HashMap<String, TableRegistration>,
@@ -354,6 +355,13 @@ impl ConnectorManager {
         {
             self.ddl_order.push(name.to_string());
         }
+    }
+
+    /// Keep `definitions`, by the name of the object that each creates, in place of the ones kept.
+    pub(crate) fn replace_ddl(&mut self, definitions: impl Iterator<Item = (String, String)>) {
+        (self.ddl_order, self.ddl_store) = definitions
+            .map(|(name, ddl)| (name.clone(), (name, ddl)))
+            .unzip();
     }
 
     pub fn get_ddl(&self, name: &str) -> Option<&str> {

@@ -144,7 +144,7 @@ async fn topology_changes_leave_the_function_and_its_source_as_they_are() {
         ("DROP STREAM activity", "cannot be dropped"),
         ("DROP STREAM activity_alerts", "drop 'activity' instead"),
         ("DROP SOURCE trades", "activity"),
-        (changed, "differs from the catalog of the cluster"),
+        (changed, "is an output of process function 'activity'"),
     ] {
         let result = fixture.validate(&[change.into()]).await;
         let error = result.unwrap_err().to_string();

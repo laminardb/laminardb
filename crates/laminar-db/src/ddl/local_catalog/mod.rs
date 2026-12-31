@@ -12,13 +12,14 @@ mod additions;
 mod declaration;
 mod live_migration;
 mod migration;
+mod process_functions;
 mod receipt;
 mod restatement;
 
 use laminar_core::catalog::{
     LocalTopologyBootstrap, LocalTopologyCatalog, LocalTopologyLog, LocalTopologyMigration,
 };
-use laminar_core::checkpoint::RecordedIdentityCrossings;
+use laminar_core::checkpoint::{CommittedCheckpointIndex, RecordedIdentityCrossings};
 use laminar_core::checkpoint_decision::{CheckpointDecisionStore, CheckpointOutcome};
 
 pub use declaration::TopologyDeclaration;
@@ -158,7 +159,7 @@ impl LaminarDB {
         {
             return Ok(());
         }
-        log.append(latest.as_ref(), entries, bootstrap, None)
+        log.append(latest.as_ref(), entries, None, bootstrap, None)
             .await
             .map(drop)
             .map_err(|error| catalog_error(&error))
@@ -183,6 +184,21 @@ async fn latest_committed_outcome(
     open_local_decisions(root)?
         .latest_committed_outcome()
         .await
+        .map_err(|error| decision_error("read the latest committed checkpoint", &error))
+}
+
+/// The latest committed checkpoint in `root`, also while a later attempt is left unsettled.
+async fn latest_committed_cut(
+    root: &std::path::Path,
+) -> Result<Option<CommittedCheckpointIndex>, DbError> {
+    let outcome = latest_committed_outcome(root).await?;
+    let Some(cut) = outcome.and_then(|outcome| outcome.committed_checkpoint) else {
+        return Ok(None);
+    };
+    let cut = open_local_decisions(root)?
+        .load_committed_checkpoint(&cut)
+        .await;
+    cut.map(Some)
         .map_err(|error| decision_error("read the latest committed checkpoint", &error))
 }
 

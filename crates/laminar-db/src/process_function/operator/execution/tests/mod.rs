@@ -187,7 +187,7 @@ impl Fixture {
                 output_name: "activity".into(),
                 input_name: "events".into(),
                 descriptor: binding,
-                handler,
+                handler: Some(handler),
             })
             .unwrap();
         graph

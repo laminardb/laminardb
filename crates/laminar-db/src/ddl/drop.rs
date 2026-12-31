@@ -285,8 +285,8 @@ impl LaminarDB {
         Ok(targets)
     }
 
-    /// A process function can be dropped only while the pipeline is stopped, and only while no
-    /// checkpoint holds its state.
+    /// While checkpoints hold its state, only a topology change drops a process function. Before
+    /// that it can be dropped while the pipeline is stopped.
     fn ensure_process_functions_droppable(
         &self,
         dropped: &[CatalogDropTarget],
@@ -300,10 +300,13 @@ impl LaminarDB {
         let Some(CatalogDropTarget { name, .. }) = function else {
             return Ok(());
         };
+        if self.migrated_database_checkpoint.is_some() {
+            return Ok(());
+        }
         if self.recovers_from_checkpoints() {
             return Err(DbError::Unsupported(format!(
-                "process function '{name}' cannot be dropped while checkpoints hold its state; \
-                 that needs a new checkpoint location"
+                "process function '{name}' cannot be dropped while checkpoints hold its state, \
+                 except by a topology change"
             )));
         }
         self.ensure_offline_topology_ddl_allowed("DROP PROCESS STREAM")

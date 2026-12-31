@@ -20,6 +20,7 @@ use super::{
     catalog_error, is_migration_uncommitted, latest_committed_outcome, LocalCatalog, Restatement,
     TopologyMigrationReceipt,
 };
+use crate::connector_manager::ConnectorManager;
 use crate::db::{DbState, LaminarDB, RuntimeMode};
 use crate::error::DbError;
 use crate::handle::ExecuteResult;
@@ -36,10 +37,25 @@ pub enum TopologyDeclaration {
     Migrated(Box<TopologyMigrationReceipt>),
 }
 
+/// What a declaration says about the process functions that it does not define.
+#[derive(Clone, Copy)]
+enum UndeclaredFunctions {
+    /// Nothing: they stay as they are.
+    Keep,
+    /// That none runs.
+    Drop,
+}
+
 /// A definition of the declaration and its statement.
 struct DeclaredDefinition {
     definition: CatalogDefinition,
     sql: String,
+}
+
+/// The definitions that a declaration is compared with, those of the process functions among them.
+struct DeclaredOver {
+    latest: Vec<CatalogManifestEntry>,
+    bootstrap: Vec<CatalogManifestEntry>,
 }
 
 /// What a declaration changes in the catalog.
@@ -62,7 +78,8 @@ impl LaminarDB {
     /// `definitions` holds one `CREATE` statement per source, sink, stream, materialized view,
     /// table and lookup table. They are compared with the catalog by name, kind and definition;
     /// layout, comments and `IF NOT EXISTS` do not count. Definitions equal to the ones last
-    /// declared change nothing, and changes migrations have made since then stand.
+    /// declared change nothing, and changes migrations have made since then stand. A process
+    /// function that they do not define stays as it is.
     ///
     /// A database without a local catalog returns [`TopologyDeclaration::Uncataloged`] without
     /// reading the definitions.
@@ -78,9 +95,32 @@ impl LaminarDB {
         self: &Arc<Self>,
         definitions: &str,
     ) -> Result<TopologyDeclaration, DbError> {
+        self.declare(definitions, UndeclaredFunctions::Keep).await
+    }
+
+    /// Declare a topology as [`LaminarDB::declare_topology`] does, together with the process
+    /// functions that run: `definitions` creates each with `CREATE STREAM output AS SELECT * FROM
+    /// laminar_process('input')`, and a function that they do not create is dropped with its state.
+    /// The function must be registered, and its statement may stand anywhere among the others.
+    ///
+    /// # Errors
+    /// Those of [`LaminarDB::declare_topology`].
+    pub async fn declare_topology_with_process_functions(
+        self: &Arc<Self>,
+        definitions: &str,
+    ) -> Result<TopologyDeclaration, DbError> {
+        self.declare(definitions, UndeclaredFunctions::Drop).await
+    }
+
+    async fn declare(
+        self: &Arc<Self>,
+        definitions: &str,
+        undeclared: UndeclaredFunctions,
+    ) -> Result<TopologyDeclaration, DbError> {
         let definitions = definitions.to_owned();
         self.detached_topology_change(move |db| async move {
-            db.apply_declared_definitions(&definitions).await
+            db.apply_declared_definitions(&definitions, undeclared)
+                .await
         })
         .await
     }
@@ -88,12 +128,18 @@ impl LaminarDB {
     async fn apply_declared_definitions(
         self: &Arc<Self>,
         definitions: &str,
+        undeclared: UndeclaredFunctions,
     ) -> Result<TopologyDeclaration, DbError> {
         let _creation = self.schema_creation_lock.lock().await;
         let Some(catalog) = self.declared_catalog().await? else {
             return Ok(TopologyDeclaration::Uncataloged);
         };
-        match plan_declaration(&catalog, &declared_definitions(definitions)?)? {
+        let declared = declared_definitions(definitions)?;
+        let over = self
+            .definitions_to_compare(&catalog, &declared, undeclared)
+            .await?;
+        let plan = plan_declaration(&over, &declared, &self.connector_manager.lock())?;
+        match plan {
             DeclarationPlan::Unchanged => Ok(TopologyDeclaration::Unchanged),
             DeclarationPlan::Rebase => {
                 self.rebase_local_catalog(catalog).await?;
@@ -111,6 +157,41 @@ impl LaminarDB {
                 }
             }
         }
+    }
+
+    /// The versions of `catalog` that `declared` is compared with, without the functions that it
+    /// leaves as they are.
+    async fn definitions_to_compare(
+        &self,
+        catalog: &LocalTopologyCatalog,
+        declared: &[DeclaredDefinition],
+        undeclared: UndeclaredFunctions,
+    ) -> Result<DeclaredOver, DbError> {
+        let functions = self.functions_of_latest(&catalog.latest).await?;
+        let latest = self.definitions_naming(&catalog.latest, &functions)?;
+        let running = latest.function_entries();
+        let declared_last = catalog.bootstrap_functions.as_ref().unwrap_or(&running);
+        let mut bootstrap = catalog.bootstrap.entries.clone();
+        bootstrap.retain(|entry| !catalog.bootstrap.names_function(&entry.canonical_name));
+        bootstrap.extend(declared_last.iter().cloned());
+        let mut over = DeclaredOver {
+            latest: latest.entries,
+            bootstrap,
+        };
+        if matches!(undeclared, UndeclaredFunctions::Keep) {
+            let functions = running.iter().chain(declared_last);
+            let mut left_alone = functions
+                .map(|entry| entry.canonical_name.as_str())
+                .collect::<BTreeSet<_>>();
+            for declared in declared {
+                left_alone.remove(declared.definition.canonical_name.as_str());
+            }
+            let is_compared =
+                |entry: &CatalogManifestEntry| !left_alone.contains(entry.canonical_name.as_str());
+            over.latest.retain(is_compared);
+            over.bootstrap.retain(is_compared);
+        }
+        Ok(over)
     }
 
     /// The catalog a declaration changes, or `None` without one. Callers hold the schema creation
@@ -178,6 +259,7 @@ impl LaminarDB {
             .append(
                 Some(&catalog.latest),
                 catalog.latest.entries.clone(),
+                catalog.latest.process_functions.clone(),
                 LocalTopologyBootstrap::Restart,
                 None,
             )
@@ -235,26 +317,23 @@ fn declared_definitions(sql: &str) -> Result<Vec<DeclaredDefinition>, DbError> {
 
 /// Compare a declaration with the catalog's latest version and its bootstrap.
 fn plan_declaration(
-    catalog: &LocalTopologyCatalog,
+    over: &DeclaredOver,
     declared: &[DeclaredDefinition],
+    manager: &ConnectorManager,
 ) -> Result<DeclarationPlan, DbError> {
     let definitions = declared
         .iter()
         .map(|declared| &declared.definition)
         .collect::<Vec<_>>();
-    if defines_exactly(&definitions, &catalog.bootstrap.entries) {
+    if defines_exactly(&definitions, &over.bootstrap) {
         return Ok(DeclarationPlan::Unchanged);
     }
-    let latest = by_name(&catalog.latest.entries);
+    let latest = by_name(&over.latest);
     let declared_by_name = definitions
         .iter()
         .map(|definition| (definition.canonical_name.as_str(), *definition))
         .collect::<BTreeMap<_, _>>();
-    refuse_undone_migrations(
-        &latest,
-        &by_name(&catalog.bootstrap.entries),
-        &declared_by_name,
-    )?;
+    refuse_undone_migrations(&latest, &by_name(&over.bootstrap), &declared_by_name)?;
     for definition in &definitions {
         let running = latest.get(definition.canonical_name.as_str());
         if running.is_some_and(|entry| !definition.defines(entry)) {
@@ -265,23 +344,55 @@ fn plan_declaration(
             )));
         }
     }
-    if defines_exactly(&definitions, &catalog.latest.entries) {
+    if defines_exactly(&definitions, &over.latest) {
         return Ok(DeclarationPlan::Rebase);
     }
-    let drops = catalog
-        .latest
-        .entries
-        .iter()
-        .rev()
-        .filter(|entry| !declared_by_name.contains_key(entry.canonical_name.as_str()))
-        .map(drop_statement);
-    let creates = declared
+    let is_declared = |entry: &&CatalogManifestEntry| {
+        declared_by_name.contains_key(entry.canonical_name.as_str())
+    };
+    let (kept, dropped) = over.latest.iter().partition::<Vec<_>, _>(is_declared);
+    let created = declared
         .iter()
         .filter(|declared| !latest.contains_key(declared.definition.canonical_name.as_str()))
-        .map(|declared| declared.sql.clone());
-    let statements = drops.chain(creates).collect::<Vec<_>>();
+        .collect::<Vec<_>>();
+    let mut statements = Vec::from_iter(dropped.into_iter().rev().map(drop_statement));
+    statements.extend(create_statements(&kept, created, manager));
     let statements = statements.iter().map(String::as_str).collect::<Vec<_>>();
     Ok(DeclarationPlan::Migrate(migration_statements(&statements)?))
+}
+
+/// The statements that create `created` over the `kept` objects: as they are declared, except that
+/// each process function is created right after what it reads.
+fn create_statements(
+    kept: &[&CatalogManifestEntry],
+    created: Vec<&DeclaredDefinition>,
+    manager: &ConnectorManager,
+) -> Vec<String> {
+    let (functions, others) = created
+        .into_iter()
+        .partition::<Vec<_>, _>(|declared| declared.definition.creates_process_function());
+    let mut functions = functions
+        .into_iter()
+        .map(|function| (function.definition.canonical_name.clone(), &function.sql))
+        .collect::<BTreeMap<_, _>>();
+    let names = functions.keys().cloned().collect::<BTreeSet<_>>();
+    let mut functions_over = |name: &str| {
+        let functions_over = manager.process_functions_over(name, &names).into_iter();
+        functions_over
+            .filter_map(|function| functions.remove(&function.output_name))
+            .collect::<Vec<_>>()
+    };
+    let mut statements = kept
+        .iter()
+        .flat_map(|entry| functions_over(&entry.canonical_name))
+        .collect::<Vec<_>>();
+    for declared in others {
+        statements.push(&declared.sql);
+        statements.extend(functions_over(&declared.definition.canonical_name));
+    }
+    // The migration refuses these: they are not registered, or read what nothing declares.
+    statements.extend(functions.into_values());
+    statements.into_iter().cloned().collect()
 }
 
 /// Refuse a declaration that would undo a change a migration made after the bootstrap: each

@@ -2,11 +2,27 @@
 //!
 //! A registered function runs once the catalog holds its streams. Until then it is only known.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::ConnectorManager;
 use crate::exchange_plan::{EventTime, EventTimeOrigin};
 use crate::process_function::{OutputStream, ProcessFunctionRegistration};
+
+/// What enters the streams of a registered function in the catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FunctionStart {
+    /// The creation of its input.
+    Input,
+    /// The statement that creates the function, which the catalog then keeps.
+    Statement,
+}
+
+#[derive(Clone)]
+pub(super) struct RegisteredFunction {
+    registration: ProcessFunctionRegistration,
+    start: FunctionStart,
+}
 
 /// A stream that the catalog holds for a process function.
 pub(super) struct ProcessStream {
@@ -16,12 +32,20 @@ pub(super) struct ProcessStream {
 }
 
 impl ConnectorManager {
-    pub(crate) fn register_process_function(&mut self, registration: ProcessFunctionRegistration) {
-        self.process_functions
-            .insert(registration.output_name.clone(), registration);
+    pub(crate) fn register_process_function(
+        &mut self,
+        registration: ProcessFunctionRegistration,
+        start: FunctionStart,
+    ) {
+        let name = registration.output_name.clone();
+        let function = RegisteredFunction {
+            registration,
+            start,
+        };
+        self.process_functions.insert(name, function);
     }
 
-    /// Forget the function whose main output is `main_output`, which was dropped.
+    /// Forget the function whose main output is `main_output`.
     pub(crate) fn unregister_process_function(&mut self, main_output: &str) {
         self.process_functions.remove(main_output);
     }
@@ -31,11 +55,24 @@ impl ConnectorManager {
         self.process_functions.clone_from(&live.process_functions);
     }
 
+    /// Let the creation of its input start each function of `main_outputs`, and a statement each
+    /// other one.
+    pub(crate) fn start_with_input(&mut self, main_outputs: &BTreeSet<String>) {
+        for (name, function) in &mut self.process_functions {
+            function.start = if main_outputs.contains(name) {
+                FunctionStart::Input
+            } else {
+                FunctionStart::Statement
+            };
+        }
+    }
+
     /// Every registered function, in the order of their main outputs.
     pub(crate) fn registered_process_functions(
         &self,
     ) -> impl Iterator<Item = &ProcessFunctionRegistration> {
-        self.process_functions.values()
+        let functions = self.process_functions.values();
+        functions.map(|function| &function.registration)
     }
 
     /// The registered function whose main output is `main_output`, whether it runs or not.
@@ -43,7 +80,8 @@ impl ConnectorManager {
         &self,
         main_output: &str,
     ) -> Option<&ProcessFunctionRegistration> {
-        self.process_functions.get(main_output)
+        let function = self.process_functions.get(main_output)?;
+        Some(&function.registration)
     }
 
     /// The functions that this topology runs, in the order of their main outputs.
@@ -54,15 +92,75 @@ impl ConnectorManager {
         functions.filter(|function| self.runs_process_function(&function.output_name))
     }
 
-    /// The registered functions that the catalog holds no stream of.
+    /// The registered functions that `start` starts, whether they run or not.
+    pub(crate) fn process_functions_started_by(
+        &self,
+        start: FunctionStart,
+    ) -> impl Iterator<Item = &ProcessFunctionRegistration> {
+        let functions = self.process_functions.values();
+        functions
+            .filter(move |function| function.start == start)
+            .map(|function| &function.registration)
+    }
+
+    /// The registered functions that wait for their `start`: the catalog holds no stream of them.
     pub(crate) fn waiting_process_functions(
         &self,
+        start: FunctionStart,
     ) -> impl Iterator<Item = &ProcessFunctionRegistration> {
-        let functions = self.registered_process_functions();
+        let functions = self.process_functions_started_by(start);
         functions.filter(|function| !self.runs_process_function(&function.output_name))
     }
 
-    fn runs_process_function(&self, main_output: &str) -> bool {
+    /// The main outputs of the functions that run, each before those of the functions that it reads.
+    pub(crate) fn process_functions_from_last_reader(&self) -> Vec<String> {
+        let mut functions = self
+            .running_process_functions()
+            .map(|function| {
+                let mut functions_below = 0;
+                let mut input = &function.input_name;
+                while let Some(below) = self
+                    .process_function_of(input)
+                    .and_then(|main_output| self.registered_process_function(main_output))
+                {
+                    functions_below += 1;
+                    input = &below.input_name;
+                }
+                (functions_below, function.output_name.clone())
+            })
+            .collect::<Vec<_>>();
+        functions.sort_unstable();
+        functions.into_iter().rev().map(|(_, name)| name).collect()
+    }
+
+    /// The registered functions among `main_outputs` that read the object `input`, any output of
+    /// it if it is a function, or an output of a function found so. Each stands after the one that
+    /// it reads.
+    pub(crate) fn process_functions_over(
+        &self,
+        input: &str,
+        main_outputs: &BTreeSet<String>,
+    ) -> Vec<&ProcessFunctionRegistration> {
+        let streams_of = |function: &ProcessFunctionRegistration| {
+            let outputs = function.output_streams();
+            outputs.map(|output| output.name).collect::<Vec<_>>()
+        };
+        let mut inputs = self
+            .registered_process_function(input)
+            .map_or_else(|| vec![input.to_owned()], streams_of);
+        let mut functions = Vec::new();
+        while let Some(input) = inputs.pop() {
+            let named = main_outputs.iter();
+            let named = named.filter_map(|name| self.registered_process_function(name));
+            for function in named.filter(|function| function.input_name == input) {
+                inputs.extend(streams_of(function));
+                functions.push(function);
+            }
+        }
+        functions
+    }
+
+    pub(crate) fn runs_process_function(&self, main_output: &str) -> bool {
         self.process_function_of(main_output) == Some(main_output)
     }
 
@@ -73,7 +171,7 @@ impl ConnectorManager {
         name: &str,
     ) -> Option<&ProcessFunctionRegistration> {
         self.runs_process_function(name)
-            .then(|| self.process_functions.get(name))
+            .then(|| self.registered_process_function(name))
             .flatten()
     }
 
@@ -115,7 +213,9 @@ impl ConnectorManager {
     /// The output of a process function that the catalog holds as `stream`.
     pub(crate) fn process_output(&self, stream: &str) -> Option<OutputStream> {
         let main_output = self.process_function_of(stream)?;
-        let mut outputs = self.process_functions.get(main_output)?.output_streams();
+        let mut outputs = self
+            .registered_process_function(main_output)?
+            .output_streams();
         outputs.find(|output| output.name == stream)
     }
 
@@ -140,9 +240,7 @@ impl ConnectorManager {
 
     /// The input of the process function that publishes `stream`.
     pub(crate) fn process_function_input(&self, stream: &str) -> Option<&str> {
-        let function = self
-            .process_functions
-            .get(self.process_function_of(stream)?)?;
-        Some(&function.input_name)
+        let main_output = self.process_function_of(stream)?;
+        Some(&self.registered_process_function(main_output)?.input_name)
     }
 }

@@ -100,7 +100,7 @@ impl LaminarDB {
     ) -> Result<ExecuteResult, DbError> {
         let catalog = self.installed_local_catalog().await?;
         let compiled = match self
-            .compile_topology_migration(&catalog.latest.entries, statements)
+            .compile_topology_migration(&catalog.latest, &self.running_functions(), statements)
             .await?
         {
             MigrationCompilation::Unchanged(result) => return Ok(result),
@@ -215,8 +215,8 @@ impl LaminarDB {
         bootstrap: LocalTopologyBootstrap,
     ) -> Result<TopologyMigrationReceipt, DbError> {
         let (cut_ref, cut) = self.settled_committed_cut().await?;
-        let (entries, migration) = compiled.continuing(cut_ref, &cut)?;
-        self.record_topology_migration(catalog, entries, migration, bootstrap)
+        let (definitions, migration) = compiled.continuing(cut_ref, &cut)?;
+        self.record_topology_migration(catalog, definitions, migration, bootstrap)
             .await
     }
 }

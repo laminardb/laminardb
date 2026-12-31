@@ -148,6 +148,20 @@ fn validate_recreation(
     Err(TopologyError::Unsupported(refusal).into())
 }
 
+/// A replacement keeps the state of the object that it replaces, which has to be of the same shape.
+fn validate_replacement(candidate: &LaminarDB, name: &str) -> Result<(), DbError> {
+    let manager = candidate.connector_manager.lock();
+    let Some(function) = manager.process_function_publishing(name) else {
+        return Ok(());
+    };
+    Err(TopologyError::Unsupported(format!(
+        "'{name}' is an output of process function '{0}', so it cannot be replaced; drop '{0}' in \
+         one migration and create the new stream in a later one",
+        function.output_name
+    ))
+    .into())
+}
+
 /// Apply a definition under its schema in `resolved`, and return that schema. Without `resolved` the
 /// connector resolves it.
 async fn apply_migrated_definition(
@@ -241,6 +255,7 @@ pub(super) async fn apply_catalog_changes(
                     "'{name}' already exists; use CREATE OR REPLACE to preserve compatible state, or ordered DROP/CREATE for an explicit future-only reset (an exactly-once sink under a new name)"
                 )).into());
             }
+            validate_replacement(candidate, &name)?;
             // This private catalog has no actors. The final compiler must prove preservation,
             // including every dependent's unchanged contract, before any admission can occur.
             candidate.rollback_catalog_create(&name, kind, "isolated topology replacement")?;

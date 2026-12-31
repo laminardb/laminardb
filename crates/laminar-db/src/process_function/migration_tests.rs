@@ -105,14 +105,9 @@ async fn a_migration_keeps_the_function_and_can_create_its_source_again() {
     probe.available.store(1, Ordering::Release);
     assert_eq!(next_total(&mut portal).await, 60);
     assert!(db.checkpoint().await.unwrap().success);
-    for change in [
-        "DROP SOURCE events",
-        "DROP SOURCE events CASCADE",
-        "DROP STREAM activity CASCADE",
-    ] {
+    for change in ["DROP SOURCE events", "DROP STREAM activity"] {
         let refused = db.execute(change).await.unwrap_err().to_string();
-        let reason = "process function 'activity' cannot be dropped";
-        assert!(refused.contains(reason), "{change}: {refused}");
+        assert!(refused.contains("use CASCADE"), "{change}: {refused}");
     }
     db.execute("DROP SOURCE other").await.unwrap();
     let mut portal = subscribe(&db, "copy").await;

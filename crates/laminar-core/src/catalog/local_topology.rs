@@ -36,6 +36,10 @@ pub struct LocalTopologyVersion {
     pub bootstrap_sequence: u64,
     /// Definitions in creation order.
     pub entries: Vec<CatalogManifestEntry>,
+    /// The manifest of each process function, by the entry of its main output. `None` where the
+    /// entries do not name the functions, which run because the process registers them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_functions: Option<BTreeMap<String, serde_json::Value>>,
     /// The topology migration that created this version, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration: Option<LocalTopologyMigration>,
@@ -85,6 +89,9 @@ pub struct LocalTopologyCatalog {
     pub latest: LocalTopologyVersion,
     /// The version `latest` names as its bootstrap; equal to `latest` when it names itself.
     pub bootstrap: LocalTopologyVersion,
+    /// The entries of the process functions that run with `bootstrap`, from the first version since
+    /// then that names them. `None` while none does.
+    pub bootstrap_functions: Option<Vec<CatalogManifestEntry>>,
     /// The identity crossings the versions record.
     pub crossings: RecordedIdentityCrossings,
 }
@@ -93,6 +100,7 @@ impl LocalTopologyCatalog {
     fn first(version: LocalTopologyVersion) -> Self {
         Self {
             bootstrap: version.clone(),
+            bootstrap_functions: version.function_entries(),
             latest: version,
             crossings: RecordedIdentityCrossings::default(),
         }
@@ -119,6 +127,7 @@ impl LocalTopologyCatalog {
     ) -> Result<Self, LocalTopologyError> {
         if version.bootstrap_sequence == version.sequence {
             self.bootstrap = version.clone();
+            self.bootstrap_functions = version.function_entries();
         } else if version.bootstrap_sequence != self.bootstrap.sequence {
             return Err(invalid(
                 version.sequence,
@@ -127,6 +136,9 @@ impl LocalTopologyCatalog {
                     version.bootstrap_sequence
                 ),
             ));
+        }
+        if self.bootstrap_functions.is_none() {
+            self.bootstrap_functions = version.function_entries();
         }
         let crossing = version
             .migration
@@ -213,17 +225,18 @@ impl LocalTopologyLog {
         Ok(catalog)
     }
 
-    /// Create the version after `previous` holding `entries` and the migration that produced
-    /// them, if one did.
+    /// Create the version after `previous` holding `entries`, the manifests of the process functions
+    /// that they name, and the migration that produced them, if one did.
     ///
     /// # Errors
-    /// Invalid entries or migration, a full log, a version another writer created first, storage
-    /// failures that created nothing, and [`LocalTopologyError::Unresolved`] when the version may
-    /// exist.
+    /// Invalid entries, manifests or migration, a full log, a version another writer created first,
+    /// storage failures that created nothing, and [`LocalTopologyError::Unresolved`] when the
+    /// version may exist.
     pub async fn append(
         &self,
         previous: Option<&LocalTopologyVersion>,
         entries: Vec<CatalogManifestEntry>,
+        process_functions: Option<BTreeMap<String, serde_json::Value>>,
         bootstrap: LocalTopologyBootstrap,
         migration: Option<LocalTopologyMigration>,
     ) -> Result<LocalTopologyVersion, LocalTopologyError> {
@@ -246,6 +259,7 @@ impl LocalTopologyLog {
             sequence,
             bootstrap_sequence,
             entries,
+            process_functions,
             migration,
         };
         version.validate(sequence)?;
@@ -298,6 +312,21 @@ impl LocalTopologyLog {
 }
 
 impl LocalTopologyVersion {
+    /// Whether the entry `name` creates a process function.
+    #[must_use]
+    pub fn names_function(&self, name: &str) -> bool {
+        let functions = self.process_functions.as_ref();
+        functions.is_some_and(|functions| functions.contains_key(name))
+    }
+
+    /// The entries of the process functions, or `None` where the entries do not name them.
+    fn function_entries(&self) -> Option<Vec<CatalogManifestEntry>> {
+        let functions = self.process_functions.as_ref()?;
+        let entries = self.entries.iter();
+        let entries = entries.filter(|entry| functions.contains_key(&entry.canonical_name));
+        Some(entries.cloned().collect())
+    }
+
     fn validate(&self, sequence: u64) -> Result<(), LocalTopologyError> {
         if self.format_version != FORMAT_VERSION {
             return Err(invalid(
@@ -321,6 +350,23 @@ impl LocalTopologyVersion {
             ));
         }
         validate_catalog_entries(&self.entries).map_err(|error| invalid(sequence, &error))?;
+        let is_stream = |name: &String| {
+            let mut entries = self.entries.iter();
+            entries.any(|entry| {
+                entry.canonical_name == *name && entry.kind == CatalogObjectKind::Stream
+            })
+        };
+        let mut functions = self
+            .process_functions
+            .iter()
+            .flatten()
+            .map(|(name, _)| name);
+        if let Some(function) = functions.find(|name| !is_stream(name)) {
+            return Err(invalid(
+                sequence,
+                format!("process function '{function}' has no stream entry"),
+            ));
+        }
         match &self.migration {
             Some(_) if sequence == 1 => {
                 Err(invalid(sequence, "the first version records a migration"))
@@ -525,6 +571,7 @@ mod tests {
             .append(
                 None,
                 vec![entry("a")],
+                None,
                 LocalTopologyBootstrap::Restart,
                 None,
             )
@@ -567,6 +614,7 @@ mod tests {
             .append(
                 None,
                 vec![entry("a")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 None,
             )
@@ -577,6 +625,7 @@ mod tests {
             .append(
                 Some(&first),
                 vec![entry("a"), entry("b")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 None,
             )
@@ -590,6 +639,7 @@ mod tests {
             .append(
                 Some(&second),
                 vec![entry("c")],
+                None,
                 LocalTopologyBootstrap::Restart,
                 None,
             )
@@ -601,12 +651,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_version_holds_the_manifests_of_the_functions_that_it_names() {
+        let (log, store) = log();
+        let activity = CatalogManifestEntry {
+            kind: CatalogObjectKind::Stream,
+            ddl: "CREATE STREAM activity AS SELECT * FROM laminar_process('a')".into(),
+            ..entry("activity")
+        };
+        let named = |name: &str| {
+            let manifest = serde_json::json!({ "function_id": name });
+            Some(BTreeMap::from([(name.to_owned(), manifest)]))
+        };
+        let entries = vec![entry("a"), activity];
+        for function in ["a", "other"] {
+            let refused = log
+                .append(
+                    None,
+                    entries.clone(),
+                    named(function),
+                    LocalTopologyBootstrap::Restart,
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("has no stream entry"), "{refused}");
+        }
+        for functions in [None, named("activity")] {
+            let previous = log.load().await.unwrap().map(|catalog| catalog.latest);
+            let version = log
+                .append(
+                    previous.as_ref(),
+                    entries.clone(),
+                    functions.clone(),
+                    LocalTopologyBootstrap::Restart,
+                    None,
+                )
+                .await
+                .unwrap();
+            let bytes = store.get(&version_path(version.sequence)).await.unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_slice(&bytes.bytes().await.unwrap()).unwrap();
+            // The release before this one reads a version only without the field.
+            assert_eq!(
+                stored.get("process_functions").is_some(),
+                functions.is_some()
+            );
+            assert_eq!(log.load().await.unwrap().unwrap().latest, version);
+        }
+    }
+
+    #[tokio::test]
     async fn a_racing_writer_of_the_same_version_is_refused() {
         let (log, _) = log();
         let first = log
             .append(
                 None,
                 vec![entry("a")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 None,
             )
@@ -615,6 +717,7 @@ mod tests {
         log.append(
             Some(&first),
             vec![entry("b")],
+            None,
             LocalTopologyBootstrap::Inherit,
             None,
         )
@@ -624,6 +727,7 @@ mod tests {
             .append(
                 Some(&first),
                 vec![entry("c")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 None,
             )
@@ -669,6 +773,7 @@ mod tests {
             .append(
                 None,
                 vec![entry("a")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 None,
             )
@@ -682,11 +787,23 @@ mod tests {
         .await;
         assert_eq!(log.load().await.unwrap().unwrap().latest, first);
         let second = log
-            .append(Some(&first), vec![], LocalTopologyBootstrap::Inherit, None)
+            .append(
+                Some(&first),
+                vec![],
+                None,
+                LocalTopologyBootstrap::Inherit,
+                None,
+            )
             .await
             .unwrap();
         let past_gap = log
-            .append(Some(&second), vec![], LocalTopologyBootstrap::Inherit, None)
+            .append(
+                Some(&second),
+                vec![],
+                None,
+                LocalTopologyBootstrap::Inherit,
+                None,
+            )
             .await;
         assert!(
             matches!(past_gap, Err(LocalTopologyError::Conflict(3))),
@@ -701,6 +818,7 @@ mod tests {
             .append(
                 None,
                 vec![entry("a"), entry("a")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 None,
             )
@@ -716,10 +834,17 @@ mod tests {
             sequence: MAX_LOCAL_TOPOLOGY_VERSIONS,
             bootstrap_sequence: 1,
             entries: Vec::new(),
+            process_functions: None,
             migration: None,
         };
         let full = log
-            .append(Some(&last), vec![], LocalTopologyBootstrap::Inherit, None)
+            .append(
+                Some(&last),
+                vec![],
+                None,
+                LocalTopologyBootstrap::Inherit,
+                None,
+            )
             .await;
         assert!(matches!(full, Err(LocalTopologyError::Full)), "{full:?}");
 
@@ -732,6 +857,7 @@ mod tests {
             .append(
                 Some(&before_last),
                 vec![entry("a"), entry("b")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 Some(migration(
                     3,
@@ -792,6 +918,7 @@ mod tests {
             .append(
                 None,
                 vec![entry("a")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 None,
             )
@@ -808,6 +935,7 @@ mod tests {
             .append(
                 Some(&first),
                 vec![entry("a"), entry("b")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 Some(added.clone()),
             )
@@ -823,6 +951,7 @@ mod tests {
             .append(
                 Some(&second),
                 vec![entry("a")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 None,
             )
@@ -869,6 +998,7 @@ mod tests {
                 .append(
                     None,
                     vec![entry("a")],
+                    None,
                     LocalTopologyBootstrap::Inherit,
                     None,
                 )
@@ -878,6 +1008,7 @@ mod tests {
                 .append(
                     Some(&first),
                     vec![entry("a")],
+                    None,
                     LocalTopologyBootstrap::Inherit,
                     Some(migration),
                 )
@@ -896,6 +1027,7 @@ mod tests {
             .append(
                 None,
                 vec![entry("a")],
+                None,
                 LocalTopologyBootstrap::Inherit,
                 Some(first),
             )

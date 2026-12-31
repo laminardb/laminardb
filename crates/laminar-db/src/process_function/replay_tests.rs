@@ -254,16 +254,21 @@ pub(super) async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
 }
 
 pub(super) async fn register(db: &LaminarDB, probe: &Arc<Probe>) -> Result<(), DbError> {
-    db.register_native_process_function(
-        "activity",
-        "events",
-        binding(),
-        Arc::new(Sum {
-            probe: Arc::clone(probe),
-            factor: 1,
-        }),
-    )
-    .await
+    register_sum(db, probe, "activity").await
+}
+
+/// Register a function that publishes the running total of each account as `output`.
+pub(super) async fn register_sum(
+    db: &LaminarDB,
+    probe: &Arc<Probe>,
+    output: &str,
+) -> Result<(), DbError> {
+    let handler = Arc::new(Sum {
+        probe: Arc::clone(probe),
+        factor: 1,
+    });
+    db.register_native_process_function(output, "events", binding(), handler)
+        .await
 }
 
 #[tokio::test]
