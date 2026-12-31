@@ -331,9 +331,9 @@ impl LaminarDB {
                 manager.sources().values(),
                 manager.sinks().values(),
                 manager.streams().values(),
+                manager.process_functions().values(),
                 manager.tables().values(),
-            )
-            .with_process_functions(manager.process_functions().values()),
+            ),
             &exchange_plan,
             vnode_count,
         ))

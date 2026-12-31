@@ -64,6 +64,7 @@ async fn replace_coordinator(db: &LaminarDB) {
             std::iter::empty(),
             std::iter::empty(),
             std::iter::empty(),
+            std::iter::empty(),
         ),
         &crate::exchange_plan::ExchangePlan::default(),
         RuntimeMode::Local,

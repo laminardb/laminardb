@@ -83,12 +83,13 @@ impl LaminarDB {
             {
                 return Err(TopologyError::Fenced.into());
             }
-            let (sources, sinks, streams, tables) = {
+            let (sources, sinks, streams, process_functions, tables) = {
                 let manager = self.connector_manager.lock();
                 (
                     manager.sources().clone(),
                     manager.sinks().clone(),
                     manager.streams().clone(),
+                    manager.process_functions().clone(),
                     manager.tables().clone(),
                 )
             };
@@ -101,6 +102,7 @@ impl LaminarDB {
                         sources.values(),
                         sinks.values(),
                         streams.values(),
+                        process_functions.values(),
                         tables.values(),
                     ),
                     &exchange_plan,

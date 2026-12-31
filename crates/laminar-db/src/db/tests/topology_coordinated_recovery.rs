@@ -221,6 +221,30 @@ pub(super) async fn restart_settled_target(
     held_ordinary_start(fixture, probe, prior_starts).await;
 }
 
+/// Restart a committed target that has no checkpoint of its own: the recovery monitor starts it from
+/// the cut of its parent.
+pub(super) async fn cold_start_committed_target(
+    fixture: &Fixture,
+    probe: &runtime_probe::InstallationProbe,
+    prior_starts: usize,
+) {
+    fixture.db.fence_coordinated_recovery_lifecycle();
+    fixture.authority.controller.set_recovering(true);
+    fixture
+        .db
+        .stop_pipeline_for_coordinated_recovery()
+        .await
+        .unwrap();
+    assert!(fixture
+        .db
+        .prepare_committed_cluster_topology_startup()
+        .await
+        .unwrap());
+    probe.block_start.store(true, Ordering::Release);
+    fixture.db.enable_coordinated_recovery().unwrap();
+    held_start(fixture, probe, prior_starts).await;
+}
+
 /// A settled target recovers through an ordinary round with no topology binding or cut hold.
 async fn held_ordinary_start(
     fixture: &Fixture,

@@ -477,9 +477,9 @@ impl RegisteredPipeline {
             self.sources.values(),
             self.sinks.values(),
             self.streams.values(),
+            self.process_functions.iter(),
             self.tables.values(),
         )
-        .with_process_functions(self.process_functions.iter())
     }
 }
 
