@@ -7,7 +7,8 @@
 //! kill and again after it rejoins, so a run in which a single node does all the writing fails.
 //! Exactly-once then freezes the leader with `SIGSTOP`, before the committed index, before the
 //! sink's external commit, and for MongoDB inside an open transaction, resumes it after a successor
-//! commits, and allows no duplicate.
+//! commits, and allows no duplicate. Two more soaks add sinks that write to tables to the running
+//! cluster, see [`added_tables`].
 //!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
@@ -33,6 +34,13 @@
 //!   --features cluster,aws,kafka,mongodb-cdc --test cluster_soak \
 //!   multi_writer_sinks::three_node_mongodb_exactly_once_sink_kill9_soak -- --ignored --exact \
 //!   --nocapture
+//! cargo test --profile soak -p laminar-server --no-default-features \
+//!   --features cluster,aws,kafka,mongodb-cdc,postgres-sink --test cluster_soak \
+//!   multi_writer_sinks::three_node_table_sinks_added_soak -- --ignored --exact --nocapture
+//! cargo test --profile soak -p laminar-server --no-default-features \
+//!   --features cluster,aws,kafka,mongodb-cdc,delta-lake-s3,iceberg --test cluster_soak \
+//!   multi_writer_sinks::three_node_exactly_once_table_sinks_added_soak -- --ignored --exact \
+//!   --nocapture
 //! ```
 //!
 //! All read the shared `LAMINAR_SOAK_CHECKPOINT_URL`, `LAMINAR_SOAK_S3_*`,
@@ -56,12 +64,20 @@
 //!   (the compose service is `mongodb://127.0.0.1:27317/?directConnection=true&tls=false`), which
 //!   must run with `enableTestCommands=1`.
 //! - NATS JetStream: `LAMINAR_SOAK_NATS_URL` (default `nats://127.0.0.1:14222`).
+//! - Delta Lake: the bucket `LAMINAR_SOAK_DELTA_BUCKET` of the checkpoints' store.
+//! - Iceberg: `LAMINAR_SOAK_ICEBERG_CATALOG_URI`, `LAMINAR_SOAK_ICEBERG_S3_ENDPOINT` and
+//!   `LAMINAR_SOAK_ICEBERG_S3_SECRET_KEY`.
 //!
 //! The sink DDL carries each password, and the MongoDB URI, as a `${VAR}` reference that each node
 //! resolves from the environment it inherits, so no secret reaches the shared catalog.
 
+mod added_tables;
+#[cfg(feature = "delta-lake-s3")]
+mod delta;
 #[cfg(feature = "ibmmq")]
 pub(crate) mod ibmmq;
+#[cfg(all(feature = "delta-lake-s3", feature = "iceberg"))]
+mod iceberg;
 pub(crate) mod kafka;
 #[cfg(feature = "mongodb-cdc")]
 pub(crate) mod mongo;
@@ -98,8 +114,7 @@ use super::{
 };
 
 const SINK: &str = "sink_out";
-/// The checkpoint-committable Kafka sink the migration exercise adds. A running cluster takes no
-/// new sink into a table or collection, whose schema has to be read first.
+/// The checkpoint-committable Kafka sink the migration exercise adds.
 const ADDED_SINK: &str = "sink_added";
 const OPERATIONS_PATH: &str = "/api/v1/cluster/topology/operations";
 
@@ -170,13 +185,47 @@ fn three_node_kafka_exactly_once_sink_topology_migration_soak() {
     );
 }
 
+#[test]
+#[ignore = "spawns 3 real laminardb processes with Kafka, S3, an Iceberg catalog, and a MongoDB replica set, exactly-once, and adds table sinks"]
+#[cfg(all(
+    feature = "delta-lake-s3",
+    feature = "iceberg",
+    feature = "mongodb-cdc"
+))]
+fn three_node_exactly_once_table_sinks_added_soak() {
+    run_three_node_sink_soak(
+        &kafka::KafkaExactlyOnce::from_environment(),
+        Exercise::AddTableSinks(&[
+            &mongo::MongoDb::at(crate::mongodb_source::SOURCE_URI),
+            &delta::DeltaLake::from_environment(),
+            &iceberg::Iceberg::from_environment(),
+        ]),
+    );
+}
+
+#[test]
+#[ignore = "spawns 3 real laminardb processes with Kafka, S3, PostgreSQL, and MongoDB, and adds table sinks"]
+#[cfg(all(feature = "postgres-sink", feature = "mongodb-cdc"))]
+fn three_node_table_sinks_added_soak() {
+    run_three_node_sink_soak(
+        &postgres::Postgres::from_environment(),
+        Exercise::AddTableSinks(&[
+            &postgres::Postgres::from_environment(),
+            &mongo::MongoDb::from_environment(),
+        ]),
+    );
+}
+
 /// What the soak does to the running cluster before its steady phase.
 #[derive(Clone, Copy)]
-enum Exercise {
+enum Exercise<'a> {
     /// Kill rounds, and paused-leader rounds for exactly-once.
     Faults,
     /// One additive topology migration through the public API.
     TopologyMigration,
+    /// One migration per destination, each adding a sink whose target does not exist yet.
+    #[allow(dead_code)]
+    AddTableSinks(&'a [&'a dyn Destination]),
 }
 
 /// The environment value of `name`, or `default`; without a default the setting is required.
@@ -204,6 +253,11 @@ pub(crate) trait Destination {
 
     /// The sink's `format`, for connectors that take one.
     fn format(&self) -> Option<&'static str>;
+
+    /// The sink option that creates a missing table or collection.
+    fn create_option(&self) -> &'static str {
+        "auto.create"
+    }
 
     /// The run's queue, table, collection, or stream.
     fn name(&self, run_id: &str) -> String;
@@ -257,7 +311,11 @@ impl Observed {
     }
 
     /// Replace every count with a snapshot of a table or collection.
-    #[cfg(any(feature = "postgres-sink", feature = "mongodb-cdc"))]
+    #[cfg(any(
+        feature = "postgres-sink",
+        feature = "mongodb-cdc",
+        feature = "delta-lake-s3"
+    ))]
     fn replace(&self, counts: BTreeMap<u64, u32>) {
         *self.lock() = counts;
     }
@@ -289,6 +347,23 @@ impl Oracle {
             stop,
             handle: Some(handle),
         }
+    }
+
+    /// Read the count of each id over and over; `read` returns nothing while it cannot.
+    #[cfg(feature = "delta-lake-s3")]
+    fn spawn_snapshots(
+        read: impl AsyncFn() -> Option<BTreeMap<u64, u32>> + Send + 'static,
+    ) -> Self {
+        Self::spawn(move |observed, stop| {
+            block_on(async {
+                while !stop.load(Ordering::Acquire) {
+                    if let Some(counts) = read().await {
+                        observed.replace(counts);
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            });
+        })
     }
 
     pub(crate) fn assert_running(&mut self) {
@@ -526,7 +601,7 @@ fn run_three_node_sink_kill9_soak(destination: &dyn Destination) {
     run_three_node_sink_soak(destination, Exercise::Faults);
 }
 
-fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
+fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise<'_>) {
     let executable = Arc::new(
         ResolvedExecutable::from_environment()
             .unwrap_or_else(|error| panic!("invalid soak server executable: {error}")),
@@ -584,8 +659,19 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
         metric,
     );
     let mut killed_followers = BTreeSet::new();
-    let mut added_sink = None;
+    let mut added_sinks = Vec::new();
+    let added_run_id = format!("{run_id}-added");
     let kills = match exercise {
+        Exercise::AddTableSinks(destinations) => {
+            (added_sinks, latest) = added_tables::add_table_sinks(
+                &mut nodes,
+                &mut producer,
+                &settings,
+                destinations,
+                &added_run_id,
+            );
+            0
+        }
         Exercise::TopologyMigration => {
             let topic = format!("{name}-added");
             let added = kafka::KafkaExactlyOnce::from_environment();
@@ -593,22 +679,23 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
             let registry = kafka::SchemaRegistry::serve();
             let into = added.avro_sink_into_sql(&topic, &registry);
             assert_recreation_refused(&nodes, &settings, &into);
-            let mut oracle = added.spawn_avro_oracle(&topic);
             let cut = migrate_topology(
                 &mut nodes,
-                &mut || {
-                    producer.assert_running();
-                    oracle.assert_running();
-                },
+                &mut || producer.assert_running(),
                 &settings,
+                TopologyVersion::BASELINE,
                 vec![
                     "CREATE STREAM sink_migrated AS SELECT id FROM sink_input".into(),
                     format!("CREATE SINK {ADDED_SINK} FROM sink_migrated {into}"),
                 ],
             );
             let first_id = producer.enqueued();
-            latest = checkpoints_after_cut(&mut nodes, &settings, cut);
-            added_sink = Some(AddedSink { oracle, first_id });
+            latest = two_checkpoints_after(&mut nodes, &settings, cut);
+            added_sinks.push(AddedSink {
+                name: ADDED_SINK.into(),
+                start_oracle: Box::new(move || added.spawn_avro_oracle(&topic)),
+                first_id,
+            });
             0
         }
         Exercise::Faults => {
@@ -646,9 +733,6 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
         &mut || {
             producer.assert_running();
             oracle.assert_running();
-            if let Some(added) = added_sink.as_mut() {
-                added.oracle.assert_running();
-            }
         },
         settings.steady,
         metric,
@@ -669,25 +753,54 @@ fn run_three_node_sink_soak(destination: &dyn Destination, exercise: Exercise) {
          kills={kills} (followers {killed_followers:?})",
         destination.connector(),
     );
-    if let Some(AddedSink { oracle, first_id }) = added_sink {
-        // The added sink reads the source from the migration cut, which precedes activation, so
-        // every id enqueued after activation must reach it.
-        let observed = wait_for_delivery(oracle, first_id..produced, settings.recovery_ceiling);
-        let duplicates = assert_produced_ids_only(&observed, produced, exactly_once);
-        eprintln!(
-            "soak: {ADDED_SINK} added by the migration holds ids {first_id}..{produced} \
-             duplicates={duplicates}"
-        );
+    if !added_sinks.is_empty() {
+        // A row that an added sink would write twice is there two checkpoints later.
+        let deadline = Instant::now() + settings.recovery_ceiling;
+        let last =
+            wait_for_converged_durable_checkpoint(&mut nodes, deadline, "the last rows", None);
+        two_checkpoints_after(&mut nodes, &settings, last);
+        assert_added_sinks_delivered(added_sinks, produced, exactly_once, &settings);
     }
     drop(nodes);
     destination.delete(&name);
+    if let Exercise::AddTableSinks(destinations) = exercise {
+        for destination in destinations {
+            destination.delete(&destination.name(&added_run_id));
+        }
+    }
 }
 
-/// A checkpoint-committable sink the migration exercise adds, and the ids it must hold.
-struct AddedSink {
-    oracle: Oracle,
+/// A sink that a migration added, and the ids it must hold.
+struct AddedSink<'a> {
+    name: String,
+    /// Called once the sink has written everything, so that no count is from before that.
+    start_oracle: Box<dyn FnOnce() -> Oracle + 'a>,
     /// The first id enqueued once the migration was active; it and every later id must arrive.
     first_id: u64,
+}
+
+fn assert_added_sinks_delivered(
+    added_sinks: Vec<AddedSink<'_>>,
+    produced: u64,
+    exactly_once: bool,
+    settings: &SoakSettings,
+) {
+    for AddedSink {
+        name,
+        start_oracle,
+        first_id,
+    } in added_sinks
+    {
+        // An added sink reads the source from the migration cut, which precedes activation, so
+        // every id enqueued after activation must reach it.
+        let expected = first_id..produced;
+        let observed = wait_for_delivery(start_oracle(), expected, settings.recovery_ceiling);
+        let duplicates = assert_produced_ids_only(&observed, produced, exactly_once);
+        eprintln!(
+            "soak: {name} added by a migration holds ids {first_id}..{produced} \
+             duplicates={duplicates}"
+        );
+    }
 }
 
 /// Require `observed` to hold only produced ids and, under exactly-once, none twice; returns the
@@ -732,13 +845,16 @@ fn topology_versions(node: &Node) -> Option<(u64, u64)> {
     ))
 }
 
-/// A change of the first topology under a new operation id, and its encoded request.
-fn topology_request(statements: Vec<String>) -> (TopologyOperationId, String) {
+/// A change of the topology `parent` under a new operation id, and its encoded request.
+fn topology_request(
+    parent: TopologyVersion,
+    statements: Vec<String>,
+) -> (TopologyOperationId, String) {
     let request = laminar_db::ClusterTopologyRequest {
         operation_id: uuid::Uuid::new_v4()
             .try_into()
             .expect("a nonzero operation id"),
-        expected_parent_version: TopologyVersion::BASELINE,
+        expected_parent_version: parent,
         statements,
     };
     let body = serde_json::to_string(&request).expect("encode the topology request");
@@ -760,10 +876,11 @@ fn operation_status(
 /// Recreating the running exactly-once sink on the target of the `into` clause must be refused
 /// before the cluster stops for it, and leave no record.
 fn assert_recreation_refused(nodes: &[Node], settings: &SoakSettings, into: &str) {
-    let (operation, body) = topology_request(vec![
+    let recreation = vec![
         format!("DROP SINK {SINK}"),
         format!("CREATE SINK {SINK} FROM sink_forwarded {into}"),
-    ]);
+    ];
+    let (operation, body) = topology_request(TopologyVersion::BASELINE, recreation);
     wait_for(
         "the recreation of a sink to be refused",
         settings.recovery_ceiling,
@@ -800,20 +917,27 @@ fn assert_recreation_refused(nodes: &[Node], settings: &SoakSettings, into: &str
     );
 }
 
-/// Apply `statements` as the first topology migration of the cluster, through the public API, and
-/// wait until every node runs it. Returns the migration's cut, the parent topology's last
-/// checkpoint.
+/// Apply `statements` to the topology `parent` through the public API, and wait until every node
+/// runs the result. Returns the migration's cut, the last checkpoint of `parent`.
 pub(super) fn migrate_topology(
     nodes: &mut [Node],
     live: &mut dyn FnMut(),
     settings: &SoakSettings,
+    parent: TopologyVersion,
     statements: Vec<String>,
 ) -> DurableCheckpointStatus {
-    let (operation, body) = topology_request(statements);
-    let target = TopologyVersion::BASELINE
-        .successor()
-        .expect("a successor topology version")
-        .get();
+    let operation = admit_migration(nodes, live, parent, statements);
+    migration_cut(&finish_migration(nodes, live, settings, parent, operation))
+}
+
+/// Have the cluster admit `statements` as a change of the topology `parent`.
+fn admit_migration(
+    nodes: &mut [Node],
+    live: &mut dyn FnMut(),
+    parent: TopologyVersion,
+    statements: Vec<String>,
+) -> TopologyOperationId {
+    let (operation, body) = topology_request(parent, statements);
     let admission_ceiling = Duration::from_secs(120);
     let admitted_by = Instant::now() + admission_ceiling;
     // A request whose response is lost may still have been admitted: read its exact operation id
@@ -836,7 +960,20 @@ pub(super) fn migrate_topology(
                 || operation_status(&nodes[0], operation).is_some()
         },
     );
-    let mut cut = None;
+    operation
+}
+
+/// Wait until every node runs what the admitted `operation` makes of the topology `parent`, or it
+/// aborted, and return its last status.
+fn finish_migration(
+    nodes: &mut [Node],
+    live: &mut dyn FnMut(),
+    settings: &SoakSettings,
+    parent: TopologyVersion,
+    operation: TopologyOperationId,
+) -> TopologyAdmissionStatus {
+    let target = parent.successor().expect("a successor topology version");
+    let mut last = None;
     wait_for(
         "every node to run the migrated topology",
         settings.recovery_ceiling,
@@ -846,49 +983,57 @@ pub(super) fn migrate_topology(
             let Some(status) = operation_status(&nodes[0], operation) else {
                 return false;
             };
-            assert!(
-                !matches!(status.phase, TopologyAdmissionPhase::Aborted { .. }),
-                "soak: the topology migration aborted: {status:?}"
-            );
-            cut = status.cut.map(|cut| DurableCheckpointStatus {
-                checkpoint_id: cut.inventory.attempt.checkpoint_id,
-                epoch: cut.inventory.attempt.epoch,
-            });
-            status.phase == TopologyAdmissionPhase::Active
-                && nodes.iter().all(|node| {
-                    topology_versions(node) == Some((target, target)) && node.is_ready()
-                })
+            let phase = status.phase;
+            last = Some(status);
+            match phase {
+                TopologyAdmissionPhase::Aborted { .. } => true,
+                TopologyAdmissionPhase::Active => every_node_runs(nodes, target),
+                _ => false,
+            }
         },
     );
-    let cut = cut.expect("an active migration is bound to its cut");
-    eprintln!(
-        "soak: topology {} -> {target} active on every node after cut {}",
-        TopologyVersion::BASELINE.get(),
-        cut.checkpoint_id
-    );
-    cut
+    last.expect("the operation has a status")
 }
 
-/// Require two durable checkpoints after the migration's `cut`, the first two of the migrated
-/// topology.
-pub(super) fn checkpoints_after_cut(
+/// The checkpoint after which an active migration changed the topology.
+fn migration_cut(status: &TopologyAdmissionStatus) -> DurableCheckpointStatus {
+    assert_eq!(
+        status.phase,
+        TopologyAdmissionPhase::Active,
+        "soak: the topology migration did not complete: {status:?}"
+    );
+    let cut = status.cut.as_ref();
+    let attempt = &cut
+        .expect("an active migration is bound to its cut")
+        .inventory
+        .attempt;
+    eprintln!(
+        "soak: migration active on every node after cut {}",
+        attempt.checkpoint_id
+    );
+    DurableCheckpointStatus {
+        checkpoint_id: attempt.checkpoint_id,
+        epoch: attempt.epoch,
+    }
+}
+
+fn every_node_runs(nodes: &[Node], topology: TopologyVersion) -> bool {
+    let version = topology.get();
+    nodes
+        .iter()
+        .all(|node| topology_versions(node) == Some((version, version)) && node.is_ready())
+}
+
+/// Require two durable checkpoints after `checkpoint`, and return the second.
+pub(super) fn two_checkpoints_after(
     nodes: &mut [Node],
     settings: &SoakSettings,
-    cut: DurableCheckpointStatus,
+    checkpoint: DurableCheckpointStatus,
 ) -> DurableCheckpointStatus {
     let deadline = Instant::now() + settings.recovery_ceiling;
-    let first = wait_for_converged_durable_checkpoint(
-        nodes,
-        deadline,
-        "the first checkpoint of the migrated topology",
-        Some(cut),
-    );
-    wait_for_converged_durable_checkpoint(
-        nodes,
-        deadline,
-        "a second checkpoint of the migrated topology",
-        Some(first),
-    )
+    let label = format!("two checkpoints after {}", checkpoint.checkpoint_id);
+    let first = wait_for_converged_durable_checkpoint(nodes, deadline, &label, Some(checkpoint));
+    wait_for_converged_durable_checkpoint(nodes, deadline, &label, Some(first))
 }
 
 /// Wait until every produced id has reached the destination, then stop the oracle.

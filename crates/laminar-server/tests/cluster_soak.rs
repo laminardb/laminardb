@@ -123,6 +123,14 @@ mod forwarded_output;
 #[cfg(all(feature = "kafka", feature = "ibmmq"))]
 #[path = "cluster_soak/ibmmq_source.rs"]
 mod ibmmq_source;
+#[cfg(all(
+    feature = "kafka",
+    feature = "iceberg",
+    any(feature = "delta-lake-s3", feature = "mongodb-cdc")
+))]
+#[allow(dead_code)]
+#[path = "cluster_soak/iceberg_catalog.rs"]
+mod iceberg_catalog;
 #[cfg(all(feature = "kafka", feature = "delta-lake-s3", feature = "iceberg"))]
 #[path = "cluster_soak/iceberg_leg.rs"]
 mod iceberg_leg;
@@ -187,7 +195,11 @@ mod temporal_pricing;
 #[cfg(feature = "kafka")]
 #[path = "cluster_soak/generator_splits.rs"]
 mod generator_splits;
-#[cfg(all(feature = "kafka", feature = "delta-lake-s3", feature = "iceberg"))]
+#[cfg(all(
+    feature = "kafka",
+    feature = "iceberg",
+    any(feature = "delta-lake-s3", feature = "mongodb-cdc")
+))]
 #[allow(dead_code)]
 mod iceberg_table;
 #[cfg(feature = "kafka")]

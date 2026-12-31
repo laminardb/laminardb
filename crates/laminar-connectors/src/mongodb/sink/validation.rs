@@ -1,6 +1,6 @@
 //! Arrow schema, TLS, and existing collection validation.
 
-use super::{ConnectorError, Duration, NAMESPACE_EXISTS_CODE};
+use super::{ConnectorError, Duration, NAMESPACE_EXISTS_CODE, NAMESPACE_NOT_FOUND_CODE};
 
 pub(in crate::mongodb) fn harden_mongodb_tls(
     options: &mut mongodb::options::ClientOptions,
@@ -25,6 +25,13 @@ pub(super) fn is_namespace_exists(error: &mongodb::error::Error) -> bool {
     matches!(
         error.kind.as_ref(),
         mongodb::error::ErrorKind::Command(command) if is_namespace_exists_code(command.code)
+    )
+}
+
+pub(super) fn is_namespace_not_found(error: &mongodb::error::Error) -> bool {
+    matches!(
+        error.kind.as_ref(),
+        mongodb::error::ErrorKind::Command(command) if command.code == NAMESPACE_NOT_FOUND_CODE
     )
 }
 

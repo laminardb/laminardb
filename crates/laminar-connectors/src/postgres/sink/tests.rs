@@ -157,7 +157,7 @@ fn engine_schema_replaces_placeholder_and_drives_write_sql() {
     );
 
     let mut sink = PostgresSink::new(placeholder, test_config(), None);
-    sink.apply_connector_config(&config).unwrap();
+    sink.configure(&config).unwrap();
     sink.prepare_statements().unwrap();
 
     assert_eq!(sink.schema, engine_schema);
@@ -875,7 +875,7 @@ fn a_target_shared_by_key_keeps_its_session_bound_when_reconfigured() {
     );
     let mut sink = PostgresSink::new(Arc::clone(&schema), test_config(), None);
     sink.share_destination_by_key(crate::testing::destination_writer("orders", 1));
-    sink.apply_connector_config(&config).unwrap();
+    sink.configure(&config).unwrap();
     assert!(
         sink.config
             .session_startup_options()

@@ -636,6 +636,73 @@ async fn topology_submission_refuses_a_source_without_a_start_position_before_th
     fixture.db.recovery_monitor.lock().take().unwrap().abort();
 }
 
+/// Creating the tables is the last step before admission: a refused change creates none, and the
+/// retry of a request that ran out of time uses those that are there.
+#[tokio::test]
+async fn topology_submission_creates_each_missing_table_once() {
+    let table = |name: &str, options: &str| {
+        format!(
+            "CREATE SINK {name} FROM totals INTO \"planning-table\" ('table' = '{name}', \
+             'topic' = '{name}', 'auto.create' = 'true'{options})"
+        )
+    };
+    let (fixture, _) = Box::pin(preparation_fixture()).await;
+    let _receiver = metadata_coordinator(&fixture).await;
+    let tables = || fixture.restore_validation.tables.lock().clone();
+    let refusal = async |id, statements| {
+        let request = request(id, statements);
+        let submitted = Box::pin(fixture.db.submit_cluster_topology_change(&request)).await;
+        let status = fixture
+            .db
+            .cluster_topology_operation_status(request.operation_id);
+        assert!(status.await.unwrap().is_none());
+        submitted.unwrap_err().to_string()
+    };
+
+    let mut unstartable = independent_pipeline();
+    unstartable[0] = unstartable[0].replace("'start' = 'latest'", "'start' = 'group-offsets'");
+    unstartable.push(table("first", ""));
+    let refused = refusal(1310, unstartable).await;
+    assert!(refused.contains("'added_source'"), "{refused}");
+    let refused = refusal(1313, vec![table("first", ", 'destination' = 'no-quorum'")]).await;
+    assert!(refused.contains("'first' cannot start"), "{refused}");
+    let refused = refusal(1311, vec![table("first", ", 'account' = 'reader'")]).await;
+    assert!(
+        refused.contains("sink 'first' cannot create its target: ")
+            && refused.contains("no permission to create table 'first'"),
+        "{refused}"
+    );
+    assert!(tables().is_empty(), "a refused change created a table");
+
+    let request = request(1312, vec![table("first", ""), table("second", "")]);
+    let block = &fixture.restore_validation.block;
+    block.store(true, Ordering::Release);
+    let timeout = Duration::from_secs(3);
+    let database = &fixture.db;
+    let cut_short = Box::pin(database.submit_cluster_topology_forwarded(&request, timeout)).await;
+    assert!(
+        matches!(cut_short, Err(DbError::Topology(TopologyError::Contended))),
+        "{cut_short:?}"
+    );
+    assert_eq!(tables(), ["first"]);
+    block.store(false, Ordering::Release);
+
+    let submitted = Box::pin(fixture.db.submit_cluster_topology_change(&request));
+    let admitted = submitted.await.unwrap();
+    assert_eq!(admitted.phase, TopologyAdmissionPhase::Planned);
+    assert_eq!(tables(), ["first", "second"]);
+    let authority = fixture.authority.controller.checkpoint_authority().unwrap();
+    let (_, _, target, _) = authority
+        .topology_preparation_input(request.operation_id)
+        .await
+        .unwrap();
+    for (entry, table) in target.entries.iter().rev().zip(["second", "first"]) {
+        let binding = entry.schema_binding.as_ref().unwrap();
+        assert_eq!(binding.value.as_ref().unwrap().identity["table"], table);
+    }
+    fixture.db.recovery_monitor.lock().take().unwrap().abort();
+}
+
 #[tokio::test]
 async fn topology_public_submission_waits_for_definitive_checkpoint_cleanup() {
     use laminar_core::checkpoint::CheckpointAttempt;

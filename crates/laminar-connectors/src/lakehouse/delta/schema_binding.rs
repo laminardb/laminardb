@@ -1,15 +1,58 @@
 //! Cold native writer resolution, mapping installation, and writer-contract validation.
 
-use super::{Arc, ConnectorError, DeltaLakeSink, DeltaWriteMode, SchemaRef};
+use super::{
+    Arc, ConnectorError, ConnectorState, DeliveryGuarantee, DeltaLakeSink, DeltaLakeSinkConfig,
+    DeltaWriteMode, SchemaRef,
+};
 #[cfg(feature = "delta-lake")]
 use super::{DataType, DeltaTable};
 
 impl DeltaLakeSink {
+    /// Install the options and the writer schema of `config`, or keep those that the sink was built
+    /// with when `config` has none.
+    pub(super) async fn configure(
+        &mut self,
+        config: &crate::config::ConnectorConfig,
+    ) -> Result<(), ConnectorError> {
+        if !config.properties().is_empty() {
+            self.config = DeltaLakeSinkConfig::from_config(config)?;
+        }
+        if config.get("_arrow_schema").is_some() {
+            let schema = config.arrow_schema().ok_or_else(|| {
+                ConnectorError::ConfigurationError(
+                    "invalid Delta sink '_arrow_schema' encoding".into(),
+                )
+            })?;
+            self.query_schema = Some(Arc::clone(&schema));
+            self.schema = Some(Self::target_schema(&schema, self.config.write_mode));
+        }
+        if self.query_schema.is_none() {
+            return Err(ConnectorError::ConfigurationError("Delta sink needs its bound input schema before open; supply _arrow_schema or with_schema".into()));
+        }
+        #[cfg(feature = "delta-lake")]
+        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce {
+            super::super::delta_io::validate_coordinated_storage_preflight(
+                &self.config.table_path,
+                &self.config.storage_options,
+            )?;
+        }
+        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce
+            && !self.is_coordinated()
+        {
+            self.state = ConnectorState::Failed;
+            return Err(ConnectorError::ConfigurationError(
+                "Delta exactly-once requires coordinated append mode".into(),
+            ));
+        }
+
+        self.bind_writer_contract(config).await
+    }
+
     #[cfg_attr(
         not(feature = "delta-lake"),
         allow(clippy::unused_async, clippy::unused_async_trait_impl)
     )]
-    pub(super) async fn bind_writer_contract(
+    async fn bind_writer_contract(
         &mut self,
         config: &crate::config::ConnectorConfig,
     ) -> Result<(), ConnectorError> {

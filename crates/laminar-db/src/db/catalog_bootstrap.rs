@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use futures::FutureExt;
 use laminar_core::cluster::control::{CatalogManifest, CatalogObjectKind, LeaderProof};
@@ -11,7 +10,6 @@ use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 use super::{
     validate_cluster_catalog_create, CatalogBootstrapGuard, DbState, LaminarDB, CATALOG_BOOTSTRAP,
 };
-use crate::ddl::schema_resolution::prepare_writer;
 use crate::error::DbError;
 use crate::handle::ExecuteResult;
 
@@ -150,28 +148,9 @@ impl LaminarDB {
         names.sort_unstable();
         for name in names {
             self.recheck_unsealed_bootstrap(proof)?;
-            let registration = &registrations[name];
-            let Some(resolved_binding) = &registration.schema_binding else {
-                continue;
-            };
-            let mut config = crate::connector_manager::build_sink_config(
-                registration,
-                candidate.config.delivery_guarantee,
-            )?;
-            config.set(
-                "_arrow_schema",
-                crate::pipeline_callback::encode_arrow_schema(&Arc::new(
-                    resolved_binding.logical.clone(),
-                )),
-            );
-            let mut sink = candidate.connector_registry.create_sink(&config, None)?;
-            let binding =
-                prepare_writer(sink.as_mut(), name, &config, resolved_binding.clone()).await?;
-            self.recheck_unsealed_bootstrap(proof)?;
             candidate
-                .connector_manager
-                .lock()
-                .set_schema_binding(name, binding)?;
+                .prepare_registered_sink(&registrations[name])
+                .await?;
         }
         Ok(())
     }

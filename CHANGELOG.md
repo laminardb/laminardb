@@ -60,6 +60,16 @@ of 0.47.0, which cannot read all of its state. The state continues.
   exactly, so one of more than 34 digits has to be cast. A nested value cannot be an upsert key.
   Documents that do not fit one working set go out in several bulk writes instead of stopping the
   sink.
+- Cluster: Delta Lake, Iceberg, PostgreSQL and MongoDB sinks can be added to a running cluster, with
+  the delivery guarantees that they have when they are there at the first start. This was refused with
+  `LDB-6066`. With `auto.create`, or `auto.create.table` for PostgreSQL, the leader creates a missing
+  table or collection. The leader and every node check the target first; if one of them cannot use it,
+  the change is refused or aborted, and the cluster goes on without the sink. Upgrade every node
+  before you add such a sink: a node on 0.47.0 does not check the target, and it does not accept an
+  exactly-once MongoDB sink. See
+  [adding a sink](https://laminardb.io/docs/#adding-sinks).
+- Cluster: a Kafka sink with `FORMAT AVRO` and `schema.registry.auto.register` can be added to a running
+  cluster. The leader registers its schema.
 
 ### Changed
 
@@ -100,8 +110,7 @@ of 0.47.0, which cannot read all of its state. The state continues.
 
 - Cluster: a Kafka sink with `FORMAT AVRO` added to a running cluster no longer stops the cluster for
   good. It was committed without its registered schema, so it could never start. A cluster that an
-  earlier release left in this state starts on this one. With `schema.registry.auto.register` such a
-  sink is refused: register the schema first.
+  earlier release left in this state starts on this one.
 - Cluster: a Kafka sink that cannot start, because a topic is missing, has fewer partitions than
   `partition.count`, or is a `commit.topic` that is not compacted, is refused before it is added to a
   running cluster. It was added, and the cluster stood still until the topic was corrected. The

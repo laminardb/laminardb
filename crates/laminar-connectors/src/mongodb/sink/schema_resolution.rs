@@ -4,6 +4,7 @@ use arrow_schema::SchemaRef;
 use mongodb::bson::Document;
 use std::sync::Arc;
 
+use super::bulk::create_collection_if_missing;
 use super::conversion::bson_type;
 use super::{MongoDbSink, WriteMode};
 use crate::config::ConnectorConfig;
@@ -14,6 +15,21 @@ use crate::schema::resolution::{
 };
 
 impl MongoDbSink {
+    /// The configured collection, which has to be the one that `config` is bound to, if any.
+    pub(super) async fn resolve_bound_target(
+        &self,
+        config: &ConnectorConfig,
+    ) -> Result<SchemaBinding, ConnectorError> {
+        let current = resolve(config, &self.config, Arc::clone(&self.schema)).await?;
+        if config
+            .schema_binding()
+            .is_some_and(|binding| binding.value != current.value)
+        {
+            return Err(ConnectorError::SchemaMismatch("MongoDB collection identity or validator changed before activation; migrate the binding".into()));
+        }
+        Ok(current)
+    }
+
     pub(super) async fn prepare_target(
         &self,
         config: &ConnectorConfig,
@@ -45,13 +61,7 @@ impl MongoDbSink {
                     self.ensure_timeseries_collection(&database, spec).await?;
                 }
                 crate::mongodb::CollectionKind::Standard if self.config.auto_create => {
-                    if let Err(error) = database.create_collection(&self.config.collection).await {
-                        if !super::is_namespace_exists(&error) {
-                            return Err(ConnectorError::ConnectionFailed(
-                                "authorized MongoDB collection creation failed".into(),
-                            ));
-                        }
-                    }
+                    create_collection_if_missing(&database, &self.config.collection).await?;
                     self.validate_standard_collection(&database).await?;
                 }
                 crate::mongodb::CollectionKind::Standard => {

@@ -327,6 +327,8 @@ struct RestoreValidationControl {
     release: tokio::sync::Notify,
     runtime: parking_lot::Mutex<Option<Arc<runtime_probe::InstallationProbe>>>,
     schema_discoveries: AtomicUsize,
+    /// Tables of the `planning-table` sinks, in the order of their creation.
+    tables: parking_lot::Mutex<Vec<String>>,
 }
 
 #[path = "topology_installation_probe.rs"]
@@ -502,7 +504,30 @@ impl SourceConnector for PlanningSource {
     }
 }
 
-struct PlanningSink(Arc<AtomicUsize>, Option<runtime_probe::RuntimeSink>);
+struct PlanningSink(
+    Arc<AtomicUsize>,
+    Option<runtime_probe::RuntimeSink>,
+    Arc<RestoreValidationControl>,
+);
+
+impl PlanningSink {
+    /// The binding of the sink's table, if it has one that is there.
+    fn existing_table(
+        &self,
+        config: &ConnectorConfig,
+    ) -> Option<laminar_connectors::schema::resolution::NativeSchema> {
+        let tables = self.2.tables.lock();
+        let table = tables
+            .iter()
+            .find(|name| config.get("table") == Some(name))?;
+        Some(laminar_connectors::schema::resolution::NativeSchema {
+            format: "planning-table".into(),
+            definition: serde_json::json!({}),
+            references: Vec::new(),
+            identity: [("table".into(), table.clone())].into(),
+        })
+    }
+}
 
 #[async_trait]
 impl SinkConnector for PlanningSink {
@@ -548,9 +573,42 @@ impl SinkConnector for PlanningSink {
                 .index_of(column)
                 .map_err(|error| ConnectorError::SchemaMismatch(error.to_string()))?;
         }
-        logical_binding(config, SchemaDirection::Sink, SchemaOrigin::Query, &input)
+        let mut binding =
+            logical_binding(config, SchemaDirection::Sink, SchemaOrigin::Query, &input)?;
+        binding.value = self.existing_table(config);
+        if let Some(table) = config.get("table") {
+            if binding.value.is_none() && config.get("auto.create") != Some("true") {
+                return Err(ConnectorError::ConfigurationError(format!(
+                    "table '{table}' does not exist"
+                )));
+            }
+        }
+        Ok(binding)
+    }
+    async fn prepare_schema(
+        &mut self,
+        config: &ConnectorConfig,
+        binding: &mut laminar_connectors::schema::resolution::SchemaBinding,
+    ) -> Result<(), ConnectorError> {
+        if let Some(table) = config.get("table").filter(|_| binding.value.is_none()) {
+            if config.get("account") == Some("reader") {
+                return Err(ConnectorError::ConfigurationError(format!(
+                    "no permission to create table '{table}'"
+                )));
+            }
+            self.2.tables.lock().push(table.into());
+            binding.value = self.existing_table(config);
+            if self.2.block.load(Ordering::Acquire) {
+                self.2.release.notified().await;
+            }
+        }
+        Ok(())
     }
     async fn check_destination(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        let bound = config
+            .schema_binding()
+            .and_then(|bound| bound.value.clone());
+        assert_eq!(bound, self.existing_table(config));
         config.get("destination").map_or(Ok(()), |missing| {
             Err(ConnectorError::ConfigurationError(missing.into()))
         })
@@ -790,6 +848,7 @@ impl Fixture {
                                 sink_validation.runtime.lock().as_ref().map(|probe| {
                                     runtime_probe::RuntimeSink::new(Arc::clone(probe))
                                 }),
+                                Arc::clone(&sink_validation),
                             )))
                         }),
                     )?;
@@ -1791,7 +1850,8 @@ async fn topology_explicit_reset_maps_both_incarnations_and_preserves_the_live_p
         let statements = vec!["DROP SINK existing_sink".into(), "DROP STREAM totals".into(),
             format!("CREATE STREAM totals AS {query}"),
             "CREATE SINK existing_sink FROM totals INTO \"planning-sink\" ('topic' = 'changed-output')".into()];
-        let (report, target) = fixture.db.plan_cluster_topology_change(TopologyVersion::BASELINE, &statements).await.unwrap();
+        let planned = fixture.db.plan_cluster_topology_change(TopologyVersion::BASELINE, &statements).await.unwrap();
+        let (report, target) = (planned.validation, planned.target);
         assert_eq!(report.statements, statements);
         assert_eq!(target.entries[1].catalog_generation, 8);
         assert_eq!(target.entries[2].catalog_generation, 2);
@@ -2122,11 +2182,12 @@ mod removal {
         let before = fixture.authority.lease_store.load().await.unwrap();
         let paths = object_paths(fixture.authority.checkpoint_store.as_ref()).await;
         let statements = vec!["DROP SINK IF EXISTS existing_sink".into()];
-        let (report, target) = fixture
+        let planned = fixture
             .db
             .plan_cluster_topology_change(TopologyVersion::BASELINE, &statements)
             .await
             .unwrap();
+        let (report, target) = (planned.validation, planned.target);
         assert_eq!(report.statements, statements);
         assert_eq!(report.objects.len(), 3);
         assert_eq!(target.entries, parent.entries[..2]);

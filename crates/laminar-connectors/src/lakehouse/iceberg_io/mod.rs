@@ -145,6 +145,8 @@ pub(crate) fn external_error_summary(error: &iceberg::Error) -> String {
 
 mod table_creation;
 
+pub(super) use table_creation::build_table_creation;
+
 /// Selects storage capabilities for the table-data URLs the catalog returns.
 /// The resolving factory dispatches on each returned URL, while the configured
 /// type keeps feature-disabled failures deterministic before catalog I/O.
@@ -773,7 +775,7 @@ pub async fn ensure_table_exists(
     let ns = iceberg::NamespaceIdent::from_strs(namespace.split('.').collect::<Vec<_>>())
         .map_err(|e| ConnectorError::ConfigurationError(format!("invalid namespace: {e}")))?;
     let ident = TableIdent::new(ns.clone(), table_name.clone());
-    let creation = table_creation::build_table_creation(config, arrow_schema)?;
+    let creation = build_table_creation(config, arrow_schema)?;
 
     // Ensure the namespace exists before probing the table: a HEAD on a table in
     // a missing namespace returns 400 (not 404) on some REST catalogs. Creation

@@ -331,6 +331,20 @@ fn destination_writer(
     )))
 }
 
+/// Tell a cluster's sink whether other nodes write other keys of its destination. A
+/// checkpoint-committable sink has one designated committer, never a writer per process.
+pub(crate) fn share_keyed_destination(
+    database: &LaminarDB,
+    sink: &mut dyn laminar_connectors::connector::SinkConnector,
+    name: &str,
+    contract: SinkContract,
+) -> Result<(), DbError> {
+    if contract.topology == SinkTopology::KeyPartitioned && !contract.is_checkpoint_committable() {
+        sink.share_destination_by_key(destination_writer(database, name)?);
+    }
+    Ok(())
+}
+
 async fn admit_and_bind_sink(
     database: &LaminarDB,
     sink: &mut dyn laminar_connectors::connector::SinkConnector,
@@ -339,12 +353,8 @@ async fn admit_and_bind_sink(
     let (name, runtime) = (context.name, context.runtime);
     let admitted = admit_sink(sink, context)?;
     let (contract, _) = admitted;
-    // A checkpoint-committable sink has one designated committer, never a writer per process.
-    if runtime == RuntimeMode::Cluster
-        && contract.topology == SinkTopology::KeyPartitioned
-        && !contract.is_checkpoint_committable()
-    {
-        sink.share_destination_by_key(destination_writer(database, name)?);
+    if runtime == RuntimeMode::Cluster {
+        share_keyed_destination(database, sink, name, contract)?;
     }
     if !contract.is_checkpoint_committable() {
         return Ok(admitted);

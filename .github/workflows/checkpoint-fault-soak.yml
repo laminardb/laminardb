@@ -723,6 +723,28 @@ jobs:
             slo_mode: observe
             visibility_slo_mode: observe
             services: seaweedfs redpanda mongodb-rs
+          - label: Cluster table sinks added while running (gossip)
+            test: >-
+              multi_writer_sinks::three_node_exactly_once_table_sinks_added_soak
+              multi_writer_sinks::three_node_table_sinks_added_soak
+            features: cluster,aws,kafka,mongodb-cdc,postgres-sink,delta-lake-s3,iceberg
+            iceberg: "1"
+            candidate: "true"
+            delivery: eo
+            topology: cluster-table-sinks-added
+            discovery: gossip
+            emulator: "1"
+            # Topology changes add sinks whose targets the leader creates: MongoDB, Delta Lake and
+            # Iceberg exactly-once, then PostgreSQL and MongoDB at-least-once. A follower is killed
+            # during the first change, the leader after the commit of the second, and every node
+            # before the third. Each target must hold every id produced after its activation,
+            # exactly-once no id twice.
+            checkpoint_ms: "2000"
+            rps: "250"
+            visibility_ms: "120000"
+            slo_mode: observe
+            visibility_slo_mode: observe
+            services: seaweedfs redpanda postgres mongodb mongodb-rs
           - label: Cluster ALO split generator (gossip)
             test: generator_splits::three_node_generator_splits_kill9_soak
             features: cluster,aws,kafka

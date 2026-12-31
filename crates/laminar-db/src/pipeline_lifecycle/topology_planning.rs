@@ -245,14 +245,11 @@ impl LaminarDB {
                     &registration.input,
                 ));
             }
-            let mut config = crate::connector_manager::build_sink_config(
+            let config = crate::connector_manager::build_sink_input_config(
                 registration,
                 self.config.delivery_guarantee,
+                schema,
             )?;
-            config.set(
-                "_arrow_schema",
-                crate::pipeline_callback::encode_arrow_schema(schema),
-            );
             let connector = self.connector_registry.create_sink(&config, None)?;
             let (contract, _) = admit_sink(
                 connector.as_ref(),

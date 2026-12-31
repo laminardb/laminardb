@@ -118,30 +118,7 @@ impl DeltaLakeSink {
             })??;
         }
 
-        let resolved = self.resolve_target(deadline).await?;
-        let resolved_path = resolved.location;
-        let merged_options = resolved.storage_options;
-
-        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce {
-            delta_io::validate_coordinated_storage_preflight(&resolved_path, &merged_options)?;
-        }
-
-        // Persist resolved values for reopen_table() on conflict retry.
-        self.resolved_table_path.clone_from(&resolved_path);
-        self.resolved_storage_options.clone_from(&merged_options);
-        self.credentials_expire_at = resolved.credentials_expire_at;
-
-        // RECOVERY: retry only the read-only open. Table creation is a mutation and remains a
-        // single dispatch so an uncertain create outcome is never duplicated by this layer.
-        let mut table = retry_delta_metadata_until(deadline, "table open", || {
-            delta_io::open_or_create_table(&resolved_path, merged_options.clone(), None)
-        })
-        .await?;
-        if self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce
-            && delta_io::custom_s3_endpoint_configured(&resolved_path, &merged_options)
-        {
-            delta_io::verify_custom_s3_conditional_create(&table, deadline).await?;
-        }
+        let mut table = self.open_table(deadline).await?;
         if table.version().is_none() {
             if self.schema_binding.is_some() || !self.config.auto_create {
                 return Err(ConnectorError::SchemaMismatch("Delta target is absent; a committed table cannot be recreated, and creation requires auto.create=true".into()));
@@ -149,8 +126,8 @@ impl DeltaLakeSink {
             table = tokio::time::timeout_at(
                 deadline,
                 delta_io::open_or_create_partitioned_table(
-                    &resolved_path,
-                    merged_options.clone(),
+                    &self.resolved_table_path,
+                    self.resolved_storage_options.clone(),
                     self.schema.as_ref(),
                     &self.config.partition_columns,
                 ),
@@ -203,6 +180,61 @@ impl DeltaLakeSink {
             self.merge_session = Some(datafusion::prelude::SessionContext::new());
         }
 
+        Ok(())
+    }
+
+    /// Open the target, which has no version while its table is missing, on storage that can
+    /// publish this sink's commits.
+    #[cfg(feature = "delta-lake")]
+    async fn open_table(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<DeltaTable, ConnectorError> {
+        use super::super::delta_io;
+
+        let resolved = self.resolve_target(deadline).await?;
+        let is_exactly_once = self.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce;
+        if is_exactly_once {
+            delta_io::validate_coordinated_storage_preflight(
+                &resolved.location,
+                &resolved.storage_options,
+            )?;
+        }
+
+        // Persist resolved values for reopen_table() on conflict retry.
+        self.resolved_table_path = resolved.location;
+        self.resolved_storage_options = resolved.storage_options;
+        self.credentials_expire_at = resolved.credentials_expire_at;
+        let (path, options) = (&self.resolved_table_path, &self.resolved_storage_options);
+
+        // RECOVERY: retry only the read-only open. Table creation is a mutation and remains a
+        // single dispatch so an uncertain create outcome is never duplicated by this layer.
+        let table = retry_delta_metadata_until(deadline, "table open", || {
+            delta_io::open_or_create_table(path, options.clone(), None)
+        })
+        .await?;
+        if is_exactly_once && delta_io::custom_s3_endpoint_configured(path, options) {
+            delta_io::verify_custom_s3_conditional_create(&table, deadline).await?;
+        }
+        Ok(table)
+    }
+
+    /// Refuse storage that could not publish this sink's commits before its table is created there.
+    /// Everything else about a new table follows from the sink's own options and schema.
+    #[cfg(feature = "delta-lake")]
+    pub(super) async fn check_missing_table(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ConnectorError> {
+        let config = &self.config;
+        let needs_probe = config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce
+            && super::super::delta_io::custom_s3_endpoint_configured(
+                &config.table_path,
+                &config.storage_options,
+            );
+        if needs_probe {
+            self.open_table(deadline).await?;
+        }
         Ok(())
     }
 

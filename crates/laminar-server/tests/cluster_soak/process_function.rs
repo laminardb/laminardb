@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Utc;
+use laminar_core::cluster::control::TopologyVersion;
 use laminar_db::process_function::{
     LateRowPolicy, NamedOutput, ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime,
     RecordErrorPolicy,
@@ -57,7 +58,7 @@ use super::kill_rejoin::{
 use super::multi_writer_sinks::kafka::{
     commit_topic, exactly_once_into_sql, exactly_once_properties, read_output, OUTPUT_PARTITIONS,
 };
-use super::multi_writer_sinks::{checkpoints_after_cut, migrate_topology, InputProducer, InputRow};
+use super::multi_writer_sinks::{migrate_topology, two_checkpoints_after, InputProducer, InputRow};
 use super::paused_leader::{signal, PauseGate};
 use super::{
     assert_running_nodes, cluster_kafka_partition_count, json_timestamp_ms,
@@ -434,10 +435,16 @@ fn gain_a_sink(
         JoinDelivery::ExactlyOnce => exactly_once_into_sql(brokers, &topic),
     };
     let sink = format!("CREATE SINK gained_out FROM account_ticks {into} FORMAT JSON");
-    let cut = migrate_topology(nodes, &mut || writer.assert_running(), settings, vec![sink]);
+    let cut = migrate_topology(
+        nodes,
+        &mut || writer.assert_running(),
+        settings,
+        TopologyVersion::BASELINE,
+        vec![sink],
+    );
     // Rows carry the time at which they were sent, so the watermark was behind this at the cut.
     let watermark_ms = Utc::now().timestamp_millis() - WATERMARK_DELAY_MS;
-    let latest = checkpoints_after_cut(nodes, settings, cut);
+    let latest = two_checkpoints_after(nodes, settings, cut);
     assert_eq!(
         per_node(nodes, RECOVERIES),
         recoveries,

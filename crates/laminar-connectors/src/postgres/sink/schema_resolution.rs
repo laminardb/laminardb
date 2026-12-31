@@ -6,7 +6,10 @@ use std::sync::Arc;
 use crate::postgres::schema_metadata::{read_table, Column};
 use arrow_schema::{Schema, SchemaRef};
 
-use super::{build_pool, build_user_schema, validate_sink_schema, PostgresSink};
+use super::{
+    build_pool, build_user_schema, postgres_dispatched_write_error, validate_sink_schema,
+    PostgresSink,
+};
 use crate::config::ConnectorConfig;
 use crate::error::ConnectorError;
 use crate::postgres::sink_config::{PostgresSinkConfig, WriteMode};
@@ -245,9 +248,10 @@ pub(super) async fn prepare(
     let client = pool.get().await.map_err(|_| {
         ConnectorError::ConnectionFailed("PostgreSQL preparation connection unavailable".into())
     })?;
-    client.batch_execute(sql).await.map_err(|_| {
-        ConnectorError::WriteError("authorized PostgreSQL table creation failed".into())
-    })?;
+    client
+        .batch_execute(sql)
+        .await
+        .map_err(|error| postgres_dispatched_write_error("CREATE TABLE", &error))?;
     *binding = resolve(config, &sink.config, Arc::new(binding.logical.clone())).await?;
     Ok(())
 }

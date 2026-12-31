@@ -308,7 +308,7 @@ pub(super) fn boot(
     first
 }
 
-fn stable_leader(nodes: &mut [Node], live: &mut dyn FnMut()) -> usize {
+pub(super) fn stable_leader(nodes: &mut [Node], live: &mut dyn FnMut()) -> usize {
     let mut candidate = None;
     let mut samples = 0_u8;
     wait_for(

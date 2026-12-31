@@ -216,9 +216,10 @@ it from that version. Cluster catalogue entries carry the binding through the ex
 and conditional manifest authority. Recovery identities include the contract.
 
 On a running cluster, the leader resolves a new or replaced source or sink once, when it
-admits the migration. Every node prepares the migration from that binding and does not
-contact the external schema again.
-Admission registers no schema.
+admits the migration. It then creates the missing table of a new sink, or registers its schema,
+if the sink's options allow that, and admits the migration with the binding of what is there.
+Every node prepares the migration from that binding: it checks that the table is still the bound
+one, and resolves nothing again. Validating a migration creates no table and registers no schema.
 
 Releases up to 0.45.1 committed a source added to a running cluster with its declared
 columns only, and releases up to 0.47.0 did the same to an added sink. One that also

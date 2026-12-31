@@ -530,13 +530,16 @@ A migration adds, drops or replaces sources, streams, views and sinks, and keeps
 everything else. Reset an incompatible object with an ordered `DROP` and `CREATE` in the same
 request, dependents first; a reset object processes only new input. Recreate an exactly-once sink
 under a new name. A new Kafka source needs `'startup.mode' = 'earliest'` or `'latest'`, and the
-topics of a new Kafka sink must exist. The cluster pauses at a checkpoint and returns an
-asynchronous receipt, and every required node must be ready to resume. The vnode owner map then
-stays frozen until the new topology is active and has committed its own checkpoint, so do not
-scale in or out until then. A single node migrates from a script sent to `POST /api/v1/sql` or a
-configuration reload, but resets an object in two steps: drop it in one migration and create it
-in the next. See [topology changes](https://laminardb.io/docs/#topology-changes)
-and the [REST API](https://laminardb.io/docs/#rest-api).
+topics of a new Kafka sink must exist. A new Delta Lake, Iceberg, PostgreSQL or MongoDB sink can
+create its table with `auto.create` (PostgreSQL: `auto.create.table`). If a node cannot use
+the target of a new sink, the change is refused or aborted, and the cluster goes on without the
+sink. The cluster pauses at a checkpoint and returns an asynchronous receipt, and every required node
+must be ready to resume. The vnode owner map then stays frozen until the new topology is active and
+has committed its own checkpoint, so do not scale in or out until then. A single node migrates from
+a script sent to `POST /api/v1/sql` or a configuration reload, but resets an object in two steps:
+drop it in one migration and create it in the next. See
+[topology changes](https://laminardb.io/docs/#topology-changes) and the
+[REST API](https://laminardb.io/docs/#rest-api).
 
 ### Upgrades
 
