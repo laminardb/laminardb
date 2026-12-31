@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, RecordBatch, TimestampMicrosecondArray};
+use arrow::array::{Array, AsArray, BooleanArray, RecordBatch, TimestampMicrosecondArray};
 use arrow::compute::kernels::cmp::gt_eq;
 use arrow::compute::{concat_batches, filter_record_batch, not};
 use arrow::row::Rows;
@@ -126,14 +126,7 @@ impl ProcessFunctionOperator {
             batches => concat_batches(&self.descriptor.input_schema, batches)
                 .map_err(|error| input_error(&error))?,
         };
-        let event_times = self.event_times(&rows);
-        if event_times
-            .values()
-            .iter()
-            .any(|at| *at < self.watermark_us)
-        {
-            let watermark = TimestampMicrosecondArray::new_scalar(self.watermark_us);
-            let is_on_time = gt_eq(event_times, &watermark).map_err(|error| input_error(&error))?;
+        if let Some(is_on_time) = self.on_time_mask(&rows)? {
             if let Some(counters) = &self.counters {
                 counters.late_rows.inc_by(is_on_time.false_count() as u64);
             }
@@ -150,20 +143,41 @@ impl ProcessFunctionOperator {
         if rows.num_rows() == 0 {
             return Ok(None);
         }
-        self.step_rows(rows, self.watermark_us).map(Some)
+        self.step_rows(rows, None).map(Some)
+    }
+
+    /// Which rows are at or after the watermark of their key, or `None` when all are.
+    fn on_time_mask(&self, rows: &RecordBatch) -> Result<Option<BooleanArray>, DbError> {
+        let event_times = self.event_times(rows);
+        if self.has_keys_ahead() {
+            let keys = self.encode_keys(rows)?;
+            let is_on_time = keys.iter().zip(event_times.values()).map(|(key, at)| {
+                let vnode = self.vnode_for(key.data());
+                Some(*at >= self.key_watermark_us(vnode))
+            });
+            let is_on_time = is_on_time.collect::<BooleanArray>();
+            return Ok((is_on_time.false_count() != 0).then_some(is_on_time));
+        }
+        let mut times = event_times.values().iter();
+        if times.all(|at| *at >= self.watermark_us) {
+            return Ok(None);
+        }
+        let watermark = TimestampMicrosecondArray::new_scalar(self.watermark_us);
+        let is_on_time = gt_eq(event_times, &watermark).map_err(|error| input_error(&error))?;
+        Ok(Some(is_on_time))
     }
 
     /// Rows of a valid batch with the columns that their calls need.
     pub(super) fn step_rows(
         &self,
         rows: RecordBatch,
-        watermark_us: i64,
+        waited_behind_us: Option<i64>,
     ) -> Result<StepRows, DbError> {
         Ok(StepRows {
             keys: self.encode_keys(&rows)?,
             event_times: self.event_times(&rows).values().clone(),
             rows,
-            watermark_us,
+            waited_behind_us,
         })
     }
 

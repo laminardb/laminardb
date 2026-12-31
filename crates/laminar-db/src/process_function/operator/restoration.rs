@@ -4,6 +4,7 @@ use laminar_core::state::PARTITIONING_ABI_VERSION;
 use rustc_hash::FxHashMap;
 
 use super::expiry::{ExpiryCheck, KeyExpiry};
+use super::key_watermark::known_watermark;
 use super::keyed_state::VnodeKeys;
 use super::timers::{due_timers, DueTimer, KeyTimers};
 use super::vnode_frame::{DecodedKey, DecodedKeys};
@@ -126,16 +127,20 @@ impl ProcessFunctionOperator {
         Ok(())
     }
 
-    /// `watermark_us` is that of the cut.
+    /// `operator_watermark_us` is that of the node that saved the frame.
     pub(super) fn decode_vnode(
         &self,
         vnode: u32,
         bytes: &[u8],
         available_bytes: usize,
-        watermark_us: i64,
+        operator_watermark_us: i64,
     ) -> Result<RestoredVnode, DbError> {
-        let DecodedKeys { keys, waiting } =
-            self.frame_codec().decode(vnode, bytes, available_bytes)?;
+        let DecodedKeys {
+            keys,
+            waiting,
+            watermark_us,
+        } = self.frame_codec().decode(vnode, bytes, available_bytes)?;
+        let watermark_us = watermark_us.max(known_watermark(operator_watermark_us));
         if !keys.is_sorted_by(|left, right| left.key < right.key) {
             return Err(DbError::Checkpoint(
                 "process vnode keys are repeated or out of order".into(),
@@ -148,6 +153,7 @@ impl ProcessFunctionOperator {
             keys: VnodeKeys {
                 state: FxHashMap::with_capacity_and_hasher(keys.len(), rustc_hash::FxBuildHasher),
                 waiting,
+                watermark_us,
             },
             timers: BTreeSet::new(),
             expiry_checks: BTreeSet::new(),
@@ -178,8 +184,7 @@ impl ProcessFunctionOperator {
             }
             // Without a time in the checkpoint, the function had no TTL. Its keys then start one at the
             // watermark, or at the first one that comes.
-            let latest_row_us =
-                latest_row_us.or((watermark_us != i64::MIN).then_some(watermark_us));
+            let latest_row_us = latest_row_us.or(watermark_us);
             if let (Some(ttl_us), Some(latest_row_us)) = (self.state_ttl_us, latest_row_us) {
                 let expiry = KeyExpiry::new(latest_row_us, ttl_us);
                 state.expiry = Some(expiry);

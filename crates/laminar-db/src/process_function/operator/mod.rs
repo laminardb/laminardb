@@ -111,6 +111,8 @@ pub(crate) struct ProcessFunctionOperator {
     counters: Option<FunctionCounters>,
     skip_warnings: LogThrottle,
     watermark_us: i64,
+    /// The highest watermark of a vnode. Above `watermark_us` only for some time after a key move.
+    highest_vnode_watermark_us: Option<i64>,
     state_bytes: usize,
     waiting_bytes: usize,
     waiting_row_overhead: usize,
@@ -228,6 +230,7 @@ impl ProcessFunctionOperator {
             counters: None,
             skip_warnings: LogThrottle::every(SKIP_WARNING_INTERVAL),
             watermark_us: i64::MIN,
+            highest_vnode_watermark_us: None,
             state_bytes: 0,
             waiting_bytes: 0,
             waiting_room: usize::MAX,
@@ -286,6 +289,7 @@ impl ProcessFunctionOperator {
             state: &self.state_codec,
             input: &self.input_codec,
             schema: &self.frame_schema,
+            watermark_us: self.watermark_us,
             state_expires: self.state_ttl_us.is_some(),
             has_processing_timers: !self.descriptor.processing_time_timer_names.is_empty(),
         }
@@ -520,6 +524,7 @@ mod execution;
 mod expiry;
 mod graph;
 mod input;
+mod key_watermark;
 mod keyed_state;
 mod open_call;
 mod record_errors;

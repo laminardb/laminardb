@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use laminar_core::checkpoint::{CheckpointAssignmentFence, CheckpointParticipant};
 use laminar_core::state::PartitionKeyCodecV1;
@@ -41,6 +41,13 @@ pub(super) struct PreparedProcessTransition {
 struct VnodeSlot {
     vnode: usize,
     keys: VnodeKeys,
+}
+
+/// How far the nodes of a transition were at the cut.
+struct CutFrontiers {
+    /// The frontier to continue from: the lowest of this node, when it already runs, and the donors.
+    lowest: InputFrontier,
+    donor_watermarks_us: BTreeMap<u64, i64>,
 }
 
 impl ProcessVnodeTransition {
@@ -168,16 +175,16 @@ impl ProcessFunctionOperator {
         Ok(())
     }
 
-    /// The frontier to continue from: the lowest of this node, when it already runs, and the donors.
-    fn donor_frontier(
+    fn cut_frontiers(
         &self,
         transition: &ManagedVnodeTransition<'_>,
-    ) -> Result<InputFrontier, DbError> {
+    ) -> Result<CutFrontiers, DbError> {
         let mut missing = transition
             .restores
             .iter()
             .map(|restore| restore.participant_id)
             .collect::<BTreeSet<_>>();
+        let mut donor_watermarks_us = BTreeMap::new();
         let mut frontier = match transition.mode {
             ManagedVnodeTransitionMode::Live
                 if !self.execution.joins_after(transition.predecessor) =>
@@ -203,6 +210,7 @@ impl ProcessFunctionOperator {
                 transition.predecessor,
                 Some(restore.participant_id),
             )?;
+            donor_watermarks_us.insert(restore.participant_id, frame.watermark_us);
             // Cuts can differ after an idle channel: each owner raises it to its own progress. The
             // lowest one drops no row that a donor would still have taken.
             frontier = Some(frontier.map_or(donor_frontier, |lowest| InputFrontier {
@@ -216,7 +224,10 @@ impl ProcessFunctionOperator {
             ));
         }
         // A node that waits for vnodes also follows assignments that give it none.
-        Ok(frontier.unwrap_or_default())
+        Ok(CutFrontiers {
+            lowest: frontier.unwrap_or_default(),
+            donor_watermarks_us,
+        })
     }
 
     fn transition_frontier(
@@ -291,7 +302,10 @@ impl ProcessFunctionOperator {
     ) -> Result<PreparedProcessTransition, DbError> {
         self.validate_transition(transition)?;
         let retained_live_bytes = self.transition_preflight_bytes(transition)?;
-        let frontier = self.donor_frontier(transition)?;
+        let CutFrontiers {
+            lowest: frontier,
+            donor_watermarks_us,
+        } = self.cut_frontiers(transition)?;
         let (execution, shuffle) = self.prepare_transition_execution(transition, frontier)?;
         let slot_count = transition.revoked.len() + transition.restores.len();
         let scaffold_bytes = std::mem::size_of::<PreparedProcessTransition>()
@@ -364,7 +378,12 @@ impl ProcessFunctionOperator {
         prepared.timers.extend(timers().cloned());
         prepared.expiry_checks.extend(expiry_checks().cloned());
         prepared.ready_keys.extend(ready_keys().cloned());
-        self.stage_acquired_vnodes(transition, retained_live_bytes, &mut prepared)?;
+        self.stage_acquired_vnodes(
+            transition,
+            &donor_watermarks_us,
+            retained_live_bytes,
+            &mut prepared,
+        )?;
         self.check_transition_budget(
             prepared
                 .state_bytes
@@ -380,7 +399,7 @@ impl ProcessFunctionOperator {
         prepared: &mut PreparedProcessTransition,
     ) {
         for &vnode in transition.revoked {
-            let VnodeKeys { state, waiting } = &self.vnodes[vnode as usize];
+            let VnodeKeys { state, waiting, .. } = &self.vnodes[vnode as usize];
             prepared.retired_bytes = prepared.retired_bytes.saturating_add(
                 state
                     .capacity()
@@ -407,6 +426,7 @@ impl ProcessFunctionOperator {
     fn stage_acquired_vnodes(
         &self,
         transition: &ManagedVnodeTransition<'_>,
+        donor_watermarks_us: &BTreeMap<u64, i64>,
         retained_live_bytes: usize,
         prepared: &mut PreparedProcessTransition,
     ) -> Result<(), DbError> {
@@ -418,7 +438,7 @@ impl ProcessFunctionOperator {
                 restore.vnode,
                 restore.state,
                 available_bytes,
-                prepared.watermark_us,
+                donor_watermarks_us[&restore.participant_id],
             )?;
             prepared.state_bytes += restored.state_bytes;
             prepared.waiting_bytes += restored.waiting_bytes;
@@ -479,8 +499,10 @@ impl ProcessFunctionOperator {
         };
         // INVARIANT: the graph holds the rotation fence. Every slot and index is already
         // allocated; displaced allocations stay owned until finish runs outside authority locks.
+        self.keep_key_watermarks();
         for slot in &mut prepared.slots {
             std::mem::swap(&mut self.vnodes[slot.vnode], &mut slot.keys);
+            self.note_vnode_watermark(slot.vnode);
         }
         std::mem::swap(&mut self.timers, &mut prepared.timers);
         std::mem::swap(&mut self.expiry_checks, &mut prepared.expiry_checks);

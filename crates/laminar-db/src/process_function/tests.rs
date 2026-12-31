@@ -2351,7 +2351,7 @@ mod vnode_transition {
     }
 
     #[tokio::test]
-    async fn a_live_transfer_continues_from_the_lowest_watermark() {
+    async fn a_live_transfer_leaves_each_key_at_the_watermark_it_had() {
         let mut fixture = Fixture::new(descriptor()).await;
         let mut operator = fixture.installed_operator(descriptor());
         let mut metadata: serde_json::Value =
@@ -2366,6 +2366,7 @@ mod vnode_transition {
             .process_with_frontiers(
                 &[vec![input_batch(&[
                     ("a", 1, 104_000),
+                    ("a", 2, 105_000),
                     ("c", 1, 104_000),
                     ("c", 1, 102_000),
                 ])]],
@@ -2376,7 +2377,8 @@ mod vnode_transition {
             )
             .await
             .unwrap();
-        assert_eq!(totals(&output), vec![111, 10]);
+        // The donor of `c` was at 103 ms, and this node at 105 ms.
+        assert_eq!(totals(&output), vec![112, 10]);
     }
 
     #[tokio::test]

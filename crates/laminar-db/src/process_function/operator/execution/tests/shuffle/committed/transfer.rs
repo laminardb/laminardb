@@ -348,7 +348,7 @@ async fn committed_restore_rejects_missing_wrong_and_inconsistent_donor_metadata
 }
 
 #[tokio::test]
-async fn a_rescale_continues_from_the_lowest_donor_frontier() {
+async fn a_rescale_leaves_each_key_at_the_watermark_of_its_donor() {
     let pair = Pair::new().await;
     let mut original = populated(
         &pair,
@@ -385,13 +385,15 @@ async fn a_rescale_continues_from_the_lowest_donor_frontier() {
         ProcessHandler::Native(Arc::new(AccountActivity)),
     )
     .unwrap();
-    let output = run_cycle(&mut graph, &source_batch(&[(&key_for(0), 1, 103_500)]), 104)
+    let keys = [key_for(0), key_for(1)];
+    let rows = keys.each_ref().map(|key| (key.as_str(), 1, 103_500));
+    let output = run_cycle(&mut graph, &source_batch(&rows), 104)
         .await
         .unwrap();
     assert_eq!(
         totals(&output["activity"]),
-        [8],
-        "a row that the trailing donor would still take is on time"
+        [12],
+        "on time only for the key of the donor that was behind"
     );
 }
 
@@ -476,4 +478,71 @@ async fn rows_behind_due_timers_move_between_running_nodes() {
         let output = graph.stream_frontier("activity").unwrap();
         assert_eq!(output.watermark, Some(116));
     }
+}
+
+/// Two nodes whose sources are silent, and which heard of different committed cuts: node 7 has the
+/// keys 0 and 2 and is at 105 ms, node 8 has the keys 1 and 3 and is at 112 ms.
+async fn at_different_watermarks(pair: &Pair) -> (Vec<OperatorGraph>, Vec<RecordBatch>) {
+    let handler = ProcessHandler::Native(Arc::new(AccountActivity));
+    let mut graphs = populated(pair, descriptor(), handler).await;
+    let mut output = Vec::new();
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let mut have_arrived = true;
+            for (graph, [committed, of_peer]) in graphs.iter_mut().zip([[105, 112], [112, 105]]) {
+                let silent = InputFrontier {
+                    watermark: Some(120),
+                    idle: true,
+                };
+                let input = rustc_hash::FxHashMap::default();
+                let mut emitted = run_cycle_from(graph, &input, silent, committed)
+                    .await
+                    .unwrap();
+                output.extend(emitted.remove("activity").unwrap_or_default());
+                have_arrived &= graph.checkpoint_is_quiescent() && !graph.has_deferred_work();
+                if have_arrived {
+                    let metadata = captured_metadata(graph);
+                    let peer = &metadata["shuffle"]["peers"][0][1];
+                    have_arrived = metadata["watermark_us"] == committed * 1_000
+                        && peer["watermark"] == of_peer
+                        && peer["idle"] == true;
+                }
+            }
+            if have_arrived {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("each node reaches its own watermark");
+    (graphs, output)
+}
+
+/// Key 1 fired its timer at 111 ms, before the move. A node that went back to 105 ms with it would
+/// take this row, which was late already.
+#[tokio::test]
+async fn a_late_row_stays_late_after_its_key_moved_to_a_node_behind() {
+    let pair = Pair::new().await;
+    let (mut graphs, fired) = at_different_watermarks(&pair).await;
+    assert_eq!(totals(&fired), [11]);
+    let cut = SharedCut::persist(&pair, &mut graphs).await;
+    // Each node keeps one of its keys and takes over one of the other's.
+    let owners = [7, 7, 8, 8];
+    let target = target_fence(8, owners);
+    cut.publish_target([7, 8, 7, 8], &target, owners).await;
+    let transfer = LiveTransfer::new(&cut, &target, owners);
+    for ((node, graph), acquired) in pair.nodes.iter().zip(&mut graphs).zip([[1], [2]]) {
+        let frames = cut.handoff(node, &acquired).await;
+        transfer.stage(node, graph, Some(node.binding.clone()), frames);
+    }
+    transfer.rotate(&pair.nodes).await;
+
+    let keys = [key_for(0), key_for(1), key_for(2), key_for(3)];
+    let at_108 = keys.iter().map(|key| (key.as_str(), 1, 108_000));
+    let rows = source_batch(&at_108.collect::<Vec<_>>());
+    run_cycle(&mut graphs[0], &rows, 106).await.unwrap();
+    let mut taken = totals(&progress(&mut graphs, 106).await.concat());
+    taken.sort_unstable();
+    assert_eq!(taken, [8, 14], "only the keys of the node that was behind");
 }

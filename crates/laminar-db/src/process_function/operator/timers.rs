@@ -104,7 +104,7 @@ impl ProcessFunctionOperator {
             .take(limit)
             .filter(|timer| match clock {
                 TimerClock::EventTime => !self.has_rows_before(timer),
-                TimerClock::ProcessingTime => !self.has_event_time_work(&timer.key),
+                TimerClock::ProcessingTime => !self.has_due_event_time_work(&timer.key),
             })
             .cloned()
             .collect()
@@ -152,7 +152,9 @@ impl ProcessFunctionOperator {
         let first = self.timers_of(TimerClock::ProcessingTime).next();
         if first.is_none_or(|timer| timer.at_us > now_us)
             || !self.has_watermark()
-            || step.watermark_us != self.watermark_us
+            || step
+                .waited_behind_us
+                .is_some_and(|behind_us| behind_us < self.watermark_us)
         {
             return Vec::new();
         }
@@ -278,9 +280,13 @@ impl ProcessFunctionOperator {
                         }
                         at_us
                     }
-                    // The operator has already published this watermark, so an earlier firing would
-                    // emit rows that are late downstream.
-                    (_, TimerClock::EventTime) => at_us.max(open.watermark_us),
+                    // The output of the key has already reached this watermark, so an earlier firing
+                    // would emit rows that are late downstream.
+                    (_, TimerClock::EventTime) => {
+                        let vnode = open.keys[open.key_index(change.activation as usize)].vnode;
+                        let reached_us = open.waited_behind_us;
+                        at_us.max(reached_us.unwrap_or_else(|| self.key_watermark_us(vnode)))
+                    }
                     (_, TimerClock::ProcessingTime) => at_us,
                 };
                 timers.insert(change.name, SetTimer { clock, at_us });
