@@ -11,6 +11,7 @@ use super::{
 use crate::db::{exact_table_reference, DbState, LaminarDB};
 use crate::ddl::catalog::CatalogNameReservation;
 use crate::error::DbError;
+use crate::exchange_plan::EventTime;
 
 /// Takes a registration back, with the streams that it published, unless it is committed.
 struct RegistrationGuard<'a> {
@@ -47,11 +48,11 @@ impl LaminarDB {
             .collect()
     }
 
-    /// Register a trusted native keyed process function over one append-only source or, except in a
-    /// cluster, over one append-only stream that carries the function's event-time column: a
-    /// projection, a `UNION ALL`, an interval join, a closed window or the output of another
-    /// function. The columns of the stream must be those of the input schema, and may be null only
-    /// where the schema says so.
+    /// Register a trusted native keyed process function over one append-only source or over one
+    /// append-only stream that carries the function's event-time column: a projection, a
+    /// `UNION ALL`, an interval join, a closed window or the output of another function. The columns
+    /// of the stream must be those of the input schema, and may be null only where the schema says
+    /// so.
     ///
     /// Registration is offline: call it before `start()`, and before the statements that read the
     /// output. The source or stream may be created before or after it; its creation then publishes
@@ -203,11 +204,10 @@ impl LaminarDB {
         }
         let mut inputs = vec![input.to_owned()];
         while let Some(input) = inputs.pop() {
-            let functions = self.process_functions_waiting_for(&input);
-            self.admit_process_input(&input, &functions).await?;
-            for function in functions {
+            for function in self.process_functions_waiting_for(&input) {
+                let input = self.admit_process_input(&function).await?;
                 let outputs = function.output_streams().collect::<Vec<_>>();
-                self.publish_process_streams(&function.output_name, &outputs)?;
+                self.publish_process_streams(&function.output_name, &outputs, &input)?;
                 inputs.extend(outputs.into_iter().map(|output| output.name));
             }
         }
@@ -250,16 +250,17 @@ impl LaminarDB {
             .collect()
     }
 
-    /// Enter `outputs` of an admitted function in the catalog, all of them or none. Callers hold
-    /// the topology lock.
+    /// Enter `outputs` of an admitted function in the catalog, all of them or none. `input` is the
+    /// event time that it reads. Callers hold the topology lock.
     pub(super) fn publish_process_streams(
         &self,
         main_output: &str,
         outputs: &[OutputStream],
+        input: &EventTime,
     ) -> Result<(), DbError> {
         let reservations = outputs
             .iter()
-            .map(|output| self.publish_process_stream(output, main_output))
+            .map(|output| self.publish_process_stream(output, main_output, input))
             .collect::<Result<Vec<_>, _>>()?;
         reservations
             .into_iter()
@@ -272,6 +273,7 @@ impl LaminarDB {
         &self,
         output: &OutputStream,
         main_output: &str,
+        input: &EventTime,
     ) -> Result<CatalogNameReservation<'_>, DbError> {
         let OutputStream { name, schema, .. } = output;
         let reservation = self
@@ -291,9 +293,11 @@ impl LaminarDB {
         self.stream_schemas
             .write()
             .insert(name.clone(), Arc::clone(schema));
-        self.connector_manager
-            .lock()
-            .register_process_stream(name, main_output);
+        self.connector_manager.lock().register_process_stream(
+            name,
+            main_output,
+            input.max_out_of_orderness,
+        );
         Ok(reservation)
     }
 }

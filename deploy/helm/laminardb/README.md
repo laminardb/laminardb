@@ -386,8 +386,8 @@ helm install my-laminardb laminardb/laminardb -f values.yaml \
   --set-file 'processFunctions[0].manifest=handler.manifest.json'
 ```
 
-`sourceSql` creates the source. Leave it out when `source` names an entry of `sources` or, outside a
-cluster, an entry of `pipelines` or the `output` of another function.
+`sourceSql` creates the source. Leave it out when `source` names an entry of `sources` or `pipelines`,
+or the `output` of another function.
 
 A worker that takes no more calls fails its liveness probe, and Kubernetes restarts it within about
 two minutes. Until then the pipeline keeps recovering from its last checkpoint. When a cluster node

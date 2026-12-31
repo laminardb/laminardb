@@ -29,12 +29,14 @@ of 0.47.0, which cannot read all of its state. The state continues.
   `[[process_function]]` sections. Such a change cannot drop a function or the source that it reads.
 - Process functions: a later version can add columns at the end of `state_schema`. It names them in
   `added_state_columns`, and they are null in the state that an earlier version saved.
-- Process functions: outside a cluster, a function can read a stream as well as a source: a
-  projection, a `UNION ALL`, an interval join, a closed window or the output of another function. Its
-  outputs carry their event time, so an interval join, a `UNION ALL`, a view with a time-based
-  retention and another function can read them. A window over dead letters is refused, because they are
-  not in event-time order. Several functions can read one source. A `DROP … CASCADE` that reaches a
-  function needs a stopped pipeline. In a cluster a function still reads a source of its own.
+- Process functions: a function can read a stream as well as a source, in every mode: a projection, a
+  `UNION ALL`, an interval join, a closed window or the output of another function. Its outputs carry
+  their event time, so an interval join, a `UNION ALL`, a view with a time-based retention and another
+  function can read them, and in a cluster a window too. A window over dead letters is refused, because
+  they are not in event-time order. Several functions can read one source. On one node a
+  `DROP … CASCADE` that reaches a function needs a stopped pipeline.
+- Process functions: `LaminarDB::execute_cluster_bootstrap_batch` adds the outputs of the registered
+  functions that the batch leaves out.
 - Process functions: timers by the wall clock, in every mode. The timers in
   `processing_time_timer_names` fire while no row arrives too, and those that came due while the
   pipeline was stopped fire soon after it starts. `processing_time_us` in a call is the engine's clock.

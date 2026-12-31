@@ -147,15 +147,13 @@ fn collect_process_function_errors(config: &ServerConfig, errors: &mut Vec<Strin
     if !cfg!(feature = "process-remote") {
         errors.push("process functions require the server process-remote feature".to_string());
     }
-    let is_cluster = config.server.mode == ServerMode::Cluster;
     let mut outputs = HashSet::new();
     let mut sources = HashSet::new();
     for entry in &config.process_functions {
         if !outputs.insert(&entry.output) {
             errors.push(format!("duplicate process output: '{}'", entry.output));
         }
-        // A cluster places one function with its source.
-        if (is_cluster || entry.source_sql.is_some()) && !sources.insert(&entry.source) {
+        if entry.source_sql.is_some() && !sources.insert(&entry.source) {
             errors.push(format!("duplicate process source: '{}'", entry.source));
         }
         if let Err(error) = validate_process_input(config, entry) {
@@ -196,14 +194,6 @@ fn validate_process_input(
     let ProcessFunctionConfig { source, .. } = entry;
     if let Some(source_sql) = &entry.source_sql {
         return validate_source_sql(source, source_sql);
-    }
-    if config.server.mode == ServerMode::Cluster {
-        if config.sources.iter().any(|defined| defined.name == *source) {
-            return Ok(());
-        }
-        return Err(format!(
-            "in a cluster '{source}' must be a [[source]], or source_sql must create it"
-        ));
     }
     // The engine reads the statements of `sql`, and refuses to start without the input.
     if is_section(config, source)

@@ -5,10 +5,12 @@
 #![allow(clippy::disallowed_types)] // cold path
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use laminar_connectors::config::ConnectorConfig;
 
 use crate::error::DbError;
+use crate::exchange_plan::{EventTime, EventTimeOrigin};
 
 #[derive(Debug, Clone)]
 pub(crate) struct SourceRegistration {
@@ -270,14 +272,21 @@ pub(crate) fn build_table_config(reg: &TableRegistration) -> Result<ConnectorCon
     Ok(config)
 }
 
+/// A stream that the catalog holds for a process function.
+struct ProcessStream {
+    main_output: String,
+    /// The bound of the watermark of the function's input, `None` when that has none.
+    max_out_of_orderness: Option<Duration>,
+}
+
 /// Accumulates DDL registrations; pipeline lifecycle reads them at start.
 pub struct ConnectorManager {
     sources: HashMap<String, SourceRegistration>,
     sinks: HashMap<String, SinkRegistration>,
     streams: HashMap<String, StreamRegistration>,
     process_functions: BTreeMap<String, crate::process_function::ProcessFunctionRegistration>,
-    /// Streams of process functions that the catalog holds, with the main output of each function.
-    process_streams: HashMap<String, String>,
+    /// Streams of process functions that the catalog holds.
+    process_streams: HashMap<String, ProcessStream>,
     tables: HashMap<String, TableRegistration>,
     ddl_store: HashMap<String, String>,
     // Creation order for dependency-safe catalog manifest replay.
@@ -412,9 +421,19 @@ impl ConnectorManager {
         self.process_functions.clone_from(&live.process_functions);
     }
 
-    pub(crate) fn register_process_stream(&mut self, stream: &str, main_output: &str) {
-        self.process_streams
-            .insert(stream.into(), main_output.into());
+    /// Enter a stream of the function `main_output`, whose input has a watermark that trails its
+    /// rows by at most `max_out_of_orderness`.
+    pub(crate) fn register_process_stream(
+        &mut self,
+        stream: &str,
+        main_output: &str,
+        max_out_of_orderness: Option<Duration>,
+    ) {
+        let process_stream = ProcessStream {
+            main_output: main_output.into(),
+            max_out_of_orderness,
+        };
+        self.process_streams.insert(stream.into(), process_stream);
     }
 
     /// The streams of process functions that the catalog holds.
@@ -424,7 +443,8 @@ impl ConnectorManager {
 
     /// The main output of the process function that publishes `stream`.
     pub(crate) fn process_function_of(&self, stream: &str) -> Option<&str> {
-        self.process_streams.get(stream).map(String::as_str)
+        let process_stream = self.process_streams.get(stream)?;
+        Some(&process_stream.main_output)
     }
 
     /// The process function whose main output is the stream `name`. A function that waits for its
@@ -453,7 +473,7 @@ impl ConnectorManager {
     pub(crate) fn published_process_streams(&self, main_output: &str) -> Vec<String> {
         let published = self.process_streams.iter();
         published
-            .filter(|(_, function)| *function == main_output)
+            .filter(|(_, stream)| stream.main_output == main_output)
             .map(|(stream, _)| stream.clone())
             .collect()
     }
@@ -468,6 +488,15 @@ impl ConnectorManager {
         outputs.find(|output| output.name == stream)
     }
 
+    /// The event time that an output of a process function carries. Dead letters carry none.
+    pub(crate) fn process_event_time(&self, stream: &str) -> Option<EventTime> {
+        Some(EventTime {
+            column: self.process_output(stream)?.event_time_column?,
+            max_out_of_orderness: self.process_streams.get(stream)?.max_out_of_orderness,
+            origin: EventTimeOrigin::ProcessFunction,
+        })
+    }
+
     /// What a stream of a process function reads: the function's input, for the main output, or the
     /// main output, for each other one.
     pub(crate) fn process_stream_input(&self, stream: &str) -> Option<String> {
@@ -475,8 +504,15 @@ impl ConnectorManager {
         if stream != main_output {
             return Some(main_output.to_owned());
         }
-        let function = self.process_functions.get(main_output)?;
-        Some(function.input_name.clone())
+        self.process_function_input(stream).map(str::to_owned)
+    }
+
+    /// The input of the process function that publishes `stream`.
+    pub(crate) fn process_function_input(&self, stream: &str) -> Option<&str> {
+        let function = self
+            .process_functions
+            .get(self.process_function_of(stream)?)?;
+        Some(&function.input_name)
     }
 
     /// The sources whose rows reach `input`, itself a source or a stream, and the tables that the

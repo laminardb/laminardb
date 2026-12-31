@@ -18,6 +18,8 @@ type BootstrapEntry = (String, StreamingStatement, String, CatalogObjectKind);
 impl LaminarDB {
     /// Resolve, validate and durably seal the complete startup catalog before activation.
     /// Existing sealed catalogs accept their unchanged original definitions without discovery.
+    /// The outputs of registered process functions need no definition: the engine adds the missing
+    /// ones, those of a function directly after its input.
     ///
     /// # Errors
     /// Rejects divergent definitions, unsupported plans, stale leader authority and failed sealing.
@@ -203,34 +205,58 @@ fn parse_bootstrap(db: &LaminarDB, sql: &[String]) -> Result<Vec<BootstrapEntry>
             "catalog bootstrap exceeds 4096 entries or 8 MiB of original SQL".into(),
         ));
     }
+    let sql = sql
+        .iter()
+        .flat_map(|batch| crate::sql_utils::split_statements(batch));
+    let mut pending: Vec<_> = sql
+        .map(|sql| parse_bootstrap_entry(db, sql))
+        .collect::<Result<_, _>>()?;
+    let mut functions = db.connector_manager.lock().process_functions().clone();
+    for (_, _, name, _) in &pending {
+        functions.remove(name);
+    }
+    pending.reverse();
     let mut entries = Vec::new();
     let mut names = HashSet::new();
-    for batch in sql {
-        for sql in crate::sql_utils::split_statements(batch) {
-            let mut statements = parse_streaming_sql(sql)?;
-            if statements.len() != 1 {
-                return Err(DbError::InvalidOperation(
-                    "cluster bootstrap entries must contain exactly one SQL statement".into(),
-                ));
-            }
-            let statement = statements
-                .pop()
-                .ok_or_else(|| DbError::InvalidOperation("empty bootstrap statement".into()))?;
-            let (name, kind, _) = validate_cluster_catalog_create(db, sql, &statement)?;
-            if !names.insert(name.clone()) {
-                return Err(DbError::InvalidOperation(format!(
-                    "cluster bootstrap defines '{name}' more than once"
-                )));
-            }
-            if entries.len() >= 4096 {
-                return Err(DbError::InvalidOperation(
-                    "catalog bootstrap exceeds 4096 parsed entries".into(),
-                ));
-            }
-            entries.push((sql.to_owned(), statement, name, kind));
+    while let Some(entry) = pending.pop() {
+        let (_, _, name, _) = &entry;
+        if !names.insert(name.clone()) {
+            return Err(DbError::InvalidOperation(format!(
+                "cluster bootstrap defines '{name}' more than once"
+            )));
         }
+        if entries.len() >= 4096 {
+            return Err(DbError::InvalidOperation(
+                "catalog bootstrap exceeds 4096 parsed entries".into(),
+            ));
+        }
+        let readers = functions.extract_if(.., |_, function| function.input_name == *name);
+        let mut outputs = Vec::new();
+        for (_, function) in readers {
+            for sql in function.catalog_statements()? {
+                outputs.push(parse_bootstrap_entry(db, &sql)?);
+            }
+        }
+        pending.extend(outputs.into_iter().rev());
+        entries.push(entry);
+    }
+    if let Some((output, function)) = functions.first_key_value() {
+        return Err(DbError::InvalidOperation(format!(
+            "process function '{output}' reads '{}', which the catalog of the cluster does not define",
+            function.input_name
+        )));
     }
     Ok(entries)
+}
+
+fn parse_bootstrap_entry(db: &LaminarDB, sql: &str) -> Result<BootstrapEntry, DbError> {
+    let [statement] = <[_; 1]>::try_from(parse_streaming_sql(sql)?).map_err(|_| {
+        DbError::InvalidOperation(
+            "cluster bootstrap entries must contain exactly one SQL statement".into(),
+        )
+    })?;
+    let (name, kind, _) = validate_cluster_catalog_create(db, sql, &statement)?;
+    Ok((sql.to_owned(), statement, name, kind))
 }
 
 impl LaminarDB {

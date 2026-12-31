@@ -159,7 +159,8 @@ impl ViewCase {
                     oracle::diff(&expected, &observed)
                 ));
             }
-            // The replayed catalog leads a recent read to its sources, which report no upstream.
+            // The replayed catalog leads a recent read to its sources, which report no upstream, or
+            // to a function, which can hold rows back.
             let recent = node
                 .query_committed(read, CommittedRead::Recent { at_least: 0 })
                 .await;
@@ -168,6 +169,7 @@ impl ViewCase {
                 Err(crate::DbError::CommittedRead(
                     crate::CommittedReadError::RecencyUnsupported { input }
                 )) if self.sources.iter().any(|source| source.name == input)
+                    || super::functions::publish(&self.views, input)
             );
             if !reached_source {
                 return Err(format!(
@@ -295,7 +297,7 @@ impl ViewCase {
         polled: &AtomicU64,
     ) -> Result<(), String> {
         for statement in self.ddl() {
-            db.execute(&statement)
+            super::functions::define(db, &statement)
                 .await
                 .map_err(|e| format!("{}: embedded `{statement}`: {e}", self.name))?;
         }

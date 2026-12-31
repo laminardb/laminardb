@@ -530,15 +530,11 @@ impl OperatorGraph {
         let mut depths = vec![0_u64; self.nodes.len()];
         let mut follows_function = vec![false; self.nodes.len()];
         for &node in &self.topo_order {
-            follows_function[node] = match self.nodes[node].capability.managed_state {
-                Some(state) => state == ManagedStateContract::ProcessFunctionV1,
-                None => {
-                    let upstream = self.input_sources[node].iter();
-                    upstream
-                        .copied()
-                        .any(|node| follows_function.get(node) == Some(&true))
-                }
-            };
+            let managed_state = self.nodes[node].capability.managed_state;
+            let mut upstream = self.input_sources[node].iter();
+            follows_function[node] = managed_state == Some(ManagedStateContract::ProcessFunctionV1)
+                || managed_state.is_none()
+                    && upstream.any(|&input| follows_function.get(input) == Some(&true));
             depths[node] = self.input_sources[node]
                 .iter()
                 .filter_map(|&upstream| depths.get(upstream).copied())

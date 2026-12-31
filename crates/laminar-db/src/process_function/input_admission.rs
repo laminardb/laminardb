@@ -6,78 +6,64 @@ use laminar_core::catalog::CatalogObjectKind;
 
 use super::schema::has_same_columns;
 use super::{ProcessFunctionDescriptor, ProcessFunctionRegistration};
+use crate::catalog::SourceEntry;
 use crate::db::exact_table_reference;
 use crate::exchange_plan::{source_event_time, EventTime, EventTimeOrigin};
 use crate::{DbError, LaminarDB};
 
 impl LaminarDB {
-    /// Require that each of `functions` can read `input`, which the catalog holds.
+    /// Require that `function` can read its input, and return the event time that the input carries.
     pub(super) async fn admit_process_input(
         &self,
-        input: &str,
-        functions: &[ProcessFunctionRegistration],
-    ) -> Result<(), DbError> {
-        if functions.is_empty() {
-            return Ok(());
-        }
-        if self.catalog.get_source(input).is_some() {
-            return functions
-                .iter()
-                .try_for_each(|function| self.admit_process_source(function));
+        function: &ProcessFunctionRegistration,
+    ) -> Result<EventTime, DbError> {
+        let input = &function.input_name;
+        if let Some(source) = self.catalog.get_source(input) {
+            return self.admit_process_source(function, &source);
         }
         let kind = self.catalog_namespace.lock().get(input).copied();
         if kind != Some(CatalogObjectKind::Stream) {
-            return Err(neither_source_nor_stream(&functions[0]));
+            return Err(neither_source_nor_stream(function));
         }
         let event_time = self.input_event_time(input).await?;
         let provider = self
             .ctx
             .table_provider(exact_table_reference(input))
             .await?;
-        functions.iter().try_for_each(|function| {
-            self.admit_process_stream(function, event_time.as_ref(), &provider.schema())
-        })
+        self.admit_process_stream(function, event_time, &provider.schema())
     }
 
-    pub(super) fn admit_process_source(
+    fn admit_process_source(
         &self,
         function: &ProcessFunctionRegistration,
-    ) -> Result<(), DbError> {
-        let ProcessFunctionRegistration {
-            output_name,
-            input_name,
-            descriptor,
-            ..
-        } = function;
-        let source = self.catalog.get_source(input_name).ok_or_else(|| {
-            DbError::Unsupported(format!(
-                "process function '{output_name}' reads '{input_name}', which is not a source: in \
-                 a cluster a process function reads a source"
-            ))
-        })?;
+        source: &SourceEntry,
+    ) -> Result<EventTime, DbError> {
+        let descriptor = &function.descriptor;
         self.admit_sources_below([function])?;
         if source.schema.as_ref() != descriptor.input_schema.as_ref() {
             return Err(DbError::InvalidOperation(
                 "process descriptor input schema differs from its source".into(),
             ));
         }
-        let is_ordered = source_event_time(&source)
-            .is_some_and(|event_time| event_time.column == descriptor.event_time_column);
-        if !is_ordered || !source.primary_key.is_empty() {
-            return Err(DbError::Unsupported(
-                "process source requires an append-only event-time watermark on the declared column"
-                    .into(),
-            ));
-        }
-        Ok(())
+        source_event_time(source)
+            .filter(|event_time| {
+                event_time.column == descriptor.event_time_column && source.primary_key.is_empty()
+            })
+            .ok_or_else(|| {
+                DbError::Unsupported(
+                    "process source requires an append-only event-time watermark on the declared \
+                     column"
+                        .into(),
+                )
+            })
     }
 
     fn admit_process_stream(
         &self,
         function: &ProcessFunctionRegistration,
-        event_time: Option<&EventTime>,
+        event_time: Option<EventTime>,
         schema: &Schema,
-    ) -> Result<(), DbError> {
+    ) -> Result<EventTime, DbError> {
         let ProcessFunctionRegistration {
             output_name,
             input_name,
@@ -95,14 +81,15 @@ impl LaminarDB {
                 "it is not an append-only stream that carries event time on '{column}'"
             ));
         };
-        if !descriptor.can_read(schema, event_time) {
+        if !descriptor.can_read(schema, &event_time) {
             return refuse(format!(
                 "its columns ({}) do not fit the input schema ({})",
                 column_list(schema),
                 column_list(&descriptor.input_schema)
             ));
         }
-        self.admit_sources_below([function])
+        self.admit_sources_below([function])?;
+        Ok(event_time)
     }
 
     /// Check the registered functions as a start does: each of them has its input, and the sources

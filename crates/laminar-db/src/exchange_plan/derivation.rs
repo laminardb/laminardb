@@ -9,23 +9,22 @@ use datafusion::prelude::SessionContext;
 use datafusion_expr::{Expr, Join, LogicalPlan, Projection};
 use laminar_sql::parser::EmitClause;
 use laminar_sql::translator::{JoinOperatorConfig, StreamJoinConfig, TemporalJoinTranslatorConfig};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use super::event_time::{
     interval_join_event_time, row_transform_event_time, union_event_time, window_event_time,
 };
 use super::{
-    ChangelogKind, Distribution, EventTime, ExchangePlan, ExchangePlanError, InputPort, JoinSide,
-    KeyColumn, PartitionKey, PortExchange, StreamPlan, StreamProperties, WindowBoundary,
-    GLOBAL_VNODE,
+    ChangelogKind, DeclaredInputs, Distribution, EventTime, ExchangePlan, ExchangePlanError,
+    InputPort, JoinSide, KeyColumn, PartitionKey, PortExchange, StreamPlan, StreamProperties,
+    WindowBoundary, GLOBAL_VNODE,
 };
 use crate::connector_manager::StreamRegistration;
 use crate::sql_analysis::{unaliased, ProjectionFilterInfo};
 
 /// Derive the plan of every stream from the logical plans schema resolution built for it.
 /// `changelog` names every changelog-carrying source and stream; `reference_tables` are lookup
-/// inputs, not ports. Any other input that is not a stream is a source or an output of a process
-/// function, with the event time that `declared_event_times` holds for it.
+/// inputs, not ports. Any other input that is not a stream is one of `declared`.
 ///
 /// # Errors
 /// Returns [`ExchangePlanError::Cycle`] when streams read each other's output, or
@@ -36,11 +35,11 @@ pub(crate) async fn derive(
     logical_plans: &HashMap<String, LogicalPlan>,
     reference_tables: &FxHashSet<String>,
     changelog: &FxHashSet<String>,
-    declared_event_times: &FxHashMap<String, EventTime>,
+    declared: &DeclaredInputs,
 ) -> Result<ExchangePlan, ExchangePlanError> {
     let mut plan = ExchangePlan {
         streams: BTreeMap::new(),
-        declared_event_times: declared_event_times.clone(),
+        declared: declared.clone(),
     };
     for registration in dependency_order(streams)? {
         let logical = logical_plans.get(&registration.name);

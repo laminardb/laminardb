@@ -371,7 +371,7 @@ impl LaminarDB {
             &self.static_table_names(),
             &interval.joins,
             &routes.changelog,
-            &self.declared_event_times(),
+            &self.declared_inputs(),
         )
         .await
     }

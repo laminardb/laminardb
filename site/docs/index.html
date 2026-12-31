@@ -703,9 +703,9 @@ url = "s3://my-bucket/laminardb/prod"</code></pre></div>
 <th scope="col">Default</th>
 <th scope="col">Description</th>
 </tr></thead><tbody>
-<tr><td class="field-name"><code>source</code></td><td>required</td><td>What the function reads: a source, or outside a cluster also an append-only stream that carries the function's event-time column, such as a <code>[[pipeline]]</code> or the output of another function. In a cluster only one function can read a source.</td></tr>
+<tr><td class="field-name"><code>source</code></td><td>required</td><td>What the function reads: a source, or an append-only stream that carries the function's event-time column, such as a <code>[[pipeline]]</code> or the output of another function.</td></tr>
 <tr><td class="field-name"><code>output</code></td><td>required</td><td>Output stream name, which a <code>[[sink]]</code> may read.</td></tr>
-<tr><td class="field-name"><code>source_sql</code></td><td>none</td><td>One <code>CREATE SOURCE</code> statement for <code>source</code>. Leave it out when a <code>[[source]]</code> or, outside a cluster, a <code>[[pipeline]]</code>, another function or <code>sql</code> defines it. <code>sql</code> runs last, so what reads the outputs of such a function belongs in <code>sql</code> too.</td></tr>
+<tr><td class="field-name"><code>source_sql</code></td><td>none</td><td>One <code>CREATE SOURCE</code> statement for <code>source</code>. Leave it out when a <code>[[source]]</code>, a <code>[[pipeline]]</code>, another function or <code>sql</code> defines it. <code>sql</code> runs last, so what reads the outputs of such a function belongs in <code>sql</code> too.</td></tr>
 <tr><td class="field-name"><code>manifest</code></td><td>required</td><td>Process manifest path, relative to the configuration file. <code>laminardb-process build handler.py</code> writes it.</td></tr>
 <tr><td class="field-name"><code>handler_file</code></td><td>none</td><td>Python file that the manifest was built from. The server runs it in a worker of its own. Set this or <code>endpoint</code>.</td></tr>
 <tr><td class="field-name"><code>python</code></td><td><code>"python"</code></td><td>Interpreter for <code>handler_file</code>.</td></tr>

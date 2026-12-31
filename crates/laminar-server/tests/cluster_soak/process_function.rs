@@ -24,6 +24,11 @@
 //! refuses and of late rows, and reports of the totals by a timer of the wall clock. The topics must
 //! hold each of their rows once only, and the last total of each account must be reported.
 //!
+//! Without sidecars more stages read the function: a second one adds up the numbers that the first
+//! one gives the rows of an account, a window counts the rows of the second, and a third one adds up
+//! these counts. A cluster admits no more remote exchanges in one pipeline. Every fault moves keys of
+//! all these stages, and at the end their totals must hold every row once too.
+//!
 //! ```text
 //! cargo test --profile soak -p laminar-server --no-default-features \
 //!   --features cluster,aws,kafka,process-remote --test cluster_soak \
@@ -80,6 +85,8 @@ const WATERMARK_DELAY_MS: i64 = 60_000;
 /// How far the closing rows take the watermark past the last row.
 const CLOSING_GAP_MS: i64 = 30_000;
 const SINK: &str = "ticks_out";
+/// The outputs of the functions after the first one, in their order.
+const LATER_OUTPUTS: [&str; 2] = ["number_sums", "window_counts"];
 /// Stands for the id of each node in the configuration that all nodes share.
 const NODE_ID: &str = "@node@";
 /// A container runtime needs some time to notice an exit and start the container again.
@@ -219,6 +226,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         input: format!("soak-process-in-{run_id}"),
         output: format!("soak-process-out-{run_id}"),
         delivery,
+        has_side_outputs: delivery == JoinDelivery::ExactlyOnce,
         input_partitions: cluster_kafka_partition_count(),
         brokers,
     };
@@ -228,9 +236,10 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     );
     kafka_create_topic(&topics.brokers, &topics.input, topics.input_partitions);
     let mut outputs = vec![topics.output.clone(), topics.gained()];
-    if topics.has_side_outputs() {
+    if topics.has_side_outputs {
         outputs.extend([topics.samples(), topics.dead_letters(), topics.reports()]);
     }
+    outputs.extend(LATER_OUTPUTS.map(|output| topics.later(output)));
     for output in &outputs {
         kafka_create_topic(&topics.brokers, output, OUTPUT_PARTITIONS);
         if delivery == JoinDelivery::ExactlyOnce {
@@ -242,7 +251,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     let log_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("soak-{run_id}"));
     std::fs::create_dir(&log_dir).expect("create exclusive soak log directory");
     eprintln!("soak: process function node logs in {}", log_dir.display());
-    let has_side_outputs = if topics.has_side_outputs() {
+    let has_side_outputs = if topics.has_side_outputs {
         "True"
     } else {
         "False"
@@ -250,8 +259,13 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     let first_rows = topics.first_rows();
     let handler =
         format!("{HANDLER}\nHAS_SIDE_OUTPUTS = {has_side_outputs}\nFIRST_ROWS = {first_rows}\n");
-    let manifest = write_handler(dir.path(), &handler, &[], &topics);
+    let manifest = write_handler(dir.path(), "account_ticks", &handler, &[], &topics);
     let mut workers = start_workers(&manifest);
+    let mut workload = workload(&topics, &manifest, &workers.settings(&manifest));
+    let later_functions = matches!(workers, Workers::Supervised).then(|| {
+        workload += &later_functions(&topics, dir.path(), &workers);
+        LATER_OUTPUTS.map(|output| TickReader::spawn(&topics.brokers, &topics.later(output)))
+    });
     let mut nodes = cluster_nodes(
         &executable,
         dir.path(),
@@ -259,7 +273,7 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
         &settings,
         &scoped_soak_storage_url("LAMINAR_SOAK_CHECKPOINT_URL", &run_id, "checkpoints"),
         "",
-        &workload(&topics, &manifest, &workers.settings(dir.path())),
+        &workload,
     );
     for node in &nodes {
         let config = std::fs::read_to_string(&node.config_path).expect("read the node config");
@@ -323,7 +337,13 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     }
     latest = rescale_with_a_silent_partition(&mut nodes, &mut writer, &ticks, &settings, latest);
     let second_version = format!("{handler}{SECOND_VERSION}");
-    write_handler(dir.path(), &second_version, &["last_id"], &topics);
+    write_handler(
+        dir.path(),
+        "account_ticks",
+        &second_version,
+        &["last_id"],
+        &topics,
+    );
     latest = upgrade_the_handler(&mut nodes, &mut workers, &mut writer, &settings, latest);
     require_one_worker_per_node(&manifest);
 
@@ -372,12 +392,15 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     let gained_from_ms = gained.first_tick_ms.max(first_tick_ms);
     published_by_gained_sink.require_ticks(&written, gained_from_ms, last_tick_ms);
     if delivery == JoinDelivery::ExactlyOnce {
-        published.require_no_repeats(&written);
+        published.require_no_repeats(&written.totals);
         assert_eq!(published.additions(), written.added_rows());
-        published_by_gained_sink.require_no_repeats(&written);
+        published_by_gained_sink.require_no_repeats(&written.totals);
     }
-    if topics.has_side_outputs() {
+    if topics.has_side_outputs {
         topics.require_side_outputs_once(&written, settings.recovery_ceiling);
+    }
+    if let Some(ticks) = later_functions {
+        require_rows_in_later_functions(ticks, &written, delivery, settings.recovery_ceiling);
     }
     let replayed = published.additions() - written.added_rows();
     eprintln!(
@@ -385,6 +408,90 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
          (followers {killed_followers:?})",
         written.rows, settings.kills
     );
+}
+
+/// The stages after the first function, which all have one manifest and one handler.
+fn later_functions(topics: &Topics, dir: &Path, workers: &Workers) -> String {
+    let topics = Topics {
+        has_side_outputs: false,
+        ..topics.clone()
+    };
+    let handler = format!("{HANDLER}\nHAS_SIDE_OUTPUTS = False\n");
+    let manifest = write_handler(dir, "later_functions", &handler, &[], &topics);
+    let worker = workers.settings(&manifest);
+    let [sums, counts] = LATER_OUTPUTS;
+    let mut sections = format!(
+        r#"
+[[pipeline]]
+name = "numbered_rows"
+sql = "SELECT account, total / {ONE_ROW} AS id, ts FROM account_ticks WHERE NOT ticked"
+
+[[pipeline]]
+name = "rows_per_window"
+sql = """
+SELECT account, COUNT(*) AS id, tumble_end(ts, INTERVAL '10' SECOND) AS ts
+FROM {sums} WHERE NOT ticked
+GROUP BY account, tumble(ts, INTERVAL '10' SECOND), tumble_end(ts, INTERVAL '10' SECOND)
+EMIT ON WINDOW CLOSE
+"""
+"#
+    );
+    for (source, output) in [("numbered_rows", sums), ("rows_per_window", counts)] {
+        sections += &format!(
+            r#"
+[[process_function]]
+source = "{source}"
+output = "{output}"
+manifest = "{}"
+{worker}
+{}"#,
+            manifest.display(),
+            topics.sink(&format!("{output}_out"), output, &topics.later(output))
+        );
+    }
+    sections
+}
+
+/// The rows of an account have the numbers from one on, so the first of these functions ends with
+/// their sum, and the second one with their count.
+fn require_rows_in_later_functions(
+    ticks: [TickReader; 2],
+    written: &Written,
+    delivery: JoinDelivery,
+    window: Duration,
+) {
+    let rows_of = |account: &String| written.totals[account] / ONE_ROW;
+    let expected: [fn(i64) -> i64; 2] = [|rows| rows * (rows + 1) / 2, |rows| rows];
+    for ((output, ticks), expected) in LATER_OUTPUTS.iter().zip(ticks).zip(expected) {
+        wait_for(
+            &format!("every row in the totals of {output}"),
+            window,
+            || {
+                ticks.assert_running();
+                let totals = ticks.last_totals();
+                totals.len() == written.totals.len()
+                    && totals
+                        .iter()
+                        .all(|(account, total)| total % ONE_ROW == expected(rows_of(account)))
+            },
+        );
+        let published = ticks.finish();
+        let totals = published.last_totals();
+        for (account, total) in &totals {
+            assert_eq!(
+                total % ONE_ROW,
+                expected(rows_of(account)),
+                "{output} must hold every row of {account} once"
+            );
+        }
+        if delivery == JoinDelivery::ExactlyOnce {
+            published.require_no_repeats(&totals);
+        }
+        eprintln!(
+            "soak: {output} holds every row of {} accounts once",
+            totals.len()
+        );
+    }
 }
 
 fn kill_a_node(
@@ -780,7 +887,7 @@ impl Workers {
                 .arg("--manifest")
                 .arg(manifest)
                 .arg("--handler-file")
-                .arg(dir.join("account_ticks.py"))
+                .arg(manifest.with_extension("py"))
                 .env("PYTHONPATH", python_sdk())
                 .stdout(Stdio::null());
             let child = command.spawn().expect("start a sidecar");
@@ -790,15 +897,18 @@ impl Workers {
     }
 
     /// The worker's part of the process function's configuration. `NODE_ID` stands for the node.
-    fn settings(&self, dir: &Path) -> String {
+    fn settings(&self, manifest: &Path) -> String {
         match self {
             Self::Supervised => format!(
-                "handler_file = \"{}/account_ticks.py\"\npython = \"{}\"\npython_paths = [\"{}\"]",
-                dir.display(),
+                "handler_file = \"{}\"\npython = \"{}\"\npython_paths = [\"{}\"]",
+                manifest.with_extension("py").display(),
                 python(),
                 python_sdk().display()
             ),
-            Self::Sidecars(_) => format!("endpoint = \"{}\"", sidecar_socket(dir, NODE_ID)),
+            Self::Sidecars(_) => {
+                let dir = manifest.parent().expect("the directory of this run");
+                format!("endpoint = \"{}\"", sidecar_socket(dir, NODE_ID))
+            }
         }
     }
 
@@ -852,6 +962,8 @@ struct Topics {
     input: String,
     output: String,
     delivery: JoinDelivery,
+    /// The at-least-once soaks keep the manifest of a function with one output.
+    has_side_outputs: bool,
     input_partitions: i32,
 }
 
@@ -859,11 +971,6 @@ impl Topics {
     /// Send rows as (partition, key, payload) and wait until Kafka has them.
     fn send_input(&self, rows: &[(i32, String, String)]) {
         produce_temporal_payloads(&self.brokers, &self.input, self.input_partitions, rows);
-    }
-
-    /// The at-least-once soaks keep the manifest of a function with one output.
-    fn has_side_outputs(&self) -> bool {
-        self.delivery == JoinDelivery::ExactlyOnce
     }
 
     /// One row of each account on each partition, all with the same time.
@@ -874,12 +981,16 @@ impl Topics {
     /// Whether the handler refuses the row. It takes the first rows, because a refused one sets no
     /// timer, and an account would start to tick with a later row of that partition.
     fn refuses(&self, id: i64) -> bool {
-        self.has_side_outputs() && id >= self.first_rows() && id % 50 == 7
+        self.has_side_outputs && id >= self.first_rows() && id % 50 == 7
     }
 
     /// The topic of the sink that the running cluster gains.
     fn gained(&self) -> String {
         format!("{}-gained", self.output)
+    }
+
+    fn later(&self, output: &str) -> String {
+        format!("{}-{output}", self.output)
     }
 
     fn samples(&self) -> String {
@@ -892,6 +1003,27 @@ impl Topics {
 
     fn reports(&self) -> String {
         format!("{}-reports", self.output)
+    }
+
+    /// The section of a sink from `stream` into `topic`.
+    fn sink(&self, name: &str, stream: &str, topic: &str) -> String {
+        let exactly_once = match self.delivery {
+            JoinDelivery::AtLeastOnce => String::new(),
+            JoinDelivery::ExactlyOnce => exactly_once_properties(topic),
+        };
+        let brokers = &self.brokers;
+        format!(
+            r#"
+[[sink]]
+name = "{name}"
+pipeline = "{stream}"
+connector = "kafka"
+format = "json"
+[sink.properties]
+"bootstrap.servers" = "{brokers}"
+topic = "{topic}"
+{exactly_once}"#
+        )
     }
 
     /// The sinks of one checkpoint do not commit at the same moment, so these topics can be behind
@@ -949,9 +1081,10 @@ impl Topics {
     }
 }
 
-/// Write the handler and its manifest; returns the manifest's path.
+/// Write the handler and its manifest under this name; returns the manifest's path.
 fn write_handler(
     dir: &Path,
+    name: &str,
     handler: &str,
     added_state_columns: &[&str],
     topics: &Topics,
@@ -966,8 +1099,8 @@ fn write_handler(
         runtime: ProcessRuntime::RemotePython {
             handler_function: "handle".into(),
         },
-        function_id: "account_ticks".into(),
-        pipeline_state_id: "account_ticks_v1".into(),
+        function_id: name.into(),
+        pipeline_state_id: format!("{name}_v1"),
         implementation_digest: format!("{:x}", Sha256::digest(handler)),
         input_schema,
         output_schema: Arc::new(Schema::new(vec![
@@ -997,7 +1130,7 @@ fn write_handler(
         record_error_policy: RecordErrorPolicy::Fail,
         late_row_policy: LateRowPolicy::Drop,
     };
-    if topics.has_side_outputs() {
+    if topics.has_side_outputs {
         descriptor.named_outputs = ["samples", "reports"]
             .map(|name| NamedOutput {
                 name: name.into(),
@@ -1011,8 +1144,8 @@ fn write_handler(
         descriptor.record_error_policy = RecordErrorPolicy::DeadLetter;
         descriptor.late_row_policy = LateRowPolicy::DeadLetter;
     }
-    std::fs::write(dir.join("account_ticks.py"), handler).expect("write the handler");
-    let manifest = dir.join("manifest.json");
+    let manifest = dir.join(name).with_extension("json");
+    std::fs::write(manifest.with_extension("py"), handler).expect("write the handler");
     let json = descriptor.to_manifest_json().expect("a valid manifest");
     std::fs::write(&manifest, json).expect("write the manifest");
     manifest
@@ -1025,29 +1158,11 @@ fn workload(topics: &Topics, manifest: &Path, worker: &str) -> String {
         brokers,
         input,
         output,
-        delivery,
         ..
     } = topics;
-    let sink = |name: &str, stream: &str, topic: &str| {
-        let exactly_once = match delivery {
-            JoinDelivery::AtLeastOnce => String::new(),
-            JoinDelivery::ExactlyOnce => exactly_once_properties(topic),
-        };
-        format!(
-            r#"
-[[sink]]
-name = "{name}"
-pipeline = "{stream}"
-connector = "kafka"
-format = "json"
-[sink.properties]
-"bootstrap.servers" = "{brokers}"
-topic = "{topic}"
-{exactly_once}"#
-        )
-    };
+    let sink = |name: &str, stream: &str, topic: &str| topics.sink(name, stream, topic);
     let mut sinks = sink(SINK, "account_ticks", output);
-    if topics.has_side_outputs() {
+    if topics.has_side_outputs {
         sinks += &sink("samples_out", "account_ticks_samples", &topics.samples());
         sinks += &sink("reports_out", "account_ticks_reports", &topics.reports());
         sinks += &sink(
@@ -1210,6 +1325,16 @@ impl Published {
         self.replayed_ticks += i64::from(ticks.insert(at_ms, total).is_some());
     }
 
+    fn last_totals(&self) -> BTreeMap<String, i64> {
+        let ticks = self.ticks.iter();
+        ticks
+            .filter_map(|(account, ticks)| {
+                let (_, total) = ticks.last_key_value()?;
+                Some((account.clone(), *total))
+            })
+            .collect()
+    }
+
     fn additions(&self) -> i64 {
         let additions = self.additions.values().map(Vec::len).sum::<usize>();
         i64::try_from(additions).expect("the row count fits i64")
@@ -1237,9 +1362,9 @@ impl Published {
 
     /// From the first one that the topic holds, every row added to its account and every tick
     /// reached it once only.
-    fn require_no_repeats(&self, written: &Written) {
+    fn require_no_repeats(&self, last_totals: &BTreeMap<String, i64>) {
         assert_eq!(self.replayed_ticks, 0, "ticks were published again");
-        for (account, last) in &written.totals {
+        for (account, last) in last_totals {
             let additions = self.additions[account].iter().map(|total| total / ONE_ROW);
             let rows = additions.collect::<BTreeSet<_>>();
             assert_eq!(
@@ -1297,6 +1422,10 @@ impl TickReader {
             .values()
             .filter_map(|ticks| ticks.last_key_value());
         latest.map(|(at_ms, _)| *at_ms).max()
+    }
+
+    fn last_totals(&self) -> BTreeMap<String, i64> {
+        self.published.lock().expect("published rows").last_totals()
     }
 
     fn accounts_ticked_at(&self, at_ms: i64) -> usize {

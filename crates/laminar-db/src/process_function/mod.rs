@@ -47,7 +47,7 @@ pub(crate) mod named_output_tests;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
-mod stream_input_tests;
+pub(crate) mod stream_input_tests;
 #[cfg(test)]
 mod wall_clock_tests;
 

@@ -63,6 +63,11 @@ async fn topology_migration_keeps_the_state_of_a_process_function() {
              FROM activity_alerts GROUP BY account EMIT CHANGES"
                 .into(),
             sink("alert_counts_out", "alert_counts"),
+            "CREATE STREAM totals_per_second AS SELECT account, COUNT(*) AS totals \
+             FROM activity GROUP BY account, TUMBLE(ts, INTERVAL '1' SECOND) \
+             EMIT ON WINDOW CLOSE"
+                .into(),
+            sink("windows", "totals_per_second"),
         ],
     );
     Box::pin(fixture.db.submit_cluster_topology_change(&addition))
@@ -91,6 +96,10 @@ async fn topology_migration_keeps_the_state_of_a_process_function() {
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert_eq!(alerts[0]["account"].as_string::<i32>().value(0), "b");
     assert_eq!(alerts[0]["alerts"].as_primitive::<Int64Type>().value(0), 1);
+    wait_until(|| !received(&probe, "windows").is_empty()).await;
+    let windows = received(&probe, "windows");
+    assert_eq!(windows[0]["account"].as_string::<i32>().value(0), "b");
+    assert_eq!(windows[0]["totals"].as_primitive::<Int64Type>().value(0), 1);
     let metrics = fixture.db.engine_metrics().unwrap();
     let counters = metrics.flow.process.counters("activity");
     assert_eq!(counters.skipped_records.get(), 1);

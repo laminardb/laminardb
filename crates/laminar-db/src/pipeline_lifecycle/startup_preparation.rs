@@ -256,7 +256,7 @@ impl LaminarDB {
             &self.static_table_names(),
             &pipeline.ordered_interval_admissions.joins,
             &pipeline.mutation_routes.changelog,
-            &self.declared_event_times(),
+            &self.declared_inputs(),
         )
         .await
     }

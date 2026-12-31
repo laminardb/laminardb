@@ -63,7 +63,7 @@ pub(crate) async fn resolve_stream_output_schemas(
         [crate::operator::interval_join_input::BoundedJoinInputMode; 2],
     >,
     changelog_sources: &rustc_hash::FxHashSet<String>,
-    declared_event_times: &FxHashMap<String, crate::exchange_plan::EventTime>,
+    declared: &crate::exchange_plan::DeclaredInputs,
 ) -> Result<ResolvedStreamOutputs, DbError> {
     use datafusion::datasource::empty::EmptyTable;
 
@@ -354,7 +354,7 @@ pub(crate) async fn resolve_stream_output_schemas(
             &plans,
             reference_tables,
             &changelog_carrying,
-            declared_event_times,
+            declared,
         )
         .await?;
         #[cfg(feature = "cluster")]

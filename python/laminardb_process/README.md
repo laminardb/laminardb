@@ -264,8 +264,6 @@ event time:
 - Only rows keep a key, also those that the handler reports a `RecordError` for. Timers do not.
 - The engine frees the memory of expired keys once the watermark passes them, so the function can see
   many more keys than `max_keys` over time. `process_expired_keys_total` counts them.
-- In a cluster the watermark of a function can go back when a key moves to another node. A row that the
-  first node would have dropped as late can then be on time, and find that its key has expired.
 
 ## More than one output
 
@@ -363,8 +361,9 @@ the order of the file, so put a pipeline that reads a function after the ones th
 If the function reads a stream of `sql`, the pipelines and sinks that read the function belong in `sql`
 too.
 
-In a cluster a function reads a source that no other function reads, and windows, interval joins and
-views with a time-based retention cannot read its outputs.
+In a cluster, a function that reads a stream counts as one of the three
+[remote exchanges](https://github.com/laminardb/laminardb/blob/main/docs/SQL_REFERENCE.md#cluster-sql-boundary)
+that a pipeline may have.
 
 ## Testing a handler
 
