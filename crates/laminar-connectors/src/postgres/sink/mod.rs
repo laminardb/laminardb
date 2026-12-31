@@ -261,7 +261,13 @@ impl PostgresSink {
         Ok((sink_config, schema))
     }
 
-    fn apply_connector_config(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+    /// Install the options and the schema of `config`, or keep those that the sink was built with
+    /// when `config` has none.
+    fn configure(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        if config.properties().is_empty() {
+            self.config.validate()?;
+            return validate_sink_schema(&self.schema, &self.config);
+        }
         let (mut sink_config, schema) = Self::decode_connector_config(config)?;
         sink_config.shared_by_key = self.config.shared_by_key;
         let user_schema = build_user_schema(&schema);
@@ -811,7 +817,7 @@ impl SinkConnector for PostgresSink {
         config: &ConnectorConfig,
         input: SchemaRef,
     ) -> Result<crate::schema::resolution::SchemaBinding, ConnectorError> {
-        self.apply_connector_config(config)?;
+        self.configure(config)?;
         schema_resolution::resolve(config, &self.config, input).await
     }
 
@@ -823,14 +829,16 @@ impl SinkConnector for PostgresSink {
         schema_resolution::prepare(self, config, binding).await
     }
 
+    async fn check_destination(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        self.configure(config)?;
+        self.prepare_statements()?;
+        let resolved =
+            schema_resolution::resolve(config, &self.config, self.schema.clone()).await?;
+        schema_resolution::verify_binding(config.schema_binding(), &resolved)
+    }
+
     async fn open(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
-        if config.properties().is_empty() {
-            // Direct programmatic construction supplies the schema to `new`.
-            self.config.validate()?;
-            validate_sink_schema(&self.schema, &self.config)?;
-        } else {
-            self.apply_connector_config(config)?;
-        }
+        self.configure(config)?;
 
         // Complete all deterministic admission before touching the network.
         self.prepare_statements()?;

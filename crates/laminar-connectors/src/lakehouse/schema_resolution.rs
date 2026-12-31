@@ -483,6 +483,7 @@ pub(super) async fn iceberg_sink(
             ))
         })?;
         if !exists {
+            super::iceberg_io::build_table_creation(&parsed, &Arc::new(binding.logical.clone()))?;
             return Ok(binding);
         }
     }

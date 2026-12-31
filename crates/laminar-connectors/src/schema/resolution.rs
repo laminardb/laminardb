@@ -83,6 +83,17 @@ impl SchemaCapabilities {
                 }))
     }
 
+    pub(crate) fn needs_preparation(&self, writer: &SchemaBinding) -> bool {
+        match self.preparation {
+            SchemaPreparation::None => false,
+            SchemaPreparation::ExplicitTableCreation => writer.value.is_none(),
+            SchemaPreparation::ExplicitRegistration => writer
+                .value
+                .as_ref()
+                .is_some_and(|schema| !schema.identity.contains_key("id")),
+        }
+    }
+
     /// Conservative declaration for custom connectors with user-supplied source fields
     /// or query-derived sink fields and no discovery or external preparation.
     #[must_use]

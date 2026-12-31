@@ -2,11 +2,11 @@
 
 use mongodb::results::CollectionSpecification;
 
-use super::exactly_once::prepare_commit_collection;
 use super::{
     clamp_client_timeout, classify_mongo_bulk_failure, debug, harden_mongodb_tls, info,
-    is_namespace_exists, validate_existing_timeseries_spec, CollectionKind, ConnectorError,
-    ConnectorTaskOwner, Future, MongoBulkFailure, MongoDbSink, MongoDbSinkMetrics, WriteMode,
+    is_namespace_exists, is_namespace_not_found, validate_existing_timeseries_spec, CollectionKind,
+    ConnectorError, ConnectorTaskOwner, Future, MongoBulkFailure, MongoDbSink, MongoDbSinkMetrics,
+    WriteMode,
 };
 use crate::mongodb::schema_metadata::collection_entry;
 use crate::mongodb::MONGODB_8_WIRE_VERSION;
@@ -171,10 +171,37 @@ pub(super) fn has_simple_collation(index: &mongodb::IndexModel) -> bool {
     is_simple(options.and_then(|options| options.collation.as_ref()))
 }
 
+/// Create the collection `name` unless it exists.
+pub(super) async fn create_collection_if_missing(
+    db: &mongodb::Database,
+    name: &str,
+) -> Result<(), ConnectorError> {
+    if let Err(error) = db.create_collection(name).await {
+        if !is_namespace_exists(&error) {
+            return Err(ConnectorError::ConnectionFailed(format!(
+                "create MongoDB collection '{name}': {error}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl MongoDbSink {
-    /// Connects to `MongoDB` and sets up the target collection with write concern.
+    /// Connect to the target, and create the collection of commit markers unless it exists.
     pub(super) async fn connect(&mut self) -> Result<(), ConnectorError> {
-        use mongodb::options::{ClientOptions, CollectionOptions};
+        let client = self.connect_to_target().await?;
+        let db = client.database(&self.config.database);
+        if let Some(options) = &self.config.exactly_once {
+            create_collection_if_missing(&db, &options.commit_collection).await?;
+        }
+        self.collection = Some(db.collection(&self.config.collection));
+        self.client = Some(client);
+        Ok(())
+    }
+
+    /// Connect, and refuse a server or a collection that this sink cannot write to.
+    pub(super) async fn connect_to_target(&self) -> Result<mongodb::Client, ConnectorError> {
+        use mongodb::options::ClientOptions;
 
         let mut client_options = ClientOptions::parse(&self.config.connection_uri)
             .await
@@ -198,7 +225,7 @@ impl MongoDbSink {
             wc
         };
         // Client::bulk_write is client-scoped, so its inherited concern must live on the client.
-        client_options.write_concern = Some(wc.clone());
+        client_options.write_concern = Some(wc);
         let client = mongodb::Client::with_options(client_options)
             .map_err(|e| ConnectorError::ConnectionFailed(format!("create client: {e}")))?;
 
@@ -226,27 +253,17 @@ impl MongoDbSink {
         match &self.config.collection_kind {
             CollectionKind::Standard => self.validate_standard_collection(&db).await?,
             CollectionKind::TimeSeries(ts_config) => {
-                self.validate_existing_timeseries_collection(&db, ts_config)
-                    .await?;
+                self.validate_timeseries_collection(&db, ts_config).await?;
             }
         }
         if self.shared_by_key {
             self.require_one_document_per_key(&db).await?;
         }
         if let Some(options) = &self.config.exactly_once {
-            self.require_publishable_target(&hello, &db).await?;
-            prepare_commit_collection(&db, &options.commit_collection).await?;
+            self.require_publishable_target(&hello, &db, &options.commit_collection)
+                .await?;
         }
-
-        let coll_opts = CollectionOptions::builder().write_concern(wc).build();
-
-        let collection = db
-            .collection_with_options::<mongodb::bson::Document>(&self.config.collection, coll_opts);
-
-        self.client = Some(client);
-        self.collection = Some(collection);
-
-        Ok(())
+        Ok(client)
     }
 
     /// A collection written by several cluster nodes must keep one document per key. Without a
@@ -304,6 +321,7 @@ impl MongoDbSink {
         ))
     }
 
+    /// The indexes of the collection. One that is still to be created gets only that on `_id`.
     pub(super) async fn target_indexes(
         &self,
         db: &mongodb::Database,
@@ -316,13 +334,15 @@ impl MongoDbSink {
                 "inspect the indexes of MongoDB collection '{collection}': {error}"
             ))
         };
-        db.collection::<mongodb::bson::Document>(collection)
-            .list_indexes()
-            .await
-            .map_err(inspect)?
-            .try_collect()
-            .await
-            .map_err(inspect)
+        let target = db.collection::<mongodb::bson::Document>(collection);
+        let indexes = match target.list_indexes().await {
+            Err(error) if is_namespace_not_found(&error) => {
+                let on_id = mongodb::bson::doc! { "_id": 1 };
+                return Ok(vec![mongodb::IndexModel::builder().keys(on_id).build()]);
+            }
+            listed => listed.map_err(inspect)?,
+        };
+        indexes.try_collect().await.map_err(inspect)
     }
 
     /// Reject an existing view or time-series collection when standard mode was requested.
@@ -410,8 +430,7 @@ impl MongoDbSink {
                         "create time series collection: {e}"
                     )));
                 }
-                self.validate_existing_timeseries_collection(db, ts_config)
-                    .await?;
+                self.validate_timeseries_collection(db, ts_config).await?;
                 debug!(
                     collection = %self.config.collection,
                     "matching time series collection already exists"
@@ -422,21 +441,16 @@ impl MongoDbSink {
         Ok(())
     }
 
-    pub(super) async fn validate_existing_timeseries_collection(
+    pub(super) async fn validate_timeseries_collection(
         &self,
         db: &mongodb::Database,
         expected: &super::super::timeseries::TimeSeriesConfig,
     ) -> Result<(), ConnectorError> {
-        let spec = collection_entry::<CollectionSpecification>(db, &self.config.collection)
+        collection_entry::<CollectionSpecification>(db, &self.config.collection)
             .await?
-            .ok_or_else(|| {
-                ConnectorError::ConfigurationError(format!(
-                    "MongoDB reported NamespaceExists for collection '{}', but its metadata was not returned",
-                    self.config.collection
-                ))
-            })?;
-
-        validate_existing_timeseries_spec(&spec, expected)
+            .map_or(Ok(()), |spec| {
+                validate_existing_timeseries_spec(&spec, expected)
+            })
     }
 
     /// Insert/upsert from documents already in BSON (no JSON hop).

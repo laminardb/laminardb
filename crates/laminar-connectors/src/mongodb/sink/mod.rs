@@ -47,6 +47,7 @@ const CDC_ROW_OVERHEAD_BYTES: usize = 512;
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_DRIVER_TIMEOUT_HEADROOM: Duration = Duration::from_secs(1);
+const NAMESPACE_NOT_FOUND_CODE: i32 = 26;
 const NAMESPACE_EXISTS_CODE: i32 = 48;
 
 mod bulk;
@@ -83,7 +84,7 @@ use failure::{classify_mongo_bulk_failure, MongoBulkFailure};
 pub(super) use validation::harden_mongodb_tls;
 #[cfg(test)]
 use validation::is_namespace_exists_code;
-use validation::{is_namespace_exists, validate_existing_timeseries_spec};
+use validation::{is_namespace_exists, is_namespace_not_found, validate_existing_timeseries_spec};
 
 /// Writes Arrow record batches to a `MongoDB` collection.
 ///
@@ -385,7 +386,13 @@ impl MongoDbSink {
         Ok(())
     }
 
-    fn apply_connector_config(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+    /// Install the options and the schema of `config`, or keep those that the sink was built with
+    /// when `config` has none.
+    fn configure(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        if config.properties().is_empty() {
+            self.config.validate()?;
+            return Self::validate_schema(&self.schema, &self.config);
+        }
         let (sink_config, schema, write_timeout) = Self::decode_connector_config(config)?;
         self.exactly_once = ExactlyOnce::new(&sink_config);
         self.config = sink_config;

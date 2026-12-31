@@ -53,6 +53,7 @@ use laminar_connectors::lakehouse::iceberg::IcebergSink;
 use laminar_connectors::lakehouse::iceberg_config::IcebergSinkConfig;
 
 use super::forwarded_output::ForwardedOutput;
+use super::iceberg_catalog::{self, IcebergCatalog};
 use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, record_consumers, steady_phase, SoakSettings,
     CHECKPOINTS_COMPLETED,
@@ -64,9 +65,6 @@ use super::{
     JoinDelivery, ResolvedExecutable, NODES,
 };
 
-const SECRET_ENV: &str = "LAMINAR_SOAK_ICEBERG_S3_SECRET_KEY";
-const NAMESPACE: &str = "laminardb_soak";
-const REGION: &str = "us-east-1";
 const SNAPSHOTS_PER_SECOND: u64 = 2;
 /// Snapshots the writer commits before any node starts.
 const SEED_SNAPSHOTS: u64 = 3;
@@ -204,10 +202,7 @@ fn soak(delivery: JoinDelivery) {
 /// The input table on the REST catalog and its S3 warehouse.
 #[derive(Clone)]
 struct Table {
-    catalog_uri: String,
-    s3_endpoint: String,
-    bucket: String,
-    access_key: String,
+    catalog: IcebergCatalog,
     name: String,
     /// Partitions the table buckets ids into; unpartitioned when none.
     buckets: Option<u32>,
@@ -215,42 +210,17 @@ struct Table {
 
 impl Table {
     fn from_environment(run_id: &str, buckets: Option<u32>) -> Self {
-        let setting =
-            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
-        let secret = std::env::var(SECRET_ENV)
-            .unwrap_or_else(|_| panic!("{SECRET_ENV} must be set for the Iceberg source soak"));
-        assert!(!secret.is_empty(), "{SECRET_ENV} must not be empty");
         Self {
-            catalog_uri: setting("LAMINAR_SOAK_ICEBERG_CATALOG_URI", "http://127.0.0.1:8181"),
-            s3_endpoint: setting("LAMINAR_SOAK_ICEBERG_S3_ENDPOINT", "http://127.0.0.1:9000"),
-            bucket: setting("LAMINAR_SOAK_ICEBERG_S3_BUCKET", "warehouse"),
-            access_key: setting("LAMINAR_SOAK_ICEBERG_S3_ACCESS_KEY", "minioadmin"),
+            catalog: IcebergCatalog::from_environment(),
             name: format!("source_{}", run_id.replace('-', "_")),
             buckets,
         }
     }
 
-    /// The catalog and storage properties shared by the nodes' source and the writer's sink.
-    fn properties(&self, secret: &str) -> Vec<(&'static str, String)> {
-        vec![
-            ("catalog.type", "rest".into()),
-            ("catalog.uri", self.catalog_uri.clone()),
-            ("catalog.warehouse", format!("s3://{}/wh", self.bucket)),
-            ("storage.type", "s3".into()),
-            ("storage.endpoint", self.s3_endpoint.clone()),
-            ("storage.region", REGION.into()),
-            ("storage.path_style", "true".into()),
-            ("storage.property.s3.access-key-id", self.access_key.clone()),
-            ("storage.property.s3.secret-access-key", secret.into()),
-            ("namespace", NAMESPACE.into()),
-            ("table.name", self.name.clone()),
-        ]
-    }
-
     fn sink_config(&self) -> ConnectorConfig {
         let mut config = ConnectorConfig::new("iceberg");
-        let secret = std::env::var(SECRET_ENV).expect("Iceberg S3 secret");
-        for (key, value) in self.properties(&secret) {
+        let secret = iceberg_catalog::secret();
+        for (key, value) in self.catalog.properties(&self.name, &secret) {
             config.set(key, value);
         }
         config.set("auto.create", "true");
@@ -273,11 +243,7 @@ fn schema() -> SchemaRef {
 
 /// The source and the stream it feeds; `sink` writes the stream to the output.
 fn workload(table: &Table, splits: u32, sink: &str) -> String {
-    let properties: String = table
-        .properties(&format!("$${{{SECRET_ENV}}}"))
-        .into_iter()
-        .map(|(key, value)| format!("\"{key}\" = \"{value}\"\n"))
-        .collect();
+    let properties = table.catalog.node_properties(&table.name);
     format!(
         r#"
 [[source]]

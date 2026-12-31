@@ -359,6 +359,7 @@ async fn creation_permission_is_separate_and_restart_never_recreates_a_bound_col
         .await
         .unwrap();
     let mut recovered = registry.create_sink(&config, None).unwrap();
+    assert!(recovered.check_destination(&config).await.is_err());
     assert!(recovered.open(&config).await.is_err());
     assert!(!database
         .list_collection_names()

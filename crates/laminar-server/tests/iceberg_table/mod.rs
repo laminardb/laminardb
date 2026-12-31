@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use arrow_array::RecordBatch;
 use futures::TryStreamExt as _;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt as _};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt as _};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 
@@ -198,31 +198,64 @@ pub(crate) async fn read_current_data_files(
     bucket: &str,
     metadata: &TableMetadata,
 ) -> Vec<RecordBatch> {
+    let (files, staged) = list_data_files(store, bucket, metadata).await;
+    assert_eq!(
+        staged, 0,
+        "a publish-ineligible staging object survived recovery"
+    );
+    assert_eq!(
+        files.len() as u64,
+        metadata.total_data_files(),
+        "listed Parquet files differ from Iceberg's current data-file count"
+    );
+    read_data_files(store, &files).await
+}
+
+/// The rows of an append-only table that a sink still writes, or `None` while the bucket holds a
+/// file that is not in the snapshot of `metadata`.
+#[allow(dead_code)]
+pub(crate) async fn read_settled_data_files(
+    store: &dyn ObjectStore,
+    bucket: &str,
+    metadata: &TableMetadata,
+) -> Option<Vec<RecordBatch>> {
+    let (files, _) = list_data_files(store, bucket, metadata).await;
+    if files.len() as u64 != metadata.total_data_files() {
+        return None;
+    }
+    Some(read_data_files(store, &files).await)
+}
+
+/// The table's Parquet data files, and how many staging objects lie beside them.
+async fn list_data_files(
+    store: &dyn ObjectStore,
+    bucket: &str,
+    metadata: &TableMetadata,
+) -> (Vec<ObjectMeta>, usize) {
     let prefix = metadata
         .location
         .strip_prefix(&format!("s3://{bucket}/"))
         .expect("Iceberg table location must use the configured test bucket");
-    let expected_files = metadata.total_data_files();
     let data_prefix = ObjectPath::parse(format!("{prefix}/data"))
         .expect("Iceberg table data prefix must be a valid object-store path");
-    let mut objects = store.list(Some(&data_prefix));
-    let mut parquet_count = 0_u64;
+    let objects: Vec<ObjectMeta> = store
+        .list(Some(&data_prefix))
+        .try_collect()
+        .await
+        .expect("list Iceberg data files");
+    let (staged, files): (Vec<_>, Vec<_>) = objects
+        .into_iter()
+        .partition(|object| object.location.as_ref().contains("-stage-"));
+    let files = files
+        .into_iter()
+        .filter(|object| object.location.as_ref().ends_with(".parquet"))
+        .collect();
+    (files, staged.len())
+}
+
+async fn read_data_files(store: &dyn ObjectStore, files: &[ObjectMeta]) -> Vec<RecordBatch> {
     let mut batches = Vec::new();
-    while let Some(object) = objects.try_next().await.expect("list Iceberg data files") {
-        assert!(
-            !object.location.as_ref().contains("-stage-"),
-            "a publish-ineligible staging object survived recovery"
-        );
-        if !object.location.as_ref().ends_with(".parquet") {
-            continue;
-        }
-        parquet_count = parquet_count
-            .checked_add(1)
-            .expect("data-file count must not overflow");
-        assert!(
-            parquet_count <= expected_files,
-            "listed Parquet files exceed Iceberg's current data-file count"
-        );
+    for object in files {
         assert!(object.size >= 8, "Iceberg data file is incomplete");
         assert!(
             object.size <= DATA_FILE_ORACLE_LIMIT,
@@ -246,9 +279,5 @@ pub(crate) async fn read_current_data_files(
             batches.push(batch.expect("decode Iceberg Parquet rows"));
         }
     }
-    assert_eq!(
-        parquet_count, expected_files,
-        "listed Parquet files differ from Iceberg's current data-file count"
-    );
     batches
 }

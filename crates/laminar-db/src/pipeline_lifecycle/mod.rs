@@ -379,6 +379,8 @@ mod runtime_launch;
 mod runtime_preparation;
 mod shutdown;
 mod sink_preparation;
+#[cfg(feature = "cluster")]
+pub(crate) use sink_preparation::share_keyed_destination;
 mod source_contracts;
 mod startup;
 mod startup_preparation;
