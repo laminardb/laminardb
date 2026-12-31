@@ -40,17 +40,9 @@ impl ProcessFunctionRegistration {
 }
 
 impl LaminarDB {
-    /// Return the canonical DDL of a registered cluster process binding: a statement for the main
-    /// output, then one for each other output. [`Self::execute_cluster_bootstrap_batch`] adds them
-    /// after the function's input, unless the batch has them after it and before their consumers.
-    /// Every node must register the same handler before it bootstraps or replays that catalog: nodes
-    /// with different handlers refuse to exchange rows. After every node has stopped, all of them
-    /// may register a new handler version over the same state and outputs. SQL never loads code.
-    ///
-    /// # Errors
-    /// Rejects an unknown binding.
-    #[cfg(feature = "cluster")]
-    pub fn process_function_bootstrap_sql(
+    /// The statements that a bootstrap adds for a registered function.
+    #[cfg(all(test, feature = "cluster"))]
+    pub(crate) fn process_function_bootstrap_sql(
         &self,
         output_name: &str,
     ) -> Result<Vec<String>, DbError> {
@@ -106,13 +98,17 @@ impl LaminarDB {
                 registration.output_name
             )));
         }
-        let input = self.admit_process_input(&registration).await?;
+        let event_time = self.admit_process_input(&registration).await?;
         #[cfg(feature = "cluster")]
         if stream == registration.output_name {
             self.validate_cluster_process_depth(stream, &registration.input_name)
                 .await?;
         }
-        self.publish_process_streams(&registration.output_name, &[output], &input)?;
+        self.publish_process_streams(
+            &registration.output_name,
+            &[output],
+            event_time.max_out_of_orderness,
+        )?;
         Ok(Some(ExecuteResult::Ddl(DdlInfo {
             statement_type: "CREATE STREAM".into(),
             object_name: stream.into(),

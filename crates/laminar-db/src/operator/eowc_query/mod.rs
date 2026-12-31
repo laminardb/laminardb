@@ -3316,14 +3316,11 @@ impl GraphOperator for EowcQueryOperator {
 
     #[cfg(feature = "cluster")]
     fn restart_port(&mut self, _port: usize) {
-        let assignment = self.cluster_assignment.as_ref();
-        let self_id = self.cluster_scope.as_ref().map(|scope| scope.self_id);
-        if !assignment.is_some_and(|assignment| {
-            assignment
-                .owners()
-                .iter()
-                .any(|owner| Some(*owner) == self_id)
-        }) {
+        let (Some(scope), Some(assignment)) = (&self.cluster_scope, &self.cluster_assignment)
+        else {
+            return;
+        };
+        if !assignment.owners().contains(&scope.self_id) {
             return;
         }
         self.effective_frontier.idle = false;

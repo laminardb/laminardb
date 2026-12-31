@@ -5302,9 +5302,10 @@ impl GraphOperator for IntervalJoinOperator {
 
     #[cfg(feature = "cluster")]
     fn restart_port(&mut self, port: usize) {
-        let self_id = self.cluster_shuffle.as_ref().map(|config| config.self_id);
-        let mut owners = self.local_assignment.owners().iter();
-        if !owners.any(|owner| Some(*owner) == self_id) {
+        let Some(config) = &self.cluster_shuffle else {
+            return;
+        };
+        if !self.local_assignment.owners().contains(&config.self_id) {
             return;
         }
         let idle = if port == 0 {

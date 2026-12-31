@@ -39,7 +39,7 @@ pub(crate) mod cluster_recovery_tests;
 #[cfg(test)]
 mod channel_replay_tests;
 #[cfg(test)]
-mod each_activation;
+pub(crate) mod each_activation;
 #[cfg(test)]
 mod migration_tests;
 #[cfg(test)]
@@ -69,8 +69,8 @@ pub(crate) use operator::{FunctionCounters, KeyedStateSize, ProcessFunctionOpera
 pub(crate) use schema::{canonical_fields, CanonicalField};
 
 pub(crate) const STATE_CODEC_VERSION: u32 = 4;
-/// The codec of a vnode frame with one of the columns that only some keys or functions need. Releases
-/// before it cannot read such a frame.
+/// The codec of a vnode frame with a part that only some keys or functions need. Releases before it
+/// cannot read such a frame.
 pub(crate) const OPTIONAL_PARTS_CODEC_VERSION: u32 = 5;
 
 /// Execution boundary bound by the function manifest.

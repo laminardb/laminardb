@@ -277,11 +277,15 @@ impl LaminarDB {
     }
 
     /// The same limit for a process function that reads `input`.
+    #[cfg(feature = "cluster")]
     pub(crate) async fn validate_cluster_process_depth(
         &self,
         output_name: &str,
         input: &str,
     ) -> Result<(), DbError> {
+        if self.catalog.get_source(input).is_some() {
+            return Ok(());
+        }
         let resolved = self.resolve_catalog_stream_outputs(None).await?;
         let depth = resolved.exchange_plan.remote_depth_of_function(input);
         Self::require_measured_exchange_depth("process function", output_name, depth)

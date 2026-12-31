@@ -149,6 +149,10 @@ impl ProcessFunctionOperator {
     /// Which rows are at or after the watermark of their key, or `None` when all are.
     fn on_time_mask(&self, rows: &RecordBatch) -> Result<Option<BooleanArray>, DbError> {
         let event_times = self.event_times(rows);
+        let mut times = event_times.values().iter();
+        if times.all(|at| *at >= self.highest_key_watermark_us()) {
+            return Ok(None);
+        }
         if self.has_keys_ahead() {
             let keys = self.encode_keys(rows)?;
             let is_on_time = keys.iter().zip(event_times.values()).map(|(key, at)| {
@@ -157,10 +161,6 @@ impl ProcessFunctionOperator {
             });
             let is_on_time = is_on_time.collect::<BooleanArray>();
             return Ok((is_on_time.false_count() != 0).then_some(is_on_time));
-        }
-        let mut times = event_times.values().iter();
-        if times.all(|at| *at >= self.watermark_us) {
-            return Ok(None);
         }
         let watermark = TimestampMicrosecondArray::new_scalar(self.watermark_us);
         let is_on_time = gt_eq(event_times, &watermark).map_err(|error| input_error(&error))?;

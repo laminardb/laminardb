@@ -35,7 +35,8 @@ const MAX_COLUMN_TEXT_BYTES: usize = i32::MAX as usize;
 struct VnodeFrame {
     codec: u32,
     vnode: u32,
-    /// One Arrow IPC batch in encoded-key order, or empty when the vnode has no key.
+    /// One Arrow IPC batch in encoded-key order, or empty when the vnode has neither keys nor a watermark
+    /// above the operator's.
     keys_ipc: Vec<u8>,
 }
 
@@ -304,11 +305,9 @@ impl VnodeFrameCodec<'_> {
             self.with_added_state_columns(&batch, schema)
                 .map_err(|error| decode_error(&error))?
         };
-        let (keys, waiting) = self.keys_from_batch(&batch)?;
         Ok(DecodedKeys {
-            keys,
-            waiting,
             watermark_us,
+            ..self.keys_from_batch(&batch)?
         })
     }
 
@@ -343,10 +342,7 @@ impl VnodeFrameCodec<'_> {
         RecordBatch::try_new(schema, columns)
     }
 
-    fn keys_from_batch(
-        &self,
-        batch: &RecordBatch,
-    ) -> Result<(Vec<DecodedKey>, VnodeWaitingRows), DbError> {
+    fn keys_from_batch(&self, batch: &RecordBatch) -> Result<DecodedKeys, DbError> {
         let encode_error = |error: ArrowError| {
             DbError::Checkpoint(format!("encode restored process state: {error}"))
         };
@@ -388,7 +384,11 @@ impl VnodeFrameCodec<'_> {
                 .map_err(encode_error)?,
             None => VnodeWaitingRows::new(),
         };
-        Ok((decoded, waiting))
+        Ok(DecodedKeys {
+            keys: decoded,
+            waiting,
+            watermark_us: None,
+        })
     }
 
     fn waiting_rows(

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::datasource::empty::EmptyTable;
 use laminar_core::catalog::CatalogObjectKind;
@@ -11,7 +12,6 @@ use super::{
 use crate::db::{exact_table_reference, DbState, LaminarDB};
 use crate::ddl::catalog::CatalogNameReservation;
 use crate::error::DbError;
-use crate::exchange_plan::EventTime;
 
 /// Takes a registration back, with the streams that it published, unless it is committed.
 struct RegistrationGuard<'a> {
@@ -205,9 +205,13 @@ impl LaminarDB {
         let mut inputs = vec![input.to_owned()];
         while let Some(input) = inputs.pop() {
             for function in self.process_functions_waiting_for(&input) {
-                let input = self.admit_process_input(&function).await?;
+                let event_time = self.admit_process_input(&function).await?;
                 let outputs = function.output_streams().collect::<Vec<_>>();
-                self.publish_process_streams(&function.output_name, &outputs, &input)?;
+                self.publish_process_streams(
+                    &function.output_name,
+                    &outputs,
+                    event_time.max_out_of_orderness,
+                )?;
                 inputs.extend(outputs.into_iter().map(|output| output.name));
             }
         }
@@ -250,17 +254,17 @@ impl LaminarDB {
             .collect()
     }
 
-    /// Enter `outputs` of an admitted function in the catalog, all of them or none. `input` is the
-    /// event time that it reads. Callers hold the topology lock.
+    /// Enter `outputs` of an admitted function in the catalog, all of them or none. Callers hold the
+    /// topology lock.
     pub(super) fn publish_process_streams(
         &self,
         main_output: &str,
         outputs: &[OutputStream],
-        input: &EventTime,
+        max_out_of_orderness: Option<Duration>,
     ) -> Result<(), DbError> {
         let reservations = outputs
             .iter()
-            .map(|output| self.publish_process_stream(output, main_output, input))
+            .map(|output| self.publish_process_stream(output, main_output, max_out_of_orderness))
             .collect::<Result<Vec<_>, _>>()?;
         reservations
             .into_iter()
@@ -273,7 +277,7 @@ impl LaminarDB {
         &self,
         output: &OutputStream,
         main_output: &str,
-        input: &EventTime,
+        max_out_of_orderness: Option<Duration>,
     ) -> Result<CatalogNameReservation<'_>, DbError> {
         let OutputStream { name, schema, .. } = output;
         let reservation = self
@@ -296,7 +300,7 @@ impl LaminarDB {
         self.connector_manager.lock().register_process_stream(
             name,
             main_output,
-            input.max_out_of_orderness,
+            max_out_of_orderness,
         );
         Ok(reservation)
     }

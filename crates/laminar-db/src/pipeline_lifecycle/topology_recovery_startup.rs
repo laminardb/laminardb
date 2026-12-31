@@ -2,11 +2,9 @@
 
 use std::sync::atomic::Ordering;
 
-use laminar_core::checkpoint::PipelineIdentity;
 use laminar_core::cluster::control::{TopologyCatalogState, TopologyError};
 
 use super::{DbError, DbState, LaminarDB, RuntimeMode};
-use crate::pipeline_identity::PipelineRegistrations;
 
 impl LaminarDB {
     /// Prepare a cold committed target for the existing coordinated recovery supervisor.
@@ -85,11 +83,20 @@ impl LaminarDB {
             {
                 return Err(TopologyError::Fenced.into());
             }
+            let pipeline = self.admit_registered_pipeline(RuntimeMode::Cluster).await?;
+            let checkpoint_store = self.validate_startup_durability(RuntimeMode::Cluster)?;
+            let outputs = self.resolve_registered_outputs(&pipeline).await?;
             let _assignment = self.assignment_adoption_lock.lock().await;
-            let pipeline = self
-                .initialize_committed_checkpointing(&descriptor.deployment_id)
+            let identity = self
+                .initialize_checkpointing(
+                    pipeline.identity_registrations(),
+                    &outputs.exchange_plan,
+                    RuntimeMode::Cluster,
+                    checkpoint_store,
+                    Some(&descriptor.deployment_id),
+                )
                 .await?;
-            if pipeline.as_ref() != Some(&descriptor.target_pipeline)
+            if identity.as_ref() != Some(&descriptor.target_pipeline)
                 || self.coordinator.lock().await.is_none()
                 || catalog.topology_state().await? != state
             {
@@ -121,37 +128,5 @@ impl LaminarDB {
         })
         .await
         .map_err(|_| TopologyError::Contended)?
-    }
-
-    async fn initialize_committed_checkpointing(
-        &self,
-        deployment_id: &str,
-    ) -> Result<Option<PipelineIdentity>, DbError> {
-        let (sources, sinks, streams, process_functions, tables) = {
-            let manager = self.connector_manager.lock();
-            (
-                manager.sources().clone(),
-                manager.sinks().clone(),
-                manager.streams().clone(),
-                manager.process_functions().clone(),
-                manager.tables().clone(),
-            )
-        };
-        let backing = self.validate_startup_durability(RuntimeMode::Cluster)?;
-        let exchange_plan = self.cluster_exchange_plan().await?;
-        self.initialize_checkpointing(
-            PipelineRegistrations::new(
-                sources.values(),
-                sinks.values(),
-                streams.values(),
-                process_functions.values(),
-                tables.values(),
-            ),
-            &exchange_plan,
-            RuntimeMode::Cluster,
-            backing,
-            Some(deployment_id),
-        )
-        .await
     }
 }

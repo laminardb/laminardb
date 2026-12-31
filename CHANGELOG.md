@@ -90,7 +90,8 @@ of 0.47.0, which cannot read all of its state. The state continues.
   `added_state_columns`, `processing_time_timer_names` and `state_ttl`, `ProcessChanges` has
   `named_outputs`, `KeyedRows` and `DueTimers` have `processing_time_us`, `DueTimers` has
   `watermark_us`, and `ProcessFunctionInfo` has `side_output_names`. A function can be registered before
-  its source is created. `LaminarDB::process_function_bootstrap_sql` returns a statement for each output.
+  its source is created. `LaminarDB::process_function_bootstrap_sql` is gone:
+  `execute_cluster_bootstrap_batch` adds these statements itself.
 - Process functions: in every mode, state or rows that the engine cannot prepare for a call to a worker
   stop the pipeline, as they do with a native handler.
 - SQL: on one node, `CREATE` refuses a window with `EMIT ON WINDOW CLOSE` or `EMIT FINAL` over a column

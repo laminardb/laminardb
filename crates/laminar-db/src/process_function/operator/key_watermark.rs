@@ -14,7 +14,13 @@ pub(super) fn known_watermark(watermark_us: i64) -> Option<i64> {
 impl ProcessFunctionOperator {
     /// Whether some keys can be ahead of the operator's watermark.
     pub(super) fn has_keys_ahead(&self) -> bool {
-        self.highest_vnode_watermark_us > Some(self.watermark_us)
+        self.highest_key_watermark_us() > self.watermark_us
+    }
+
+    /// No key has reached more than this.
+    pub(super) fn highest_key_watermark_us(&self) -> i64 {
+        let reached_us = self.highest_vnode_watermark_us;
+        reached_us.map_or(self.watermark_us, |us| us.max(self.watermark_us))
     }
 
     /// Let every vnode remember the operator's watermark, before that goes back.

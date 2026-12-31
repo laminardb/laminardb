@@ -153,15 +153,12 @@ impl ProcessFunctionOperator {
 
     /// Whether some key can have due event-time timers or waiting rows.
     fn may_block_rows(&self) -> bool {
-        self.waiting_bytes != 0 || self.next_due_event_timer().is_some() || self.has_keys_ahead()
+        let reached_us = self.highest_key_watermark_us();
+        self.waiting_bytes != 0 || self.first_event_timer_by(reached_us).is_some()
     }
 
     /// Whether a key has event-time timers or waiting rows that go before its new rows.
     fn blocks_rows(&self, key: &[u8]) -> bool {
-        // PERF: hash the key only while some key has such work.
-        if !self.may_block_rows() {
-            return false;
-        }
         let vnode = self.vnode_for(key);
         let VnodeKeys { state, waiting, .. } = &self.vnodes[vnode];
         let timers = state.get(key).map(|state| &state.timers);

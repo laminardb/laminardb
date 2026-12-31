@@ -19,7 +19,9 @@ impl LaminarDB {
     /// Resolve, validate and durably seal the complete startup catalog before activation.
     /// Existing sealed catalogs accept their unchanged original definitions without discovery.
     /// The outputs of registered process functions need no definition: the engine adds the missing
-    /// ones, those of a function directly after its input.
+    /// ones, those of a function directly after its input. Every node must register the same handlers
+    /// before it calls this: nodes with different handlers refuse to exchange rows. After every node
+    /// has stopped, all of them may register a new handler version over the same state and outputs.
     ///
     /// # Errors
     /// Rejects divergent definitions, unsupported plans, stale leader authority and failed sealing.

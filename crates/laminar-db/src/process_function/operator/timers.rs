@@ -122,8 +122,12 @@ impl ProcessFunctionOperator {
     }
 
     pub(super) fn next_due_event_timer(&self) -> Option<&DueTimer> {
+        self.first_event_timer_by(self.watermark_us)
+    }
+
+    pub(super) fn first_event_timer_by(&self, watermark_us: i64) -> Option<&DueTimer> {
         let first = self.timers.first()?;
-        (first.clock == TimerClock::EventTime && first.at_us <= self.watermark_us).then_some(first)
+        (first.clock == TimerClock::EventTime && first.at_us <= watermark_us).then_some(first)
     }
 
     /// Processing-time timers wait for a watermark, the event time of what they write.

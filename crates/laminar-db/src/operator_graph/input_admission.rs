@@ -540,7 +540,7 @@ impl OperatorGraph {
                 .filter_map(|&upstream| depths.get(upstream).copied())
                 .max()
                 .unwrap_or(0)
-                + u64::from(self.nodes[node].capability.managed_state.is_some());
+                + u64::from(managed_state.is_some());
             chains[node] = if self.source_node_ids.contains(&node) {
                 smallvec::smallvec![node]
             } else if self.event_time_forwards.contains(&*self.nodes[node].name) {

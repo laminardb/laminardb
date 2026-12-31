@@ -3,11 +3,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, AsArray, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt32Array,
-};
-use arrow::compute::{cast, take_record_batch};
-use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use arrow::compute::cast;
 use arrow_schema::{DataType, Field, Schema};
 
 use super::oracle::OutputForm;
@@ -15,11 +12,8 @@ use super::source::FixtureSource;
 use super::tests::{self, events, events_in, verdict};
 use super::views::{self, ViewCase};
 use super::{Case, Verdict};
-use crate::process_function::{
-    ActivationRows, DueTimers, KeyedRows, LateRowPolicy, NativeProcessFunction, ProcessCall,
-    ProcessChanges, ProcessFunctionDescriptor, ProcessFunctionLimits, ProcessRuntime,
-    RecordErrorPolicy, TimerChange, TimerOperation,
-};
+use crate::process_function::each_activation::{Activation, EachActivation, Proposal};
+use crate::process_function::{ProcessFunctionDescriptor, TimerOperation};
 use crate::{DbError, LaminarDB};
 
 /// Before the last window that the events close, and after most of them.
@@ -29,104 +23,60 @@ const TOTALS_AT_US: i64 = 1_395_000;
 /// Its output does not depend on the order of the rows.
 struct Totals;
 
-impl NativeProcessFunction for Totals {
-    fn invoke(&self, call: &ProcessCall) -> Result<ProcessChanges, DbError> {
-        match call {
-            ProcessCall::Rows(rows) => Ok(add_rows(rows)),
-            ProcessCall::Timers(timers) => Ok(publish_totals(timers)),
-        }
-    }
-}
-
-fn add_rows(call: &KeyedRows) -> ProcessChanges {
-    let values = call.rows["v"].as_primitive::<Int64Type>();
-    let times = call.rows["ts"].as_primitive::<TimestampMicrosecondType>();
-    let states = call.state["total"].as_primitive::<Int64Type>();
-    let mut totals: Vec<_> = states.iter().collect();
-    let rows = RecordBatch::try_new(event_schema(false), call.rows.columns().to_vec()).unwrap();
-    let mut changes = ProcessChanges {
-        output: Some(ActivationRows::one_each(rows)),
-        ..ProcessChanges::default()
-    };
-    let (mut updated, mut updated_by) = (Vec::new(), Vec::new());
-    for (row, activation) in (0..call.rows.num_rows()).zip(0..) {
-        if times.value(row) >= TOTALS_AT_US {
-            continue;
-        }
-        let total = &mut totals[call.key_indices[row] as usize];
-        *total = Some(total.unwrap_or(0) + values.value(row));
-        updated.push(*total);
-        updated_by.push(activation);
-        changes.timers.push(TimerChange {
-            activation,
-            name: "totals".into(),
-            operation: TimerOperation::Set {
+impl EachActivation for Totals {
+    fn activate(&self, activation: &Activation) -> Result<Proposal, DbError> {
+        let Some(value) = activation.amount else {
+            let total = activation
+                .state
+                .expect("the timer of a key follows its rows");
+            return Ok(Proposal {
+                output: vec![event(&activation.key, total, TOTALS_AT_US)],
+                state: Some(None),
+                ..Proposal::default()
+            });
+        };
+        let mut proposal = Proposal {
+            output: vec![event(&activation.key, value, activation.event_time_us)],
+            ..Proposal::default()
+        };
+        if activation.event_time_us < TOTALS_AT_US {
+            let set = TimerOperation::Set {
                 at_us: TOTALS_AT_US,
-            },
-        });
+            };
+            proposal.state = Some(Some(activation.state.unwrap_or(0) + value));
+            proposal.timers.push(("totals", set));
+        }
+        Ok(proposal)
     }
-    let updated = RecordBatch::try_new(
-        call.state.schema(),
-        vec![Arc::new(Int64Array::from(updated))],
-    )
-    .unwrap();
-    changes.state = Some(ActivationRows::new(updated, updated_by));
-    changes
 }
 
-fn publish_totals(call: &DueTimers) -> ProcessChanges {
-    let totals = RecordBatch::try_new(
-        event_schema(false),
-        vec![
-            Arc::new(call.keys.clone()),
-            Arc::clone(&call.state["total"]),
-            Arc::new(TimestampMicrosecondArray::from(vec![
-                TOTALS_AT_US;
-                call.keys.len()
-            ])),
-        ],
-    )
-    .unwrap();
-    let none = UInt32Array::from(vec![None; call.keys.len()]);
-    let cleared = take_record_batch(&call.state, &none).unwrap();
-    ProcessChanges {
-        output: Some(ActivationRows::one_each(totals)),
-        state: Some(ActivationRows::one_each(cleared)),
-        ..ProcessChanges::default()
-    }
+fn event(key: &str, value: i64, at_us: i64) -> RecordBatch {
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec![key])),
+        Arc::new(Int64Array::from(vec![value])),
+        Arc::new(TimestampMicrosecondArray::from(vec![at_us])),
+    ];
+    RecordBatch::try_new(event_schema(false), columns).unwrap()
 }
 
 /// SQL types a sum as nullable.
-fn event_schema(is_sum: bool) -> Arc<Schema> {
+fn event_schema(is_value_nullable: bool) -> Arc<Schema> {
     let time = DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
     Arc::new(Schema::new(vec![
         Field::new("k", DataType::Utf8, false),
-        Field::new("v", DataType::Int64, is_sum),
+        Field::new("v", DataType::Int64, is_value_nullable),
         Field::new("ts", time, false),
     ]))
 }
 
 fn totals(input: &str) -> ProcessFunctionDescriptor {
-    let total = Field::new("total", DataType::Int64, true);
     ProcessFunctionDescriptor {
-        runtime: ProcessRuntime::NativeRust,
         function_id: "totals".into(),
-        pipeline_state_id: "conformance".into(),
-        implementation_digest: "a".repeat(64),
         input_schema: event_schema(input.starts_with("computed")),
         output_schema: event_schema(false),
         key_columns: vec!["k".into()],
-        event_time_column: "ts".into(),
-        output_event_time_column: "ts".into(),
-        state_schema: Arc::new(Schema::new(vec![total])),
-        added_state_columns: Vec::new(),
         timer_names: vec!["totals".into()],
-        processing_time_timer_names: Vec::new(),
-        state_ttl: None,
-        limits: ProcessFunctionLimits::default(),
-        record_error_policy: RecordErrorPolicy::Fail,
-        late_row_policy: LateRowPolicy::Drop,
-        named_outputs: Vec::new(),
+        ..crate::process_function::tests::descriptor()
     }
 }
 
@@ -136,7 +86,7 @@ fn parse(statement: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether a function of a case publishes `stream`.
-pub(super) fn publish(statements: &[String], stream: &str) -> bool {
+pub(super) fn is_function_output(statements: &[String], stream: &str) -> bool {
     let mut functions = statements.iter().filter_map(|statement| parse(statement));
     functions.any(|(output, _)| output == stream)
 }

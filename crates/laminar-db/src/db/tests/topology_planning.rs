@@ -286,17 +286,13 @@ async fn cluster_queries_order_by_the_event_time_of_process_output() {
         "forwarded",
         "activity_dead_letter",
     ] {
-        let are_letters = input == "activity_dead_letter";
+        let is_dead_letter = input == "activity_dead_letter";
         let event_time = candidate.input_event_time(input).await.unwrap();
         let bound = event_time.map(|event_time| event_time.max_out_of_orderness);
-        let of_events = Some(Some(std::time::Duration::from_secs(1)));
-        assert_eq!(
-            bound,
-            (!are_letters).then_some(of_events).flatten(),
-            "{input}"
-        );
+        let of_events = Some(std::time::Duration::from_secs(1));
+        assert_eq!(bound, (!is_dead_letter).then_some(of_events), "{input}");
         for (kind, query, is_admitted) in [
-            ("window", per_minute(input), !are_letters),
+            ("window", per_minute(input), !is_dead_letter),
             (
                 "interval_join",
                 format!(
@@ -304,7 +300,7 @@ async fn cluster_queries_order_by_the_event_time_of_process_output() {
                      FROM events e JOIN {input} i ON e.account = i.account \
                      AND i.ts BETWEEN e.ts AND e.ts + INTERVAL '1' MINUTE"
                 ),
-                !are_letters,
+                !is_dead_letter,
             ),
             (
                 "temporal_join",
@@ -335,39 +331,46 @@ async fn cluster_queries_order_by_the_event_time_of_process_output() {
              WITH (retention = '1 minute')"
         );
         let created = bootstrap(&candidate, &sql).await;
-        assert_eq!(created.is_ok(), !are_letters, "{input}: {created:?}");
+        assert_eq!(created.is_ok(), !is_dead_letter, "{input}: {created:?}");
     }
     candidate.shutdown().await.unwrap();
     base.shutdown().await.unwrap();
 }
 
+enum TestStream {
+    FunctionOver(&'static str),
+    Query(String),
+}
+
 #[tokio::test]
 async fn cluster_functions_read_streams_and_share_a_source() {
+    use TestStream::{FunctionOver, Query};
+
     use crate::process_function::stream_input_tests::register_running_total;
 
     let (base, candidate) = catalog_for_process_functions().await;
     let columns = "SELECT account, amount, ts FROM";
     for (stream, definition) in [
-        ("totals", Ok("events")),
-        ("other_totals", Ok("events")),
-        ("of_totals", Ok("totals")),
-        ("large", Err(format!("{columns} totals WHERE amount > 9"))),
-        ("of_large", Ok("large")),
+        ("totals", FunctionOver("events")),
+        ("other_totals", FunctionOver("events")),
+        ("of_totals", FunctionOver("totals")),
+        ("large", Query(format!("{columns} totals WHERE amount > 9"))),
+        ("of_large", FunctionOver("large")),
         (
             "all_totals",
-            Err(format!("{columns} totals UNION ALL {columns} other_totals")),
+            Query(format!("{columns} totals UNION ALL {columns} other_totals")),
         ),
-        ("of_all_totals", Ok("all_totals")),
-        ("totals_per_minute", Err(per_minute("all_totals"))),
+        ("of_all_totals", FunctionOver("all_totals")),
+        ("totals_per_minute", Query(per_minute("all_totals"))),
     ] {
         let created = match definition {
-            Ok(input) => {
+            FunctionOver(input) => {
                 register_running_total(&candidate, stream, input, 0)
                     .await
                     .unwrap();
                 bootstrap_function(&candidate, stream).await
             }
-            Err(query) => {
+            Query(query) => {
                 let sql = format!("CREATE STREAM {stream} AS {query}");
                 bootstrap(&candidate, &sql).await.map(|_| ())
             }

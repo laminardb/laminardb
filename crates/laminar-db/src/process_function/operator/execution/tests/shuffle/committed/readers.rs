@@ -92,14 +92,7 @@ async fn read_a_row_after_a_move(add: impl Fn(&mut OperatorGraph)) -> Vec<Record
     drain_exchanges(&pair, &mut graphs).await;
     let cut = SharedCut::write(&pair, &mut graphs).await;
     let owners = [7, 7, 8, 8];
-    let target = target_fence(8, owners);
-    cut.publish_target([7, 8, 7, 8], &target, owners).await;
-    let transfer = LiveTransfer::new(&cut, &target, owners);
-    for ((node, graph), acquired) in pair.nodes.iter().zip(&mut graphs).zip([[1], [2]]) {
-        let frames = cut.handoff(node, &acquired).await;
-        transfer.stage(node, graph, Some(node.binding.clone()), frames);
-    }
-    transfer.rotate(&pair.nodes).await;
+    LiveTransfer::between_running_nodes(&cut, &pair, &mut graphs, owners, [[1], [2]]).await;
 
     let none = rustc_hash::FxHashMap::default();
     let mut rows = Vec::new();

@@ -466,8 +466,9 @@ pub(crate) trait GraphOperator: Send {
         input
     }
 
-    /// Continue an input port from the cut of a key move on every channel, and send this node's mark
-    /// again: the output that feeds the port may continue from a lower mark than it had.
+    /// Continue an input port from the cut of a key move on every channel, and send this node's
+    /// frontier again: the output that feeds the port may continue from a lower watermark. Every
+    /// operator that closes state by its input's watermark needs this.
     #[cfg(feature = "cluster")]
     fn restart_port(&mut self, _port: usize) {}
 

@@ -101,43 +101,50 @@ impl ExchangePlan {
     /// chain that reads an input through any port other than `Forward`, and one for each process
     /// function that reads a stream.
     pub(crate) fn remote_depth(&self, stream: &str) -> usize {
-        fn depth<'a>(
-            plan: &'a ExchangePlan,
-            stream: &'a str,
-            memo: &mut FxHashMap<&'a str, usize>,
-        ) -> usize {
-            if let Some(&known) = memo.get(stream) {
-                return known;
-            }
-            let Some(stream_plan) = plan.streams.get(stream) else {
-                let function = plan.declared.function_inputs.get(stream);
-                return function.map_or(0, |input| {
-                    depth(plan, input, memo) + usize::from(!plan.is_source(input))
-                });
-            };
-            let upstream = stream_plan
-                .inputs
-                .keys()
-                .map(|port| depth(plan, port.upstream(), memo))
-                .max()
-                .unwrap_or(0);
-            let exchanges = stream_plan
-                .inputs
-                .values()
-                .any(|exchange| !matches!(exchange, PortExchange::Forward));
-            let known = upstream + usize::from(exchanges);
-            memo.insert(stream, known);
-            known
-        }
-        depth(self, stream, &mut FxHashMap::default())
+        self.depth_of_stream(stream, &mut FxHashMap::default())
     }
 
-    /// Chain of remote exchanges down to the output of a process function that reads `input`. One
-    /// that reads a source sends rows over the network too, but does not count: clusters run
-    /// pipelines at the limit behind it.
+    /// The same down to the output of a process function that reads `input`.
     #[cfg(feature = "cluster")]
     pub(crate) fn remote_depth_of_function(&self, input: &str) -> usize {
-        self.remote_depth(input) + usize::from(!self.is_source(input))
+        self.depth_of_function(input, &mut FxHashMap::default())
+    }
+
+    fn depth_of_stream<'a>(
+        &'a self,
+        stream: &'a str,
+        memo: &mut FxHashMap<&'a str, usize>,
+    ) -> usize {
+        if let Some(&known) = memo.get(stream) {
+            return known;
+        }
+        let Some(plan) = self.streams.get(stream) else {
+            let function = self.declared.function_inputs.get(stream);
+            return function.map_or(0, |input| self.depth_of_function(input, memo));
+        };
+        let upstream = plan
+            .inputs
+            .keys()
+            .map(|port| self.depth_of_stream(port.upstream(), memo))
+            .max()
+            .unwrap_or(0);
+        let exchanges = plan
+            .inputs
+            .values()
+            .any(|exchange| !matches!(exchange, PortExchange::Forward));
+        let known = upstream + usize::from(exchanges);
+        memo.insert(stream, known);
+        known
+    }
+
+    /// A function that reads a source sends rows over the network too, but does not count: clusters
+    /// run pipelines at the limit behind it.
+    fn depth_of_function<'a>(
+        &'a self,
+        input: &'a str,
+        memo: &mut FxHashMap<&'a str, usize>,
+    ) -> usize {
+        self.depth_of_stream(input, memo) + usize::from(!self.is_source(input))
     }
 
     fn is_source(&self, name: &str) -> bool {

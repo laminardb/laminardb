@@ -169,7 +169,7 @@ impl ViewCase {
                 Err(crate::DbError::CommittedRead(
                     crate::CommittedReadError::RecencyUnsupported { input }
                 )) if self.sources.iter().any(|source| source.name == input)
-                    || super::functions::publish(&self.views, input)
+                    || super::functions::is_function_output(&self.views, input)
             );
             if !reached_source {
                 return Err(format!(

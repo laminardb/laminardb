@@ -12,7 +12,7 @@ use rustc_hash::FxHashSet;
 use authority::{FinalOwnerExitAuthoritySnapshot, VnodeTransitionAuthoritySnapshot};
 
 use super::{
-    execution_poison::publish_cluster_execution_poison, merge_input_frontiers, ManagedVnodeRestore,
+    execution_poison::publish_cluster_execution_poison, ManagedVnodeRestore,
     ManagedVnodeTransition, ManagedVnodeTransitionMode, ManagedWholeRestore, OperatorGraph,
 };
 use crate::error::DbError;
@@ -400,7 +400,7 @@ impl OperatorGraph {
         self.follow_functions_back();
     }
 
-    /// The output mark of a function can go back at a move. Stateless streams behind it, which
+    /// The output watermark of a function can go back at a move. Stateless streams behind it, which
     /// otherwise only raise theirs, go back with it.
     fn follow_functions_back(&mut self) {
         for index in 0..self.topo_order.len() {
@@ -410,11 +410,9 @@ impl OperatorGraph {
             {
                 continue;
             }
-            let input =
-                merge_input_frontiers(&self.operator_input_frontiers(node_idx, i64::MIN), i64::MIN);
-            let output = self.nodes[node_idx].operator.output_frontier(input);
-            self.output_watermarks[node_idx] = output.watermark_or_min();
-            self.output_idle[node_idx] = output.idle;
+            self.output_watermarks[node_idx] = i64::MIN;
+            let inputs = self.operator_input_frontiers(node_idx, i64::MIN);
+            self.propagate_operator_frontier(node_idx, &inputs, i64::MIN, false);
         }
     }
 

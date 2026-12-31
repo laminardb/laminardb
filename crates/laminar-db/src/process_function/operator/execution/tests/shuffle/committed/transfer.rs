@@ -32,6 +32,26 @@ impl<'a> LiveTransfer<'a> {
         }
     }
 
+    /// Move vnodes between both nodes of `pair`, where each graph acquires those of `acquired`.
+    pub(super) async fn between_running_nodes<const N: usize>(
+        cut: &SharedCut,
+        pair: &Pair,
+        graphs: &mut [OperatorGraph],
+        owners: [u64; 4],
+        acquired: [[u32; N]; 2],
+    ) -> Vec<StagedTransfer> {
+        let target = target_fence(8, owners);
+        cut.publish_target([7, 8, 7, 8], &target, owners).await;
+        let transfer = LiveTransfer::new(cut, &target, owners);
+        let mut staged = Vec::new();
+        for ((node, graph), acquired) in pair.nodes.iter().zip(graphs).zip(acquired) {
+            let frames = cut.handoff(node, &acquired).await;
+            staged.push(transfer.stage(node, graph, Some(node.binding.clone()), frames));
+        }
+        transfer.rotate(&pair.nodes).await;
+        staged
+    }
+
     /// `installed` is what the node held at the cut: nothing for a node that joins.
     pub(super) fn stage(
         &self,
@@ -174,18 +194,9 @@ async fn live_graph_transfer_publishes_committed_donor_state_and_replaces_execut
     .await;
     let cut = SharedCut::persist(&pair, &mut graphs).await;
     let owners = [8, 7, 8, 7];
-    let target = target_fence(8, owners);
-    cut.publish_target([7, 8, 7, 8], &target, owners).await;
-    let transfer = LiveTransfer::new(&cut, &target, owners);
-    let mut staged = Vec::new();
-    for (index, graph) in graphs.iter_mut().enumerate() {
-        let node = &pair.nodes[index];
-        let acquired: &[u32] = if index == 0 { &[1, 3] } else { &[0, 2] };
-        let installed = Some(node.binding.clone());
-        let frames = cut.handoff(node, acquired).await;
-        staged.push(transfer.stage(node, graph, installed, frames));
-    }
-    transfer.rotate(&pair.nodes).await;
+    let acquired = [[1, 3], [0, 2]];
+    let staged =
+        LiveTransfer::between_running_nodes(&cut, &pair, &mut graphs, owners, acquired).await;
     assert!(progress(&mut graphs, 105).await.iter().all(Vec::is_empty));
     for (index, graph) in graphs.iter_mut().enumerate() {
         assert!(staged[index].pending.lock().is_none());
@@ -194,7 +205,7 @@ async fn live_graph_transfer_publishes_committed_donor_state_and_replaces_execut
             .lock()
             .as_ref()
             .unwrap()
-            .matches(&target, &PipelineIdentity::empty()));
+            .matches(&target_fence(8, owners), &PipelineIdentity::empty()));
         let (whole, vnodes) = materialize(graph.capture_state(1024 * 1024).unwrap());
         assert!(vnodes
             .iter()
@@ -467,14 +478,8 @@ async fn rows_behind_due_timers_move_between_running_nodes() {
     let (mut graphs, mut published) = rows_behind_due_timers(&pair).await;
     let cut = SharedCut::persist(&pair, &mut graphs).await;
     let owners = [8, 7, 8, 7];
-    let target = target_fence(8, owners);
-    cut.publish_target([7, 8, 7, 8], &target, owners).await;
-    let transfer = LiveTransfer::new(&cut, &target, owners);
-    for ((node, graph), acquired) in pair.nodes.iter().zip(&mut graphs).zip([[1, 3], [0, 2]]) {
-        let frames = cut.handoff(node, &acquired).await;
-        transfer.stage(node, graph, Some(node.binding.clone()), frames);
-    }
-    transfer.rotate(&pair.nodes).await;
+    let acquired = [[1, 3], [0, 2]];
+    LiveTransfer::between_running_nodes(&cut, &pair, &mut graphs, owners, acquired).await;
     published.extend(progress(&mut graphs, 116).await.concat());
     assert_rows_followed_their_timers(&published);
     // Rows that left a node no longer hold back its output.
@@ -533,14 +538,7 @@ async fn a_late_row_stays_late_after_its_key_moved_to_a_node_behind() {
     let cut = SharedCut::persist(&pair, &mut graphs).await;
     // Each node keeps one of its keys and takes over one of the other's.
     let owners = [7, 7, 8, 8];
-    let target = target_fence(8, owners);
-    cut.publish_target([7, 8, 7, 8], &target, owners).await;
-    let transfer = LiveTransfer::new(&cut, &target, owners);
-    for ((node, graph), acquired) in pair.nodes.iter().zip(&mut graphs).zip([[1], [2]]) {
-        let frames = cut.handoff(node, &acquired).await;
-        transfer.stage(node, graph, Some(node.binding.clone()), frames);
-    }
-    transfer.rotate(&pair.nodes).await;
+    LiveTransfer::between_running_nodes(&cut, &pair, &mut graphs, owners, [[1], [2]]).await;
 
     let keys = [key_for(0), key_for(1), key_for(2), key_for(3)];
     let at_108 = keys.iter().map(|key| (key.as_str(), 1, 108_000));
