@@ -15,14 +15,14 @@ use crate::cluster::control::{
 
 impl LeaderLeaseStore {
     /// Check placement compatibility before fencing processes for an assignment recovery.
-    /// This is read-only preflight; the shared assignment append rechecks the same constraint.
+    /// This is read-only preflight; the shared assignment append rechecks the same constraint. An
+    /// uncommitted change passes; only the append refuses to overlap it.
     /// Until a committed target is Active and has committed its own checkpoint, it supports only
     /// replacement in the same node slots with its complete vnode map. Afterwards ordinary
     /// membership changes and state redistribution apply.
     ///
     /// # Errors
-    /// Rejects uncommitted preparation, changed placement of a live migration, corrupt evidence
-    /// or a bounded read failure.
+    /// Rejects changed placement of a live migration, corrupt evidence or a bounded read failure.
     pub async fn validate_topology_assignment_proposal(
         &self,
         proposal: &CheckpointAssignmentFence,
@@ -32,14 +32,12 @@ impl LeaderLeaseStore {
                 .load_record()
                 .await?
                 .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-            before.reject_uncommitted_topology_preparation()?;
             self.validate_topology_assignment_proposal_from(&before, proposal)
                 .await?;
             let after = self
                 .load_record()
                 .await?
                 .ok_or(ClusterCheckpointAuthorityError::Fenced)?;
-            after.reject_uncommitted_topology_preparation()?;
             if before.lease.proof() != after.lease.proof()
                 || before.committed_topology_identity() != after.committed_topology_identity()
             {

@@ -122,6 +122,8 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Cluster: a topology change that was committed but could not start for three minutes, because of a sink
   for example, comes back in one recovery once the cause is removed. Recovery could fail again and
   again because a checkpoint of the recovering cluster started before the recovery had finished.
+- Cluster: a node that stops before a topology change commits is replaced as at any other time, which
+  aborts the change. The cluster waited for three minutes first.
 - A window, a join or an event-time timer that only an idle source held back goes on as soon as
   `source_idle_timeout` has passed. Without another row it could wait for ever, for example a window
   over a `UNION ALL` of two sources.
