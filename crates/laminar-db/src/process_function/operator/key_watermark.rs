@@ -33,10 +33,12 @@ impl ProcessFunctionOperator {
         self.highest_vnode_watermark_us = self.highest_vnode_watermark_us.max(reached_us);
     }
 
-    /// Go back to `watermark_us` as a move does, with every key ahead of it.
+    /// Go back to `watermark_us` as a move does, with every key ahead of it and one further than all
+    /// rows, so that each row needs the watermark of its key.
     #[cfg(feature = "benchmark-internals")]
     pub(in crate::process_function) fn leave_keys_ahead_of(&mut self, watermark_us: i64) {
         self.keep_key_watermarks();
+        self.highest_vnode_watermark_us = Some(i64::MAX);
         self.watermark_us = watermark_us;
     }
 
