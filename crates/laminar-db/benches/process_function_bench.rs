@@ -440,6 +440,39 @@ fn native_operator_routing(criterion: &mut Criterion) {
     }
 }
 
+/// Keys that came from a node that was ahead, until this node has caught up.
+#[cfg(feature = "benchmark-internals")]
+fn native_operator_keys_ahead(criterion: &mut Criterion) {
+    use laminar_db::process_function::benchmark::{
+        NativeProcessBenchmark, NativeProcessBenchmarkMode,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for (name, rows, keys) in [
+        ("native_operator_one_row_of_a_key_ahead", 1, 1),
+        ("native_operator_64_rows_of_keys_ahead", 64, 64),
+    ] {
+        let fixture = NativeProcessBenchmark::new(
+            running_total_descriptor(input_schema()),
+            Arc::new(RunningTotal::new()),
+            NativeProcessBenchmarkMode::Local,
+        );
+        let mut fixture = runtime.block_on(fixture).unwrap();
+        // The rows are of the first second.
+        runtime.block_on(fixture.advance(1_000)).unwrap();
+        fixture.leave_keys_ahead_of(500);
+        let batch = input_rows(&input_schema(), rows, keys);
+        criterion.bench_function(name, |bench| {
+            bench.iter(|| {
+                let output = runtime.block_on(fixture.step(black_box(&batch))).unwrap();
+                assert_eq!(output[0].num_rows(), rows);
+                black_box(output)
+            });
+        });
+    }
+}
+
 /// Each iteration fires and sets again one timer of every key.
 #[cfg(feature = "benchmark-internals")]
 fn native_operator_timers(criterion: &mut Criterion) {
@@ -632,6 +665,9 @@ fn python_end_to_end(_: &mut Criterion) {}
 fn native_operator_routing(_: &mut Criterion) {}
 
 #[cfg(not(feature = "benchmark-internals"))]
+fn native_operator_keys_ahead(_: &mut Criterion) {}
+
+#[cfg(not(feature = "benchmark-internals"))]
 fn native_operator_timers(_: &mut Criterion) {}
 
 #[cfg(not(feature = "benchmark-internals"))]
@@ -649,6 +685,7 @@ criterion_group!(
     native_batch_end_to_end,
     native_handler_only,
     native_operator_routing,
+    native_operator_keys_ahead,
     native_operator_timers,
     native_operator_timers_before_rows,
     native_operator_expiry,

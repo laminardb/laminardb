@@ -147,6 +147,11 @@ impl NativeProcessBenchmark {
         self.operator.process_with_frontiers(&[], &[frontier]).await
     }
 
+    /// Put the operator at an earlier watermark than its keys, as a move from a node ahead does.
+    pub fn leave_keys_ahead_of(&mut self, watermark_ms: i64) {
+        self.operator.leave_keys_ahead_of(watermark_ms * 1_000);
+    }
+
     /// Capture the metadata and every vnode, as the compute thread does for a checkpoint.
     ///
     /// # Errors
