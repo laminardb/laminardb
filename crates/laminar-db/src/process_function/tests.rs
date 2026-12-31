@@ -4716,7 +4716,8 @@ def handle(call):
         };
         let reached = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                if root.join(marker).exists() {
+                // The file exists before its content does.
+                if std::fs::metadata(root.join(marker)).is_ok_and(|file| file.len() > 0) {
                     return;
                 }
                 if let Some(status) = child.try_wait().unwrap() {
