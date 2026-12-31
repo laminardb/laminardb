@@ -96,6 +96,11 @@ async fn a_process_withdraws_a_change_that_it_cannot_make() {
     let kept = change.authority.topology_withdrawal(&withdrawn).await;
     assert_eq!(kept.unwrap().unwrap().node_id, 2);
 
+    let mut same_id = withdrawn.clone();
+    same_id.admitted_sequence += 1;
+    let other = change.authority.topology_withdrawal(&same_id).await;
+    assert_eq!(other.unwrap(), None);
+
     change.plan.operation_id = Uuid::from_u128(4_711).try_into().unwrap();
     let next = change
         .authority

@@ -14,10 +14,12 @@ use crate::cluster::control::{LocalProcessAuthorityIdentity, ProcessLeaseAuthori
 const MAX_REASON_BYTES: usize = 4 * 1024;
 const REASON_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn withdrawal_path(operation_id: TopologyOperationId) -> OsPath {
+/// The journal forgets finished changes, so another change can get the same operation ID.
+fn withdrawal_path(operation: &TopologyAdmissionStatus) -> OsPath {
     OsPath::from(format!(
-        "control/topology-withdrawals/v1/{}.json",
-        operation_id.get()
+        "control/topology-withdrawals/v1/{}-{}.json",
+        operation.operation_id.get(),
+        operation.admitted_sequence
     ))
 }
 
@@ -72,7 +74,7 @@ impl LeaderLeaseStore {
                     ));
                 }
                 if let Err(error) = self
-                    .store_topology_withdrawal(operation_id, identity.participant.node_id, reason)
+                    .store_topology_withdrawal(operation, identity.participant.node_id, reason)
                     .await
                 {
                     tracing::warn!(operation = %operation_id.get(), %error,
@@ -98,7 +100,7 @@ impl LeaderLeaseStore {
     /// attempt whose append failed.
     async fn store_topology_withdrawal(
         &self,
-        operation_id: TopologyOperationId,
+        operation: &TopologyAdmissionStatus,
         node_id: u64,
         reason: &str,
     ) -> Result<(), TopologyError> {
@@ -110,7 +112,7 @@ impl LeaderLeaseStore {
             .map_err(|error| TopologyError::Invalid(error.to_string()))?;
         self.store
             .put(
-                &withdrawal_path(operation_id),
+                &withdrawal_path(operation),
                 PutPayload::from(Bytes::from(bytes)),
             )
             .await
@@ -135,7 +137,7 @@ impl LeaderLeaseStore {
             return Ok(None);
         }
         tokio::time::timeout(REASON_TIMEOUT, async {
-            let stored = match self.store.get(&withdrawal_path(status.operation_id)).await {
+            let stored = match self.store.get(&withdrawal_path(status)).await {
                 Err(object_store::Error::NotFound { .. }) => return Ok(None),
                 stored => stored.map_err(|error| LeaseError::Io(error.to_string()))?,
             };

@@ -169,6 +169,43 @@ async fn a_target_that_comes_back_in_time_does_not_end_the_change() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_later_change_under_the_same_operation_id_gets_its_own_thirty_seconds() {
+    let mut node = Node::new().await;
+    let first = node.admit(sink_into("missing-topic")).await;
+    node.settle(&first).await;
+
+    let authority = &node.fixture.authority;
+    let leases = &authority.lease_store;
+    let input = leases.topology_preparation_input(first.operation_id).await;
+    let (_, mut plan, target, _) = input.unwrap();
+    let proof = authority.lease.proof();
+    while leases
+        .topology_operation_status(first.operation_id)
+        .await
+        .unwrap()
+        .is_some()
+    {
+        plan.operation_id = uuid::Uuid::new_v4().try_into().unwrap();
+        let admission = leases.admit_topology_plan(&proof, &node.assignments, &plan, &target);
+        let filler = match admission.await {
+            // The admission that finds the journal full makes room and has to be repeated.
+            Err(TopologyError::Contended) => continue,
+            admitted => admitted.unwrap(),
+        };
+        leases
+            .abort_topology_plan(&proof, filler.operation_id, &filler.plan)
+            .await
+            .unwrap();
+    }
+
+    let second = node.admit(sink_into("missing-topic")).await;
+    assert_eq!(second.operation_id, first.operation_id);
+    let (status, elapsed) = node.settle(&second).await;
+    assert_eq!(status.phase, WITHDRAWN);
+    assert!((20..=30).contains(&elapsed), "{elapsed}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_node_that_cannot_judge_a_change_leaves_it_open() {
     let mut node = Node::new().await;
     let admitted = node.admit(sink_into("missing-topic")).await;

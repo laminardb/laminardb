@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use laminar_core::cluster::control::TopologyOperationId;
 use tokio::time::Instant;
 
 use crate::db::PLANNING_TIMEOUT;
@@ -12,16 +11,17 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub(super) struct RefusedChange {
-    pub(super) operation: TopologyOperationId,
+    /// Unlike the operation ID, never used for another change.
+    pub(super) admitted_sequence: u64,
     pub(super) withdraw_at: Instant,
     pub(super) next_check: Instant,
     pause: Duration,
 }
 
 impl RefusedChange {
-    pub(super) fn new(operation: TopologyOperationId, first_check: Instant) -> Self {
+    pub(super) fn new(admitted_sequence: u64, first_check: Instant) -> Self {
         Self {
-            operation,
+            admitted_sequence,
             withdraw_at: first_check + PLANNING_TIMEOUT,
             next_check: first_check,
             pause: FIRST_PAUSE,

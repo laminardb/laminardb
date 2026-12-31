@@ -307,8 +307,8 @@ impl TopologyDriver {
         let started = tokio::time::Instant::now();
         let mut refused = self
             .refused
-            .filter(|refused| refused.operation == operation)
-            .unwrap_or_else(|| RefusedChange::new(operation, started));
+            .filter(|refused| refused.admitted_sequence == status.admitted_sequence)
+            .unwrap_or_else(|| RefusedChange::new(status.admitted_sequence, started));
         if started < refused.next_check {
             return Ok(());
         }

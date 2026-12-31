@@ -63,7 +63,8 @@ impl LaminarDB {
 
     /// [`Self::prepare_cluster_topology_operation`], telling a refusal of this process apart from
     /// an attempt that decided nothing. Targets that have not answered by `check_until` count as
-    /// unusable, but slow steps before the check always leave it [`SHORTEST_CHECK`].
+    /// unusable, but a check that starts late still gets [`SHORTEST_CHECK`], within the 45 seconds of
+    /// the attempt.
     pub(crate) async fn certify_topology_operation(
         &self,
         operation_id: TopologyOperationId,
