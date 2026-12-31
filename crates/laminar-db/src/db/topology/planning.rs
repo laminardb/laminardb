@@ -38,6 +38,8 @@ pub(in crate::db) struct CompiledTopology {
     pub(in crate::db) validation: ClusterTopologyValidation,
     pub(in crate::db) target: CatalogManifest,
     pub(super) catalog: LaminarDB,
+    /// What each source and stream of the target produces.
+    pub(super) schemas: BTreeMap<String, arrow_schema::SchemaRef>,
 }
 
 impl LaminarDB {
@@ -50,8 +52,9 @@ impl LaminarDB {
     /// proving unchanged definitions remain compatible. New managed state starts empty at the cut;
     /// input that can retract an unavailable prefix is rejected. A new source's connector may read
     /// its external schema and start position, and a new sink's its external schema and
-    /// destination, but no source is opened or polled, no sink is opened or published, and no
-    /// authority/checkpoint ID is written.
+    /// destination, where it may write and remove an object to try out its storage. No source is
+    /// opened or polled, no sink is opened or published, no table is created, no schema is
+    /// registered, and no authority/checkpoint ID is written.
     /// A successful response does not authorize SQL submission, restore or target activation.
     ///
     /// One compiler per process, 64 statements/256 KiB input, 256 parent/target object mappings, a 1 MiB
@@ -67,7 +70,7 @@ impl LaminarDB {
     ) -> Result<ClusterTopologyValidation, DbError> {
         self.plan_cluster_topology_change(expected_parent, statements)
             .await
-            .map(|(report, _)| report)
+            .map(|planned| planned.validation)
     }
 
     /// Compile a change and confirm that its new sources and sinks can start. The migration starts
@@ -76,7 +79,7 @@ impl LaminarDB {
         &self,
         expected_parent: TopologyVersion,
         statements: &[String],
-    ) -> Result<(ClusterTopologyValidation, CatalogManifest), DbError> {
+    ) -> Result<CompiledTopology, DbError> {
         let plan = async {
             let compiled = self
                 .compile_cluster_topology_change(expected_parent, statements, None)
@@ -89,20 +92,20 @@ impl LaminarDB {
             {
                 compiled.catalog.initialize_source(source).await?;
             }
-            compiled.check_added_sinks().await?;
-            Ok((compiled.validation, compiled.target))
+            compiled.check_added_sinks(self).await?;
+            Ok(compiled)
         };
         tokio::time::timeout(PLANNING_TIMEOUT, Box::pin(plan))
             .await
             .map_err(|_| TopologyError::PlanningTimedOut)?
     }
 
-    /// `admitted` is the target of an already admitted change, whose committed schemas are reused.
+    /// The schemas in `resolved` are reused instead of being resolved again.
     pub(in crate::db) async fn compile_cluster_topology_change(
         &self,
         expected_parent: TopologyVersion,
         statements: &[String],
-        admitted: Option<&CatalogManifest>,
+        resolved: Option<&CatalogManifest>,
     ) -> Result<CompiledTopology, DbError> {
         validate_request_bounds(statements)?;
         if !self.is_cluster_runtime() {
@@ -117,7 +120,7 @@ impl LaminarDB {
             .map_err(|_| TopologyError::PlanningBusy)?;
         tokio::time::timeout(
             PLANNING_TIMEOUT,
-            Box::pin(self.validate_topology_candidate(expected_parent, statements, admitted)),
+            Box::pin(self.validate_topology_candidate(expected_parent, statements, resolved)),
         )
         .await
         .map_err(|_| TopologyError::PlanningTimedOut)?
@@ -127,7 +130,7 @@ impl LaminarDB {
         &self,
         expected_parent: TopologyVersion,
         statements: &[String],
-        admitted: Option<&CatalogManifest>,
+        resolved: Option<&CatalogManifest>,
     ) -> Result<CompiledTopology, DbError> {
         let active_inventory = {
             let _catalog_read = self.topology_ddl_lock.read().await;
@@ -198,12 +201,11 @@ impl LaminarDB {
         drop(parent_graph);
         let retired = store.retired_topology_generations().await?;
         let target = super::catalog_changes::apply_catalog_changes(
-            &candidate, &parent, statements, &retired, admitted,
+            &candidate, &parent, statements, &retired, resolved,
         )
         .await?;
         let target_identities = candidate.topology_definition_identities().await?;
         let target_graph = candidate.plan_topology_graph().await?;
-        super::catalog_changes::validate_prepared_targets(&candidate, &target)?;
         let objects = describe_catalog(
             &candidate,
             &target,
@@ -263,6 +265,7 @@ impl LaminarDB {
             validation,
             target,
             catalog: candidate,
+            schemas: target_graph.schemas,
         })
     }
 

@@ -632,11 +632,14 @@ async fn test_changelog_target_shared_by_key_refuses_other_unique_constraints() 
 
     let mut shared = PostgresSink::new(Arc::clone(&changelog_schema), config.clone(), None);
     shared.share_destination_by_key(destination_writer(1));
+    let unset = ConnectorConfig::new("postgres-sink");
+    let refused = shared.check_destination(&unset).await;
     let error = shared
-        .open(&ConnectorConfig::new("postgres-sink"))
+        .open(&unset)
         .await
         .expect_err("a constraint spanning keys was admitted on a shared target");
     let message = error.to_string();
+    assert_eq!(refused.expect_err("the check passed").to_string(), message);
     assert!(
         message.contains("written by several cluster nodes") && message.contains("unique_name"),
         "{message}"
@@ -656,6 +659,10 @@ async fn test_changelog_target_shared_by_key_refuses_other_unique_constraints() 
     .expect("record the writer's session bound");
     let mut shared = PostgresSink::new(Arc::clone(&changelog_schema), config, None);
     shared.share_destination_by_key(destination_writer(1));
+    shared
+        .check_destination(&unset)
+        .await
+        .expect("check the shared target");
     shared
         .open(&ConnectorConfig::new("postgres-sink"))
         .await

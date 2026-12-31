@@ -436,6 +436,17 @@ impl SinkConnector for IcebergSink {
         }
     }
 
+    #[cfg(feature = "iceberg-core")]
+    async fn check_destination(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+        self.config = IcebergSinkConfig::from_config(config)?;
+        capabilities::validate_sink(&self.config)?;
+        if config.binds_missing_table() {
+            // `resolve_schema` refused a table that could not be created for this sink.
+            return Ok(());
+        }
+        self.open_target(config).await
+    }
+
     async fn open(&mut self, config: &ConnectorConfig) -> Result<(), ConnectorError> {
         if !config.properties().is_empty() {
             self.config = IcebergSinkConfig::from_config(config)?;

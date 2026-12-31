@@ -312,7 +312,7 @@ Writes a stream to one MongoDB collection: `CREATE SINK users_copy FROM users_hi
 #### Prerequisites
 
 - MongoDB 8.0 or later, for the client-level `bulkWrite`.
-- A standard collection must exist unless `auto.create = 'true'`. A time series collection is created with the configured options when missing; an existing one must have the same options.
+- A standard collection must exist unless `auto.create = 'true'`. A collection that the sink creates has only the index on `_id`, so create it yourself, with its index, for an `upsert` that needs another one. A time series collection is created with the configured options when missing; an existing one must have the same options.
 - A collection validator must be a flat `$jsonSchema` (`bsonType`, `properties`, `required`, `additionalProperties`) that the input provably satisfies; other validators are rejected.
 - `cdc_replay` input must be MongoDB CDC `history` records, with no `_op` or `__weight` column.
 - Input types: `BOOLEAN`, integers up to `BIGINT` (unsigned up to 32 bits), `REAL`, `DOUBLE`, strings, `DECIMAL` (exact, as `NumberDecimal`), `TIMESTAMP` (a BSON date in milliseconds), `DATE` (a BSON date at 00:00 UTC), `BYTEA` (generic binary), arrays, structs and maps with text keys (both as documents), and nulls. `TIME`, `INTERVAL` and unsigned 64-bit integers are rejected, also inside a nested value.

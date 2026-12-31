@@ -381,7 +381,11 @@ async fn delta_factories_separate_readonly_resolution_creation_and_resource_iden
         .await
         .unwrap();
     assert!(binding.value.is_none());
-    assert!(!path.join("_delta_log").exists());
+    let mut missing = config.clone();
+    missing.set_schema_binding(binding.clone()).unwrap();
+    let mut checked = registry.create_sink(&missing, None).unwrap();
+    checked.check_destination(&missing).await.unwrap();
+    assert!(!path.exists());
     let mut sink = registry.create_sink(&config, None).unwrap();
     sink.prepare_schema(&config, &mut binding).await.unwrap();
     assert!(binding.value.is_some());
@@ -408,6 +412,8 @@ async fn delta_factories_separate_readonly_resolution_creation_and_resource_iden
     assert_eq!(lookup.logical, *input());
     let mut committed = config.clone();
     committed.set_schema_binding(binding).unwrap();
+    let mut checked = registry.create_sink(&committed, None).unwrap();
+    checked.check_destination(&committed).await.unwrap();
     let mut read_config = config.clone();
     read_config.set_schema_binding(reader.clone()).unwrap();
     std::fs::rename(&path, dir.path().join("original-table")).unwrap();
@@ -425,7 +431,9 @@ async fn delta_factories_separate_readonly_resolution_creation_and_resource_iden
         reader.value.as_ref().unwrap().identity["table_id"]
     );
     let mut stale_sink = registry.create_sink(&committed, None).unwrap();
-    assert!(stale_sink.open(&committed).await.is_err());
+    let refused = stale_sink.check_destination(&committed).await.unwrap_err();
+    let at_open = stale_sink.open(&committed).await.unwrap_err();
+    assert_eq!(refused.to_string(), at_open.to_string());
     let mut stale_source = registry.create_source(&read_config, None).unwrap();
     assert!(stale_source
         .start(

@@ -309,11 +309,11 @@ fn engine_schema_replaces_programmatic_schema_and_validates_upsert_keys() {
     );
 
     let mut sink = MongoDbSink::new(test_schema(), test_config(), None);
-    sink.apply_connector_config(&config).unwrap();
+    sink.configure(&config).unwrap();
     assert_eq!(sink.schema, engine_schema);
 
     config.set("write.mode.key_fields", "missing");
-    let error = sink.apply_connector_config(&config).unwrap_err();
+    let error = sink.configure(&config).unwrap_err();
     assert!(error.to_string().contains("missing"));
 }
 

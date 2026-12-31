@@ -12,6 +12,7 @@ use laminar_sql::parser::parse_streaming_sql;
 
 use crate::checkpoint_coordinator::{CheckpointCoordinator, CutSinkEpoch};
 
+use super::planning::CompiledTopology;
 use super::{
     DbError, DbState, LaminarDB, TopologyAdmissionStatus, TopologyOperationId, TopologyVersion,
 };
@@ -30,12 +31,39 @@ pub struct ClusterTopologyRequest {
     pub statements: Vec<String>,
 }
 
+/// The operation that an earlier submission of `request` recorded.
+async fn recorded_operation(
+    authority: &LeaderLeaseStore,
+    request: &ClusterTopologyRequest,
+) -> Result<Option<TopologyAdmissionStatus>, DbError> {
+    let recorded = authority.topology_operation_status(request.operation_id);
+    if recorded.await?.is_none() {
+        return Ok(None);
+    }
+    let (operation, plan, _target, descriptor) = authority
+        .topology_preparation_input(request.operation_id)
+        .await?;
+    if plan.protocol_version != TOPOLOGY_SUBMISSION_PROTOCOL_VERSION
+        || plan.expected_parent != request.expected_parent_version
+        || descriptor.statements != request.statements
+    {
+        return Err(TopologyError::Conflict(
+            "operation identity was already bound to another payload".into(),
+        )
+        .into());
+    }
+    Ok(Some(operation))
+}
+
 impl LaminarDB {
     /// Admit an atomic topology candidate and return its durable operation receipt.
     ///
     /// The existing recovery monitor owns all subsequent phases. Cancellation or a lost response
     /// cannot revoke admission. This response does not claim target activation; query status with
     /// the same UUID. Identical retries return the recorded operation before compiling again.
+    /// Once the whole candidate is accepted, the leader creates the tables that its new sinks still
+    /// lack and may create. A candidate that is not admitted after that leaves them empty, for a
+    /// retry to use.
     /// A follower forwards at most once to the durable leader within the same 45 second budget.
     ///
     /// # Errors
@@ -89,23 +117,7 @@ impl LaminarDB {
                 }
                 // Lookup precedes running/parent/compiler gates. The original terminal result remains
                 // available after the cluster has moved to a later topology or is recovering.
-                if authority
-                    .topology_operation_status(request.operation_id)
-                    .await?
-                    .is_some()
-                {
-                    let (operation, plan, _target, descriptor) = authority
-                        .topology_preparation_input(request.operation_id)
-                        .await?;
-                    if plan.protocol_version != TOPOLOGY_SUBMISSION_PROTOCOL_VERSION
-                        || plan.expected_parent != request.expected_parent_version
-                        || descriptor.statements != request.statements
-                    {
-                        return Err(TopologyError::Conflict(
-                            "operation identity was already bound to another payload".into(),
-                        )
-                        .into());
-                    }
+                if let Some(operation) = recorded_operation(&authority, request).await? {
                     return Ok(operation);
                 }
                 if let Some(address) = self
@@ -136,11 +148,16 @@ impl LaminarDB {
                 let proof = controller
                     .capture_leader_proof()
                     .ok_or(TopologyError::Fenced)?;
-                let (descriptor, target) = Box::pin(self.plan_cluster_topology_change(
+                let planned = Box::pin(self.plan_cluster_topology_change(
                     request.expected_parent_version,
                     &request.statements,
                 ))
                 .await?;
+                let CompiledTopology {
+                    validation: descriptor,
+                    target,
+                    ..
+                } = Box::pin(self.prepare_added_sinks(planned, &controller, &proof)).await?;
                 let assignments = controller.snapshot_store().ok_or_else(|| {
                     TopologyError::Protocol(
                         "submission requires the configured assignment authority".into(),

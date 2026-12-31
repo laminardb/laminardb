@@ -5,8 +5,6 @@ use std::sync::Arc;
 use laminar_connectors::config::ConnectorConfig;
 use laminar_connectors::connector::SinkConnector;
 use laminar_connectors::schema::resolution::validate_prepared_writer;
-#[cfg(feature = "cluster")]
-use laminar_connectors::schema::resolution::SchemaPreparation;
 use laminar_core::schema_binding::{SchemaBinding, SchemaDirection};
 use laminar_sql::parser::{CreateSinkStatement, CreateSourceStatement, SinkFrom};
 use laminar_sql::translator::streaming_ddl::{self, ColumnDefinition, SourceDefinition};
@@ -146,8 +144,7 @@ impl LaminarDB {
         Ok((definition, Some(binding)))
     }
 
-    /// The writer schema that a migration commits for a sink it adds or replaces, or `None` for one
-    /// that writes to a table, which a running cluster cannot add.
+    /// The writer schema that a migration commits for a sink it adds or replaces.
     #[cfg(feature = "cluster")]
     pub(crate) async fn resolve_migrated_sink(
         &self,
@@ -162,17 +159,30 @@ impl LaminarDB {
         let Some(resolved) = resolved else {
             return Ok(None);
         };
-        let connector = resolution_config(&resolved)?;
-        let writes_table = self
-            .connector_registry
-            .sink_info(connector.connector_type())
-            .is_some_and(|info| {
-                info.schema_capabilities.preparation == SchemaPreparation::ExplicitTableCreation
-            });
-        if writes_table {
-            return Ok(None);
-        }
         self.resolve_sink_binding(create, &resolved).await.map(Some)
+    }
+
+    /// Create the table of a registered sink, or register its schema, as far as the sink's options
+    /// allow it, and bind the sink to what is there now.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn prepare_registered_sink(
+        &self,
+        registration: &crate::connector_manager::SinkRegistration,
+    ) -> Result<(), DbError> {
+        let Some(resolved) = &registration.schema_binding else {
+            return Ok(());
+        };
+        let config = crate::connector_manager::build_sink_input_config(
+            registration,
+            self.config.delivery_guarantee,
+            &resolved.logical,
+        )?;
+        let name = &registration.name;
+        let mut sink = self.connector_registry.create_sink(&config, None)?;
+        let binding = prepare_writer(sink.as_mut(), name, &config, resolved.clone()).await?;
+        self.connector_manager
+            .lock()
+            .set_schema_binding(name, binding)
     }
 
     pub(super) async fn resolve_sink_binding(

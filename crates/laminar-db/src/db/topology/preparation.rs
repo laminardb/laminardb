@@ -34,7 +34,7 @@ impl LaminarDB {
             if compiled.validation != descriptor {
                 return Err(TopologyError::Conflict("this process compiled a divergent candidate; check binary, config, catalog and connector versions".into()).into());
             }
-            compiled.check_added_sinks().await?;
+            compiled.check_prepared_sinks(self).await?;
             self.ensure_topology_preparation_available()?;
             let status = controller.certify_topology_candidate(operation_id, &operation.plan, before, &compiled.validation).await?;
             self.ensure_topology_preparation_available()?;

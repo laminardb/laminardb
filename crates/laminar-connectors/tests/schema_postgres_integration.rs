@@ -5,12 +5,14 @@
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use laminar_connectors::config::ConnectorConfig;
+use laminar_connectors::config::{encode_arrow_schema_ipc, ConnectorConfig};
 use laminar_connectors::connector::SinkConnector;
+use laminar_connectors::error::ConnectorError;
 use laminar_connectors::postgres::{
-    PostgresReferenceTableSource, PostgresSink, PostgresSinkConfig, SslMode,
+    register_postgres_sink, PostgresReferenceTableSource, PostgresSink, PostgresSinkConfig, SslMode,
 };
 use laminar_connectors::reference::ReferenceTableSource;
+use laminar_connectors::registry::ConnectorRegistry;
 use laminar_connectors::schema::resolution::SchemaOrigin;
 use std::sync::Arc;
 use tokio_postgres::{Client, NoTls};
@@ -22,6 +24,11 @@ async fn connection() -> Client {
         connection.await.unwrap();
     });
     client
+}
+
+fn test_database() -> tokio_postgres::Config {
+    let uri = std::env::var("LAMINAR_SCHEMA_TEST_PG").unwrap();
+    uri.parse().unwrap()
 }
 
 fn reference_config(table: &str) -> ConnectorConfig {
@@ -36,10 +43,7 @@ fn reference_config(table: &str) -> ConnectorConfig {
 }
 
 fn sink(table: &str) -> PostgresSink {
-    let pg: tokio_postgres::Config = std::env::var("LAMINAR_SCHEMA_TEST_PG")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let pg = test_database();
     let mut config = PostgresSinkConfig::new("127.0.0.1", pg.get_dbname().unwrap(), table);
     config.port = pg.get_ports()[0];
     config.username = pg.get_user().unwrap().into();
@@ -58,13 +62,9 @@ fn input_schema() -> Arc<Schema> {
 #[tokio::test]
 #[ignore = "requires LAMINAR_SCHEMA_TEST_PG with wal_level=logical"]
 async fn registered_source_resolution_binds_declared_columns_without_a_slot() {
-    use laminar_connectors::registry::ConnectorRegistry;
     let client = connection().await;
     client.batch_execute("DROP PUBLICATION IF EXISTS schema_contract_publication; DROP TABLE IF EXISTS schema_contract_cdc; CREATE TABLE schema_contract_cdc (id bigint PRIMARY KEY, label text, undeclared integer); ALTER TABLE schema_contract_cdc REPLICA IDENTITY FULL; CREATE PUBLICATION schema_contract_publication FOR TABLE schema_contract_cdc").await.unwrap();
-    let pg: tokio_postgres::Config = std::env::var("LAMINAR_SCHEMA_TEST_PG")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let pg = test_database();
     let mut config = ConnectorConfig::new("postgres-cdc");
     config.set("host", "127.0.0.1");
     config.set("port", pg.get_ports()[0].to_string());
@@ -152,10 +152,7 @@ async fn empty_reference_uses_metadata_and_pins_native_identity() {
     assert_eq!(binding.logical.field(0).name(), "id");
     assert!(!binding.logical.field(0).is_nullable());
     let bytes = String::from_utf8(binding.canonical_bytes().unwrap()).unwrap();
-    let pg: tokio_postgres::Config = std::env::var("LAMINAR_SCHEMA_TEST_PG")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let pg = test_database();
     assert!(!bytes.contains(std::str::from_utf8(pg.get_password().unwrap()).unwrap()));
     let mut committed = config;
     committed.set_schema_binding(binding.clone()).unwrap();
@@ -199,6 +196,66 @@ async fn named_copy_applies_database_defaults_and_generated_columns() {
         .batch_execute("DROP TABLE schema_writer_defaults")
         .await
         .unwrap();
+}
+
+/// A topology change commits the binding of a table, and the check before it has to find that the
+/// table is another one by now, or no longer takes the rows.
+#[tokio::test]
+#[ignore = "requires LAMINAR_SCHEMA_TEST_PG"]
+async fn the_check_of_a_bound_sink_refuses_a_replaced_or_changed_table() {
+    let create = "DROP TABLE IF EXISTS schema_checked; \
+                  CREATE TABLE schema_checked (id bigint PRIMARY KEY, label text NOT NULL)";
+    let client = connection().await;
+    client.batch_execute(create).await.unwrap();
+    let pg = test_database();
+    let mut config = ConnectorConfig::new("postgres-sink");
+    for (key, value) in [
+        ("hostname", "127.0.0.1".into()),
+        ("port", pg.get_ports()[0].to_string()),
+        ("database", pg.get_dbname().unwrap().into()),
+        ("username", pg.get_user().unwrap().into()),
+        (
+            "password",
+            String::from_utf8(pg.get_password().unwrap().to_vec()).unwrap(),
+        ),
+        ("ssl.mode", "disable".into()),
+        ("table.name", "schema_checked".into()),
+        ("write.mode", "upsert".into()),
+        ("primary.key", "id".into()),
+        ("_arrow_schema", encode_arrow_schema_ipc(&input_schema())),
+    ] {
+        config.set(key, value);
+    }
+    let registry = ConnectorRegistry::new();
+    register_postgres_sink(&registry).unwrap();
+    let checked = async |config: &ConnectorConfig| {
+        let mut sink = registry.create_sink(config, None).unwrap();
+        let checked = sink.check_destination(config).await;
+        let opened = sink.open(config).await;
+        let message =
+            |result: Result<(), ConnectorError>| result.map_err(|error| error.to_string());
+        let (checked, opened) = (message(checked), message(opened));
+        assert_eq!(checked, opened);
+        checked
+    };
+    let resolved = registry.resolve_sink_schema(&config, input_schema()).await;
+    let binding = resolved.unwrap();
+    config.set_schema_binding(binding).unwrap();
+    checked(&config).await.unwrap();
+
+    for (change, refusal) in [
+        (create, "PostgreSQL target was replaced"),
+        (
+            "ALTER TABLE schema_checked DROP CONSTRAINT schema_checked_pkey",
+            "upsert keys do not identify",
+        ),
+        ("ALTER TABLE schema_checked DROP COLUMN label", "label"),
+        ("DROP TABLE schema_checked", "PostgreSQL target is absent"),
+    ] {
+        client.batch_execute(change).await.unwrap();
+        let refused = checked(&config).await.unwrap_err();
+        assert!(refused.contains(refusal), "{change}: {refused}");
+    }
 }
 
 #[tokio::test]

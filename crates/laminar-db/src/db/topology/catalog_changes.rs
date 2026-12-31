@@ -148,16 +148,16 @@ fn validate_recreation(
     Err(TopologyError::Unsupported(refusal).into())
 }
 
-/// Apply a definition under the schema its admitted migration committed, and return that schema.
-/// While the migration is still being planned, the connector resolves it.
+/// Apply a definition under its schema in `resolved`, and return that schema. Without `resolved` the
+/// connector resolves it.
 async fn apply_migrated_definition(
     candidate: &LaminarDB,
     sql: &str,
     statement: &StreamingStatement,
     name: &str,
-    admitted: Option<&CatalogManifest>,
+    resolved: Option<&CatalogManifest>,
 ) -> Result<Option<SchemaBinding>, DbError> {
-    let binding = match (admitted, statement) {
+    let binding = match (resolved, statement) {
         (Some(target), _) => target
             .entries
             .iter()
@@ -168,7 +168,9 @@ async fn apply_migrated_definition(
             Box::pin(prepared).await?.map(|(_, binding)| binding)
         }
         (None, StreamingStatement::CreateSink(create)) => {
-            Box::pin(candidate.resolve_migrated_sink(create)).await?
+            Box::pin(candidate.resolve_migrated_sink(create))
+                .await
+                .map_err(|error| TopologyError::Unsupported(error.to_string()))?
         }
         (None, _) => None,
     };
@@ -187,7 +189,7 @@ pub(super) async fn apply_catalog_changes(
     parent: &CatalogManifest,
     statements: &[String],
     retired_generations: &BTreeMap<String, u64>,
-    admitted: Option<&CatalogManifest>,
+    resolved: Option<&CatalogManifest>,
 ) -> Result<CatalogManifest, DbError> {
     let mut entries = parent.entries.clone();
     let mut changed = BTreeSet::new();
@@ -243,7 +245,7 @@ pub(super) async fn apply_catalog_changes(
             // including every dependent's unchanged contract, before any admission can occur.
             candidate.rollback_catalog_create(&name, kind, "isolated topology replacement")?;
             entries[index].schema_binding =
-                apply_migrated_definition(candidate, sql, &statement, &name, admitted).await?;
+                apply_migrated_definition(candidate, sql, &statement, &name, resolved).await?;
             entries[index].ddl = create_definition(sql, &statement)?;
         } else {
             changed.insert(name.clone());
@@ -269,7 +271,7 @@ pub(super) async fn apply_catalog_changes(
                 .into());
             }
             let schema_binding =
-                apply_migrated_definition(candidate, sql, &statement, &name, admitted).await?;
+                apply_migrated_definition(candidate, sql, &statement, &name, resolved).await?;
             entries.push(laminar_core::cluster::control::CatalogManifestEntry {
                 schema_binding,
                 canonical_name: name,
@@ -445,44 +447,4 @@ impl LaminarDB {
         }
         Ok(())
     }
-}
-
-pub(super) fn validate_prepared_targets(
-    candidate: &LaminarDB,
-    target: &CatalogManifest,
-) -> Result<(), DbError> {
-    use laminar_connectors::schema::resolution::SchemaPreparation;
-    for entry in &target.entries {
-        if entry.kind != CatalogObjectKind::Sink {
-            continue;
-        }
-        let Some(binding) = &entry.schema_binding else {
-            continue;
-        };
-        let Some(info) = candidate.connector_registry.sink_info(&binding.connector) else {
-            continue;
-        };
-        let refusal = match info.schema_capabilities.preparation {
-            SchemaPreparation::ExplicitTableCreation if binding.value.is_none() => {
-                "writes to a table, which a running cluster cannot add; declare it before the \
-                 cluster first starts"
-            }
-            SchemaPreparation::ExplicitRegistration
-                if binding
-                    .value
-                    .as_ref()
-                    .is_some_and(|native| !native.identity.contains_key("id")) =>
-            {
-                "registers its own schema, which a running cluster does not do; register the \
-                 schema first and turn automatic registration off"
-            }
-            _ => continue,
-        };
-        return Err(TopologyError::Unsupported(format!(
-            "sink '{}' {refusal}",
-            entry.canonical_name
-        ))
-        .into());
-    }
-    Ok(())
 }

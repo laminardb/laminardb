@@ -182,9 +182,16 @@ pub trait SinkConnector: Send {
         Ok(())
     }
 
-    /// Check that the destination accepts this sink, without changing it. A running cluster calls
-    /// it before it commits a topology change that adds the sink, because a destination that
-    /// [`open`](Self::open) refuses after that stops the pipeline.
+    /// Check that the destination accepts this sink, which [`open`](Self::open) is to get with the
+    /// same `config`. A running cluster calls it before it commits a topology change that adds the
+    /// sink, because a refusal by `open` after that stops the pipeline.
+    ///
+    /// `config` holds the binding of the sink's table. A binding without a `value` stands for a
+    /// table that [`prepare_schema`](Self::prepare_schema) is still to create: refuse the sink here
+    /// if it could not write to that table either, so that none is created for it.
+    ///
+    /// Creates nothing that the sink writes to. A connector that has to try out a capability of
+    /// its storage removes what it wrote for that.
     ///
     /// The default checks nothing.
     async fn check_destination(&mut self, _config: &ConnectorConfig) -> Result<(), ConnectorError> {
