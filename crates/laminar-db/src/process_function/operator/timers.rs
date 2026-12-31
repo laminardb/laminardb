@@ -100,6 +100,7 @@ impl ProcessFunctionOperator {
         self.timers_of(clock)
             .take_while(|timer| timer.at_us <= due_by_us)
             .filter(|timer| keys.insert(timer.key.as_slice()))
+            // PERF: before the next filter, or each step of a catch-up looks through all blocked keys.
             .take(limit)
             .filter(|timer| match clock {
                 TimerClock::EventTime => !self.has_rows_before(timer),
@@ -222,7 +223,7 @@ impl ProcessFunctionOperator {
                     break;
                 }
                 callbacks_left -= timers.len();
-                let open = self.open_timers(clock, timers)?;
+                let open = self.open_timers(clock, timers, self.step_time_us)?;
                 self.run_native(open, output)?;
             }
         }

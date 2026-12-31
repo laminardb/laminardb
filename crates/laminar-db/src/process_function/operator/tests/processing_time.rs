@@ -227,6 +227,34 @@ async fn a_timer_that_catches_up_does_not_take_the_turn_of_another() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_sees_the_time_by_which_the_timers_before_it_were_due() {
+    let timers = |activation: &Activation| match (&activation.timer, activation.state) {
+        (None, None) => vec![set("retry", 100), set("report", 200)],
+        (None, Some(_)) => vec![set("tick", activation.processing_time_us.unwrap())],
+        (Some(_), _) => vec![],
+    };
+    let binding = of_both_clocks(ProcessFunctionLimits::default());
+    for (mut subject, clock) in each_at(binding, timers, 0).await {
+        subject.deliver(vec![row("a", 0)], 0).await.unwrap();
+        clock.store(150, Ordering::Relaxed);
+        let rows = vec![row("a", 0)];
+        let mut output = subject.step(rows, active(0)).await.unwrap();
+        // The report comes due while a worker still handles the retry.
+        clock.store(250, Ordering::Relaxed);
+        output.extend(subject.settle(0).await);
+        output.extend(subject.settle(1).await);
+        let kinds = counted(&output).into_iter().map(|row| (row.1, row.3));
+        let expected = [("retry", 0), ("row", 0), ("report", 0), ("tick", 150)];
+        assert_eq!(
+            kinds.collect::<Vec<_>>(),
+            expected.map(|(kind, at_us)| (kind.into(), at_us)),
+            "{}",
+            subject.runtime
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_that_waited_keeps_its_key_from_expiring() {
     let first_row_sets_timers = |activation: &Activation| match activation.state {
         None => vec![set("tick", 5_000), set("report", 1)],

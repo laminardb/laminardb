@@ -243,7 +243,8 @@ it. A key has at most one timer of each name. The name decides the clock:
 - The due timers of a key fire before its next row, so a row cannot put one off by setting it again. One
   by the wall clock that a callback sets to a time that has passed too can fire after that row. A row
   that a checkpoint kept waiting for a timer by event time can go before those by the wall clock.
-- Of the due timers of a key, those by event time go first, and can cancel one by the wall clock.
+- Of the due timers of a key, those by event time go first, and can cancel one by the wall clock. While
+  many timers by event time catch up, those by the wall clock can be later than usual.
 - A due timer by the wall clock holds back no rows, no watermark and no checkpoint while its key has no
   new row. Timers that came due while the pipeline was stopped fire soon after it starts. None fires
   before the function has its first watermark.
@@ -507,7 +508,7 @@ The database refuses to start when the stored state is above the new limits, or 
 has a name that is no longer declared, or is now declared for the other clock. To retire a periodic
 timer, first deploy a version that declares it but no longer sets it, and remove the name once the
 last one has fired. Keys that were saved without a `state_ttl` count from the watermark of that
-checkpoint.
+checkpoint, or from the function's first watermark if there was none yet.
 
 Imported modules and installed packages are not part of the digest. Pin them in the image or the
 virtual environment that the worker runs in.

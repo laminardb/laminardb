@@ -110,6 +110,7 @@ class ManifestTests(unittest.TestCase):
             ({"timer_names": ("flush",)}, "no on_timers"),
             ({"processing_time_timer_names": ("retry",)}, "no on_timers"),
             ({"state_ttl": timedelta()}, "state_ttl must be positive"),
+            ({"state_ttl": timedelta(microseconds=2**63)}, "fit into 64 bits of microseconds"),
             ({"record_error_policy": "ignore"}, "'fail', 'skip' or 'dead_letter'"),
             ({"late_row_policy": "skip"}, "'drop' or 'dead_letter'"),
             ({"late_row_policy": "dead_letter", "input_schema": with_letter_column}, "dead letters: column names"),

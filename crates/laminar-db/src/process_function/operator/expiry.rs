@@ -49,12 +49,18 @@ pub(super) struct ExpiryCheck {
     pub(super) key: Vec<u8>,
 }
 
+/// Whether an event time is at least the TTL after the latest row of a key. The time of the expiry can
+/// be past the last timestamp, so this compares the distance.
+pub(super) fn is_past_ttl(latest_row_us: i64, by_us: i64, ttl_us: i64) -> bool {
+    by_us.saturating_sub(latest_row_us) >= ttl_us
+}
+
 impl KeyState {
     /// Whether the key expires by an event time. Its event-time timers until the expiry go first.
     fn has_expired(&self, by_us: i64, ttl_us: i64) -> bool {
         self.expiry.is_some_and(|expiry| {
-            let expires_us = expiry.expires_us(ttl_us);
-            expires_us <= by_us && !has_event_timer_by(&self.timers, expires_us)
+            is_past_ttl(expiry.latest_row_us, by_us, ttl_us)
+                && !has_event_timer_by(&self.timers, expiry.expires_us(ttl_us))
         })
     }
 }
@@ -104,7 +110,25 @@ impl ProcessFunctionOperator {
         } else if let Some(expiry) = &mut state.expiry {
             let expires_us = expiry.expires_us(ttl_us);
             expiry.check_us = expires_us.max(watermark_us.saturating_add(1));
-            self.expiry_checks.insert(expiry.check(open.key));
+            // No watermark comes after the last timestamp, and a check that stays due would never end.
+            if expiry.check_us > watermark_us {
+                self.expiry_checks.insert(expiry.check(open.key));
+            }
+        }
+    }
+
+    /// Start the TTL of the keys without one, at the first watermark. They come from a checkpoint that
+    /// had neither a TTL nor a watermark.
+    pub(super) fn start_missing_ttls(&mut self) {
+        let Some(ttl_us) = self.state_ttl_us else {
+            return;
+        };
+        for (key, state) in self.vnodes.iter_mut().flat_map(|keys| &mut keys.state) {
+            if state.expiry.is_none() {
+                let expiry = KeyExpiry::new(self.watermark_us, ttl_us);
+                state.expiry = Some(expiry);
+                self.expiry_checks.insert(expiry.check(key.clone()));
+            }
         }
     }
 

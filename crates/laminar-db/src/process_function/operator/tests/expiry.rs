@@ -163,6 +163,49 @@ async fn a_restart_keeps_the_expiry_and_a_new_ttl_starts_at_the_checkpoint() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_ttl_starts_at_the_first_watermark_if_the_checkpoint_has_none() {
+    let with_ttl = expiring(ProcessFunctionLimits::default());
+    let without_ttl = ProcessFunctionDescriptor {
+        state_ttl: None,
+        ..with_ttl.clone()
+    };
+    let handler = Arc::new(Counting(|_| vec![]));
+    let restored = Subject::each_with(with_ttl, handler.clone()).await;
+    let subjects = Subject::each_with(without_ttl, handler).await;
+    for (mut subject, mut restored) in subjects.into_iter().zip(restored) {
+        let rows = rows_ms(&[("a", 6), ("b", 6)]);
+        subject.deliver_before_watermark(rows).await;
+        restored.restore(&mut subject);
+        restored
+            .deliver_before_watermark(rows_ms(&[("b", 7)]))
+            .await;
+        for (watermark_ms, key_count) in [(5, 2), (14, 2), (15, 1), (17, 0)] {
+            restored.settle(watermark_ms).await;
+            assert_eq!(restored.operator.key_count, key_count, "at {watermark_ms}");
+            assert_consistent(&restored);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_with_a_row_at_the_last_time_never_expires() {
+    // More than half of the limit is in use, so a step goes on until no check is due.
+    let binding = expiring(ProcessFunctionLimits {
+        max_keys: 1,
+        ..ProcessFunctionLimits::default()
+    });
+    for mut subject in Subject::each_with(binding, Arc::new(Counting(|_| vec![]))).await {
+        let row = ("a", 0, i64::MAX);
+        let output = subject.deliver(vec![input_batch(&[row, row])], 0).await;
+        assert_eq!(counts_of(&counts(&output.unwrap()), "a").len(), 2);
+        subject.settle(i64::MAX).await;
+        let output = subject.deliver(vec![input_batch(&[row])], i64::MAX).await;
+        let count = counted(&output.unwrap())[0].2;
+        assert_eq!(count, 3, "{}", subject.runtime);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keys_that_expire_make_room_for_new_ones() {
     let limits = ProcessFunctionLimits {
         max_keys: 100,

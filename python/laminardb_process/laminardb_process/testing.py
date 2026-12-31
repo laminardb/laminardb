@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import timedelta
 from typing import Any
 
@@ -54,8 +54,7 @@ class ProcessHarness:
         _check_rows("input", rows, contract.input_schema)
         output: list[pa.RecordBatch] = []
         for step in _slices(self._on_time(rows), limits.max_input_rows):
-            for batch in self._calls_of(step):
-                output += self._call_rows(batch)
+            output += self._call_step(step)
             output += self._fire_due_timers()
         return pa.Table.from_batches(output, contract.output_schema)
 
@@ -97,14 +96,16 @@ class ProcessHarness:
             self._write_dead_letters("late_row", late_rows, messages=absent, timers=absent)
         return rows.filter(pc.invert(is_late))
 
-    def _calls_of(self, rows: pa.RecordBatch) -> Iterator[pa.RecordBatch]:
-        """Split the rows of a step into calls. A row whose key has expired starts it anew, and one that would
-        find the state of an earlier row of its call expired goes into the next call."""
+    def _call_step(self, rows: pa.RecordBatch) -> Iterator[pa.RecordBatch]:
+        """Call the function with the rows of a step, each time after the due processing-time timers of their
+        keys. A row whose key has expired starts it anew, and one that would find the state of an earlier row of
+        its call expired goes into the next call."""
         keys = rows.column(self._contract.key_columns[0]).to_pylist()
         times = _times(rows, self._contract.event_time_column)
         start = 0
         while start < rows.num_rows:
             end = min(start + self._contract.limits.max_batch_rows, rows.num_rows)
+            yield from self._fire_timers_before_rows(dict.fromkeys(keys[start:end]))
             latest_of_call: dict[str, int] = {}
             for row in range(start, end):
                 key, at_us = keys[row], times[row]
@@ -114,7 +115,7 @@ class ProcessHarness:
                     end = row
                     break
                 latest_of_call[key] = max(at_us, latest_of_call.get(key, self._latest_rows.get(key, at_us)))
-            yield rows.slice(start, end - start)
+            yield from self._call_rows(rows.slice(start, end - start))
             start = end
 
     def _expires_at(self, latest_row_us: int) -> float:
@@ -152,13 +153,38 @@ class ProcessHarness:
 
     def _fire_due_timers(self) -> Iterator[pa.RecordBatch]:
         while due := self._next_timers():
-            times, keys, names = zip(*due)
-            is_event_time = names[0] in self._contract.timer_names
-            call = DueTimers(
-                pa.array(keys, pa.utf8()), pa.array(names, pa.utf8()), pa.array(times, pa.timestamp("us")),
-                self._state_of(keys), self._processing_time(), None if is_event_time else self.watermark_us)
-            changes = self._function(call)
-            yield from self._apply(changes, self._timer_records(call), fired=call)
+            yield from self._call_timers(due)
+
+    def _fire_timers_before_rows(self, keys: Iterable[str]) -> Iterator[pa.RecordBatch]:
+        """Fire each due processing-time timer of these keys once, so that their rows cannot put it off."""
+        if self.watermark_us is None:
+            return
+        due_of_keys: list[list[tuple[int, str, str]]] = []
+        for key in keys:
+            self._expire(key, self.watermark_us)
+            due_of_keys.append(sorted(
+                (at_us, key, name) for name, at_us in self._timers.get(key, {}).items()
+                if name in self._contract.processing_time_timer_names and at_us <= self.clock_us))
+        while True:
+            first_of_keys = []
+            for due in due_of_keys:
+                while due:
+                    at_us, key, name = timer = due.pop(0)
+                    # A callback may have changed the key's others.
+                    if self._timers.get(key, {}).get(name) == at_us:
+                        first_of_keys.append(timer)
+                        break
+            if not first_of_keys:
+                return
+            yield from self._call_timers(first_of_keys)
+
+    def _call_timers(self, due: list[tuple[int, str, str]]) -> list[pa.RecordBatch]:
+        times, keys, names = zip(*due)
+        is_event_time = names[0] in self._contract.timer_names
+        call = DueTimers(
+            pa.array(keys, pa.utf8()), pa.array(names, pa.utf8()), pa.array(times, pa.timestamp("us")),
+            self._state_of(keys), self._processing_time(), None if is_event_time else self.watermark_us)
+        return self._apply(self._function(call), self._timer_records(call), fired=call)
 
     def _processing_time(self) -> int | None:
         return self.clock_us if self._contract.processing_time_timer_names else None

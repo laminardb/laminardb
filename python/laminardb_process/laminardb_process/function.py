@@ -139,8 +139,8 @@ def check_contract(function: type[ProcessFunction]) -> None:
         raise ValueError("added_state_columns must name the last columns of state_schema in their order, "
                          "and not all of them")
     _check_timers(function)
-    if function.state_ttl is not None and function.state_ttl <= timedelta():
-        raise ValueError("state_ttl must be positive")
+    if function.state_ttl is not None and not 0 < function.state_ttl // timedelta(microseconds=1) < 2**63:
+        raise ValueError("state_ttl must be positive and fit into 64 bits of microseconds")
     if function.record_error_policy not in ("fail", "skip", "dead_letter"):
         raise ValueError("record_error_policy must be 'fail', 'skip' or 'dead_letter'")
     if function.late_row_policy not in ("drop", "dead_letter"):

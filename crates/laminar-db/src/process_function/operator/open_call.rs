@@ -8,6 +8,7 @@ use arrow::buffer::ScalarBuffer;
 use arrow::row::Rows;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
+use super::expiry::is_past_ttl;
 use super::timers::{DueTimer, TimerClock};
 use super::ProcessFunctionOperator;
 use crate::error::DbError;
@@ -59,8 +60,16 @@ impl OpenCall {
 #[derive(Default)]
 pub(super) struct RowsProgress {
     next_row: usize,
-    /// The due timers that go before the next rows. `None` until they are looked up.
-    timers: Option<Vec<DueTimer>>,
+    /// `None` until it is looked up for the next rows.
+    due_before: Option<DueBeforeRows>,
+}
+
+/// The due timers that go before the next rows.
+struct DueBeforeRows {
+    timers: Vec<DueTimer>,
+    /// The clock that they were due by. The calls for them and the rows get it too: by a later one,
+    /// more timers could be due before the rows.
+    now_us: Option<i64>,
 }
 
 impl RowsProgress {
@@ -80,22 +89,29 @@ impl ProcessFunctionOperator {
         let start = progress.next_row;
         let end = start.saturating_add(self.descriptor.limits.max_batch_rows);
         let rows = start..end.min(step.rows.num_rows());
-        let timers = progress
-            .timers
-            .get_or_insert_with(|| self.due_timers_before(step, rows.clone()));
-        let first_of_keys = self.take_first_of_keys(timers);
+        let due_before = progress.due_before.get_or_insert_with(|| DueBeforeRows {
+            timers: self.due_timers_before(step, rows.clone()),
+            now_us: self.step_time_us,
+        });
+        let now_us = due_before.now_us;
+        let first_of_keys = self.take_first_of_keys(&mut due_before.timers);
         if !first_of_keys.is_empty() {
-            return self.open_timers(TimerClock::ProcessingTime, first_of_keys);
+            return self.open_timers(TimerClock::ProcessingTime, first_of_keys, now_us);
         }
-        let open = self.open_rows(step, rows)?;
+        let open = self.open_rows(step, rows, now_us)?;
         progress.next_row += open.activation_count();
-        progress.timers = None;
+        progress.due_before = None;
         Ok(open)
     }
 
     /// Open a call for `rows`. It ends before a row that would find the state of an earlier row of the
     /// call expired.
-    fn open_rows(&mut self, step: &StepRows, rows: Range<usize>) -> Result<OpenCall, DbError> {
+    fn open_rows(
+        &mut self,
+        step: &StepRows,
+        rows: Range<usize>,
+        now_us: Option<i64>,
+    ) -> Result<OpenCall, DbError> {
         let Range { start, end } = rows;
         // Room for a call of many keys. One with few keys but many rows should not pay for its rows.
         let expected_keys = (end - start).min(64);
@@ -120,7 +136,7 @@ impl ProcessFunctionOperator {
             };
             if let Some(ttl_us) = self.state_ttl_us {
                 let latest_us = &mut latest_rows[index as usize];
-                if at_us >= latest_us.saturating_add(ttl_us) {
+                if is_past_ttl(*latest_us, at_us, ttl_us) {
                     break;
                 }
                 *latest_us = at_us.max(*latest_us);
@@ -140,7 +156,7 @@ impl ProcessFunctionOperator {
                 rows,
                 key_indices,
                 state,
-                processing_time_us: self.step_time_us,
+                processing_time_us: now_us,
             }),
             keys,
             latest_rows,
@@ -155,6 +171,7 @@ impl ProcessFunctionOperator {
         &self,
         clock: TimerClock,
         timers: Vec<DueTimer>,
+        now_us: Option<i64>,
     ) -> Result<OpenCall, DbError> {
         let names = StringArray::from_iter_values(timers.iter().map(|timer| &timer.name));
         let firing_times = timers
@@ -182,7 +199,7 @@ impl ProcessFunctionOperator {
             names,
             times: TimestampMicrosecondArray::new(firing_times, None),
             state,
-            processing_time_us: self.step_time_us,
+            processing_time_us: now_us,
             watermark_us: (clock == TimerClock::ProcessingTime).then_some(self.watermark_us),
         };
         Ok(OpenCall {

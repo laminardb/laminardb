@@ -575,8 +575,13 @@ impl ProcessFunctionOperator {
     }
 
     pub(super) fn advance_watermark(&mut self, frontier: InputFrontier) {
-        if let Some(watermark_ms) = frontier.watermark {
-            self.watermark_us = self.watermark_us.max(watermark_ms.saturating_mul(1_000));
+        let Some(watermark_ms) = frontier.watermark else {
+            return;
+        };
+        let had_watermark = self.watermark_us != i64::MIN;
+        self.watermark_us = self.watermark_us.max(watermark_ms.saturating_mul(1_000));
+        if !had_watermark {
+            self.start_missing_ttls();
         }
     }
 }

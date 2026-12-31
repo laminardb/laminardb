@@ -176,7 +176,8 @@ impl ProcessFunctionOperator {
             if !has_state {
                 continue;
             }
-            // Without a time in the checkpoint, the function had no TTL. Its keys then start one now.
+            // Without a time in the checkpoint, the function had no TTL. Its keys then start one at the
+            // watermark, or at the first one that comes.
             let latest_row_us =
                 latest_row_us.or((watermark_us != i64::MIN).then_some(watermark_us));
             if let (Some(ttl_us), Some(latest_row_us)) = (self.state_ttl_us, latest_row_us) {

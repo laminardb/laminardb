@@ -184,7 +184,7 @@ impl RemoteExecution {
             let timers = operator.next_timers(clock, limit);
             if !timers.is_empty() {
                 self.processing_timers_next = clock == TimerClock::EventTime;
-                let open = operator.open_timers(clock, timers)?;
+                let open = operator.open_timers(clock, timers, operator.step_time_us)?;
                 self.spawn_call(client, open, None);
                 break;
             }

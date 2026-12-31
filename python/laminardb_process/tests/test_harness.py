@@ -295,6 +295,21 @@ class HarnessTests(unittest.TestCase):
         fired = [(call.names[0].as_py(), call.times.cast(pa.int64())[0].as_py()) for call in function.calls[1:]]
         self.assertEqual(fired, [("flush", 10), ("retry", 3), ("expire", 20)])
 
+    def test_no_row_puts_off_a_due_timer_of_the_wall_clock(self):
+        class OneRowACall(Expiring):
+            limits = Limits(max_batch_rows=1)
+
+        # Each row sets the timer again: the first to a time that has come, the others to a later one.
+        # The last row also expires the key.
+        function = OneRowACall(on_rows=lambda call: Changes(timers=[
+            TimerChange(0, "retry", 0 if len(function.calls) == 1 else 10)]))
+        harness = ProcessHarness(function)
+        harness.advance_watermark(0)
+        harness.process_rows(rows(("a", 1), ("b", 2), ("a", 30)))
+        self.assertEqual([type(call) for call in function.calls], [KeyedRows, KeyedRows, DueTimers, KeyedRows])
+        self.assertEqual(function.calls[2].keys.to_pylist(), ["a"])
+        self.assertEqual((harness.timers("a"), harness.expired_keys), ({"retry": 10}, 1))
+
     def test_a_row_decides_whether_the_state_of_its_key_has_expired(self):
         for watermark_us in (5, 12):
             with self.subTest(watermark_us=watermark_us):
