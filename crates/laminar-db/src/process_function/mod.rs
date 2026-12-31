@@ -251,6 +251,8 @@ pub struct ProcessFunctionInfo {
     pub source_name: String,
     /// Validated immutable descriptor.
     pub descriptor: ProcessFunctionDescriptor,
+    /// Whether the catalog holds the outputs. A function that is only registered does not run.
+    pub is_running: bool,
 }
 
 #[cfg(test)]

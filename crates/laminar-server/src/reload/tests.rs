@@ -436,11 +436,11 @@ async fn test_apply_warnings_passed_through() {
     assert!(result.warnings[0].contains("[server]"));
 }
 
-#[test]
-fn process_function_binding_changes_require_restart() {
+#[tokio::test]
+async fn process_functions_wait_for_a_restart_without_a_topology_catalog() {
     let old = empty_config();
-    let mut changed = old.clone();
-    changed.process_functions = toml::from_str::<ServerConfig>(
+    let mut added = old.clone();
+    added.process_functions = toml::from_str::<ServerConfig>(
         r#"
 [[process_function]]
 source = "events"
@@ -452,11 +452,27 @@ handler_file = "handler.py"
     )
     .unwrap()
     .process_functions;
-    let diff = diff_configs(&old, &changed);
-    assert!(diff.is_empty());
-    assert!(diff.warnings.iter().any(|warning| {
-        warning.contains("[[process_function]]") && warning.contains("requires restart")
-    }));
+    let mut changed = added.clone();
+    changed.process_functions[0].max_in_flight = 1;
+
+    for (from, to, expected) in [
+        (&old, &added, "sections added or removed"),
+        (&added, &old, "sections added or removed"),
+        (&added, &changed, "section of output 'activity' changed"),
+    ] {
+        let current = parking_lot::RwLock::new(from.clone());
+        let AppliedReload { result, status } =
+            reload_to(&LaminarDB::open().unwrap(), &current, to).await;
+        assert_eq!(status, ReloadStatus::Applied);
+        let [warning] = result.warnings.as_slice() else {
+            panic!("{:?}", result.warnings);
+        };
+        assert!(
+            warning.contains(expected) && warning.contains("requires restart"),
+            "{warning}"
+        );
+        assert_eq!(*current.read(), *from);
+    }
 }
 
 const GENERATED: &str = "CREATE SOURCE gen FROM GENERATOR ('rows.per.second' = '1000')";
@@ -495,7 +511,15 @@ async fn reload_to(
     new: &ServerConfig,
 ) -> AppliedReload {
     let diff = diff_configs(&current.read(), new);
-    apply_config_reload(db, current, new.clone(), &diff).await
+    apply_config_reload(
+        db,
+        current,
+        new.clone(),
+        &diff,
+        #[cfg(feature = "process-remote")]
+        None,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

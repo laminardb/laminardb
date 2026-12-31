@@ -1,4 +1,4 @@
-//! Read-only inspection of startup-bound process functions.
+//! Read-only inspection of the registered process functions.
 
 use std::sync::Arc;
 
@@ -13,6 +13,8 @@ use super::state::AppState;
 #[derive(Serialize)]
 pub(super) struct ProcessFunctionResponse {
     output: String,
+    /// Whether the topology holds it. A function that is only offered does not run.
+    running: bool,
     /// The streams of the function's named outputs and dead letters.
     side_outputs: Vec<String>,
     source: String,
@@ -43,6 +45,7 @@ pub(super) async fn list_process_functions(
             };
             ProcessFunctionResponse {
                 output: binding.output_name,
+                running: binding.is_running,
                 side_outputs: binding.side_output_names,
                 source: binding.source_name,
                 function_id: binding.descriptor.function_id,

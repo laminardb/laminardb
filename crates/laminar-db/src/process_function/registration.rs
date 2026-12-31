@@ -44,6 +44,7 @@ impl LaminarDB {
                     .collect(),
                 source_name: registration.input_name.clone(),
                 descriptor: registration.descriptor.clone(),
+                is_running: manager.runs_process_function(&registration.output_name),
             })
             .collect()
     }

@@ -57,8 +57,15 @@ async fn reload_changed_config(
         return None;
     }
 
-    let reload =
-        reload::apply_config_reload(&state.db, &state.current_config, new_config, &diff).await;
+    let reload = reload::apply_config_reload(
+        &state.db,
+        &state.current_config,
+        new_config,
+        &diff,
+        #[cfg(feature = "process-remote")]
+        state.process_workers.as_deref(),
+    )
+    .await;
     state.server_metrics.reload_total.inc();
     reload.log("File-triggered reload");
     Some(reload.result)
@@ -187,6 +194,8 @@ mod tests {
             diagnostic_reads: DiagnosticReadGate::new(),
             ws_slots: ws_connection_slots(),
             serving_gate,
+            #[cfg(feature = "process-remote")]
+            process_workers: None,
             #[cfg(feature = "cluster")]
             cluster: None,
         })

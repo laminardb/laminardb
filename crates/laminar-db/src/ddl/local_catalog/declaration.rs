@@ -98,6 +98,18 @@ impl LaminarDB {
         self.declare(definitions, UndeclaredFunctions::Keep).await
     }
 
+    /// Whether the database keeps a local catalog, so that a declaration or a topology change
+    /// migrates it: it is embedded or on a single node, and has committed a checkpoint in a local
+    /// directory.
+    ///
+    /// # Errors
+    /// Those of reading the catalog, and definitions issued since the start of the process that no
+    /// catalog version holds.
+    pub async fn has_topology_catalog(&self) -> Result<bool, DbError> {
+        let _creation = self.schema_creation_lock.lock().await;
+        Ok(self.declared_catalog().await?.is_some())
+    }
+
     /// Declare a topology as [`LaminarDB::declare_topology`] does, together with the process
     /// functions that run: `definitions` creates each with `CREATE STREAM output AS SELECT * FROM
     /// laminar_process('input')`, and a function that they do not create is dropped with its state.

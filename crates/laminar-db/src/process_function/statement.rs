@@ -164,6 +164,7 @@ impl ProcessFunctionRegistration {
     }
 
     /// The statement that defines the main output, then one for each other output.
+    #[cfg(feature = "cluster")]
     pub(crate) fn catalog_statements(&self) -> Result<Vec<String>, DbError> {
         let outputs = self.output_streams();
         outputs.map(|output| self.stream_ddl(&output)).collect()
