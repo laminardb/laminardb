@@ -215,7 +215,8 @@ later version may add, change or remove the TTL.
 The watermark of a function in a cluster is the lowest of all nodes that read the source. A node whose
 partitions are all idle does not hold it back. When keys move between running nodes, the function
 continues from the lowest watermark of the nodes that held them, so that no row becomes late by the
-move.
+move. A row that was late for its key before stays late, so it does not miss state that `state_ttl` has
+removed.
 
 Local subscriptions use in-memory replay history. Cluster subscriptions expose committed output
 for materialised views and, partition-ordered, for certified non-windowed keyed aggregates.

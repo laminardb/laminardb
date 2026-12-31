@@ -547,4 +547,13 @@ async fn a_late_row_stays_late_after_its_key_moved_to_a_node_behind() {
     let mut taken = totals(&progress(&mut graphs, 106).await.concat());
     taken.sort_unstable();
     assert_eq!(taken, [8, 14], "only the keys of the node that was behind");
+
+    // The next checkpoint saves how far both keys of the node ahead were, moved or kept.
+    for (graph, ahead) in graphs.iter_mut().zip([1, 3]) {
+        let (_, vnodes) = materialize(graph.capture_state(4 * 1024 * 1024).unwrap());
+        let saves_112_ms = |frame: &[u8]| frame.windows(6).any(|text| text == b"112000");
+        let ahead_vnodes = vnodes.iter().filter(|(_, _, frame)| saves_112_ms(frame));
+        let ahead_vnodes = ahead_vnodes.map(|(_, vnode, _)| *vnode).collect::<Vec<_>>();
+        assert_eq!(ahead_vnodes, [ahead]);
+    }
 }
