@@ -70,7 +70,11 @@ pub use named_outputs::NamedOutput;
 pub(crate) use named_outputs::OutputStream;
 pub(crate) use operator::{FunctionCounters, KeyedStateSize, ProcessFunctionOperator};
 pub(crate) use schema::{canonical_fields, CanonicalField};
-pub(crate) use statement::{defines_process_stream, definition_without_contract};
+#[cfg(feature = "cluster")]
+pub(crate) use statement::lacks_contract;
+pub(crate) use statement::{
+    creation_statement, defines_process_stream, definition_without_contract,
+};
 
 pub(crate) const STATE_CODEC_VERSION: u32 = 4;
 /// The codec of a vnode frame with a part that only some keys or functions need. Releases before it

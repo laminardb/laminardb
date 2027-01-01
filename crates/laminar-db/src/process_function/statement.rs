@@ -38,8 +38,7 @@ impl ProcessStreamStatement {
             ))
         };
         let arguments = arguments.ok_or_else(refused)?;
-        let list = arguments.join("', '");
-        let canonical = format!("CREATE STREAM {name} AS SELECT * FROM {function}('{list}')");
+        let canonical = process_stream_ddl(&name.to_string(), function, &arguments);
         let canonical = parse_one(&canonical).map(StreamingStatement::into_definition);
         if canonical != Some(statement.clone().into_definition()) {
             return Err(refused());
@@ -55,6 +54,17 @@ impl ProcessStreamStatement {
             _ => Err(refused()),
         }
     }
+}
+
+fn process_stream_ddl<S: AsRef<str>>(stream: &str, function: &str, arguments: &[S]) -> String {
+    let arguments = arguments.iter().map(AsRef::as_ref);
+    let arguments = arguments.collect::<Vec<_>>().join("', '");
+    format!("CREATE STREAM {stream} AS SELECT * FROM {function}('{arguments}')")
+}
+
+/// The statement with which a user creates the function of `main_output` over `input`.
+pub(crate) fn creation_statement(main_output: &str, input: &str) -> String {
+    process_stream_ddl(main_output, MAIN_OUTPUT, &[input])
 }
 
 fn parse_one(sql: &str) -> Option<StreamingStatement> {
@@ -109,7 +119,7 @@ pub(crate) fn definition_without_contract(statement: StreamingStatement) -> Stre
             argument,
             ..
         } = process_stream;
-        let sql = format!("CREATE STREAM {stream} AS SELECT * FROM {function}('{argument}')");
+        let sql = process_stream_ddl(&stream, function, &[argument]);
         if let Some(statement) = parse_one(&sql) {
             return statement.into_definition();
         }
@@ -122,31 +132,40 @@ pub(crate) fn defines_process_stream(statement: &StreamingStatement) -> Result<b
     Ok(ProcessStreamStatement::of(statement)?.is_some())
 }
 
+/// Whether `statement` creates a process function as a user writes it, without the contract that the
+/// catalog adds.
+#[cfg(feature = "cluster")]
+pub(crate) fn lacks_contract(statement: &StreamingStatement) -> Result<bool, DbError> {
+    let created = ProcessStreamStatement::of(statement)?;
+    Ok(created.is_some_and(|created| created.contract_sha256.is_none()))
+}
+
 impl ProcessFunctionRegistration {
     /// The function that the catalog entry `ddl` creates with `descriptor`, without code to run.
-    /// `None` for an entry of anything else.
     pub(crate) fn without_handler(
         ddl: &str,
         descriptor: ProcessFunctionDescriptor,
-    ) -> Result<Option<Self>, DbError> {
+    ) -> Result<Self, DbError> {
         let created = parse_one(ddl).map(|statement| ProcessStreamStatement::of(&statement));
-        let created = created.transpose()?.flatten();
-        Ok(created.map(|created| Self {
+        let created = created.transpose()?.flatten().ok_or_else(|| {
+            DbError::Checkpoint(format!("'{ddl}' does not create a process function"))
+        })?;
+        Ok(Self {
             output_name: created.stream,
             input_name: created.argument,
             descriptor,
             handler: None,
             catalog_generation: 1,
-        }))
+        })
     }
 
     /// The statement that creates the function.
     pub(crate) fn main_output_ddl(&self) -> Result<String, DbError> {
-        Ok(format!(
-            "CREATE STREAM {} AS SELECT * FROM {MAIN_OUTPUT}('{}', '{}')",
-            self.output_name,
-            self.input_name,
-            self.descriptor.state_contract_sha256()?
+        let arguments = [&self.input_name, &self.descriptor.state_contract_sha256()?];
+        Ok(process_stream_ddl(
+            &self.output_name,
+            MAIN_OUTPUT,
+            &arguments,
         ))
     }
 
@@ -156,16 +175,11 @@ impl ProcessFunctionRegistration {
         if output.name == self.output_name {
             return self.main_output_ddl();
         }
-        Ok(format!(
-            "CREATE STREAM {} AS SELECT * FROM {SIDE_OUTPUT}('{}', '{}')",
-            output.name,
-            self.output_name,
-            output.contract_sha256()?
-        ))
+        let arguments = [&self.output_name, &output.contract_sha256()?];
+        Ok(process_stream_ddl(&output.name, SIDE_OUTPUT, &arguments))
     }
 
     /// The statement that defines the main output, then one for each other output.
-    #[cfg(feature = "cluster")]
     pub(crate) fn catalog_statements(&self) -> Result<Vec<String>, DbError> {
         let outputs = self.output_streams();
         outputs.map(|output| self.stream_ddl(&output)).collect()

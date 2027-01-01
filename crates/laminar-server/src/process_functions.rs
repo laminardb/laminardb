@@ -14,6 +14,7 @@ use laminar_db::process_function::manifests_sha256;
 use laminar_db::process_function::remote::{
     read_manifest, LocalPythonWorker, LocalPythonWorkerConfig, RemoteProcessClient,
 };
+use laminar_db::process_function::ProcessFunctionInfo;
 use laminar_db::{DbError, LaminarDB};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -192,18 +193,17 @@ impl ProcessWorkers {
             tokio::select! {
                 () = changed => {}
                 Some(output) = given_up.next() => {
-                    if self.is_running(&output) {
+                    if self.offered(&output).is_some_and(|function| function.is_running) {
                         return output;
                     }
-                    let Err(error) = self.withdraw(&output).await else {
-                        continue;
-                    };
-                    // A statement creates it, or may do so, when it stays registered.
-                    if self.is_offered(&output) {
+                    let withdrawn = self.withdraw(&output).await;
+                    // It stays registered while a topology change may create it.
+                    if self.offered(&output).is_some() {
                         return output;
                     }
-                    warn!(%output, %error, "withdrew a process function that does not run, because \
-                        its worker does not stay up");
+                    warn!(%output, error = withdrawn.err().map(tracing::field::display),
+                        "withdrew a process function that does not run, because its worker does \
+                        not stay up");
                 }
             }
         }
@@ -218,16 +218,9 @@ impl ProcessWorkers {
         given_up.collect()
     }
 
-    fn is_offered(&self, output: &str) -> bool {
-        let functions = self.db.process_functions();
-        let mut functions = functions.iter();
-        functions.any(|function| function.output_name == output)
-    }
-
-    fn is_running(&self, output: &str) -> bool {
-        let functions = self.db.process_functions();
-        let mut functions = functions.iter();
-        functions.any(|function| function.output_name == output && function.is_running)
+    fn offered(&self, output: &str) -> Option<ProcessFunctionInfo> {
+        let mut functions = self.db.process_functions().into_iter();
+        functions.find(|function| function.output_name == output)
     }
 
     /// Stop all workers, once the pipeline has stopped.

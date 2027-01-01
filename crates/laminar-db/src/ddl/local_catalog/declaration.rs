@@ -12,13 +12,12 @@ use std::sync::Arc;
 use laminar_core::catalog::{
     CatalogManifestEntry, CatalogObjectKind, LocalTopologyBootstrap, LocalTopologyCatalog,
 };
-use laminar_sql::parser::parse_streaming_sql;
 
 use super::migration::{by_name, migration_statements, CatalogChange};
 use super::restatement::{defines_exactly, CatalogDefinition};
 use super::{
-    catalog_error, is_migration_uncommitted, latest_committed_outcome, LocalCatalog, Restatement,
-    TopologyMigrationReceipt,
+    catalog_error, is_migration_uncommitted, latest_committed_outcome, parse_one_statement,
+    LocalCatalog, Restatement, TopologyMigrationReceipt,
 };
 use crate::connector_manager::ConnectorManager;
 use crate::db::{DbState, LaminarDB, RuntimeMode};
@@ -150,7 +149,7 @@ impl LaminarDB {
         let over = self
             .definitions_to_compare(&catalog, &declared, undeclared)
             .await?;
-        let plan = plan_declaration(&over, &declared, &self.connector_manager.lock())?;
+        let plan = plan_declaration(&over, &declared, &self.connector_manager)?;
         match plan {
             DeclarationPlan::Unchanged => Ok(TopologyDeclaration::Unchanged),
             DeclarationPlan::Rebase => {
@@ -179,13 +178,13 @@ impl LaminarDB {
         declared: &[DeclaredDefinition],
         undeclared: UndeclaredFunctions,
     ) -> Result<DeclaredOver, DbError> {
-        let functions = self.functions_of_latest(&catalog.latest).await?;
-        let latest = self.definitions_naming(&catalog.latest, &functions)?;
+        let latest = self.definitions_of_latest(&catalog.latest).await?;
         let running = latest.function_entries();
         let declared_last = catalog.bootstrap_functions.as_ref().unwrap_or(&running);
         let mut bootstrap = catalog.bootstrap.entries.clone();
-        bootstrap.retain(|entry| !catalog.bootstrap.names_function(&entry.canonical_name));
-        bootstrap.extend(declared_last.iter().cloned());
+        if catalog.bootstrap.process_functions.is_none() {
+            bootstrap.extend(declared_last.iter().cloned());
+        }
         let mut over = DeclaredOver {
             latest: latest.entries,
             bootstrap,
@@ -298,13 +297,8 @@ fn declared_definitions(sql: &str) -> Result<Vec<DeclaredDefinition>, DbError> {
     let sql = crate::sql_utils::strip_comments(sql);
     let mut declared: Vec<DeclaredDefinition> = Vec::new();
     for statement in crate::sql_utils::split_statements(&sql) {
-        let parsed = parse_streaming_sql(statement)?;
-        let [parsed] = parsed.as_slice() else {
-            return Err(DbError::InvalidOperation(format!(
-                "'{statement}' is not one statement"
-            )));
-        };
-        let Some((definition, _)) = CatalogDefinition::of(parsed)? else {
+        let parsed = parse_one_statement(statement)?;
+        let Some((definition, _)) = CatalogDefinition::of(&parsed)? else {
             return Err(DbError::Unsupported(format!(
                 "a declared topology holds CREATE statements for sources, sinks, streams, \
                  materialized views, tables and lookup tables only, not '{statement}'"
@@ -331,7 +325,7 @@ fn declared_definitions(sql: &str) -> Result<Vec<DeclaredDefinition>, DbError> {
 fn plan_declaration(
     over: &DeclaredOver,
     declared: &[DeclaredDefinition],
-    manager: &ConnectorManager,
+    manager: &parking_lot::Mutex<ConnectorManager>,
 ) -> Result<DeclarationPlan, DbError> {
     let definitions = declared
         .iter()
@@ -368,7 +362,7 @@ fn plan_declaration(
         .filter(|declared| !latest.contains_key(declared.definition.canonical_name.as_str()))
         .collect::<Vec<_>>();
     let mut statements = Vec::from_iter(dropped.into_iter().rev().map(drop_statement));
-    statements.extend(create_statements(&kept, created, manager));
+    statements.extend(create_statements(&kept, created, &manager.lock()));
     let statements = statements.iter().map(String::as_str).collect::<Vec<_>>();
     Ok(DeclarationPlan::Migrate(migration_statements(&statements)?))
 }

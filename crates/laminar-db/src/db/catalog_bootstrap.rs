@@ -12,6 +12,7 @@ use super::{
 };
 use crate::error::DbError;
 use crate::handle::ExecuteResult;
+use crate::process_function::lacks_contract;
 
 type BootstrapEntry = (String, StreamingStatement, String, CatalogObjectKind);
 
@@ -221,7 +222,7 @@ fn parse_bootstrap(db: &LaminarDB, sql: &[String]) -> Result<Vec<BootstrapEntry>
 }
 
 /// `entries` with the outputs of the registered functions that they lack, those of a function right
-/// after its input.
+/// after its input. A statement as a user writes it stands for all outputs of its function.
 fn with_process_outputs(
     db: &LaminarDB,
     entries: Vec<BootstrapEntry>,
@@ -233,10 +234,16 @@ fn with_process_outputs(
             .map(|function| (function.output_name.clone(), function))
             .collect::<BTreeMap<_, _>>()
     };
-    for (_, _, name, _) in &entries {
-        functions.remove(name);
+    let mut pending = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (_, statement, name, _) = &entry;
+        if lacks_contract(statement)? {
+            db.process_function_created_by(statement)?;
+        } else {
+            functions.remove(name);
+            pending.push(entry);
+        }
     }
-    let mut pending = entries;
     pending.reverse();
     let mut entries = Vec::new();
     while let Some(entry) = pending.pop() {

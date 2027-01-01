@@ -357,13 +357,6 @@ impl ConnectorManager {
         }
     }
 
-    /// Keep `definitions`, by the name of the object that each creates, in place of the ones kept.
-    pub(crate) fn replace_ddl(&mut self, definitions: impl Iterator<Item = (String, String)>) {
-        (self.ddl_order, self.ddl_store) = definitions
-            .map(|(name, ddl)| (name.clone(), (name, ddl)))
-            .unzip();
-    }
-
     pub fn get_ddl(&self, name: &str) -> Option<&str> {
         self.ddl_store.get(name).map(String::as_str)
     }

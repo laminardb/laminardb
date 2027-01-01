@@ -178,16 +178,15 @@ fn validate_recreation(
     Err(TopologyError::Unsupported(refusal).into())
 }
 
-/// A replacement keeps the state of the object that it replaces, which has to be of the same shape.
+/// A function publishes all its outputs or none, so no other stream can take the place of one.
 fn validate_replacement(candidate: &LaminarDB, name: &str) -> Result<(), DbError> {
     let manager = candidate.connector_manager.lock();
-    let Some(function) = manager.process_function_publishing(name) else {
+    let Some(main_output) = manager.process_function_of(name) else {
         return Ok(());
     };
     Err(TopologyError::Unsupported(format!(
-        "'{name}' is an output of process function '{0}', so it cannot be replaced; drop '{0}' in \
-         one migration and create the new stream in a later one",
-        function.output_name
+        "'{name}' is an output of process function '{main_output}', so it cannot be replaced; drop \
+         '{main_output}' in one migration and create the new stream in a later one"
     ))
     .into())
 }

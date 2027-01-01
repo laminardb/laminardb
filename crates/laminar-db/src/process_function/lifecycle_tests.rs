@@ -4,37 +4,36 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use laminar_connectors::connector::{DeliveryGuarantee, SourceConsistency};
+use laminar_connectors::connector::DeliveryGuarantee;
 
-use super::named_output_tests::{letters, register_triage, subscribe, Letter};
+use super::named_output_tests::{letters, register_triage, stream_names, subscribe, Letter};
 use super::replay_tests::{database_without_source, next_total, register_sum, Probe, EVENTS};
 use super::stream_input_tests::register_running_total;
-use super::tests::{input_batch, received_rows};
+use super::tests::received_rows;
 use crate::{LaminarDB, TopologyDeclaration};
 
 const CREATE_ADDED: &str = "CREATE STREAM added AS SELECT * FROM laminar_process('events')";
 
 fn rows(amounts: &[i64]) -> Arc<Probe> {
-    let batches = amounts.iter().zip(1..);
-    let batches = batches.map(|(&amount, at)| input_batch(&[("a", amount, at * 100_000)]));
-    let batches = batches.collect();
-    Arc::new(Probe::with_batches(SourceConsistency::Replayable, batches))
+    let rows = amounts.iter().zip(1..);
+    let rows = rows.map(|(&amount, at)| ("a", amount, at * 100_000));
+    Probe::with_rows(&rows.collect::<Vec<_>>())
 }
 
-/// A process that registers `functions` over the source, then states its one definition.
-async fn opened(path: &Path, probe: &Arc<Probe>, functions: &[&str]) -> Arc<LaminarDB> {
+/// A process that registers `functions` over the source, and has not stated its definitions.
+async fn registered(path: &Path, probe: &Arc<Probe>, functions: &[&str]) -> Arc<LaminarDB> {
     let db = database_without_source(path, probe, DeliveryGuarantee::AtLeastOnce).await;
     for function in functions {
         register_sum(&db, probe, function).await.unwrap();
     }
-    db.execute(EVENTS).await.unwrap();
     db
 }
 
-fn stream_names(db: &LaminarDB) -> Vec<String> {
-    let mut names = Vec::from_iter(db.streams().into_iter().map(|stream| stream.name));
-    names.sort();
-    names
+/// A process that registers `functions` over the source, then states its one definition.
+async fn opened(path: &Path, probe: &Arc<Probe>, functions: &[&str]) -> Arc<LaminarDB> {
+    let db = registered(path, probe, functions).await;
+    db.execute(EVENTS).await.unwrap();
+    db
 }
 
 async fn refusal(db: &LaminarDB, sql: &str) -> String {
@@ -167,6 +166,43 @@ async fn a_function_that_is_not_registered_stops_the_start_until_it_is_dropped()
     db.migrate_topology("DROP STREAM added").await.unwrap();
     assert_eq!(db.process_functions().len(), 1);
     assert_eq!(started_totals(&db, &probe, 2, ["kept"]).await, [110]);
+    db.shutdown().await.unwrap();
+}
+
+/// The migration installs the catalog, with the function that it lacks, and then fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_is_registered_after_a_migration_that_lacked_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let probe = rows(&[60, 50, 1]);
+    let db = opened(directory.path(), &probe, &["added"]).await;
+    assert_eq!(started_totals(&db, &probe, 1, ["added"]).await, [60]);
+    assert!(db.checkpoint().await.unwrap().success);
+    register_sum(&db, &probe, "dropped").await.unwrap();
+    let change = "CREATE STREAM dropped AS SELECT * FROM laminar_process('events')";
+    db.execute(change).await.unwrap();
+    checkpoint_and_shut_down(db).await;
+
+    let db = registered(directory.path(), &probe, &[]).await;
+    let change = "DROP STREAM dropped";
+    let error = db.migrate_topology(change).await.unwrap_err().to_string();
+    assert!(
+        error.contains("'added', which is not registered"),
+        "{error}"
+    );
+    let other = register_running_total(&db, "added", "dropped", 1_000_000).await;
+    let other = other.unwrap_err().to_string();
+    assert!(other.contains("another input, contract"), "{other}");
+    register_sum(&db, &probe, "added").await.unwrap();
+    db.migrate_topology(change).await.unwrap();
+    // The installed catalog does not hold this one.
+    register_sum(&db, &probe, "offered").await.unwrap();
+    assert_eq!(stream_names(&db), ["added"]);
+    assert_eq!(started_totals(&db, &probe, 2, ["added"]).await, [110]);
+    let functions = db.process_functions();
+    let running = functions.iter().filter(|function| function.is_running);
+    let running = running.map(|function| function.output_name.as_str());
+    assert_eq!(running.collect::<Vec<_>>(), ["added"]);
+    assert_eq!(functions.len(), 2);
     db.shutdown().await.unwrap();
 }
 
@@ -344,14 +380,6 @@ async fn a_declared_topology_says_which_functions_run() {
         db.declare_topology_with_process_functions(&definitions)
             .await
     };
-    let opened_without_definitions = async |functions: &[&str]| {
-        let delivery = DeliveryGuarantee::AtLeastOnce;
-        let db = database_without_source(directory.path(), &probe, delivery).await;
-        for function in functions {
-            register_sum(&db, &probe, function).await.unwrap();
-        }
-        db
-    };
     let db = opened(directory.path(), &probe, &["kept"]).await;
     assert_eq!(started_totals(&db, &probe, 1, ["kept"]).await, [60]);
     checkpoint_and_shut_down(db).await;
@@ -359,7 +387,7 @@ async fn a_declared_topology_says_which_functions_run() {
     // The function that reads the added stream stands before it.
     let reads_added = "CREATE STREAM second AS SELECT * FROM laminar_process('added')";
     let parent = [EVENTS, CREATE_KEPT];
-    let db = opened_without_definitions(&["kept", "added"]).await;
+    let db = registered(directory.path(), &probe, &["kept", "added"]).await;
     register_running_total(&db, "second", "added", 1_000_000)
         .await
         .unwrap();
@@ -394,7 +422,7 @@ async fn a_declared_topology_says_which_functions_run() {
     assert_eq!(next_total(&mut kept).await, 111);
     checkpoint_and_shut_down(db).await;
 
-    let db = opened_without_definitions(&["kept"]).await;
+    let db = registered(directory.path(), &probe, &["kept"]).await;
     assert!(matches!(
         declare(&db, &undone).await.unwrap(),
         TopologyDeclaration::Unchanged

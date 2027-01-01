@@ -4,9 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use laminar_core::checkpoint::{
-    CheckpointAttempt, CheckpointScope, CheckpointStore, ObjectStoreCheckpointStore,
-};
+use laminar_core::checkpoint::{CheckpointAttempt, CheckpointScope, CheckpointStore};
 use laminar_core::cluster::control::{
     RecoveryAnnouncement, TopologyError, TopologyMigrationRoot, TopologyOperationId,
     TopologyRecoveryCut, TopologyRecoveryInput, TopologyRestoreInput, TopologyVersion,
@@ -405,13 +403,9 @@ impl LaminarDB {
                 let objects = self.checkpoint_object_store()?.ok_or_else(|| {
                     TopologyError::Protocol("restore requires configured checkpoint storage".into())
                 })?;
-                let store = ObjectStoreCheckpointStore::new(objects, "")
-                    .with_participant_id(input.process().participant.node_id)
-                    .with_key_group_count(self.checkpoint_key_groups())
-                    .with_max_node_data_bytes(
-                        self.config.checkpoint.as_ref().and_then(|c| c.max_node_data_bytes)
-                            .unwrap_or(laminar_core::checkpoint::checkpoint_store::DEFAULT_MAX_CHECKPOINT_NODE_DATA_BYTES),
-                    )?;
+                let store = self
+                    .checkpoint_store_in(objects)?
+                    .with_participant_id(input.process().participant.node_id);
                 let selected_pipeline = recovery.as_ref().map_or(
                     &input.descriptor().parent_pipeline, |selection| &selection.checkpoint().pipeline_identity,
                 );

@@ -4,19 +4,16 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
-use laminar_connectors::connector::{DeliveryGuarantee, SourceConsistency};
+use laminar_connectors::connector::DeliveryGuarantee;
 
 use super::named_output_tests::{letters, subscribe, triage_descriptor, Letter, Triage};
 use super::replay_tests::{database_without_source, next_total, register, Probe, EVENTS};
-use super::tests::{input_batch, received_rows, totals};
+use super::tests::{received_rows, totals};
 use super::{LateRowPolicy, ProcessFunctionDescriptor, RecordErrorPolicy};
 use crate::LaminarDB;
 
 fn three_rows() -> Arc<Probe> {
-    let batches = [("a", 60, 100_000), ("a", 50, 100_050), ("a", 1, 100_100)]
-        .map(|row| input_batch(&[row]))
-        .to_vec();
-    Arc::new(Probe::with_batches(SourceConsistency::Replayable, batches))
+    Probe::with_rows(&[("a", 60, 100_000), ("a", 50, 100_050), ("a", 1, 100_100)])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -179,15 +176,12 @@ async fn restarted_with(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_version_changes_the_outputs_that_nothing_reads_and_keeps_the_state() {
     let directory = tempfile::tempdir().unwrap();
-    let batches = [
+    let probe = Probe::with_rows(&[
         ("a", 60, 100_000),
         ("a", -1, 100_050),
         ("a", 100, 100_100),
         ("a", 5, 100_150),
-    ]
-    .map(|row| input_batch(&[row]))
-    .to_vec();
-    let probe = Arc::new(Probe::with_batches(SourceConsistency::Replayable, batches));
+    ]);
     let one_output = ProcessFunctionDescriptor {
         named_outputs: Vec::new(),
         record_error_policy: RecordErrorPolicy::Fail,
@@ -262,10 +256,7 @@ mod remote {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_live_migration_waits_for_the_worker_and_goes_on_with_it() {
         let directory = tempfile::tempdir().unwrap();
-        let batches = [("a", 60, 100_000), ("a", 999, 100_050), ("a", 1, 100_100)]
-            .map(|row| input_batch(&[row]))
-            .to_vec();
-        let probe = Arc::new(Probe::with_batches(SourceConsistency::Replayable, batches));
+        let probe = Probe::with_rows(&[("a", 60, 100_000), ("a", 999, 100_050), ("a", 1, 100_100)]);
         let mut descriptor = descriptor();
         descriptor.runtime = ProcessRuntime::RemoteRust;
         let (handler, release) = DelayedActivity::new();

@@ -150,11 +150,17 @@ async fn a_committed_target_with_a_process_function_cold_starts_before_its_first
 async fn topology_changes_leave_the_function_and_its_source_as_they_are() {
     let fixture = Box::pin(cluster_with_function()).await;
     let changed = "CREATE OR REPLACE STREAM activity AS SELECT * FROM trades";
+    let changed_alerts = "CREATE OR REPLACE STREAM activity_alerts AS \
+                          SELECT account, total AS amount, ts FROM activity";
     for (change, reason) in [
         ("DROP STREAM activity", "depended on by totals"),
         ("DROP STREAM activity_alerts", "drop 'activity' instead"),
         ("DROP SOURCE trades", "activity"),
         (changed, "is an output of process function 'activity'"),
+        (
+            changed_alerts,
+            "is an output of process function 'activity'",
+        ),
     ] {
         let result = fixture.validate(&[change.into()]).await;
         let error = result.unwrap_err().to_string();
@@ -228,7 +234,7 @@ async fn change_topology(fixture: &Fixture, operation: u128, parent: u64, statem
         statements.iter().map(|sql| (*sql).into()).collect(),
     );
     change.expected_parent_version = TopologyVersion::new(parent).unwrap();
-    Box::pin(fixture.db.submit_cluster_topology_change(&change))
+    when_planning_idle(|| Box::pin(fixture.db.submit_cluster_topology_change(&change)))
         .await
         .unwrap();
     active(fixture, change.operation_id).await;
@@ -319,6 +325,46 @@ async fn a_cluster_that_added_a_function_cold_starts_before_its_first_checkpoint
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }
 
+/// The first start of a cluster, whose configuration creates the function.
+#[tokio::test]
+async fn a_bootstrap_statement_creates_every_output_of_a_process_function() {
+    let fixture = unsealed_node().await;
+    let db = &fixture.db;
+    let totals = sink("totals", "activity");
+    let catalog = [CREATE_ACTIVITY.to_owned(), TRADES.into(), totals];
+    let refusal = async |catalog: &[String]| {
+        let refused = db.execute_cluster_bootstrap_batch(catalog).await;
+        refused.unwrap_err().to_string()
+    };
+    let unregistered = refusal(&catalog).await;
+    assert!(
+        unregistered.contains("no process function with the output 'activity' is registered"),
+        "{unregistered}"
+    );
+    register_triage(db, "trades").await;
+    let alerts =
+        "CREATE STREAM activity_alerts AS SELECT * FROM laminar_process_output('activity')";
+    let alone = refusal(&[TRADES.into(), alerts.into()]).await;
+    assert!(alone.contains("cannot be created alone"), "{alone}");
+    db.execute_cluster_bootstrap_batch(&catalog).await.unwrap();
+    // A restarted node finds the catalog sealed.
+    db.execute_cluster_bootstrap_batch(&catalog).await.unwrap();
+    let entries = db.catalog_manifest_inventory().unwrap();
+    let names = entries.iter().map(|entry| entry.canonical_name.as_str());
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        [
+            "trades",
+            "activity",
+            "activity_alerts",
+            "activity_dead_letter",
+            "totals"
+        ]
+    );
+    assert!(db.process_functions()[0].is_running);
+    db.shutdown().await.unwrap();
+}
+
 fn names_with(
     plan: &ClusterTopologyValidation,
     transition: ClusterTopologyObjectTransition,
@@ -378,7 +424,7 @@ async fn a_change_creates_a_process_function_with_its_source() {
     let db = &fixture.db;
     let catalog = [TRADES.replace("SOURCE trades", "SOURCE orders")];
     db.execute_cluster_bootstrap_batch(&catalog).await.unwrap();
-    register_triage(db).await;
+    register_triage(db, "trades").await;
     let totals = sink("totals", "activity");
     let trades = TRADES.replace("'topic' = 'old'", "'topic' = 'new', 'start' = 'latest'");
     let creation = [trades, CREATE_ACTIVITY.into(), totals];

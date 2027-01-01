@@ -16,7 +16,7 @@ use laminar_core::catalog::{LocalTopologyBootstrap, LocalTopologyCatalog};
 use laminar_sql::parser::parse_streaming_sql;
 
 use super::migration::{migration_statements, CompiledMigration, MigrationCompilation};
-use super::{LocalCatalog, TopologyMigrationPhase, TopologyMigrationReceipt};
+use super::{TopologyMigrationPhase, TopologyMigrationReceipt};
 use crate::db::{DbState, LaminarDB};
 use crate::error::DbError;
 use crate::handle::ExecuteResult;
@@ -70,10 +70,7 @@ impl LaminarDB {
             || !self.is_checkpoint_enabled()
             || DbState::load(&self.state) != DbState::Running
             || crate::db::catalog_manifest_replay_active()
-            || !matches!(
-                *self.local_catalog.lock(),
-                LocalCatalog::Bound(_) | LocalCatalog::Appending
-            )
+            || !self.keeps_local_catalog()
         {
             return Ok(None);
         }
@@ -99,8 +96,9 @@ impl LaminarDB {
         bootstrap: LocalTopologyBootstrap,
     ) -> Result<ExecuteResult, DbError> {
         let catalog = self.installed_local_catalog().await?;
+        let parent = self.definitions_of_latest(&catalog.latest).await?;
         let compiled = match self
-            .compile_topology_migration(&catalog.latest, &self.running_functions(), statements)
+            .compile_topology_migration(&catalog.latest, parent, statements)
             .await?
         {
             MigrationCompilation::Unchanged(result) => return Ok(result),
@@ -229,8 +227,8 @@ mod tests {
 
     use laminar_core::streaming::StreamCheckpointConfig;
 
-    use super::LocalCatalog;
     use crate::db::{DbState, LaminarDB};
+    use crate::ddl::local_catalog::LocalCatalog;
     use crate::handle::ExecuteResult;
     use crate::pipeline_lifecycle::PUBLIC_PIPELINE_STOP_TIMEOUT;
 

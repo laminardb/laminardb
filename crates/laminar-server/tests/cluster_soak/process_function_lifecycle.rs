@@ -26,7 +26,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,7 +43,6 @@ use sha2::{Digest, Sha256};
 use super::kill_rejoin::{
     boot, cluster_nodes, kill_round, rejoin, steady_phase, SoakSettings, EVENTS_INGESTED,
 };
-use super::multi_writer_sinks::kafka::read_output;
 use super::multi_writer_sinks::{
     admit_migration, migrate_topology, operation_status, two_checkpoints_after,
 };
@@ -543,13 +541,8 @@ fn require_forwarded_rows(topics: &Topics, written: i64, window: Duration) {
 
 /// The rows of `topic` until now, without those of the closing account.
 fn rows_in(topics: &Topics, topic: &str) -> Vec<Value> {
-    let mut rows = Vec::new();
-    read_output(&topics.brokers, topic, &AtomicBool::new(true), |payload| {
-        let row: Value = serde_json::from_slice(payload).expect("a JSON row");
-        if row["account"] != CLOSING_ACCOUNT {
-            rows.push(row);
-        }
-    });
+    let mut rows = topics.rows(topic);
+    rows.retain(|row| row["account"] != CLOSING_ACCOUNT);
     rows
 }
 

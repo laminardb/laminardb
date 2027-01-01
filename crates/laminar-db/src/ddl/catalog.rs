@@ -535,7 +535,7 @@ impl LaminarDB {
         let feeds_functions = matches!(kind, CatalogObjectKind::Source | CatalogObjectKind::Stream);
         if feeds_functions && !self.is_cluster_runtime() {
             // The functions stay registered, and can be published again.
-            for stream in self.process_streams_that_end_with(name) {
+            for stream in self.process_streams_dropped_with(name) {
                 self.cleanup_catalog_object(&stream, CatalogObjectKind::Stream)?;
             }
         }

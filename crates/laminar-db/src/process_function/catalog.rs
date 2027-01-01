@@ -59,9 +59,18 @@ impl LaminarDB {
                 registration.output_name
             )));
         }
-        let event_time = self.admit_process_input(&registration).await?;
+        let main_output = &registration.output_name;
+        let published = self
+            .connector_manager
+            .lock()
+            .process_event_time(main_output)
+            .filter(|_| stream != main_output);
+        let event_time = match published {
+            Some(event_time) => event_time,
+            None => self.admit_process_input(&registration).await?,
+        };
         #[cfg(feature = "cluster")]
-        if stream == registration.output_name {
+        if stream == main_output {
             self.validate_cluster_process_depth(stream, &registration.input_name)
                 .await?;
         }
@@ -87,8 +96,7 @@ impl LaminarDB {
     /// The catalog of a cluster and a topology change create functions. Before its first
     /// checkpoint, a database on one node runs each function that is registered.
     fn require_topology_change_of_function(&self, stream: &str) -> Result<(), DbError> {
-        let is_allowed = crate::db::catalog_manifest_replay_active()
-            || self.migrated_database_checkpoint.is_some()
+        let is_allowed = self.applies_topology_change()
             || (self.is_cluster_runtime() && DbState::load(&self.state) == DbState::Created);
         if is_allowed {
             return Ok(());

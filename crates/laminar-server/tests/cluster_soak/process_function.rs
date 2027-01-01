@@ -1093,13 +1093,22 @@ topic = "{topic}"
 
     /// The text in `column` and the id of each row of a side output.
     fn sorted_rows(&self, topic: &str, column: &str) -> Vec<(String, i64)> {
+        let rows = self.rows(topic).into_iter();
+        let rows = rows.map(|row| {
+            let text = row[column].as_str().unwrap_or("sample");
+            (text.to_owned(), row["id"].as_i64().expect("an id"))
+        });
+        let mut rows = rows.collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The rows of `topic` until now.
+    pub(super) fn rows(&self, topic: &str) -> Vec<serde_json::Value> {
         let mut rows = Vec::new();
         read_output(&self.brokers, topic, &AtomicBool::new(true), |payload| {
-            let row: serde_json::Value = serde_json::from_slice(payload).expect("a JSON row");
-            let text = row[column].as_str().unwrap_or("sample");
-            rows.push((text.to_owned(), row["id"].as_i64().expect("an id")));
+            rows.push(serde_json::from_slice(payload).expect("a JSON row"));
         });
-        rows.sort_unstable();
         rows
     }
 }

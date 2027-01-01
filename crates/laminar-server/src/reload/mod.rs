@@ -321,8 +321,13 @@ pub(crate) async fn apply_config_reload(
     diff: &ConfigDiff,
     #[cfg(feature = "process-remote")] workers: Option<&ProcessWorkers>,
 ) -> AppliedReload {
-    let is_declared = match db.has_topology_catalog().await {
-        Ok(has_catalog) => has_catalog && !diff.is_empty(),
+    let has_catalog = if diff.is_empty() {
+        Ok(false)
+    } else {
+        db.has_topology_catalog().await
+    };
+    let is_declared = match has_catalog {
+        Ok(has_catalog) => has_catalog,
         Err(error) => return AppliedReload::refused(&error, diff),
     };
     if !is_declared {

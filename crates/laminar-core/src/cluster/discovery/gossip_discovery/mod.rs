@@ -19,7 +19,8 @@ use super::{
 };
 
 const MAX_METADATA_TAGS: usize = 40;
-const MAX_METADATA_TAG_KEY_BYTES: usize = 128;
+/// A prefix and the longest name of a stream.
+const MAX_METADATA_TAG_KEY_BYTES: usize = 32 + 128;
 const MAX_METADATA_TAG_VALUE_BYTES: usize = 1_024;
 const MAX_METADATA_TAGS_ENCODED_BYTES: usize = 8 * 1_024;
 const PROCESS_INCARNATION_TAG: &str = "laminardb.process-incarnation";

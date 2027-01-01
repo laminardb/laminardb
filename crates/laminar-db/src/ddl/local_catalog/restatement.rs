@@ -174,21 +174,20 @@ impl Restatement {
         };
         let entries = version.entries.iter();
         let stated = entries.filter(|entry| !is_left_out(&entry.canonical_name));
-        defines_exactly(&self.definitions, stated)
+        defines_exactly(&self.definitions, &stated.collect::<Vec<_>>())
     }
 }
 
 /// Whether `definitions`, one per object, define exactly the objects of `entries`.
-pub(super) fn defines_exactly<'a>(
+pub(super) fn defines_exactly(
     definitions: &[impl std::borrow::Borrow<CatalogDefinition>],
-    entries: impl IntoIterator<Item = &'a CatalogManifestEntry>,
+    entries: &[impl std::borrow::Borrow<CatalogManifestEntry>],
 ) -> bool {
-    let mut defined = 0;
-    entries.into_iter().all(|entry| {
-        defined += 1;
-        let mut definitions = definitions.iter().map(std::borrow::Borrow::borrow);
-        definitions.any(|definition| definition.defines(entry))
-    }) && defined == definitions.len()
+    definitions.len() == entries.len()
+        && entries.iter().all(|entry| {
+            let mut definitions = definitions.iter().map(std::borrow::Borrow::borrow);
+            definitions.any(|definition| definition.defines(entry.borrow()))
+        })
 }
 
 impl LaminarDB {
@@ -297,7 +296,7 @@ impl LaminarDB {
             (restatement.installed, restatement.catalog.clone())
         };
         if matches!(restated, Restated::OneVersionOrNone) {
-            self.know_recorded_functions(&catalog.latest)?;
+            self.register_recorded_functions(&catalog.latest)?;
         }
         self.install_remaining_entries(&catalog.latest.entries, installed)
             .await?;

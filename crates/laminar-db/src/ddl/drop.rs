@@ -300,9 +300,7 @@ impl LaminarDB {
         let Some(CatalogDropTarget { name, .. }) = function else {
             return Ok(());
         };
-        if self.migrated_database_checkpoint.is_some()
-            || crate::db::catalog_manifest_replay_active()
-        {
+        if self.applies_topology_change() {
             return Ok(());
         }
         if self.recovers_from_checkpoints() {

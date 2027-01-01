@@ -62,6 +62,12 @@ impl Probe {
         ))
     }
 
+    /// A source that can replay `rows`, each of them a batch.
+    pub(super) fn with_rows(rows: &[(&str, i64, i64)]) -> Arc<Self> {
+        let batches = rows.iter().map(|row| input_batch(&[*row])).collect();
+        Arc::new(Self::with_batches(SourceConsistency::Replayable, batches))
+    }
+
     pub(super) fn with_batches(
         consistency: SourceConsistency,
         batches: Vec<arrow::array::RecordBatch>,

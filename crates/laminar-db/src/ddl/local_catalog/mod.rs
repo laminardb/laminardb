@@ -16,11 +16,14 @@ mod process_functions;
 mod receipt;
 mod restatement;
 
+use std::collections::BTreeSet;
+
 use laminar_core::catalog::{
     LocalTopologyBootstrap, LocalTopologyCatalog, LocalTopologyLog, LocalTopologyMigration,
 };
 use laminar_core::checkpoint::{CommittedCheckpointIndex, RecordedIdentityCrossings};
 use laminar_core::checkpoint_decision::{CheckpointDecisionStore, CheckpointOutcome};
+use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 
 pub use declaration::TopologyDeclaration;
 pub(crate) use live_migration::LiveMigrationControl;
@@ -74,6 +77,9 @@ impl LaminarDB {
             None => LocalCatalog::OutOfScope,
         };
         *self.local_catalog.lock() = state;
+        if self.restated_catalog_names_functions() {
+            self.start_functions_with_input(&BTreeSet::new());
+        }
         Ok(())
     }
 
@@ -176,6 +182,16 @@ impl LaminarDB {
 fn open_local_decisions(root: &std::path::Path) -> Result<CheckpointDecisionStore, DbError> {
     CheckpointDecisionStore::local_filesystem(root)
         .map_err(|error| decision_error("open the local checkpoint decisions", &error))
+}
+
+fn parse_one_statement(sql: &str) -> Result<StreamingStatement, DbError> {
+    let mut statements = parse_streaming_sql(sql)?;
+    match statements.pop() {
+        Some(statement) if statements.is_empty() => Ok(statement),
+        _ => Err(DbError::InvalidOperation(format!(
+            "'{sql}' is not one statement"
+        ))),
+    }
 }
 
 async fn latest_committed_outcome(

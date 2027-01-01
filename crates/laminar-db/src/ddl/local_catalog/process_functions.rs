@@ -10,17 +10,17 @@ use laminar_core::catalog::{
     CatalogManifestEntry, CatalogObjectKind, LocalTopologyBootstrap, LocalTopologyCatalog,
     LocalTopologyLog, LocalTopologyVersion,
 };
-use laminar_core::checkpoint::{
-    CheckpointStore, CommittedCheckpointIndex, ObjectStoreCheckpointStore, StateFrameKey,
-};
-use laminar_sql::parser::parse_streaming_sql;
+use laminar_core::checkpoint::{CommittedCheckpointIndex, StateFrameKey};
 
 use super::migration::CatalogChange;
-use super::{catalog_error, latest_committed_cut, LocalCatalog};
+use super::{catalog_error, latest_committed_cut, parse_one_statement, LocalCatalog};
+use crate::checkpoint_coordinator::load_index_manifests;
 use crate::connector_manager::FunctionStart;
 use crate::db::{DbState, LaminarDB};
 use crate::error::DbError;
-use crate::process_function::{ProcessFunctionDescriptor, ProcessFunctionRegistration};
+use crate::process_function::{
+    creation_statement, ProcessFunctionDescriptor, ProcessFunctionRegistration,
+};
 
 /// The entries that define a topology, with the functions that it runs among them.
 pub(super) struct NamedDefinitions {
@@ -29,6 +29,14 @@ pub(super) struct NamedDefinitions {
 }
 
 impl NamedDefinitions {
+    /// The definitions of `version`, or `None` if its entries do not name its functions.
+    pub(super) fn recorded_in(version: &LocalTopologyVersion) -> Option<Self> {
+        Some(Self {
+            entries: version.entries.clone(),
+            process_functions: version.process_functions.clone()?,
+        })
+    }
+
     pub(super) fn without_functions(self) -> Vec<CatalogManifestEntry> {
         let Self {
             mut entries,
@@ -61,44 +69,33 @@ impl LaminarDB {
         )
     }
 
-    /// Whether the entries of the local catalog name the process functions that run.
-    pub(crate) fn local_catalog_names_functions(&self) -> bool {
+    /// Whether the catalog that this process restates names the process functions that run.
+    pub(crate) fn restated_catalog_names_functions(&self) -> bool {
         let state = self.local_catalog.lock();
-        let latest = match &*state {
-            LocalCatalog::Restating(restatement) => &restatement.catalog().latest,
-            LocalCatalog::Bound(catalog) => &catalog.latest,
-            LocalCatalog::Unread
-            | LocalCatalog::OutOfScope
-            | LocalCatalog::Unbound
-            | LocalCatalog::Appending => return false,
-        };
-        latest.process_functions.is_some()
+        matches!(&*state, LocalCatalog::Restating(restatement)
+            if restatement.catalog().latest.process_functions.is_some())
     }
 
-    /// Know every function that `version` names, also one that this process has not registered:
-    /// a migration can drop it, and nothing can run it.
-    pub(super) fn know_recorded_functions(
+    /// Register the functions of `version` that this process has not registered, without a
+    /// handler: a migration can drop them, and nothing can run them.
+    pub(super) fn register_recorded_functions(
         &self,
         version: &LocalTopologyVersion,
     ) -> Result<(), DbError> {
         let mut manager = self.connector_manager.lock();
-        for (name, manifest) in version.process_functions.iter().flatten() {
+        let functions = version.process_functions.iter().flatten();
+        for entry in &version.entries {
+            let name = &entry.canonical_name;
+            let Some((_, manifest)) = functions.clone().find(|(function, _)| *function == name)
+            else {
+                continue;
+            };
             if manager.registered_process_function(name).is_some() {
                 continue;
             }
-            let undefined = || {
-                DbError::Checkpoint(format!(
-                    "the local catalog has no definition of process function '{name}'"
-                ))
-            };
-            let mut entries = version.entries.iter();
-            let entry = entries
-                .find(|entry| entry.canonical_name == *name)
-                .ok_or_else(undefined)?;
             let manifest = manifest.to_string();
             let descriptor = ProcessFunctionDescriptor::from_manifest_json(manifest.as_bytes())?;
-            let function = ProcessFunctionRegistration::without_handler(&entry.ddl, descriptor)?
-                .ok_or_else(undefined)?;
+            let function = ProcessFunctionRegistration::without_handler(&entry.ddl, descriptor)?;
             manager.register_process_function(function, FunctionStart::Statement);
         }
         Ok(())
@@ -129,80 +126,58 @@ impl LaminarDB {
         if registered.is_empty() {
             return Ok(registered);
         }
-        let store = self.checkpoint_object_store()?.ok_or_else(|| {
+        let objects = self.checkpoint_object_store()?.ok_or_else(|| {
             DbError::Checkpoint("the local catalog has no checkpoint store".into())
         })?;
-        let mut store = ObjectStoreCheckpointStore::new(store, "")
-            .with_key_group_count(self.checkpoint_key_groups());
-        let checkpoint = self.config.checkpoint.as_ref();
-        if let Some(limit) = checkpoint.and_then(|checkpoint| checkpoint.max_node_data_bytes) {
-            store = store.with_max_node_data_bytes(limit)?;
-        }
-        let mut ran = BTreeSet::new();
-        for participant in &cut.participants {
-            let manifest = store
-                .load_manifest_verified(
-                    participant.participant_id,
-                    cut.checkpoint_id,
-                    participant.manifest_len,
-                    &participant.manifest_sha256,
-                )
-                .await?
-                .ok_or_else(|| {
-                    DbError::Checkpoint("the latest committed checkpoint has no manifest".into())
-                })?;
-            for frame in &manifest.state_frames {
-                let StateFrameKey::OperatorWhole { operator_id } = &frame.key else {
-                    continue;
-                };
-                let operator = operator_id.strip_prefix("graph:");
-                ran.extend(operator.and_then(|name| registered.get(name)).cloned());
+        let store = self.checkpoint_store_in(objects)?;
+        let manifests = load_index_manifests(&store, cut).await?;
+        let frames = manifests.iter().flat_map(|manifest| &manifest.state_frames);
+        let functions = frames.filter_map(|frame| match &frame.key {
+            StateFrameKey::OperatorWhole { operator_id } => {
+                registered.get(operator_id.strip_prefix("graph:")?)
             }
-        }
-        Ok(ran)
+            StateFrameKey::Vnode { .. } => None,
+        });
+        Ok(functions.cloned().collect())
     }
 
-    /// The functions that run with `latest`, the catalog's latest version.
-    pub(super) async fn functions_of_latest(
-        &self,
-        latest: &LocalTopologyVersion,
-    ) -> Result<BTreeSet<String>, DbError> {
-        if latest.process_functions.is_none() && DbState::load(&self.state) != DbState::Created {
-            return Ok(self.running_functions());
-        }
-        let root = self.local_namespace_root()?;
-        match latest_committed_cut(&root).await? {
-            Some(cut) => self.functions_of_parent(latest, &cut).await,
-            None => Ok(self.running_functions()),
-        }
-    }
-
-    /// The functions that ran with `parent` when `cut` was taken. Its entries name them, or the cut
-    /// tells them.
-    pub(super) async fn functions_of_parent(
+    /// The definitions of `parent`, with the functions that ran when `cut` was taken.
+    pub(super) async fn definitions_at(
         &self,
         parent: &LocalTopologyVersion,
         cut: &CommittedCheckpointIndex,
-    ) -> Result<BTreeSet<String>, DbError> {
-        match &parent.process_functions {
-            Some(named) => Ok(named.keys().cloned().collect()),
-            None => self.functions_of_unnamed_cut(cut).await,
+    ) -> Result<NamedDefinitions, DbError> {
+        if let Some(named) = NamedDefinitions::recorded_in(parent) {
+            return Ok(named);
         }
+        self.definitions_with(parent, &self.functions_of_unnamed_cut(cut).await?)
     }
 
-    /// The definitions of `parent`, with the `functions` that run with it among them: where its
-    /// entries name them, or each right after what it reads.
-    pub(super) fn definitions_naming(
+    /// The definitions of `latest`, the catalog's latest version, with the functions that run with
+    /// it.
+    pub(super) async fn definitions_of_latest(
+        &self,
+        latest: &LocalTopologyVersion,
+    ) -> Result<NamedDefinitions, DbError> {
+        if let Some(named) = NamedDefinitions::recorded_in(latest) {
+            return Ok(named);
+        }
+        let is_started = DbState::load(&self.state) != DbState::Created;
+        if !is_started && !self.registered_functions().is_empty() {
+            if let Some(cut) = latest_committed_cut(&self.local_namespace_root()?).await? {
+                return self.definitions_at(latest, &cut).await;
+            }
+        }
+        self.definitions_with(latest, &self.running_functions())
+    }
+
+    /// The definitions of `parent`, whose entries do not name its functions, with `functions`
+    /// among them: each right after what it reads.
+    pub(super) fn definitions_with(
         &self,
         parent: &LocalTopologyVersion,
         functions: &BTreeSet<String>,
     ) -> Result<NamedDefinitions, DbError> {
-        if let Some(process_functions) = &parent.process_functions {
-            return Ok(NamedDefinitions {
-                entries: parent.entries.clone(),
-                process_functions: process_functions.clone(),
-            });
-        }
         let manager = self.connector_manager.lock();
         let mut named = NamedDefinitions {
             entries: Vec::with_capacity(parent.entries.len() + functions.len()),
@@ -250,13 +225,7 @@ impl LaminarDB {
     /// `statement` as the catalog keeps it: one that creates a process function binds it to what
     /// the stored state of the registered one depends on.
     pub(super) fn catalog_statement(&self, statement: &str) -> Result<String, DbError> {
-        let parsed = parse_streaming_sql(statement)?;
-        let [parsed] = parsed.as_slice() else {
-            return Err(DbError::InvalidOperation(format!(
-                "'{statement}' is not one statement"
-            )));
-        };
-        match self.process_function_created_by(parsed)? {
+        match self.process_function_created_by(&parse_one_statement(statement)?)? {
             Some(function) => function.main_output_ddl(),
             None => Ok(statement.to_owned()),
         }
@@ -278,8 +247,8 @@ impl LaminarDB {
         let (output, input) = (&function.output_name, &function.input_name);
         Err(DbError::InvalidOperation(format!(
             "process function '{output}' is registered, and the latest checkpoint was taken \
-             without it: add CREATE STREAM {output} AS SELECT * FROM laminar_process('{input}') to \
-             the migration, or do not register the function"
+             without it: add {} to the migration, or do not register the function",
+            creation_statement(output, input)
         )))
     }
 
@@ -287,26 +256,21 @@ impl LaminarDB {
     /// else already. A function that they do not name stops being published, and from now on only a
     /// statement starts one.
     fn install_function_names(&self, version: &LocalTopologyVersion) -> Result<(), DbError> {
-        let published = self
-            .connector_manager
-            .lock()
-            .process_functions_from_last_reader();
-        for name in published
-            .iter()
-            .filter(|name| !version.names_function(name))
-        {
+        let mut dropped = self.running_functions();
+        dropped.retain(|name| !version.names_function(name));
+        for name in &dropped {
             self.rollback_catalog_create(
                 name,
                 CatalogObjectKind::Stream,
                 "naming the process functions",
             )?;
         }
-        let entries = version.entries.iter();
-        let definitions = entries.map(|entry| (entry.canonical_name.clone(), entry.ddl.clone()));
         let mut manager = self.connector_manager.lock();
-        manager.replace_ddl(definitions);
+        for entry in &version.entries {
+            manager.store_ddl(&entry.canonical_name, &entry.ddl);
+        }
         manager.start_with_input(&BTreeSet::new());
-        Ok(())
+        manager.apply_catalog_generations(&version.entries)
     }
 
     /// The installed definitions, which name the functions that run.

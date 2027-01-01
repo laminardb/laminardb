@@ -36,15 +36,19 @@ impl LaminarDB {
 
     /// Whether a topology change is being prepared, or its target has not committed a checkpoint.
     pub(crate) async fn topology_change_is_unsettled(&self) -> Result<bool, TopologyError> {
-        if self.topology_cut_hold.load(Ordering::Acquire)
-            || self.held_topology_runtime_operation().is_some()
-        {
+        if self.holds_topology_change() {
             return Ok(true);
         }
         let Some(store) = self.catalog_manifest_store.lock().clone() else {
             return Ok(false);
         };
         store.topology_change_blocks_drain().await
+    }
+
+    /// Whether this process holds the cut of a topology change, or runs its target unreleased.
+    pub(crate) fn holds_topology_change(&self) -> bool {
+        self.topology_cut_hold.load(Ordering::Acquire)
+            || self.held_topology_runtime_operation().is_some()
     }
 
     /// Operation whose installed runtime still holds intake: never released, or recovered but

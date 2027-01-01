@@ -127,7 +127,7 @@ impl LocalTopologyCatalog {
     ) -> Result<Self, LocalTopologyError> {
         if version.bootstrap_sequence == version.sequence {
             self.bootstrap = version.clone();
-            self.bootstrap_functions = version.function_entries();
+            self.bootstrap_functions = None;
         } else if version.bootstrap_sequence != self.bootstrap.sequence {
             return Err(invalid(
                 version.sequence,

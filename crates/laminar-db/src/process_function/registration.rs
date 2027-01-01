@@ -6,7 +6,7 @@ use laminar_core::catalog::CatalogObjectKind;
 
 use super::named_outputs::{is_stream_name, OutputStream};
 use super::{
-    NativeProcessFunction, ProcessFunctionDescriptor, ProcessFunctionInfo,
+    creation_statement, NativeProcessFunction, ProcessFunctionDescriptor, ProcessFunctionInfo,
     ProcessFunctionRegistration, ProcessHandler, ProcessRuntime,
 };
 use crate::connector_manager::FunctionStart;
@@ -36,6 +36,7 @@ impl LaminarDB {
         let manager = self.connector_manager.lock();
         manager
             .registered_process_functions()
+            .filter(|registration| registration.handler.is_some())
             .map(|registration| ProcessFunctionInfo {
                 output_name: registration.output_name.clone(),
                 side_output_names: registration
@@ -152,6 +153,9 @@ impl LaminarDB {
             handler: Some(handler),
             catalog_generation: 1,
         };
+        if self.give_recorded_function_its_handler(&registration)? {
+            return Ok(());
+        }
         self.require_new_stream_names(&registration)?;
         self.connector_manager
             .lock()
@@ -186,7 +190,11 @@ impl LaminarDB {
             DbState::Created => {
                 self.ensure_local_checkpoint_allows_topology_change(OPERATION)
                     .await?;
-                Ok(FunctionStart::Input)
+                Ok(if self.restated_catalog_names_functions() {
+                    FunctionStart::Statement
+                } else {
+                    FunctionStart::Input
+                })
             }
             DbState::Running if self.keeps_local_catalog() => Ok(FunctionStart::Statement),
             _ => Err(DbError::Unsupported(
@@ -204,10 +212,12 @@ impl LaminarDB {
     /// Refuses a function that runs, an output that no registered function has as its main one, and
     /// every function of a cluster whose topology changes, because the change may run it.
     pub async fn unregister_process_function(&self, output_name: &str) -> Result<(), DbError> {
+        #[cfg(feature = "cluster")]
+        let topology_changes = self.topology_change_is_unsettled().await?;
         let _creation = self.schema_creation_lock.lock().await;
         let _topology = self.topology_ddl_lock.write().await;
         #[cfg(feature = "cluster")]
-        if self.topology_change_is_unsettled().await? {
+        if topology_changes || self.holds_topology_change() {
             return Err(DbError::InvalidOperation(format!(
                 "process function '{output_name}' cannot be unregistered while the topology changes"
             )));
@@ -225,6 +235,29 @@ impl LaminarDB {
         }
         manager.unregister_process_function(output_name);
         Ok(())
+    }
+
+    /// Put `registration` in the place of a function that the local catalog has installed and that
+    /// nothing can run without it. Returns whether there is one.
+    fn give_recorded_function_its_handler(
+        &self,
+        registration: &ProcessFunctionRegistration,
+    ) -> Result<bool, DbError> {
+        let mut manager = self.connector_manager.lock();
+        let output = &registration.output_name;
+        let recorded = manager.registered_process_function(output);
+        let Some(recorded) = recorded.filter(|function| function.handler.is_none()) else {
+            return Ok(false);
+        };
+        if recorded.catalog_statements()? != registration.catalog_statements()? {
+            return Err(DbError::InvalidOperation(format!(
+                "process function '{output}' is installed from the catalog with another input, \
+                 contract or other outputs: register the new one in a process that has not \
+                 changed the topology yet"
+            )));
+        }
+        manager.register_process_function(registration.clone(), FunctionStart::Statement);
+        Ok(true)
     }
 
     fn require_new_stream_names(
@@ -282,9 +315,6 @@ impl LaminarDB {
 
     /// The functions that do not run because nothing has created their input.
     pub(super) fn functions_waiting_for_input(&self) -> Vec<ProcessFunctionRegistration> {
-        if self.local_catalog_names_functions() {
-            return Vec::new();
-        }
         let manager = self.connector_manager.lock();
         let waiting = manager.waiting_process_functions(FunctionStart::Input);
         waiting.cloned().collect()
@@ -292,18 +322,14 @@ impl LaminarDB {
 
     /// Say which registered functions do not run because the catalog does not hold them.
     pub(crate) fn warn_about_functions_that_do_not_run(&self) {
-        let is_named = self.local_catalog_names_functions();
         let manager = self.connector_manager.lock();
-        let by_input = manager.waiting_process_functions(FunctionStart::Input);
-        let by_statement = manager.waiting_process_functions(FunctionStart::Statement);
-        for function in by_statement.chain(by_input.filter(|_| is_named)) {
+        for function in manager.waiting_process_functions(FunctionStart::Statement) {
             tracing::warn!(
                 function = %function.output_name,
                 input = %function.input_name,
                 "a registered process function does not run, because the catalog does not hold it; \
-                 create it with CREATE STREAM {} AS SELECT * FROM laminar_process('{}')",
-                function.output_name,
-                function.input_name,
+                 create it with {}",
+                creation_statement(&function.output_name, &function.input_name),
             );
         }
     }
@@ -327,7 +353,7 @@ impl LaminarDB {
 
     /// The streams that leave the catalog with `name` on one node: the other outputs of the function
     /// whose main output it is, and those of the functions that read it.
-    pub(crate) fn process_streams_that_end_with(&self, name: &str) -> Vec<String> {
+    pub(crate) fn process_streams_dropped_with(&self, name: &str) -> Vec<String> {
         let manager = self.connector_manager.lock();
         let readers = manager.registered_process_functions();
         let mut streams = readers

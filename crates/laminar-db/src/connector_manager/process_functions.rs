@@ -116,27 +116,6 @@ impl ConnectorManager {
         functions.filter(|function| !self.runs_process_function(&function.output_name))
     }
 
-    /// The main outputs of the functions that run, each before those of the functions that it reads.
-    pub(crate) fn process_functions_from_last_reader(&self) -> Vec<String> {
-        let mut functions = self
-            .running_process_functions()
-            .map(|function| {
-                let mut functions_below = 0;
-                let mut input = &function.input_name;
-                while let Some(below) = self
-                    .process_function_of(input)
-                    .and_then(|main_output| self.registered_process_function(main_output))
-                {
-                    functions_below += 1;
-                    input = &below.input_name;
-                }
-                (functions_below, function.output_name.clone())
-            })
-            .collect::<Vec<_>>();
-        functions.sort_unstable();
-        functions.into_iter().rev().map(|(_, name)| name).collect()
-    }
-
     /// The registered functions among `main_outputs` that read the object `input`, any output of
     /// it if it is a function, or an output of a function found so. Each stands after the one that
     /// it reads.

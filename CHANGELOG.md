@@ -48,7 +48,7 @@ of 0.47.0, which cannot read all of its state. The state continues.
   they are not in event-time order. Several functions can read one source. On one node a
   `DROP … CASCADE` that reaches a function needs a stopped pipeline.
 - Process functions: `LaminarDB::execute_cluster_bootstrap_batch` adds the outputs of each registered
-  function that the batch does not define. A batch that defines one output of a function has to define
+  function that the batch does not define. A batch that defines one output with its digest has to define
   them all.
 - Process functions: timers by the wall clock, in every mode. The timers in
   `processing_time_timer_names` fire while no row arrives too, and those that came due while the
