@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.48.0]
+
 Upgrading a cluster: nodes can be replaced one at a time, unless the cluster runs a process function.
 Then stop every node first, as for a new handler: a node of this release does not start beside nodes
 of 0.47.0, which cannot read all of its state. The state continues.

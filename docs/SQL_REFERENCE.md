@@ -1333,4 +1333,4 @@ window functions compose correctly against any precision.
 
 ---
 
-*Tracks LaminarDB 0.47 on DataFusion 55.x / Arrow 59.x. Corrections welcome: open an issue or PR.*
+*Tracks LaminarDB 0.48 on DataFusion 55.x / Arrow 59.x. Corrections welcome: open an issue or PR.*
