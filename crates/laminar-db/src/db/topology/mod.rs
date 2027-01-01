@@ -2,7 +2,7 @@
 
 use laminar_core::cluster::control::{
     ClusterController, TopologyAdmissionStatus, TopologyCatalogState, TopologyJournalUsage,
-    TopologyOperationId, TopologyVersion,
+    TopologyOperationId, TopologyVersion, TopologyWithdrawal,
 };
 use std::sync::atomic::Ordering;
 
@@ -18,6 +18,8 @@ mod installation;
 mod migration_root;
 mod planning;
 mod preparation;
+pub(crate) use planning::PLANNING_TIMEOUT;
+pub(crate) use preparation::PreparationError;
 mod recovery;
 mod recovery_runtime;
 mod restore;
@@ -115,6 +117,20 @@ impl LaminarDB {
             DbError::InvalidOperation("cluster topology status requires a catalog authority".into())
         })?;
         Ok(store.operation_status(operation_id).await?)
+    }
+
+    /// Read why a node withdrew the change of `status` before its cut, if one did.
+    ///
+    /// # Errors
+    /// Fails outside cluster mode or for an unreadable reason.
+    pub async fn cluster_topology_withdrawal(
+        &self,
+        status: &TopologyAdmissionStatus,
+    ) -> Result<Option<TopologyWithdrawal>, DbError> {
+        let store = self.catalog_manifest_store.lock().clone().ok_or_else(|| {
+            DbError::InvalidOperation("cluster topology status requires a catalog authority".into())
+        })?;
+        Ok(store.topology_withdrawal(status).await?)
     }
 
     /// Read the cluster's durable topology and this process's local activation evidence.

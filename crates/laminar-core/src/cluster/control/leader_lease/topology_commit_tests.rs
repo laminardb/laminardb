@@ -367,6 +367,19 @@ async fn topology_commit_leader_change_after_decision_preserves_target_and_rejec
     let authority = store(30_000);
     let (fixture, input) = prepared(&authority).await;
     let committed = commit(&authority, &fixture, &input).await.unwrap();
+    assert!(matches!(
+        authority
+            .withdraw_topology_plan(
+                &fixture.assignments,
+                &topology_preparation::processes(&authority),
+                committed.operation_id,
+                &committed.plan,
+                input.process(),
+                "too late",
+            )
+            .await,
+        Err(TopologyError::Fenced)
+    ));
     let LeaseOutcome::Acquired(replacement) = authority
         .begin_new_term(&fixture.lease.owner, 1)
         .await

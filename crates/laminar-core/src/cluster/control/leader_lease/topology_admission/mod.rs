@@ -101,7 +101,7 @@ impl LeaderAuthorityRecord {
         Ok(())
     }
 
-    pub(super) fn reject_uncommitted_topology_preparation(
+    fn reject_uncommitted_topology_preparation(
         &self,
     ) -> Result<(), ClusterCheckpointAuthorityError> {
         if let Some(operation) = self

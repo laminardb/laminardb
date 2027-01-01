@@ -809,10 +809,10 @@ async fn topology_recovery_round_replaces_boot_before_first_target_checkpoint() 
     let (fixture, _) = prepared(&preparing).await;
     let current = fixture.assignments.load().await.unwrap().unwrap();
     let before = preparing.load_record().await.unwrap();
-    assert!(preparing
+    preparing
         .validate_topology_assignment_proposal(&current.assignment_fence().unwrap())
         .await
-        .is_err());
+        .unwrap();
     assert_eq!(preparing.load_record().await.unwrap(), before);
 
     for partial_installation in [false, true] {

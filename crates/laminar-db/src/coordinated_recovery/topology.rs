@@ -8,7 +8,9 @@ use laminar_core::cluster::control::{
     TopologyOperationId,
 };
 
-use crate::{db::DbState, DbError, LaminarDB, PreparedTopologyRestore};
+use super::refused_change::RefusedChange;
+use crate::db::{DbState, PreparationError};
+use crate::{DbError, LaminarDB, PreparedTopologyRestore};
 
 // Phase methods have their own 15/30/45-second bounds. An incomplete roster or repeated uncertain
 // phase must also eventually request coordinated recovery, rather than hold the old cut forever.
@@ -21,6 +23,8 @@ pub(crate) struct TopologyDriver {
     progress: Option<(TopologyOperationId, u64, tokio::time::Instant)>,
     completed: Option<(TopologyOperationId, u64)>,
     last_error: Option<String>,
+    /// Change that this process has refused and may still withdraw.
+    refused: Option<RefusedChange>,
 }
 
 impl TopologyDriver {
@@ -195,7 +199,7 @@ impl TopologyDriver {
                     })
                 });
                 if !prepared {
-                    db.prepare_cluster_topology_operation(operation).await?;
+                    self.certify_or_withdraw(db, controller, status).await?;
                 } else if controller.is_leader()
                     && status
                         .preparation
@@ -288,6 +292,42 @@ impl TopologyDriver {
                 .into());
             }
         }
+        Ok(())
+    }
+
+    /// Certify the change, or withdraw it once this process has refused it for as long as the leader
+    /// may take to plan it.
+    async fn certify_or_withdraw(
+        &mut self,
+        db: &Arc<LaminarDB>,
+        controller: &ClusterController,
+        status: &TopologyAdmissionStatus,
+    ) -> Result<(), DbError> {
+        let operation = status.operation_id;
+        let started = tokio::time::Instant::now();
+        let mut refused = self
+            .refused
+            .filter(|refused| refused.admitted_sequence == status.admitted_sequence)
+            .unwrap_or_else(|| RefusedChange::new(status.admitted_sequence, started));
+        if started < refused.next_check {
+            return Ok(());
+        }
+        let checked = db.certify_topology_operation(operation, refused.withdraw_at);
+        let error = match checked.await {
+            Ok(_) => return Ok(()),
+            Err(PreparationError::Undecided(error)) => return Err(error),
+            Err(PreparationError::Refused(error)) => error,
+        };
+        let check_again = refused.plan_next_check(started);
+        self.refused = Some(refused);
+        if check_again {
+            return Err(error);
+        }
+        let ended = controller
+            .withdraw_topology_candidate(operation, &status.plan, &error.to_string())
+            .await?;
+        tracing::warn!(operation = %operation.get(), phase = ?ended.phase, %error,
+            "this node cannot make the topology change, which has ended");
         Ok(())
     }
 

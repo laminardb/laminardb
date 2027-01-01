@@ -8266,6 +8266,9 @@ mod handoff_cut;
 #[path = "topology_preparation_tests.rs"]
 mod topology_preparation;
 
+#[path = "topology_withdrawal_tests.rs"]
+mod topology_withdrawal;
+
 #[path = "topology_migration_root_tests.rs"]
 mod topology_migration_root;
 

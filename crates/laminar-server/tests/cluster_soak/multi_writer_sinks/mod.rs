@@ -870,7 +870,10 @@ fn operation_status(
     node: &Node,
     operation: TopologyOperationId,
 ) -> Option<TopologyAdmissionStatus> {
-    serde_json::from_str(&node.http_get(&operation_path(operation))?).ok()
+    let answer = node.http_get(&operation_path(operation))?;
+    let mut status: serde_json::Value = serde_json::from_str(&answer).ok()?;
+    status.as_object_mut()?.remove("withdrawal");
+    serde_json::from_value(status).ok()
 }
 
 /// Recreating the running exactly-once sink on the target of the `into` clause must be refused

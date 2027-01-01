@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(feature = "cluster")]
 use crate::checkpoint::flags;
-use crate::checkpoint::{CheckpointAttempt, CheckpointParticipant};
+use crate::checkpoint::CheckpointAttempt;
 use crate::cluster::control::topology::{
     TopologyAbortReason, TopologyAdmissionPhase, TopologyAdmissionStatus, TopologyError,
 };
@@ -17,26 +17,11 @@ async fn bound_fixture(
     TopologyAdmissionStatus,
     CheckpointArtifactInventory,
 ) {
-    let (lease, assignments, mut plan, target) = topology_preparation::fixture(authority).await;
-    if two_processes {
-        let prior = assignments.load().await.unwrap().unwrap();
-        let mut participants = prior.participants.clone();
-        participants.push(CheckpointParticipant {
-            node_id: 2,
-            boot_incarnation: Uuid::from_u128(22),
-        });
-        let next = prior
-            .next_for_participants(
-                AssignmentSnapshot::vnodes_from_vec(&[lease.owner.node, NodeId(2)]),
-                participants,
-            )
-            .unwrap();
-        assignments
-            .save_if_version(&next, prior.version)
-            .await
-            .unwrap();
-        plan.assignment = next.assignment_fence().unwrap();
-    }
+    let (lease, assignments, plan, target) = if two_processes {
+        topology_preparation::two_process_fixture(authority).await
+    } else {
+        topology_preparation::fixture(authority).await
+    };
     let admitted = authority
         .admit_topology_plan(&lease.proof(), &assignments, &plan, &target)
         .await
