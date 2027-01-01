@@ -263,14 +263,23 @@ impl LaminarDB {
             laminar_core::cluster::control::CatalogObjectKind,
         )],
     ) -> Result<Vec<crate::handle::ExecuteResult>, DbError> {
-        // The replay has compared the functions that run with the registered ones.
+        // The configuration need not name the outputs of process functions, and can name them in any
+        // order. The replay has compared the functions that run with the registered ones.
         let mut configured = Vec::with_capacity(parsed.len());
+        let mut configured_outputs = Vec::new();
         for entry in parsed {
-            if !crate::process_function::defines_process_stream(&entry.1)? {
+            if crate::process_function::defines_process_stream(&entry.1)? {
+                configured_outputs.push(entry);
+            } else {
                 configured.push(entry);
             }
         }
         let matches = |catalog: &CatalogManifest| -> Result<bool, DbError> {
+            for (ddl, statement, _, _) in &configured_outputs {
+                if !catalog_changes::holds_process_stream(catalog, ddl, statement)? {
+                    return Ok(false);
+                }
+            }
             let sealed = catalog_changes::entries_without_process_streams(catalog)?;
             let mut pairs = configured.iter().zip(&sealed);
             Ok(configured.len() == sealed.len()

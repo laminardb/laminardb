@@ -985,7 +985,7 @@ impl Topics {
     }
 
     /// One row of each account on each partition, all with the same time.
-    pub(super) fn first_rows(&self) -> i64 {
+    fn first_rows(&self) -> i64 {
         ACCOUNTS * i64::from(self.input_partitions)
     }
 

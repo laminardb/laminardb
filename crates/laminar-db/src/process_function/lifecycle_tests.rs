@@ -431,3 +431,55 @@ async fn a_declared_topology_says_which_functions_run() {
     db.start().await.unwrap();
     db.shutdown().await.unwrap();
 }
+
+/// The declaration leaves out the running function that the new ones build on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_function_can_read_one_that_the_declaration_leaves_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let probe = rows(&[60, 50]);
+    let db = opened(directory.path(), &probe, &["kept"]).await;
+    assert_eq!(started_totals(&db, &probe, 1, ["kept"]).await, [60]);
+    assert!(db.checkpoint().await.unwrap().success);
+    for (output, input) in [("first", "second"), ("second", "kept")] {
+        register_running_total(&db, output, input, 1_000_000)
+            .await
+            .unwrap();
+    }
+    let definitions = format!(
+        "{EVENTS};
+         CREATE STREAM first AS SELECT * FROM laminar_process('second');
+         CREATE STREAM second AS SELECT * FROM laminar_process('kept')"
+    );
+    assert!(matches!(
+        db.declare_topology(&definitions).await.unwrap(),
+        TopologyDeclaration::Migrated(_)
+    ));
+    assert_eq!(stream_names(&db), ["first", "kept", "second"]);
+    db.shutdown().await.unwrap();
+}
+
+/// `circle` would publish a stream with the name of the one that the function it reads is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_function_cannot_publish_a_stream_that_exists() {
+    const TAKEN: &str = "CREATE STREAM circle_alerts AS SELECT account, amount, ts FROM events";
+    let directory = tempfile::tempdir().unwrap();
+    let probe = rows(&[60]);
+    let db = registered(directory.path(), &probe, &[]).await;
+    for definition in [EVENTS, TAKEN] {
+        db.execute(definition).await.unwrap();
+    }
+    db.start().await.unwrap();
+    assert!(db.checkpoint().await.unwrap().success);
+    register_running_total(&db, "total", "circle_alerts", 1_000_000)
+        .await
+        .unwrap();
+    register_triage(&db, "circle", "total").await.unwrap();
+    let definitions = format!(
+        "{EVENTS}; {TAKEN};
+         CREATE STREAM total AS SELECT * FROM laminar_process('circle_alerts');
+         CREATE STREAM circle AS SELECT * FROM laminar_process('total')"
+    );
+    let error = db.declare_topology(&definitions).await.unwrap_err();
+    assert!(error.to_string().contains("circle_alerts"), "{error}");
+    db.shutdown().await.unwrap();
+}

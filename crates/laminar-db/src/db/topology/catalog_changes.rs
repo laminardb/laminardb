@@ -11,7 +11,9 @@ use laminar_core::schema_binding::SchemaBinding;
 use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 
 use super::{DbError, DbState, LaminarDB};
-use crate::process_function::defines_process_stream;
+use crate::process_function::{
+    defines_process_stream, definition_without_contract, lacks_contract,
+};
 
 pub(super) fn parse_one_change(sql: &str) -> Result<StreamingStatement, DbError> {
     let statement = parse_single(sql)?;
@@ -61,6 +63,25 @@ pub(super) fn entries_without_process_streams(
         }
     }
     Ok(entries)
+}
+
+/// Whether `manifest` defines the output of a process function that `ddl` defines. The `statement`
+/// of a user names no contract.
+pub(super) fn holds_process_stream(
+    manifest: &CatalogManifest,
+    ddl: &str,
+    statement: &StreamingStatement,
+) -> Result<bool, DbError> {
+    if !lacks_contract(statement)? {
+        return Ok(manifest.entries.iter().any(|entry| entry.ddl == ddl));
+    }
+    let definition = definition_without_contract(statement.clone());
+    for entry in &manifest.entries {
+        if definition_without_contract(parse_single(&entry.ddl)?) == definition {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn statement_identity(

@@ -193,6 +193,9 @@ impl ProcessWorkers {
             tokio::select! {
                 () = changed => {}
                 Some(output) = given_up.next() => {
+                    if !self.has_given_up_worker(&output) {
+                        continue;
+                    }
                     if self.offered(&output).is_some_and(|function| function.is_running) {
                         return output;
                     }
@@ -207,6 +210,13 @@ impl ProcessWorkers {
                 }
             }
         }
+    }
+
+    /// A reload can replace a worker that was given up before anything takes notice.
+    fn has_given_up_worker(&self, output: &str) -> bool {
+        let workers = self.workers.lock();
+        let worker = workers.get(output);
+        worker.is_some_and(|worker| worker.wait_until_given_up().now_or_never().is_some())
     }
 
     fn given_up_workers(&self) -> FuturesUnordered<impl Future<Output = String>> {
@@ -470,6 +480,31 @@ mod tests {
             withdrawn = withdrawn => withdrawn.unwrap(),
         }
         assert!(workers.workers.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_a_reload_replaced_ends_nothing() {
+        let db = LaminarDB::open().unwrap();
+        let (workers, replaced) = offered(&db, Duration::ZERO).await;
+        let mut given_up = std::pin::pin!(workers.wait_until_given_up());
+        assert!(given_up.as_mut().now_or_never().is_none());
+
+        let replacement = workers.workers.lock()["activity"].client();
+        let replacement = ExternalWorker {
+            client: replacement,
+            given_up: CancellationToken::new(),
+            _outage_watch: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
+        };
+        let replacement = ProcessWorker::External(replacement);
+        let old = workers
+            .workers
+            .lock()
+            .insert("activity".into(), replacement);
+        drop(replaced);
+        old.unwrap().wait_until_given_up().await;
+        let ended = tokio::time::timeout(Duration::from_millis(100), given_up).await;
+        assert!(ended.is_err(), "{ended:?}");
+        assert_eq!(db.process_functions().len(), 1);
     }
 
     #[tokio::test]

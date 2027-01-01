@@ -540,8 +540,8 @@ config_topology = "migrate"`: the start then migrates to the configuration as a 
 runs it (not under exactly-once delivery, whose stopped sinks keep their last epoch open: start,
 then reload). Process functions keep their state in a migration too. Until a checkpoint commits, a
 start runs every `[[process_function]]`. From then on it runs those that the definitions hold: a new
-section needs a reload or `config_topology = "migrate"`, and a start without the section of one that
-runs fails. DDL after a stop is refused with `LDB-6043`. To change the definitions on a
+section needs a reload or `config_topology = "migrate"`. A start without the section of one that
+runs fails, but with `config_topology = "migrate"` it drops the function with its state. DDL after a stop is refused with `LDB-6043`. To change the definitions on a
 single node, reload the configuration, or send them to `POST /api/v1/sql` while the pipeline runs, as one
 script of `CREATE` and `DROP` statements, which migrates the topology and keeps the committed
 state of unchanged objects ([REST API](#rest-api)), or start over from an

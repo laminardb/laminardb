@@ -145,6 +145,7 @@ fn lifecycle_soak(delivery: JoinDelivery) {
         topology = topology.successor().expect("a successor topology version");
         two_checkpoints_after(nodes, &settings, cut)
     };
+    let before_first = last_forwarded_rows(&topics);
     let mut latest = change(&mut nodes, &mut writer, first.creation(&topics));
     require_function_on_every_node(&nodes, true);
     let mut killed_followers = BTreeSet::new();
@@ -163,6 +164,7 @@ fn lifecycle_soak(delivery: JoinDelivery) {
     change(&mut nodes, &mut writer, drops);
     require_function_on_every_node(&nodes, false);
 
+    let before_second = last_forwarded_rows(&topics);
     let creation = admit_migration(
         &mut nodes,
         &mut || writer.assert_running(),
@@ -194,20 +196,17 @@ fn lifecycle_soak(delivery: JoinDelivery) {
     let window = settings.recovery_ceiling + Duration::from_secs(60);
     require_forwarded_rows(&topics, written.rows, window);
     let ended = first.require_rows(&topics);
-    for (partition, run) in &ended {
-        assert!(
-            run.first >= topics.first_rows(),
-            "the function read partition {partition} from id {}, before it was created",
-            run.first
-        );
-    }
     second.wait_for_the_last_rows(&topics, written.rows, window);
     let resumed = second.require_rows(&topics);
-    for (partition, run) in &resumed {
-        assert!(
-            run.first > ended[partition].last,
-            "partition {partition}: the second life has rows of the first one"
-        );
+    for (runs, before) in [(&ended, before_first), (&resumed, before_second)] {
+        for (partition, last) in before {
+            let first = runs[&partition].first;
+            assert!(
+                first > last,
+                "the function read partition {partition} from id {first}, and the cluster had \
+                 handled id {last} before it created the function"
+            );
+        }
     }
     second.require_windows(&topics, window);
     eprintln!(
@@ -357,7 +356,8 @@ fn require_function_on_every_node(nodes: &[Node], runs: bool) {
     }
 }
 
-/// No node has taken a row in the new topology yet, and so none has checkpointed it.
+/// The nodes need more than a second from `Committed` to `Active`, and take no row of the new topology
+/// before that.
 fn kill_every_node_after_the_commit(
     nodes: &mut [Node],
     operation: TopologyOperationId,
@@ -376,12 +376,12 @@ fn kill_every_node_after_the_commit(
     for node in nodes {
         node.kill9();
     }
-    assert_ne!(
+    assert_eq!(
         phase,
-        TopologyAdmissionPhase::Active,
-        "the nodes ran the new topology before they were killed"
+        TopologyAdmissionPhase::Committed,
+        "the nodes may have run the new topology before they were killed"
     );
-    eprintln!("soak: every node was killed in the phase {phase:?} of a committed change");
+    eprintln!("soak: every node was killed right after the commit of a change");
 }
 
 /// The time between a creation of the function and its drop, or the end of the soak.
@@ -537,6 +537,21 @@ fn require_forwarded_rows(topics: &Topics, written: i64, window: Duration) {
     if topics.delivery == JoinDelivery::ExactlyOnce {
         assert_eq!(ids.len(), expected, "a row was forwarded again");
     }
+}
+
+/// The last id of each input partition that the projection beside the function has forwarded. The
+/// cluster has read these rows, so a function that it creates later must not get them.
+fn last_forwarded_rows(topics: &Topics) -> BTreeMap<i64, i64> {
+    let mut last = BTreeMap::new();
+    for row in rows_in(topics, &topics.output) {
+        let id = integer(&row, "id");
+        let partition = last
+            .entry(id % i64::from(topics.input_partitions))
+            .or_insert(id);
+        *partition = id.max(*partition);
+    }
+    assert_eq!(last.len(), topics.input_partitions as usize);
+    last
 }
 
 /// The rows of `topic` until now, without those of the closing account.

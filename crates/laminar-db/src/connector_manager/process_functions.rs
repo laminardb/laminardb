@@ -131,11 +131,14 @@ impl ConnectorManager {
         let mut inputs = self
             .registered_process_function(input)
             .map_or_else(|| vec![input.to_owned()], streams_of);
+        let named = main_outputs.iter();
+        let named = named.filter_map(|name| self.registered_process_function(name));
+        let mut others = named.collect::<Vec<_>>();
         let mut functions = Vec::new();
         while let Some(input) = inputs.pop() {
-            let named = main_outputs.iter();
-            let named = named.filter_map(|name| self.registered_process_function(name));
-            for function in named.filter(|function| function.input_name == input) {
+            // Each is found once, since an output of one that does not run can have the name of an
+            // object that it reads through others.
+            for function in others.extract_if(.., |function| function.input_name == input) {
                 inputs.extend(streams_of(function));
                 functions.push(function);
             }

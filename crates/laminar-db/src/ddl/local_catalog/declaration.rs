@@ -55,6 +55,9 @@ struct DeclaredDefinition {
 struct DeclaredOver {
     latest: Vec<CatalogManifestEntry>,
     bootstrap: Vec<CatalogManifestEntry>,
+    /// The functions of the latest version that are not compared, because the declaration leaves
+    /// them as they are.
+    left_alone: Vec<CatalogManifestEntry>,
 }
 
 /// What a declaration changes in the catalog.
@@ -188,6 +191,7 @@ impl LaminarDB {
         let mut over = DeclaredOver {
             latest: latest.entries,
             bootstrap,
+            left_alone: Vec::new(),
         };
         if matches!(undeclared, UndeclaredFunctions::Keep) {
             let functions = running.iter().chain(declared_last);
@@ -199,8 +203,8 @@ impl LaminarDB {
             }
             let is_compared =
                 |entry: &CatalogManifestEntry| !left_alone.contains(entry.canonical_name.as_str());
-            over.latest.retain(is_compared);
             over.bootstrap.retain(is_compared);
+            (over.latest, over.left_alone) = over.latest.into_iter().partition(is_compared);
         }
         Ok(over)
     }
@@ -356,7 +360,8 @@ fn plan_declaration(
     let is_declared = |entry: &&CatalogManifestEntry| {
         declared_by_name.contains_key(entry.canonical_name.as_str())
     };
-    let (kept, dropped) = over.latest.iter().partition::<Vec<_>, _>(is_declared);
+    let (mut kept, dropped) = over.latest.iter().partition::<Vec<_>, _>(is_declared);
+    kept.extend(&over.left_alone);
     let created = declared
         .iter()
         .filter(|declared| !latest.contains_key(declared.definition.canonical_name.as_str()))

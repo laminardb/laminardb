@@ -346,9 +346,21 @@ async fn a_bootstrap_statement_creates_every_output_of_a_process_function() {
         "CREATE STREAM activity_alerts AS SELECT * FROM laminar_process_output('activity')";
     let alone = refusal(&[TRADES.into(), alerts.into()]).await;
     assert!(alone.contains("cannot be created alone"), "{alone}");
+    let undefined = refusal(&[TRADES.replace("trades", "orders")]).await;
+    assert!(
+        undefined.contains("reads 'trades', which the catalog of the cluster does not define"),
+        "{undefined}"
+    );
     db.execute_cluster_bootstrap_batch(&catalog).await.unwrap();
     // A restarted node finds the catalog sealed.
     db.execute_cluster_bootstrap_batch(&catalog).await.unwrap();
+    for other in [
+        CREATE_ACTIVITY.replace("trades", "orders"),
+        CREATE_ACTIVITY.replace("activity", "unknown"),
+    ] {
+        let other = refusal(&[other, TRADES.into(), sink("totals", "activity")]).await;
+        assert!(other.contains("must exactly match"), "{other}");
+    }
     let entries = db.catalog_manifest_inventory().unwrap();
     let names = entries.iter().map(|entry| entry.canonical_name.as_str());
     assert_eq!(
