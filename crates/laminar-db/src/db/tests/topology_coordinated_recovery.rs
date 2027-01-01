@@ -234,8 +234,8 @@ pub(super) async fn cold_start_committed_target(
     probe: &runtime_probe::InstallationProbe,
     prior_starts: usize,
 ) {
-    assert!(stop_and_prepare(fixture).await);
     probe.block_start.store(true, Ordering::Release);
+    assert!(stop_and_prepare(fixture).await);
     fixture.db.enable_coordinated_recovery().unwrap();
     held_start(fixture, probe, prior_starts).await;
 }

@@ -81,6 +81,12 @@ async fn drain_exchanges(pair: &Pair, graphs: &mut [OperatorGraph]) {
     futures::future::join_all(drains).await;
 }
 
+/// Whether the peers have the function's `watermark` from this node.
+fn has_sent_watermark(graph: &mut OperatorGraph, watermark: i64) -> bool {
+    graph.checkpoint_is_quiescent()
+        && captured_metadata(graph)["shuffle"]["local"]["watermark"] == watermark
+}
+
 /// The nodes are at 105 and 112 ms when each hands one of its keys to the other. Then node 7 reads a
 /// row at 107 ms of a key of node 8, and hears that the source of node 8 is at 119 ms. Its readers
 /// must not go on to 119 ms before the function on node 8 has taken that row.
@@ -101,7 +107,7 @@ async fn read_a_row_after_a_move(add: impl Fn(&mut OperatorGraph)) -> Vec<Record
         rows.extend(output.remove("totals").unwrap_or_default());
         tokio::task::yield_now().await;
     };
-    for _ in 0..10 {
+    while !has_sent_watermark(&mut graphs[1], 119) {
         cycle(&mut graphs[1], &none, 119).await;
     }
     let row = source_batch(&[(&key_for(2), 1, 107_000)]);
