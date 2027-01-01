@@ -8,8 +8,9 @@ use laminar_core::cluster::control::{
 use laminar_core::shuffle::ShuffleTopologyFence;
 
 use super::{
-    channel_progress_frontier, Arc, DbError, FxHashMap, LaminarDB, PipelineRecoveryState,
-    RecoveredInputChannelProgress, TrackedSourceRegistration, SINGLETON_WATERMARK_CHANNEL,
+    channel_progress_frontier, checked_pipeline_deadline, Arc, DbError, FxHashMap, LaminarDB,
+    PipelineRecoveryState, RecoveredInputChannelProgress, TrackedSourceRegistration,
+    SINGLETON_WATERMARK_CHANNEL,
 };
 use crate::db::TopologyRuntimeMetadata;
 
@@ -214,6 +215,36 @@ impl LaminarDB {
     ) -> Result<(), DbError> {
         self.ensure_topology_runtime_live(input, None).await?;
         self.ensure_topology_runtime_held()
+    }
+
+    /// [`Self::ensure_topology_runtime_live`] for a runtime that has only just been launched. A sink
+    /// is ready once its task has run, and a busy node may take a moment to run it.
+    pub(crate) async fn ensure_launched_topology_runtime_live(
+        &self,
+        input: &TopologyRestoreInput,
+        recovery: Option<&TopologyRecoveryInput>,
+        timeout: std::time::Duration,
+    ) -> Result<(), DbError> {
+        let deadline = checked_pipeline_deadline(timeout, "topology sink readiness")?;
+        self.sync_topology_sinks(deadline).await?;
+        self.ensure_topology_runtime_live(input, recovery).await
+    }
+
+    /// Wait until every sink task has handled the commands that it was sent.
+    pub(crate) async fn sync_topology_sinks(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), DbError> {
+        let sinks = self.owned_sink_handles.lock().clone();
+        for sink in &sinks {
+            sink.sync_until(deadline).await.map_err(|error| {
+                DbError::Connector(format!(
+                    "topology readiness for sink '{}': {error}",
+                    sink.name()
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn ensure_topology_runtime_live(
