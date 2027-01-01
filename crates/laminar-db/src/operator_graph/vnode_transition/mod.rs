@@ -385,15 +385,34 @@ impl OperatorGraph {
 
     fn publish_managed_operators(&mut self, prepared: &PreparedManagedOperators) {
         for node_idx in prepared.node_indices.iter().copied() {
-            let frontier = {
-                let node = &mut self.nodes[node_idx];
-                node.operator.publish_vnode_transition();
-                node.operator.restored_output_frontier()
-            };
-            if let Some(frontier) = frontier {
+            let operator = &mut self.nodes[node_idx].operator;
+            operator.publish_vnode_transition();
+            for (port, &upstream) in self.input_sources[node_idx].iter().enumerate() {
+                if self.follows_function.get(upstream) == Some(&true) {
+                    operator.restart_port(port);
+                }
+            }
+            if let Some(frontier) = operator.restored_output_frontier() {
                 self.output_watermarks[node_idx] = frontier.watermark_or_min();
                 self.output_idle[node_idx] = frontier.idle;
             }
+        }
+        self.follow_functions_back();
+    }
+
+    /// The output watermark of a function can go back at a move. Stateless streams behind it, which
+    /// otherwise only raise theirs, go back with it.
+    fn follow_functions_back(&mut self) {
+        for index in 0..self.topo_order.len() {
+            let node_idx = self.topo_order[index];
+            if !self.follows_function[node_idx]
+                || self.nodes[node_idx].capability.managed_state.is_some()
+            {
+                continue;
+            }
+            self.output_watermarks[node_idx] = i64::MIN;
+            let inputs = self.operator_input_frontiers(node_idx, i64::MIN);
+            self.propagate_operator_frontier(node_idx, &inputs, i64::MIN, false);
         }
     }
 

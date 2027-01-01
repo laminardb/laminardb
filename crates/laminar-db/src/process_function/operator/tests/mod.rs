@@ -1,6 +1,7 @@
 //! One operator behaves the same with a native handler and with a worker.
 
 mod expiry;
+mod key_watermark;
 mod named_outputs;
 mod processing_time;
 
@@ -847,11 +848,10 @@ async fn rows_that_waited_stay_in_order_on_an_owner_with_a_lower_watermark() {
         owner.restore(&mut subject);
         owner.operator.watermark_us = 2 * SECOND_US;
         assert!(owner.deliver(Vec::new(), 2_000).await.unwrap().is_empty());
-        // This row was late for the last owner, and is on time here.
-        let kept = owner.deliver(row(2_500_000), 2_000).await.unwrap();
+        let kept = owner.deliver(row(5_200_000), 2_000).await.unwrap();
         assert!(kept.is_empty(), "{}", owner.runtime);
         assert!(owner.deliver(Vec::new(), 3_500).await.unwrap().is_empty());
-        assert_eq!(owner.published_ms, 2_000, "{}", owner.runtime);
+        assert_eq!(owner.published_ms, 3_500, "{}", owner.runtime);
 
         let output = owner.deliver(Vec::new(), 5_500).await.unwrap();
         let expected = [
@@ -859,8 +859,8 @@ async fn rows_that_waited_stay_in_order_on_an_owner_with_a_lower_watermark() {
             (1, 5 * SECOND_US),
             (2, 5_500_000),
             (2, 5_500_000),
-            (3, 2_500_000),
-            (3, 2_500_000),
+            (3, 5_200_000),
+            (3, 5_200_000),
         ];
         assert_eq!(
             counts_of(&counts(&output), "a"),

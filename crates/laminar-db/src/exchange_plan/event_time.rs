@@ -15,8 +15,8 @@ use super::{ChangelogKind, StreamProperties};
 
 /// A stream carries at most one event-time column. For a derived column,
 /// `max_out_of_orderness` is how far the stream's frontier trails its inputs' frontiers; it is
-/// `None` when any input's watermark is unbounded, and for the output of a process function, which
-/// only plans of a single node read.
+/// `None` when any input's watermark is unbounded. The output of a process function has the bound
+/// of the function's input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EventTime {
     pub(crate) column: String,

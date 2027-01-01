@@ -19,8 +19,8 @@ pub(super) struct StepRows {
     pub(super) rows: RecordBatch,
     pub(super) keys: Rows,
     pub(super) event_times: ScalarBuffer<i64>,
-    /// The watermark that the rows arrived behind.
-    pub(super) watermark_us: i64,
+    /// The watermark that the rows arrived behind, if they waited.
+    pub(super) waited_behind_us: Option<i64>,
 }
 
 /// A call whose result is not applied yet.
@@ -32,7 +32,8 @@ pub(super) struct OpenCall {
     /// and without a `state_ttl`.
     pub(super) latest_rows: Vec<i64>,
     pub(super) event_times: ScalarBuffer<i64>,
-    pub(super) watermark_us: i64,
+    /// The watermark that the rows of the call arrived behind, if they waited.
+    pub(super) waited_behind_us: Option<i64>,
     /// The clock of the timers of a timer call.
     pub(super) fired_by: Option<TimerClock>,
 }
@@ -161,7 +162,7 @@ impl ProcessFunctionOperator {
             keys,
             latest_rows,
             event_times: step.event_times.slice(start, row_count),
-            watermark_us: step.watermark_us,
+            waited_behind_us: step.waited_behind_us,
             fired_by: None,
         })
     }
@@ -206,7 +207,7 @@ impl ProcessFunctionOperator {
             keys,
             latest_rows: Vec::new(),
             event_times: timers.event_times().values().clone(),
-            watermark_us: self.watermark_us,
+            waited_behind_us: None,
             fired_by: Some(clock),
             call: ProcessCall::Timers(timers),
         })

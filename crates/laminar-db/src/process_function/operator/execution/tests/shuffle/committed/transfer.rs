@@ -6,20 +6,24 @@ use crate::vnode_transition_staging::{
 use laminar_core::checkpoint::StateFrameKey;
 
 /// Moves vnodes between running graphs from a committed cut.
-struct LiveTransfer<'a> {
+pub(super) struct LiveTransfer<'a> {
     cut: &'a SharedCut,
     target: &'a CheckpointAssignmentFence,
     owners: [u64; 4],
     rotation: Arc<tokio::sync::RwLock<()>>,
 }
 
-struct StagedTransfer {
+pub(super) struct StagedTransfer {
     installed: InstalledVnodeStateHandle,
     pending: PendingVnodeTransitionHandle,
 }
 
 impl<'a> LiveTransfer<'a> {
-    fn new(cut: &'a SharedCut, target: &'a CheckpointAssignmentFence, owners: [u64; 4]) -> Self {
+    pub(super) fn new(
+        cut: &'a SharedCut,
+        target: &'a CheckpointAssignmentFence,
+        owners: [u64; 4],
+    ) -> Self {
         Self {
             cut,
             target,
@@ -28,8 +32,28 @@ impl<'a> LiveTransfer<'a> {
         }
     }
 
+    /// Move vnodes between both nodes of `pair`, where each graph acquires those of `acquired`.
+    pub(super) async fn between_running_nodes<const N: usize>(
+        cut: &SharedCut,
+        pair: &Pair,
+        graphs: &mut [OperatorGraph],
+        owners: [u64; 4],
+        acquired: [[u32; N]; 2],
+    ) -> Vec<StagedTransfer> {
+        let target = target_fence(8, owners);
+        cut.publish_target([7, 8, 7, 8], &target, owners).await;
+        let transfer = LiveTransfer::new(cut, &target, owners);
+        let mut staged = Vec::new();
+        for ((node, graph), acquired) in pair.nodes.iter().zip(graphs).zip(acquired) {
+            let frames = cut.handoff(node, &acquired).await;
+            staged.push(transfer.stage(node, graph, Some(node.binding.clone()), frames));
+        }
+        transfer.rotate(&pair.nodes).await;
+        staged
+    }
+
     /// `installed` is what the node held at the cut: nothing for a node that joins.
-    fn stage(
+    pub(super) fn stage(
         &self,
         node: &Fixture,
         graph: &mut OperatorGraph,
@@ -62,7 +86,7 @@ impl<'a> LiveTransfer<'a> {
     }
 
     /// Give every node that held vnodes at the cut the target assignment.
-    async fn rotate(&self, nodes: &[Fixture]) {
+    pub(super) async fn rotate(&self, nodes: &[Fixture]) {
         let _rotation = self.rotation.write().await;
         for node in nodes {
             node.scope
@@ -170,18 +194,9 @@ async fn live_graph_transfer_publishes_committed_donor_state_and_replaces_execut
     .await;
     let cut = SharedCut::persist(&pair, &mut graphs).await;
     let owners = [8, 7, 8, 7];
-    let target = target_fence(8, owners);
-    cut.publish_target([7, 8, 7, 8], &target, owners).await;
-    let transfer = LiveTransfer::new(&cut, &target, owners);
-    let mut staged = Vec::new();
-    for (index, graph) in graphs.iter_mut().enumerate() {
-        let node = &pair.nodes[index];
-        let acquired: &[u32] = if index == 0 { &[1, 3] } else { &[0, 2] };
-        let installed = Some(node.binding.clone());
-        let frames = cut.handoff(node, acquired).await;
-        staged.push(transfer.stage(node, graph, installed, frames));
-    }
-    transfer.rotate(&pair.nodes).await;
+    let acquired = [[1, 3], [0, 2]];
+    let staged =
+        LiveTransfer::between_running_nodes(&cut, &pair, &mut graphs, owners, acquired).await;
     assert!(progress(&mut graphs, 105).await.iter().all(Vec::is_empty));
     for (index, graph) in graphs.iter_mut().enumerate() {
         assert!(staged[index].pending.lock().is_none());
@@ -190,7 +205,7 @@ async fn live_graph_transfer_publishes_committed_donor_state_and_replaces_execut
             .lock()
             .as_ref()
             .unwrap()
-            .matches(&target, &PipelineIdentity::empty()));
+            .matches(&target_fence(8, owners), &PipelineIdentity::empty()));
         let (whole, vnodes) = materialize(graph.capture_state(1024 * 1024).unwrap());
         assert!(vnodes
             .iter()
@@ -348,7 +363,7 @@ async fn committed_restore_rejects_missing_wrong_and_inconsistent_donor_metadata
 }
 
 #[tokio::test]
-async fn a_rescale_continues_from_the_lowest_donor_frontier() {
+async fn a_rescale_leaves_each_key_at_the_watermark_of_its_donor() {
     let pair = Pair::new().await;
     let mut original = populated(
         &pair,
@@ -385,13 +400,15 @@ async fn a_rescale_continues_from_the_lowest_donor_frontier() {
         ProcessHandler::Native(Arc::new(AccountActivity)),
     )
     .unwrap();
-    let output = run_cycle(&mut graph, &source_batch(&[(&key_for(0), 1, 103_500)]), 104)
+    let keys = [key_for(0), key_for(1)];
+    let rows = keys.each_ref().map(|key| (key.as_str(), 1, 103_500));
+    let output = run_cycle(&mut graph, &source_batch(&rows), 104)
         .await
         .unwrap();
     assert_eq!(
         totals(&output["activity"]),
-        [8],
-        "a row that the trailing donor would still take is on time"
+        [12],
+        "on time only for the key of the donor that was behind"
     );
 }
 
@@ -461,19 +478,82 @@ async fn rows_behind_due_timers_move_between_running_nodes() {
     let (mut graphs, mut published) = rows_behind_due_timers(&pair).await;
     let cut = SharedCut::persist(&pair, &mut graphs).await;
     let owners = [8, 7, 8, 7];
-    let target = target_fence(8, owners);
-    cut.publish_target([7, 8, 7, 8], &target, owners).await;
-    let transfer = LiveTransfer::new(&cut, &target, owners);
-    for ((node, graph), acquired) in pair.nodes.iter().zip(&mut graphs).zip([[1, 3], [0, 2]]) {
-        let frames = cut.handoff(node, &acquired).await;
-        transfer.stage(node, graph, Some(node.binding.clone()), frames);
-    }
-    transfer.rotate(&pair.nodes).await;
+    let acquired = [[1, 3], [0, 2]];
+    LiveTransfer::between_running_nodes(&cut, &pair, &mut graphs, owners, acquired).await;
     published.extend(progress(&mut graphs, 116).await.concat());
     assert_rows_followed_their_timers(&published);
     // Rows that left a node no longer hold back its output.
     for graph in &graphs {
         let output = graph.stream_frontier("activity").unwrap();
         assert_eq!(output.watermark, Some(116));
+    }
+}
+
+/// The sources of both nodes go silent, and the nodes hear of different committed cuts: node 7, with
+/// the keys 0 and 2, stays at 105 ms, and node 8, with the keys 1 and 3, gets to 112 ms.
+pub(super) async fn reach_different_watermarks(graphs: &mut [OperatorGraph]) -> Vec<RecordBatch> {
+    let mut output = Vec::new();
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let mut have_arrived = true;
+            for (graph, [committed, of_peer]) in graphs.iter_mut().zip([[105, 112], [112, 105]]) {
+                let silent = InputFrontier {
+                    watermark: Some(120),
+                    idle: true,
+                };
+                let input = rustc_hash::FxHashMap::default();
+                let mut emitted = run_cycle_from(graph, &input, silent, committed)
+                    .await
+                    .unwrap();
+                output.extend(emitted.remove("activity").unwrap_or_default());
+                have_arrived &= graph.checkpoint_is_quiescent() && !graph.has_deferred_work();
+                if have_arrived {
+                    let metadata = captured_metadata(graph);
+                    let peer = &metadata["shuffle"]["peers"][0][1];
+                    have_arrived = metadata["watermark_us"] == committed * 1_000
+                        && peer["watermark"] == of_peer
+                        && peer["idle"] == true;
+                }
+            }
+            if have_arrived {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("each node reaches its own watermark");
+    output
+}
+
+/// Key 1 fired its timer at 111 ms, before the move. A node that went back to 105 ms with it would
+/// take this row, which was late already.
+#[tokio::test]
+async fn a_late_row_stays_late_after_its_key_moved_to_a_node_behind() {
+    let pair = Pair::new().await;
+    let handler = ProcessHandler::Native(Arc::new(AccountActivity));
+    let mut graphs = populated(&pair, descriptor(), handler).await;
+    let fired = reach_different_watermarks(&mut graphs).await;
+    assert_eq!(totals(&fired), [11]);
+    let cut = SharedCut::persist(&pair, &mut graphs).await;
+    // Each node keeps one of its keys and takes over one of the other's.
+    let owners = [7, 7, 8, 8];
+    LiveTransfer::between_running_nodes(&cut, &pair, &mut graphs, owners, [[1], [2]]).await;
+
+    let keys = [key_for(0), key_for(1), key_for(2), key_for(3)];
+    let at_108 = keys.iter().map(|key| (key.as_str(), 1, 108_000));
+    let rows = source_batch(&at_108.collect::<Vec<_>>());
+    run_cycle(&mut graphs[0], &rows, 106).await.unwrap();
+    let mut taken = totals(&progress(&mut graphs, 106).await.concat());
+    taken.sort_unstable();
+    assert_eq!(taken, [8, 14], "only the keys of the node that was behind");
+
+    // The next checkpoint saves how far both keys of the node ahead were, moved or kept.
+    for (graph, ahead) in graphs.iter_mut().zip([1, 3]) {
+        let (_, vnodes) = materialize(graph.capture_state(4 * 1024 * 1024).unwrap());
+        let saves_112_ms = |frame: &[u8]| frame.windows(6).any(|text| text == b"112000");
+        let ahead_vnodes = vnodes.iter().filter(|(_, _, frame)| saves_112_ms(frame));
+        let ahead_vnodes = ahead_vnodes.map(|(_, vnode, _)| *vnode).collect::<Vec<_>>();
+        assert_eq!(ahead_vnodes, [ahead]);
     }
 }

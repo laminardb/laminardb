@@ -106,27 +106,16 @@ pub(crate) async fn execute_config_ddl(
     let definitions = config_definitions(config)?;
     #[cfg(feature = "cluster")]
     if cluster_bootstrap {
-        let mut sql = Vec::new();
-        for definition in definitions {
-            sql.push(definition.sql);
-            let mut functions = config.process_functions.iter();
-            if let Some(function) = functions.find(|function| function.source == definition.name) {
-                let outputs = db.process_function_bootstrap_sql(&function.output);
-                sql.extend(outputs.map_err(|source| ServerError::Ddl {
-                    section: "process binding".into(),
-                    name: function.output.clone(),
-                    source: Box::new(source),
-                })?);
-            }
-        }
-        db.execute_cluster_bootstrap_batch(&sql)
+        let sql = definitions.into_iter().map(|definition| definition.sql);
+        let entries = db
+            .execute_cluster_bootstrap_batch(&Vec::from_iter(sql))
             .await
             .map_err(|source| ServerError::Ddl {
                 section: "cluster catalog".to_string(),
                 name: "startup inventory".to_string(),
                 source: Box::new(source),
             })?;
-        info!(entries = sql.len(), "Sealed cluster catalog inventory");
+        info!(entries = entries.len(), "Sealed cluster catalog inventory");
         return Ok(());
     }
     #[cfg(not(feature = "cluster"))]

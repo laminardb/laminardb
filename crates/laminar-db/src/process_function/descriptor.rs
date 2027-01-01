@@ -327,7 +327,7 @@ pub fn manifests_sha256<'a>(
         .into_iter()
         .map(|(output_name, descriptor)| Ok((output_name, Manifest::from_descriptor(descriptor)?)))
         .collect::<Result<BTreeMap<_, _>, DbError>>()?;
-    canonical_json_sha256(&(super::OPTIONAL_COLUMNS_CODEC_VERSION, manifests))
+    canonical_json_sha256(&(super::OPTIONAL_PARTS_CODEC_VERSION, manifests))
         .map_err(|error| DbError::InvalidOperation(format!("encode process manifests: {error}")))
 }
 

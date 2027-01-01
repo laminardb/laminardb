@@ -614,10 +614,27 @@ fn streams_that_read_each_other_are_a_cycle() {
     .into_iter()
     .map(|registration| (registration.name.clone(), registration))
     .collect();
-    let Err(ExchangePlanError::Cycle(streams)) = dependency_order(&streams) else {
+    let Err(ExchangePlanError::Cycle(streams)) = dependency_order(&streams, &HashMap::default())
+    else {
         panic!("a cycle has no dependency order");
     };
     assert_eq!(streams, ["a", "b", "d"]);
+}
+
+#[test]
+fn a_stream_and_the_process_function_that_reads_it_are_a_cycle() {
+    let (name, query) = ("filtered", "SELECT k FROM totals_alerts");
+    let streams = HashMap::from([(name.to_string(), registration(name, query))]);
+    let outputs = ["totals", "totals_alerts"];
+    let over = |input: &str| outputs.map(|output| (output.to_string(), input.to_string()));
+    let Err(ExchangePlanError::Cycle(cycle)) =
+        dependency_order(&streams, &over(name).into_iter().collect())
+    else {
+        panic!("a cycle has no dependency order");
+    };
+    assert_eq!(cycle, ["filtered", "totals", "totals_alerts"]);
+    let order = dependency_order(&streams, &over("events").into_iter().collect()).unwrap();
+    assert_eq!(order.len(), 1);
 }
 
 #[test]
@@ -630,7 +647,7 @@ fn dependency_order_puts_upstreams_first() {
     .into_iter()
     .map(|registration| (registration.name.clone(), registration))
     .collect();
-    let order: Vec<&str> = dependency_order(&streams)
+    let order: Vec<&str> = dependency_order(&streams, &HashMap::default())
         .unwrap()
         .into_iter()
         .map(|registration| registration.name.as_str())

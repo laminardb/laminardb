@@ -280,18 +280,21 @@ operators carries no event time. In cluster mode see [Cluster SQL boundary](#clu
 
 ### Process functions in a pipeline
 
-Outside a cluster, a [process function](../crates/laminar-db/README.md#stateful-process-functions)
-reads a source or an append-only stream that carries the function's event-time column: a projection,
-filter or `UNION ALL` that forwards it, an interval join, a closed window, or the output of another
-function. Several functions can read one source or stream.
+A [process function](../crates/laminar-db/README.md#stateful-process-functions) reads a source or an
+append-only stream that carries the function's event-time column: a projection, filter or `UNION ALL`
+that forwards it, an interval join, a closed window, or the output of another function. Several
+functions can read one source or stream.
 
 Each output of a function carries the event-time column that its manifest declares. Windows, interval
 joins, `UNION ALL`, views with a time-based retention and other functions read it like the column of a
 source. The stream of dead letters carries none: its rows are not in event-time order, and a window
 over it is rejected.
 
-In a cluster a function reads a source, and its outputs carry no event time. Windows, interval joins
-and views with a time-based retention cannot read them there.
+In a cluster a window over an output needs a source with a bounded watermark below the function, as a
+window over that source does. A node that reads no rows does not count as idle for the readers of a
+function, so a window over it closes once the function's watermark has passed the window on every
+node. A function that reads a stream counts as a remote exchange, of which a
+[cluster pipeline](#cluster-sql-boundary) may have three.
 
 ---
 
@@ -774,15 +777,15 @@ Cluster `CREATE STREAM` admits projection, filter and `UNNEST` pipelines over on
 through subqueries and CTEs), supported non-windowed keyed aggregates,
 the eight bounded join kinds described above, and managed `TUMBLE`, `HOP`, and `SESSION` aggregates.
 A cluster window reads a source, or an append-only stream that carries an event-time column: a
-projection, `UNNEST` or `UNION ALL` that forwards a source's, an interval join other than `FULL`, or a closed
-`TUMBLE` or `HOP` window. It windows on that column, requires a bounded watermark on it, and needs
+projection, `UNNEST` or `UNION ALL` that forwards a source's, an interval join other than `FULL`, a closed
+`TUMBLE` or `HOP` window, or the output of a [process function](#process-functions-in-a-pipeline). It windows on that column, requires a bounded watermark on it, and needs
 `EMIT ON WINDOW CLOSE` or `EMIT FINAL`. An interval join may read another interval join's stream on
 that stream's event-time column. A join output may feed a keyed aggregate or a window, either as a
 named stream or in one statement that is split into stages, and a chain of interval joins over three
 or more inputs is split the same way. A `UNION ALL` is admitted when every branch forwards one
 source event-time column unchanged through projections and filters (see [`UNION ALL` over event-time
-inputs](#union-all-over-event-time-inputs)); each node unions the rows it holds, and a window or
-join over it closes on the lowest of its sources' watermarks. Other multi-input queries, and a union
+inputs](#union-all-over-event-time-inputs)), or every branch that of a process function; each node
+unions the rows it holds, and a window or join over it closes on the lowest of its inputs' watermarks. Other multi-input queries, and a union
 over a join or window stream or one that drops the event-time column, are rejected with
 `[LDB-4007]`. A stream may sit at most three remote exchanges (joins, aggregates, or windows)
 downstream of its sources, the depth for which checkpoint pauses are measured; a deeper pipeline is
@@ -1155,8 +1158,8 @@ checkpoints keep:
 
   A view that declares nothing keeps 1 hour.
 - `WITH (retention = '<n> rows')`: the latest `n` rows. A view without an event-time column (a
-  `FULL` join, a join that projects neither time column, a source without a watermark, or in a
-  cluster the output of a process function) must declare it.
+  `FULL` join, a join that projects neither time column, or a source without a watermark) must declare
+  it.
 - `WITH (retention = 'unbounded')`: every row. It needs checkpointing, because without it the
   whole log stays in memory.
 - A changelog view rejects `retention`.
@@ -1221,8 +1224,8 @@ and returns the checkpoint's epoch and when it was taken:
   and views of views, how far its upstream has been written when the read arrives, then reads the
   newest checkpoint at or after `at_least` (0 for none) that holds all of it. Kafka sources with a
   topic list can answer: transaction markers, and under `read_committed` open or aborted
-  transactions, are not waited for. A view over any other source, a topic pattern, or rows pushed
-  through the API fails before waiting (`0A000` over pgwire); a source that cannot be asked fails
+  transactions, are not waited for. A view over any other source, a topic pattern, rows pushed
+  through the API, or a process function, which can hold rows back, fails before waiting (`0A000` over pgwire); a source that cannot be asked fails
   with `58000`; when no checkpoint holds every source within 30 seconds, the error names the
   sources still behind (`57014`). Reference tables are looked up, not waited for. With
   `StreamCheckpointConfig::recent_read_interval_ms` (server `[checkpoint] recent_read_interval`),

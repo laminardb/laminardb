@@ -11,6 +11,7 @@ use laminar_core::state::{NodeId as StateNodeId, VnodeRegistry};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use super::functions;
 use super::source::{self, FixtureSource};
 use super::{DEADLINE, TEMPORAL_RETENTION};
 use crate::cluster_test_support::{prepare_controls, ClusterControl};
@@ -104,8 +105,9 @@ impl Cluster {
                 .build()
                 .await
                 .unwrap();
+            let statements = functions::register(&db, ddl).await;
             if index == 0 {
-                if let Err(error) = db.execute_cluster_bootstrap_batch(ddl).await {
+                if let Err(error) = db.execute_cluster_bootstrap_batch(&statements).await {
                     let _ = db.shutdown().await;
                     return Startup::Rejected(error);
                 }

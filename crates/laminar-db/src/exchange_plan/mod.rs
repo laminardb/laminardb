@@ -37,12 +37,19 @@ pub(crate) struct StreamPlan {
     pub(crate) output: StreamProperties,
 }
 
-/// Plans for every stream of one catalog, by stream name, with the event time that each source and
-/// each output of a process function declares.
+/// The inputs of planned streams that no SQL defines: sources and outputs of process functions.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeclaredInputs {
+    pub(crate) event_times: FxHashMap<String, EventTime>,
+    /// What the function reads, by each of its outputs.
+    function_inputs: FxHashMap<String, String>,
+}
+
+/// Plans for every stream of one catalog, by stream name.
 #[derive(Debug, Default)]
 pub(crate) struct ExchangePlan {
     streams: BTreeMap<String, StreamPlan>,
-    declared_event_times: FxHashMap<String, EventTime>,
+    declared: DeclaredInputs,
 }
 
 impl ExchangePlan {
@@ -50,7 +57,7 @@ impl ExchangePlan {
     pub(crate) fn from_streams(streams: impl IntoIterator<Item = (String, StreamPlan)>) -> Self {
         Self {
             streams: streams.into_iter().collect(),
-            declared_event_times: FxHashMap::default(),
+            declared: DeclaredInputs::default(),
         }
     }
 
@@ -91,34 +98,57 @@ impl ExchangePlan {
     }
 
     /// Longest chain of remote exchanges from a source to `stream`: one for each stream on the
-    /// chain that reads an input through any port other than `Forward`.
+    /// chain that reads an input through any port other than `Forward`, and one for each process
+    /// function that reads a stream.
     pub(crate) fn remote_depth(&self, stream: &str) -> usize {
-        fn depth<'a>(
-            plan: &'a ExchangePlan,
-            stream: &'a str,
-            memo: &mut FxHashMap<&'a str, usize>,
-        ) -> usize {
-            if let Some(&known) = memo.get(stream) {
-                return known;
-            }
-            let Some(stream_plan) = plan.streams.get(stream) else {
-                return 0;
-            };
-            let upstream = stream_plan
-                .inputs
-                .keys()
-                .map(|port| depth(plan, port.upstream(), memo))
-                .max()
-                .unwrap_or(0);
-            let exchanges = stream_plan
-                .inputs
-                .values()
-                .any(|exchange| !matches!(exchange, PortExchange::Forward));
-            let known = upstream + usize::from(exchanges);
-            memo.insert(stream, known);
-            known
+        self.depth_of_stream(stream, &mut FxHashMap::default())
+    }
+
+    /// The same down to the output of a process function that reads `input`.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn remote_depth_of_function(&self, input: &str) -> usize {
+        self.depth_of_function(input, &mut FxHashMap::default())
+    }
+
+    fn depth_of_stream<'a>(
+        &'a self,
+        stream: &'a str,
+        memo: &mut FxHashMap<&'a str, usize>,
+    ) -> usize {
+        if let Some(&known) = memo.get(stream) {
+            return known;
         }
-        depth(self, stream, &mut FxHashMap::default())
+        let Some(plan) = self.streams.get(stream) else {
+            let function = self.declared.function_inputs.get(stream);
+            return function.map_or(0, |input| self.depth_of_function(input, memo));
+        };
+        let upstream = plan
+            .inputs
+            .keys()
+            .map(|port| self.depth_of_stream(port.upstream(), memo))
+            .max()
+            .unwrap_or(0);
+        let exchanges = plan
+            .inputs
+            .values()
+            .any(|exchange| !matches!(exchange, PortExchange::Forward));
+        let known = upstream + usize::from(exchanges);
+        memo.insert(stream, known);
+        known
+    }
+
+    /// A function that reads a source sends rows over the network too, but does not count: clusters
+    /// run pipelines at the limit behind it.
+    fn depth_of_function<'a>(
+        &'a self,
+        input: &'a str,
+        memo: &mut FxHashMap<&'a str, usize>,
+    ) -> usize {
+        self.depth_of_stream(input, memo) + usize::from(!self.is_source(input))
+    }
+
+    fn is_source(&self, name: &str) -> bool {
+        !self.streams.contains_key(name) && !self.declared.function_inputs.contains_key(name)
     }
 
     /// What an input port reads from `upstream`: a planned stream's output, otherwise a source or
@@ -137,7 +167,7 @@ impl ExchangePlan {
                 } else {
                     ChangelogKind::AppendOnly
                 },
-                event_time: self.declared_event_times.get(upstream).cloned(),
+                event_time: self.declared.event_times.get(upstream).cloned(),
             },
             |stream| stream.output.clone(),
         )
@@ -145,27 +175,27 @@ impl ExchangePlan {
 }
 
 impl LaminarDB {
-    /// The event time that each source and each output of a process function declares. In a cluster
-    /// a function's output carries none: its watermark can go back when a key moves to another node,
-    /// and what already closed on it would drop the rows that follow.
-    pub(crate) fn declared_event_times(&self) -> FxHashMap<String, EventTime> {
+    pub(crate) fn declared_inputs(&self) -> DeclaredInputs {
         let sources = self.catalog.list_sources().into_iter();
-        let mut declared = sources
-            .filter_map(|name| {
-                let event_time = source_event_time(&*self.catalog.get_source(&name)?)?;
-                Some((name, event_time))
-            })
-            .collect::<FxHashMap<_, _>>();
-        if !self.is_cluster_runtime() {
-            let manager = self.connector_manager.lock();
-            declared.extend(manager.process_stream_names().filter_map(|name| {
-                let event_time = EventTime {
-                    column: manager.process_output(name)?.event_time_column?,
-                    max_out_of_orderness: None,
-                    origin: EventTimeOrigin::ProcessFunction,
-                };
-                Some((name.clone(), event_time))
-            }));
+        let mut declared = DeclaredInputs {
+            event_times: sources
+                .filter_map(|name| {
+                    let event_time = source_event_time(&*self.catalog.get_source(&name)?)?;
+                    Some((name, event_time))
+                })
+                .collect(),
+            function_inputs: FxHashMap::default(),
+        };
+        let manager = self.connector_manager.lock();
+        for name in manager.process_stream_names() {
+            if let Some(event_time) = manager.process_event_time(name) {
+                declared.event_times.insert(name.clone(), event_time);
+            }
+            if let Some(input) = manager.process_function_input(name) {
+                declared
+                    .function_inputs
+                    .insert(name.clone(), input.to_owned());
+            }
         }
         declared
     }

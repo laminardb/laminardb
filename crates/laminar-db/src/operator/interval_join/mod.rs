@@ -5301,6 +5301,29 @@ impl GraphOperator for IntervalJoinOperator {
     }
 
     #[cfg(feature = "cluster")]
+    fn restart_port(&mut self, port: usize) {
+        let Some(config) = &self.cluster_shuffle else {
+            return;
+        };
+        if !self.local_assignment.owners().contains(&config.self_id) {
+            return;
+        }
+        let idle = if port == 0 {
+            &mut self.applied_left_idle
+        } else {
+            &mut self.applied_right_idle
+        };
+        *idle = false;
+        let cut = self.applied_frontiers()[port];
+        self.local_frontiers[port] = cut;
+        for channel in self.peer_channels[port].values_mut() {
+            channel.applied = cut;
+            channel.accepted = cut;
+        }
+        self.last_broadcasts[port] = InputFrontier::default();
+    }
+
+    #[cfg(feature = "cluster")]
     fn finish_vnode_transition(&mut self) {
         self.vnode_transition_cleanup = None;
     }

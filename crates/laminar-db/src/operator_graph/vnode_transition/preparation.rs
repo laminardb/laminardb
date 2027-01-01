@@ -378,6 +378,9 @@ impl OperatorGraph {
         mode: ManagedVnodeTransitionMode<'_>,
         empty_at_cut: &[&str],
     ) -> Result<PreparedManagedOperators, DbError> {
+        if self.topo_dirty {
+            self.compute_topo_order()?;
+        }
         let (node_indices, projected) =
             self.prepare_transition_frames(state_frames, empty_at_cut)?;
         let mut attempted = Vec::new();

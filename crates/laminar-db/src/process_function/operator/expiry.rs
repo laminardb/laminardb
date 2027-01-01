@@ -100,7 +100,7 @@ impl ProcessFunctionOperator {
     fn check_expiry(&mut self, key: Vec<u8>, ttl_us: i64) {
         let watermark_us = self.watermark_us;
         let open = self.open_key(key);
-        let VnodeKeys { state, waiting } = &mut self.vnodes[open.vnode];
+        let VnodeKeys { state, waiting, .. } = &mut self.vnodes[open.vnode];
         let Some(state) = state.get_mut(&open.key) else {
             return;
         };
@@ -179,7 +179,7 @@ impl ProcessFunctionOperator {
             let open = self.open_key(timer.key);
             let event_time_us = match timer.clock {
                 TimerClock::EventTime => timer.at_us,
-                TimerClock::ProcessingTime => self.watermark_us,
+                TimerClock::ProcessingTime => self.key_watermark_us(open.vnode),
             };
             if self.key_state(&open).has_expired(event_time_us, ttl_us) {
                 self.expire_early(&open);

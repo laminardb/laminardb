@@ -264,8 +264,6 @@ event time:
 - Only rows keep a key, also those that the handler reports a `RecordError` for. Timers do not.
 - The engine frees the memory of expired keys once the watermark passes them, so the function can see
   many more keys than `max_keys` over time. `process_expired_keys_total` counts them.
-- In a cluster the watermark of a function can go back when a key moves to another node. A row that the
-  first node would have dropped as late can then be on time, and find that its key has expired.
 
 ## More than one output
 
@@ -322,11 +320,11 @@ With the old one it is late, unless the watermark has not reached that time yet.
 
 ## Functions inside a pipeline
 
-Outside a cluster, `source` can name a stream instead of a source: a `[[pipeline]]`, or the output of
-another function. The stream must be append-only and carry `event_time_column`: a projection, filter
-or `UNION ALL` that forwards the column, an interval join, a closed window, or a function's output
-other than its dead letters. Each output of a function carries its own event-time column, so a window
-or an interval join can read it:
+`source` can name a stream instead of a source: a `[[pipeline]]`, or the output of another function.
+The stream must be append-only and carry `event_time_column`: a projection, filter or `UNION ALL`
+that forwards the column, an interval join, a closed window, or a function's output other than its
+dead letters. Each output of a function carries its own event-time column, so a window or an
+interval join can read it:
 
 ```toml
 [[source]]
@@ -363,8 +361,9 @@ the order of the file, so put a pipeline that reads a function after the ones th
 If the function reads a stream of `sql`, the pipelines and sinks that read the function belong in `sql`
 too.
 
-In a cluster a function reads a source that no other function reads, and windows, interval joins and
-views with a time-based retention cannot read its outputs.
+In a cluster, a function that reads a stream counts as one of the three
+[remote exchanges](https://github.com/laminardb/laminardb/blob/main/docs/SQL_REFERENCE.md#cluster-sql-boundary)
+that a pipeline may have.
 
 ## Testing a handler
 

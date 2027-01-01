@@ -163,25 +163,20 @@ impl<'a> PipelineRegistrations<'a> {
         sources: impl Iterator<Item = &'a SourceRegistration>,
         sinks: impl Iterator<Item = &'a SinkRegistration>,
         streams: impl Iterator<Item = &'a StreamRegistration>,
+        process_functions: impl Iterator<
+            Item = &'a crate::process_function::ProcessFunctionRegistration,
+        >,
         tables: impl Iterator<Item = &'a TableRegistration>,
     ) -> Self {
         Self {
             sources: sources.map(|reg| (reg.name.as_str(), reg)).collect(),
             sinks: sinks.map(|reg| (reg.name.as_str(), reg)).collect(),
             streams: streams.map(|reg| (reg.name.as_str(), reg)).collect(),
-            process_functions: FxHashMap::default(),
+            process_functions: process_functions
+                .map(|reg| (reg.output_name.as_str(), reg))
+                .collect(),
             tables: tables.map(|reg| (reg.name.as_str(), reg)).collect(),
         }
-    }
-
-    pub(crate) fn with_process_functions(
-        mut self,
-        functions: impl Iterator<Item = &'a crate::process_function::ProcessFunctionRegistration>,
-    ) -> Self {
-        self.process_functions = functions
-            .map(|reg| (reg.output_name.as_str(), reg))
-            .collect();
-        self
     }
 
     /// The name of everything that a stream, a process function or a sink reads directly.

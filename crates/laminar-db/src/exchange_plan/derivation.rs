@@ -15,17 +15,16 @@ use super::event_time::{
     interval_join_event_time, row_transform_event_time, union_event_time, window_event_time,
 };
 use super::{
-    ChangelogKind, Distribution, EventTime, ExchangePlan, ExchangePlanError, InputPort, JoinSide,
-    KeyColumn, PartitionKey, PortExchange, StreamPlan, StreamProperties, WindowBoundary,
-    GLOBAL_VNODE,
+    ChangelogKind, DeclaredInputs, Distribution, EventTime, ExchangePlan, ExchangePlanError,
+    InputPort, JoinSide, KeyColumn, PartitionKey, PortExchange, StreamPlan, StreamProperties,
+    WindowBoundary, GLOBAL_VNODE,
 };
 use crate::connector_manager::StreamRegistration;
 use crate::sql_analysis::{unaliased, ProjectionFilterInfo};
 
 /// Derive the plan of every stream from the logical plans schema resolution built for it.
 /// `changelog` names every changelog-carrying source and stream; `reference_tables` are lookup
-/// inputs, not ports. Any other input that is not a stream is a source or an output of a process
-/// function, with the event time that `declared_event_times` holds for it.
+/// inputs, not ports. Any other input that is not a stream is one of `declared`.
 ///
 /// # Errors
 /// Returns [`ExchangePlanError::Cycle`] when streams read each other's output, or
@@ -36,13 +35,13 @@ pub(crate) async fn derive(
     logical_plans: &HashMap<String, LogicalPlan>,
     reference_tables: &FxHashSet<String>,
     changelog: &FxHashSet<String>,
-    declared_event_times: &FxHashMap<String, EventTime>,
+    declared: &DeclaredInputs,
 ) -> Result<ExchangePlan, ExchangePlanError> {
     let mut plan = ExchangePlan {
         streams: BTreeMap::new(),
-        declared_event_times: declared_event_times.clone(),
+        declared: declared.clone(),
     };
-    for registration in dependency_order(streams)? {
+    for registration in dependency_order(streams, &declared.function_inputs)? {
         let logical = logical_plans.get(&registration.name);
         let stream = plan_stream(
             ctx,
@@ -60,20 +59,25 @@ pub(crate) async fn derive(
     Ok(plan)
 }
 
-/// Kahn's order over stream-to-stream reads, ties broken by name.
-pub(super) fn dependency_order(
-    streams: &HashMap<String, StreamRegistration>,
-) -> Result<Vec<&StreamRegistration>, ExchangePlanError> {
-    let mut upstreams: BTreeMap<&str, BTreeSet<String>> = streams
-        .values()
-        .map(|registration| {
-            let reads = crate::sql_analysis::extract_table_references(&registration.query_sql)
-                .into_iter()
-                .filter(|input| streams.contains_key(input))
-                .collect();
-            (registration.name.as_str(), reads)
-        })
-        .collect();
+/// Kahn's order over the reads of streams and process functions, ties broken by name.
+pub(super) fn dependency_order<'a>(
+    streams: &'a HashMap<String, StreamRegistration>,
+    function_inputs: &FxHashMap<String, String>,
+) -> Result<Vec<&'a StreamRegistration>, ExchangePlanError> {
+    let has_inputs =
+        |name: &String| streams.contains_key(name) || function_inputs.contains_key(name);
+    let stream_reads = streams.values().map(|registration| {
+        let reads = crate::sql_analysis::extract_table_references(&registration.query_sql);
+        (registration.name.as_str(), BTreeSet::from_iter(reads))
+    });
+    let function_reads = function_inputs
+        .iter()
+        .map(|(output, input)| (output.as_str(), BTreeSet::from([input.clone()])));
+    let mut upstreams: BTreeMap<&str, BTreeSet<String>> =
+        function_reads.chain(stream_reads).collect();
+    for reads in upstreams.values_mut() {
+        reads.retain(has_inputs);
+    }
     let mut order = Vec::with_capacity(streams.len());
     // Each pass removes at least one stream or fails.
     while !upstreams.is_empty() {
@@ -89,7 +93,7 @@ pub(super) fn dependency_order(
         }
         for name in &ready {
             upstreams.remove(name);
-            order.push(&streams[*name]);
+            order.extend(streams.get(*name));
         }
         for reads in upstreams.values_mut() {
             reads.retain(|input| !ready.contains(&input.as_str()));

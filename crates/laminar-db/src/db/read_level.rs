@@ -245,6 +245,7 @@ impl LaminarDB {
                 }
                 match kinds.get(&name) {
                     Some(CatalogObjectKind::Stream | CatalogObjectKind::MaterializedView) => {
+                        // Not the output of a process function, which can hold its rows back.
                         let stream = manager.streams().get(&name);
                         let stream = stream.ok_or_else(|| unsupported(name.clone()))?;
                         pending.extend(crate::sql_analysis::extract_table_references(

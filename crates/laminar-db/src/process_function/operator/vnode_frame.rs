@@ -22,7 +22,7 @@ use super::waiting_rows::{VnodeWaitingRows, WaitingRow};
 use super::NO_STATE;
 use crate::error::DbError;
 use crate::process_function::schema::null_row_bytes;
-use crate::process_function::{OPTIONAL_COLUMNS_CODEC_VERSION, STATE_CODEC_VERSION};
+use crate::process_function::{OPTIONAL_PARTS_CODEC_VERSION, STATE_CODEC_VERSION};
 
 /// What a frame can hold besides its keys: the envelope, the Arrow schema with up to 64 KiB of names
 /// from the manifest, and the padding of up to 256 state columns and as many input columns.
@@ -35,15 +35,19 @@ const MAX_COLUMN_TEXT_BYTES: usize = i32::MAX as usize;
 struct VnodeFrame {
     codec: u32,
     vnode: u32,
-    /// One Arrow IPC batch in encoded-key order, or empty when the vnode has no key.
+    /// One Arrow IPC batch in encoded-key order, or empty when the vnode has neither keys nor a watermark
+    /// above the operator's.
     keys_ipc: Vec<u8>,
 }
 
 /// What a frame holds.
+#[derive(Default)]
 pub(super) struct DecodedKeys {
     /// Every key in frame order, also one that has only waiting rows.
     pub(super) keys: Vec<DecodedKey>,
     pub(super) waiting: VnodeWaitingRows,
+    /// The watermark of the keys, if it was above the operator's.
+    pub(super) watermark_us: Option<i64>,
 }
 
 pub(super) struct DecodedKey {
@@ -56,6 +60,8 @@ pub(super) struct DecodedKey {
 const WAITING_ROWS: &str = "waiting_rows";
 const LATEST_ROW: &str = "latest_row_us";
 const PROCESSING_TIME_TIMERS: &str = "processing_time_timers";
+/// Metadata of the Arrow schema, because a vnode without keys can have one too.
+const KEY_WATERMARK: &str = "watermark_us";
 
 static TIMER_FIELDS: LazyLock<Fields> = LazyLock::new(|| {
     Fields::from(vec![
@@ -101,6 +107,8 @@ pub(super) struct VnodeFrameCodec<'a> {
     pub(super) state: &'a RowCodec,
     pub(super) input: &'a RowCodec,
     pub(super) schema: &'a SchemaRef,
+    /// The operator's watermark. A frame holds that of its keys only above it.
+    pub(super) watermark_us: i64,
     /// Whether the function has a `state_ttl`, so that a frame holds the latest row of each key.
     pub(super) state_expires: bool,
     pub(super) has_processing_timers: bool,
@@ -121,12 +129,17 @@ impl VnodeFrameCodec<'_> {
             vnode,
             keys_ipc: Vec::new(),
         };
-        if !keys.is_empty() {
-            let batch = self
+        let keys_ahead_us = keys.watermark_us.filter(|us| *us > self.watermark_us);
+        if !keys.is_empty() || keys_ahead_us.is_some() {
+            let mut batch = self
                 .keys_batch(keys)
                 .map_err(|error| DbError::Checkpoint(format!("process vnode: {error}")))?;
-            if batch.num_columns() > self.schema.fields().len() {
-                frame.codec = OPTIONAL_COLUMNS_CODEC_VERSION;
+            if let Some(us) = keys_ahead_us {
+                let metadata = batch.schema_metadata_mut();
+                metadata.insert(KEY_WATERMARK.into(), us.to_string());
+            }
+            if batch.num_columns() > self.schema.fields().len() || keys_ahead_us.is_some() {
+                frame.codec = OPTIONAL_PARTS_CODEC_VERSION;
             }
             frame.keys_ipc =
                 serialize_batches_stream_bounded(batch.schema_ref(), [&batch], max_bytes)
@@ -164,7 +177,7 @@ impl VnodeFrameCodec<'_> {
     }
 
     fn keys_batch(&self, keys: &VnodeKeys) -> Result<RecordBatch, ArrowError> {
-        let VnodeKeys { state, waiting } = keys;
+        let VnodeKeys { state, waiting, .. } = keys;
         let mut entries = state.iter().collect::<Vec<_>>();
         let without_state = waiting.keys().filter(|key| !state.contains_key(*key));
         entries.extend(without_state.map(|key| (key, &NO_STATE)));
@@ -257,7 +270,7 @@ impl VnodeFrameCodec<'_> {
         })?;
         if !matches!(
             frame.codec,
-            STATE_CODEC_VERSION | OPTIONAL_COLUMNS_CODEC_VERSION
+            STATE_CODEC_VERSION | OPTIONAL_PARTS_CODEC_VERSION
         ) {
             let codec = frame.codec;
             return Err(decode_error(&format!("unknown state codec {codec}")));
@@ -269,13 +282,15 @@ impl VnodeFrameCodec<'_> {
             )));
         }
         if frame.keys_ipc.is_empty() {
-            return Ok(DecodedKeys {
-                keys: Vec::new(),
-                waiting: VnodeWaitingRows::new(),
-            });
+            return Ok(DecodedKeys::default());
         }
-        let batch =
+        let mut batch =
             deserialize_batch_stream(&frame.keys_ipc).map_err(|error| decode_error(&error))?;
+        let watermark_us = batch.schema_metadata_mut().remove(KEY_WATERMARK);
+        let watermark_us = watermark_us
+            .map(|us| us.parse::<i64>())
+            .transpose()
+            .map_err(|error| decode_error(&error))?;
         let schema = if frame.codec == STATE_CODEC_VERSION {
             Arc::clone(self.schema)
         } else {
@@ -290,7 +305,10 @@ impl VnodeFrameCodec<'_> {
             self.with_added_state_columns(&batch, schema)
                 .map_err(|error| decode_error(&error))?
         };
-        self.keys_from_batch(&batch)
+        Ok(DecodedKeys {
+            watermark_us,
+            ..self.keys_from_batch(&batch)?
+        })
     }
 
     /// The keys of a frame from before a state column was added, with nulls in that column.
@@ -369,6 +387,7 @@ impl VnodeFrameCodec<'_> {
         Ok(DecodedKeys {
             keys: decoded,
             waiting,
+            watermark_us: None,
         })
     }
 
@@ -537,6 +556,7 @@ mod tests {
                 state: &self.state,
                 input: &self.input,
                 schema: &self.schema,
+                watermark_us: i64::MIN,
                 state_expires: false,
                 has_processing_timers: false,
             }
@@ -685,7 +705,11 @@ mod tests {
             ("b", &[(5, Some(2)), (5, None), (6, Some(1))]),
             ("c", &[(i64::MIN, Some(0))]),
         ]);
-        let kept = VnodeKeys { state, waiting };
+        let kept = VnodeKeys {
+            state,
+            waiting,
+            watermark_us: None,
+        };
         let codec = fixture.codec();
         let frame = codec.encode(3, &kept, usize::MAX).unwrap();
         let keys = codec.decode(3, &frame, usize::MAX).unwrap();
@@ -722,7 +746,11 @@ mod tests {
             } else {
                 VnodeWaitingRows::new()
             };
-            let kept = VnodeKeys { state, waiting };
+            let kept = VnodeKeys {
+                state,
+                waiting,
+                watermark_us: None,
+            };
             let codec = VnodeFrameCodec {
                 state_expires: expires,
                 has_processing_timers,
@@ -755,11 +783,37 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_has_the_watermark_of_its_keys_only_above_that_of_the_operator() {
+        let fixture = Fixture::new();
+        for state in [FxHashMap::default(), recorded_state(&fixture)] {
+            let kept = VnodeKeys {
+                watermark_us: Some(5),
+                ..without_waiting_rows(state)
+            };
+            let codec_at = |watermark_us| VnodeFrameCodec {
+                watermark_us,
+                ..fixture.codec()
+            };
+            for (operator_us, saved) in [(4, Some(5)), (5, None)] {
+                let codec = codec_at(operator_us);
+                let frame = codec.encode(3, &kept, usize::MAX).unwrap();
+                let keys = codec.decode(3, &frame, usize::MAX).unwrap();
+                assert_eq!(keys.watermark_us, saved);
+                assert_eq!(states(keys), kept.state);
+            }
+        }
+    }
+
+    #[test]
     fn a_column_added_after_a_frame_was_written_is_null_in_it() {
         let fixture = Fixture::new();
         let waiting = fixture.waiting(&[("a", &[(1, Some(1))]), ("ключ", &[(0, None)])]);
         let state = recorded_state(&fixture);
-        let stored = VnodeKeys { state, waiting };
+        let stored = VnodeKeys {
+            state,
+            waiting,
+            watermark_us: None,
+        };
         let next = fixture.with_added_column(Field::new("risk", DataType::Decimal128(38, 9), true));
         let after = next.with_added_column(Field::new("note", DataType::Utf8, true));
         let frames = [
@@ -871,7 +925,11 @@ mod tests {
             fixture.waiting(&[("a", &[(5, None)])]),
         ] {
             let state = state();
-            let kept = VnodeKeys { state, waiting };
+            let kept = VnodeKeys {
+                state,
+                waiting,
+                watermark_us: None,
+            };
             let frame = codec.encode(3, &kept, usize::MAX).unwrap();
             assert!(codec.decode(4, &frame, usize::MAX).is_err());
             for length in 0..frame.len() {

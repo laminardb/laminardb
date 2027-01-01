@@ -232,12 +232,17 @@ impl GraphOperator for ProcessFunctionOperator {
         let reached_ms = match &self.remote {
             // Rows that waited arrived behind an earlier watermark, and their output is still to come.
             Some(remote) => remote
-                .rows_watermark_us()
+                .rows_waited_behind_us()
                 .map_or(reached_ms, |us| reached_ms.min(us.div_euclid(1_000))),
             None => reached_ms,
         };
         let mut output = input.with_watermark_ceiling(Some(reached_ms));
         output.idle &= self.wants_input();
+        // Behind an idle output, a node that keys move to could still write below this watermark.
+        #[cfg(feature = "cluster")]
+        {
+            output.idle &= matches!(self.execution, super::execution::ProcessExecution::Local);
+        }
         output.held_at(self.due_work_hold_ms())
     }
 
@@ -440,6 +445,7 @@ impl GraphOperator for ProcessFunctionOperator {
         self.ready_keys.extend(restored.ready_keys);
         self.arrivals.add_all(restored.arrivals);
         self.vnodes[vnode as usize] = restored.keys;
+        self.note_vnode_watermark(vnode as usize);
         self.state_bytes = state_bytes;
         self.waiting_bytes += restored.waiting_bytes;
         self.key_count = key_count;

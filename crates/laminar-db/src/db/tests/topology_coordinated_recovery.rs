@@ -198,12 +198,9 @@ async fn cold_start_settled_target(
     (fresh, probe)
 }
 
-/// Restart a settled target: its own checkpoint restores through ordinary recovery.
-pub(super) async fn restart_settled_target(
-    fixture: &Fixture,
-    probe: &runtime_probe::InstallationProbe,
-    prior_starts: usize,
-) {
+/// Stop the pipeline as a restart does. Returns whether the committed target, which has no checkpoint
+/// of its own yet, is to start from the cut of its parent.
+async fn stop_and_prepare(fixture: &Fixture) -> bool {
     fixture.db.fence_coordinated_recovery_lifecycle();
     fixture.authority.controller.set_recovering(true);
     fixture
@@ -211,14 +208,36 @@ pub(super) async fn restart_settled_target(
         .stop_pipeline_for_coordinated_recovery()
         .await
         .unwrap();
-    assert!(!fixture
+    fixture
         .db
         .prepare_committed_cluster_topology_startup()
         .await
-        .unwrap());
+        .unwrap()
+}
+
+/// Restart a settled target: its own checkpoint restores through ordinary recovery.
+pub(super) async fn restart_settled_target(
+    fixture: &Fixture,
+    probe: &runtime_probe::InstallationProbe,
+    prior_starts: usize,
+) {
+    assert!(!stop_and_prepare(fixture).await);
     probe.block_start.store(true, Ordering::Release);
     request_recovery(fixture);
     held_ordinary_start(fixture, probe, prior_starts).await;
+}
+
+/// Restart a committed target that has no checkpoint of its own: the recovery monitor starts it from
+/// the cut of its parent.
+pub(super) async fn cold_start_committed_target(
+    fixture: &Fixture,
+    probe: &runtime_probe::InstallationProbe,
+    prior_starts: usize,
+) {
+    probe.block_start.store(true, Ordering::Release);
+    assert!(stop_and_prepare(fixture).await);
+    fixture.db.enable_coordinated_recovery().unwrap();
+    held_start(fixture, probe, prior_starts).await;
 }
 
 /// A settled target recovers through an ordinary round with no topology binding or cut hold.
@@ -700,18 +719,7 @@ async fn topology_coordinated_recovery_cold_created_root_starts_only_through_mon
     diagnostics();
     let (fixture, committed) = committed_fixture().await;
     let probe = enable_runtime(&fixture);
-    fixture.db.fence_coordinated_recovery_lifecycle();
-    fixture.authority.controller.set_recovering(true);
-    fixture
-        .db
-        .stop_pipeline_for_coordinated_recovery()
-        .await
-        .unwrap();
-    assert!(fixture
-        .db
-        .prepare_committed_cluster_topology_startup()
-        .await
-        .unwrap());
+    assert!(stop_and_prepare(&fixture).await);
     assert_eq!(DbState::load(&fixture.db.state), DbState::Created);
     assert!(probe.starts.lock().is_empty());
     assert!(probe.output.lock().is_empty());
@@ -819,18 +827,7 @@ async fn topology_coordinated_recovery_older_assignment_installs_exact_root() {
         .await
         .unwrap();
     let probe = enable_runtime(&fixture);
-    fixture.db.fence_coordinated_recovery_lifecycle();
-    fixture.authority.controller.set_recovering(true);
-    fixture
-        .db
-        .stop_pipeline_for_coordinated_recovery()
-        .await
-        .unwrap();
-    assert!(fixture
-        .db
-        .prepare_committed_cluster_topology_startup()
-        .await
-        .unwrap());
+    assert!(stop_and_prepare(&fixture).await);
     assert!(probe.starts.lock().is_empty());
     assert!(probe.output.lock().is_empty());
     probe.block_start.store(true, Ordering::Release);

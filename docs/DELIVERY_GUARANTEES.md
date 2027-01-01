@@ -255,6 +255,9 @@ silent for longer than the idle timeout. A node with a new handler, which also h
 column, is then refused beside the running ones, and all three continue the state with it after a
 full stop. Every account must have ticked for each second of event time, and its last tick must hold
 every produced row once.
+In the first soak a second function reads the first one through a projection, a ten-second window
+counts the rows of the second, and a third function reads the window. The faults move the keys of all
+of them, and the last totals of the second and the third must hold every produced row once too.
 `three_node_exactly_once_process_function_kill9_soak` runs the first soak exactly-once into Kafka
 topics and also freezes a leader that is about to publish a checkpoint. The main topic must hold the
 output of every row and every tick once. A second topic must hold every sampled row once, a third every

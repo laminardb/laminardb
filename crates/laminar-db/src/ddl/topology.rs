@@ -191,7 +191,7 @@ impl LaminarDB {
             &reference_tables,
             &admissions.joins,
             &routes.changelog,
-            &self.declared_event_times(),
+            &self.declared_inputs(),
         )
         .await?;
         let consumes_ordered_changelog = query_references

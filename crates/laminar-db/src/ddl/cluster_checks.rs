@@ -273,16 +273,39 @@ impl LaminarDB {
                     && plan.output.changelog == crate::exchange_plan::ChangelogKind::Weighted
             });
         let depth = resolved.exchange_plan.remote_depth(name) + usize::from(routes_by_row);
-        if depth > MAX_CLUSTER_REMOTE_EXCHANGE_DEPTH {
-            return Err(Self::cluster_state_lifecycle_error(
-                object_kind,
-                name,
-                &format!(
-                    "its pipeline crosses {depth} remote exchanges from its sources; cluster checkpoints are measured for at most {MAX_CLUSTER_REMOTE_EXCHANGE_DEPTH}"
-                ),
-            ));
+        Self::require_measured_exchange_depth(object_kind, name, depth)
+    }
+
+    /// The same limit for a process function that reads `input`.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn validate_cluster_process_depth(
+        &self,
+        output_name: &str,
+        input: &str,
+    ) -> Result<(), DbError> {
+        if self.catalog.get_source(input).is_some() {
+            return Ok(());
         }
-        Ok(())
+        let resolved = self.resolve_catalog_stream_outputs(None).await?;
+        let depth = resolved.exchange_plan.remote_depth_of_function(input);
+        Self::require_measured_exchange_depth("process function", output_name, depth)
+    }
+
+    fn require_measured_exchange_depth(
+        object_kind: &str,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), DbError> {
+        if depth <= MAX_CLUSTER_REMOTE_EXCHANGE_DEPTH {
+            return Ok(());
+        }
+        Err(Self::cluster_state_lifecycle_error(
+            object_kind,
+            name,
+            &format!(
+                "its pipeline crosses {depth} remote exchanges from its sources; cluster checkpoints are measured for at most {MAX_CLUSTER_REMOTE_EXCHANGE_DEPTH}"
+            ),
+        ))
     }
 
     pub(super) fn cluster_state_lifecycle_error(
@@ -415,8 +438,9 @@ impl LaminarDB {
     }
 
     /// A `UNION ALL` runs on each node over that node's rows, and a managed consumer closes on the
-    /// lowest node-local frontier of the sources its branches forward. So every branch must
-    /// forward one source event-time column through stateless projections only.
+    /// lowest node-local frontier of the sources, or of the process functions, its branches forward.
+    /// So every branch must forward one event-time column of those through stateless projections
+    /// only.
     async fn validate_cluster_union(
         &self,
         object_kind: &str,
@@ -431,18 +455,19 @@ impl LaminarDB {
             .await?;
         if resolved.exchange_plan.stream(name).is_some_and(|stream| {
             stream.output.changelog == ChangelogKind::AppendOnly
-                && stream
-                    .output
-                    .event_time
-                    .as_ref()
-                    .is_some_and(|event_time| event_time.origin == EventTimeOrigin::Source)
+                && stream.output.event_time.as_ref().is_some_and(|event_time| {
+                    matches!(
+                        event_time.origin,
+                        EventTimeOrigin::Source | EventTimeOrigin::ProcessFunction
+                    )
+                })
         }) {
             return Ok(());
         }
         Err(Self::cluster_state_lifecycle_error(
             object_kind,
             name,
-            "a query over several inputs needs a managed join stage, or a UNION ALL whose every branch forwards one source event-time column unchanged through projections and filters",
+            "a query over several inputs needs a managed join stage, or a UNION ALL whose every branch forwards one source event-time column unchanged through projections and filters, or every branch that of a process function",
         ))
     }
 

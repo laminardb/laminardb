@@ -44,7 +44,7 @@ impl LaminarDB {
                 |event_time| format!("carries '{}'", event_time.column),
             );
             return Err(DbError::InvalidOperation(format!(
-                "{side} interval join input '{input}' must carry an event-time watermark on '{time_column}' but {found}: a source that declares it, or an append-only stream that carries it (a projection that forwards it unchanged, an interval join, a closed window, or on one node the output of a process function)"
+                "{side} interval join input '{input}' must carry an event-time watermark on '{time_column}' but {found}: a source that declares it, or an append-only stream that carries it (a projection that forwards it unchanged, an interval join, a closed window, or the output of a process function)"
             )));
         }
         Ok(())
@@ -90,7 +90,7 @@ impl LaminarDB {
         {
             return None;
         }
-        let event_times = self.declared_event_times();
+        let event_times = self.declared_inputs().event_times;
         let ScanColumn { table, column } = self
             .unwatermarked_window_time(query_sql, &event_times)
             .await?;
@@ -218,7 +218,7 @@ impl LaminarDB {
     /// The event time an input carries for a consumer that orders by it: what a source or a process
     /// function declares, or the event time of an append-only stream.
     pub(crate) async fn input_event_time(&self, input: &str) -> Result<Option<EventTime>, DbError> {
-        let declared = self.declared_event_times().remove(input);
+        let declared = self.declared_inputs().event_times.remove(input);
         if declared.is_some() || self.catalog.get_source(input).is_some() {
             return Ok(declared);
         }

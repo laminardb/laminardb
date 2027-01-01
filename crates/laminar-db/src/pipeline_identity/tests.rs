@@ -322,6 +322,7 @@ fn temporal_retention_changes_only_temporal_stream_identity() {
             std::iter::empty::<&SourceRegistration>(),
             std::iter::empty::<&SinkRegistration>(),
             std::iter::once(registration),
+            std::iter::empty(),
             std::iter::empty::<&TableRegistration>(),
         );
         let exchange_plan = ExchangePlan::from_streams([(
@@ -393,6 +394,7 @@ fn stream_identity_binds_its_exchange_plan_but_not_its_event_time() {
                 std::iter::empty::<&SourceRegistration>(),
                 std::iter::empty::<&SinkRegistration>(),
                 std::iter::once(&registration),
+                std::iter::empty(),
                 std::iter::empty::<&TableRegistration>(),
             ),
             &exchange_plan,
@@ -505,6 +507,7 @@ async fn source_primary_key_order_changes_pipeline_identity() {
             std::iter::empty::<&SourceRegistration>(),
             std::iter::empty::<&SinkRegistration>(),
             std::iter::empty::<&StreamRegistration>(),
+            std::iter::empty(),
             std::iter::empty::<&TableRegistration>(),
         );
         compute(&PipelineIdentityContext::new(

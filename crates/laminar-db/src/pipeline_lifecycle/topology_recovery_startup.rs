@@ -83,33 +83,20 @@ impl LaminarDB {
             {
                 return Err(TopologyError::Fenced.into());
             }
-            let (sources, sinks, streams, tables) = {
-                let manager = self.connector_manager.lock();
-                (
-                    manager.sources().clone(),
-                    manager.sinks().clone(),
-                    manager.streams().clone(),
-                    manager.tables().clone(),
-                )
-            };
-            let backing = self.validate_startup_durability(RuntimeMode::Cluster)?;
-            let exchange_plan = self.cluster_exchange_plan().await?;
+            let pipeline = self.admit_registered_pipeline(RuntimeMode::Cluster).await?;
+            let checkpoint_store = self.validate_startup_durability(RuntimeMode::Cluster)?;
+            let outputs = self.resolve_registered_outputs(&pipeline).await?;
             let _assignment = self.assignment_adoption_lock.lock().await;
-            let pipeline = self
+            let identity = self
                 .initialize_checkpointing(
-                    crate::pipeline_identity::PipelineRegistrations::new(
-                        sources.values(),
-                        sinks.values(),
-                        streams.values(),
-                        tables.values(),
-                    ),
-                    &exchange_plan,
+                    pipeline.identity_registrations(),
+                    &outputs.exchange_plan,
                     RuntimeMode::Cluster,
-                    backing,
+                    checkpoint_store,
                     Some(&descriptor.deployment_id),
                 )
                 .await?;
-            if pipeline.as_ref() != Some(&descriptor.target_pipeline)
+            if identity.as_ref() != Some(&descriptor.target_pipeline)
                 || self.coordinator.lock().await.is_none()
                 || catalog.topology_state().await? != state
             {

@@ -117,10 +117,10 @@ impl RemoteExecution {
         !self.completed_rx.is_empty()
     }
 
-    /// The watermark that the rows of the current step arrived behind.
-    pub(super) fn rows_watermark_us(&self) -> Option<i64> {
-        let phase = self.rows.as_ref()?;
-        phase.lanes.first().map(|lane| lane.rows.watermark_us)
+    /// The watermark that the rows of the current step arrived behind, if they waited.
+    pub(super) fn rows_waited_behind_us(&self) -> Option<i64> {
+        let lane = self.rows.as_ref()?.lanes.first()?;
+        lane.rows.waited_behind_us
     }
 
     fn begin_rows(
@@ -268,7 +268,7 @@ impl ProcessFunctionOperator {
         if lane_count < 2 {
             return Ok(vec![lane(rows)]);
         }
-        let watermark_us = rows.watermark_us;
+        let waited_behind_us = rows.waited_behind_us;
         let mut row_indices = vec![Vec::new(); lane_count];
         for (row, key) in (0_u32..).zip(&rows.keys) {
             // The high bits, because a node owns vnodes by the low ones.
@@ -282,7 +282,7 @@ impl ProcessFunctionOperator {
             .map(|indices| {
                 let rows = take_record_batch(&rows.rows, &UInt32Array::from(indices))
                     .map_err(|error| DbError::Pipeline(format!("split process input: {error}")))?;
-                self.step_rows(rows, watermark_us).map(lane)
+                self.step_rows(rows, waited_behind_us).map(lane)
             })
             .collect()
     }
