@@ -35,8 +35,9 @@ of 0.47.0, which cannot read all of its state. The state continues.
   function can read them, and in a cluster a window too. A window over dead letters is refused, because
   they are not in event-time order. Several functions can read one source. On one node a
   `DROP … CASCADE` that reaches a function needs a stopped pipeline.
-- Process functions: `LaminarDB::execute_cluster_bootstrap_batch` adds the outputs of the registered
-  functions that the batch leaves out.
+- Process functions: `LaminarDB::execute_cluster_bootstrap_batch` adds the outputs of each registered
+  function that the batch does not define. A batch that defines one output of a function has to define
+  them all.
 - Process functions: timers by the wall clock, in every mode. The timers in
   `processing_time_timer_names` fire while no row arrives too, and those that came due while the
   pipeline was stopped fire soon after it starts. `processing_time_us` in a call is the engine's clock.
@@ -80,9 +81,10 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Process functions: a checkpoint saves the rows that wait for due timers of their keys, in place of
   running those timers first. A long timer catch-up on a key with new rows no longer skips
   checkpoints (`timer_catch_up`), or makes a cluster recover. 0.47.0 reads the state that this release
-  writes, except while such rows wait, and except that of a function with timers by the wall clock or a
-  `state_ttl`. To go back to it, let a checkpoint complete after the catch-up before you stop the
-  pipeline.
+  writes, with three exceptions: that of a function with timers by the wall clock or a `state_ttl`, that
+  of a key while such rows wait, and in a cluster that of a key that moved to a node with a lower
+  watermark, until the node has caught up. To go back to it, let a checkpoint complete after the
+  catch-up before you stop the pipeline.
 - Process functions: a manifest with named outputs, dead letters, added state columns, timers by the
   wall clock or a `state_ttl` has version 3, which 0.47.0 does not read. Every other manifest keeps
   version 2 and its digest, and the worker protocol is the same. On one node a later version can add,

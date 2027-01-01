@@ -320,11 +320,11 @@ With the old one it is late, unless the watermark has not reached that time yet.
 
 ## Functions inside a pipeline
 
-Outside a cluster, `source` can name a stream instead of a source: a `[[pipeline]]`, or the output of
-another function. The stream must be append-only and carry `event_time_column`: a projection, filter
-or `UNION ALL` that forwards the column, an interval join, a closed window, or a function's output
-other than its dead letters. Each output of a function carries its own event-time column, so a window
-or an interval join can read it:
+`source` can name a stream instead of a source: a `[[pipeline]]`, or the output of another function.
+The stream must be append-only and carry `event_time_column`: a projection, filter or `UNION ALL`
+that forwards the column, an interval join, a closed window, or a function's output other than its
+dead letters. Each output of a function carries its own event-time column, so a window or an
+interval join can read it:
 
 ```toml
 [[source]]
