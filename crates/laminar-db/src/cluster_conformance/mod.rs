@@ -20,7 +20,7 @@ use crate::subscription::{PortalFrame, SubscribeStart, SubscriptionPortal, Subsc
 use crate::LaminarDB;
 use cluster::{Cluster, Startup};
 use oracle::{Consolidated, OutputForm};
-use source::{FixtureKind, FixtureSource};
+use source::{Delivery, FixtureKind, FixtureSource};
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(40);
 const NODES: u64 = 3;
@@ -154,8 +154,9 @@ impl Case {
         let output = match started.and_then(|()| self.portal(&db, reader)) {
             Ok(portal) => {
                 let (dbs, mut portals, mut published) = ([Arc::clone(&db)], [portal], [0]);
+                let delivery = Delivery::unlimited();
                 let output = self
-                    .drain(&dbs, &mut portals, &[polled], &mut published)
+                    .drain(&dbs, &mut portals, &[polled], &delivery, &mut published)
                     .await;
                 match (output, truth.filter(|_| generated)) {
                     (Ok(mut output), Some(truth)) => self
@@ -182,6 +183,11 @@ impl Case {
             .iter()
             .map(|db| self.subscribe(db))
             .collect::<Result<Vec<_>, _>>()?;
+        if self.checkpoint_under_load {
+            // A slow start must not deliver every batch before the first checkpoint.
+            cluster.delivery.allow(0);
+            cluster.delivery.slow_reads.store(true, Ordering::Release);
+        }
         cluster
             .activate()
             .await
@@ -193,8 +199,15 @@ impl Case {
             .map(|(db, reader)| self.portal(db, reader))
             .collect::<Result<Vec<_>, _>>()?;
         let mut published = vec![0; cluster.dbs.len()];
+        cluster.delivery.allow(u64::MAX);
         let mut output = self
-            .drain(&cluster.dbs, &mut portals, &cluster.polled, &mut published)
+            .drain(
+                &cluster.dbs,
+                &mut portals,
+                &cluster.polled,
+                &cluster.delivery,
+                &mut published,
+            )
             .await?;
         if self.checkpoint_under_load && !cluster.dbs.iter().any(|db| flush_crossed_exchange(db)) {
             return Err(format!(
@@ -316,6 +329,7 @@ impl Case {
         dbs: &[Arc<LaminarDB>],
         portals: &mut [SubscriptionPortal],
         polled: &[Arc<AtomicU64>],
+        delivery: &Delivery,
         published: &mut [usize],
     ) -> Result<Vec<RecordBatch>, String> {
         let total = self.batch_count();
@@ -324,6 +338,10 @@ impl Case {
             let under_load = async {
                 while delivered() < total {
                     self.checkpoint(dbs).await?;
+                    // Slow reads to the end would multiply the time that the large cases take.
+                    if dbs.iter().any(|db| flush_crossed_exchange(db)) {
+                        delivery.slow_reads.store(false, Ordering::Release);
+                    }
                 }
                 Ok::<_, String>(())
             };
@@ -408,7 +426,7 @@ async fn embedded_db(
         .register_connector(source::register(
             sources.to_vec(),
             Arc::clone(polled),
-            Arc::new(AtomicU64::new(u64::MAX)),
+            Delivery::unlimited(),
             source::Queues::new(sources),
         ))
         .build()

@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::functions;
-use super::source::{self, FixtureSource};
+use super::source::{self, Delivery, FixtureSource};
 use super::{DEADLINE, TEMPORAL_RETENTION};
 use crate::cluster_test_support::{prepare_controls, ClusterControl};
 use crate::{DbError, LaminarDB};
@@ -22,8 +22,8 @@ pub(super) struct Cluster {
     pub dbs: Vec<Arc<LaminarDB>>,
     /// Batches each node's sources delivered, by node.
     pub polled: Vec<Arc<AtomicU64>>,
-    /// Batches each node may deliver; unlimited unless a test holds input back.
-    pub allowance: Arc<AtomicU64>,
+    /// Unlimited unless a test holds input back.
+    pub delivery: Arc<Delivery>,
     _controls: Vec<ClusterControl>,
     _leader_watch: watch::Sender<Option<LeaderLease>>,
 }
@@ -73,7 +73,7 @@ impl Cluster {
         let polled = (0..nodes)
             .map(|_| Arc::new(AtomicU64::new(0)))
             .collect::<Vec<_>>();
-        let allowance = Arc::new(AtomicU64::new(u64::MAX));
+        let delivery = Delivery::unlimited();
         let queues = source::Queues::new(sources);
         let mut dbs = Vec::new();
         for (index, control) in controls.iter().enumerate() {
@@ -99,7 +99,7 @@ impl Cluster {
                 .register_connector(source::register(
                     sources.to_vec(),
                     Arc::clone(&polled[index]),
-                    Arc::clone(&allowance),
+                    Arc::clone(&delivery),
                     Arc::clone(&queues),
                 ))
                 .build()
@@ -129,7 +129,7 @@ impl Cluster {
         Startup::Running(Self {
             dbs,
             polled,
-            allowance,
+            delivery,
             _controls: controls,
             _leader_watch: leader_watch,
         })
