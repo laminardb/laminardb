@@ -228,7 +228,18 @@ pub(super) async fn cluster_topology_operation(
     }
     #[cfg(feature = "cluster")]
     {
-        use laminar_core::cluster::control::{TopologyError, TopologyOperationId};
+        use laminar_core::cluster::control::{
+            TopologyAdmissionStatus, TopologyError, TopologyOperationId, TopologyWithdrawal,
+        };
+
+        #[derive(serde::Serialize)]
+        struct OperationResponse {
+            #[serde(flatten)]
+            status: TopologyAdmissionStatus,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            withdrawal: Option<TopologyWithdrawal>,
+        }
+
         if state.cluster.is_none() {
             return error_response(StatusCode::NOT_FOUND, CLUSTER_DISABLED_MSG).into_response();
         }
@@ -243,16 +254,28 @@ pub(super) async fn cluster_topology_operation(
             )
             .into_response();
         };
-        let status = tokio::time::timeout(
+        let operation = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             state.db.cluster_topology_operation_status(identity),
         )
         .await;
+        let mut withdrawal = None;
+        if let Ok(Ok(Some(status))) = &operation {
+            match state.db.cluster_topology_withdrawal(status).await {
+                Ok(stored) => withdrawal = stored,
+                Err(error) => tracing::warn!(%operation_id, %error,
+                    "could not read why a topology change was withdrawn"),
+            }
+        }
         if let Some(reason) = state.serving_rejection() {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
         }
-        match status {
-            Ok(Ok(Some(status))) => ([("cache-control", "no-store")], Json(status)).into_response(),
+        match operation {
+            Ok(Ok(Some(status))) => (
+                [("cache-control", "no-store")],
+                Json(OperationResponse { status, withdrawal }),
+            )
+                .into_response(),
             Ok(Ok(None)) => {
                 let mut response = error_response(
                     StatusCode::NOT_FOUND,

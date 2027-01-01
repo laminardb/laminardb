@@ -13,9 +13,9 @@ use super::{
 use crate::kill_rejoin::stable_leader;
 use crate::{has_full_membership, wait_for, DurableCheckpointStatus, Node, NODES};
 
-/// How long a change may make no progress before the cluster aborts it. Until then a node that died
-/// during the checks gets no vnodes, and its process gives up after a minute.
-const STALLED_CHANGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a change may stay open after a node has died. Without the replacement of that node it
+/// would end after 180 s.
+const ABORT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Which processes die, and when.
 #[derive(Clone, Copy, Debug)]
@@ -94,19 +94,21 @@ fn add_sink(
             let killed = (leader + 1) % NODES;
             nodes[killed].kill9();
             start(&mut nodes[killed]);
+            wait_for("the change to end", ABORT_TIMEOUT, || {
+                live();
+                operation_status(&nodes[leader], operation).is_some_and(|status| {
+                    matches!(
+                        status.phase,
+                        TopologyAdmissionPhase::Active | TopologyAdmissionPhase::Aborted { .. }
+                    )
+                })
+            });
             wait_for(
-                "the change to end and the killed node to be ready",
-                STALLED_CHANGE_TIMEOUT + settings.recovery_ceiling,
+                "the killed node to be ready",
+                settings.recovery_ceiling,
                 || {
                     live();
-                    start_if_exited(&mut nodes[killed]);
-                    operation_status(&nodes[leader], operation).is_some_and(|status| {
-                        matches!(
-                            status.phase,
-                            TopologyAdmissionPhase::Active | TopologyAdmissionPhase::Aborted { .. }
-                        )
-                    }) && nodes.iter().all(Node::is_ready)
-                        && has_full_membership(nodes)
+                    nodes.iter().all(Node::is_ready) && has_full_membership(nodes)
                 },
             );
         }
@@ -148,14 +150,6 @@ fn add_sink(
         return migrate_topology(nodes, live, settings, topology, vec![statement.into()]);
     }
     migration_cut(&ended)
-}
-
-/// Start the node again if its process gave up, as a supervisor does.
-fn start_if_exited(node: &mut Node) {
-    let child = node.child.as_mut().expect("the node was started");
-    if child.try_wait().expect("inspect the node").is_some() {
-        start(node);
-    }
 }
 
 fn start(node: &mut Node) {

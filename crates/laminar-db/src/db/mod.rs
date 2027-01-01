@@ -38,7 +38,9 @@ pub use topology::{
     PreparedTopologySourcePosition,
 };
 #[cfg(feature = "cluster")]
-pub(crate) use topology::{InstalledTopologyRuntime, TopologyRuntimeMetadata};
+pub(crate) use topology::{
+    InstalledTopologyRuntime, PreparationError, TopologyRuntimeMetadata, PLANNING_TIMEOUT,
+};
 
 use std::collections::HashMap;
 use std::sync::Arc;

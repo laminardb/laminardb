@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn added_sink(options: &str) -> Vec<String> {
+pub(super) fn added_sink(options: &str) -> Vec<String> {
     vec![format!(
         "CREATE SINK added_sink FROM totals INTO \"planning-sink\" ('topic' = 'new-output'{options})"
     )]
@@ -132,9 +132,10 @@ mod kafka {
         db: &LaminarDB,
         statements: &[String],
     ) -> Result<laminar_core::cluster::control::CatalogManifest, DbError> {
-        db.compile_cluster_topology_change(TopologyVersion::BASELINE, statements, None)
-            .await
-            .map(|compiled| compiled.target)
+        let compiled = db
+            .compile_cluster_topology_change(TopologyVersion::BASELINE, statements, None)
+            .await?;
+        Ok(compiled.target)
     }
 
     #[tokio::test]

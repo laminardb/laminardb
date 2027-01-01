@@ -84,6 +84,7 @@ fn checked_recovery_deadline(timeout: Duration) -> Option<tokio::time::Instant> 
 mod handoff_restart;
 pub(crate) use handoff_restart::HandoffRestart;
 mod local_faults;
+mod refused_change;
 mod stop_acknowledgement;
 mod topology;
 #[cfg(test)]

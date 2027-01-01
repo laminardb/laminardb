@@ -2948,8 +2948,10 @@ fn authorize_recovery_successor<'a>(
         let authority = controller
             .checkpoint_authority()
             .map_err(|error| error.to_string())?;
-        // A live topology migration cannot restore on a survivor map. Wait for complete-slot
-        // replacement before closing authority or taking over any predecessor process lease.
+        // A committed topology migration that is not live yet cannot restore on a survivor map.
+        // Wait for complete-slot replacement before closing authority or taking over any
+        // predecessor process lease. An uncommitted one passes: a leader that stays in the
+        // assignment raises a recovery fault below, which aborts it.
         tokio::time::timeout_at(
             deadline,
             authority.validate_topology_assignment_proposal(&target),

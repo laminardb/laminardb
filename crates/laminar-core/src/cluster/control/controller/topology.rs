@@ -630,6 +630,38 @@ impl ClusterController {
         Ok(status)
     }
 
+    /// End a change that this process cannot make, before its cut. The old topology goes on.
+    ///
+    /// # Errors
+    /// Rejects recovery, draining, a process that certified the change, or a stale process,
+    /// assignment or leader.
+    pub async fn withdraw_topology_candidate(
+        &self,
+        operation_id: TopologyOperationId,
+        expected_plan: &TopologyPlanRef,
+        reason: &str,
+    ) -> Result<TopologyAdmissionStatus, TopologyError> {
+        let process = self
+            .try_live_local_process_authority_identity()
+            .map_err(|_| TopologyError::Fenced)?;
+        if self.is_recovering() || self.is_draining() {
+            return Err(TopologyError::Fenced);
+        }
+        self.checkpoint_authority()
+            .map_err(|error| TopologyError::Protocol(error.to_string()))?
+            .withdraw_topology_plan(
+                self.snapshot.as_ref().ok_or(TopologyError::Fenced)?,
+                self.process_lease_authority
+                    .get()
+                    .ok_or(TopologyError::Fenced)?,
+                operation_id,
+                expected_plan,
+                process,
+                reason,
+            )
+            .await
+    }
+
     /// Bind an old-topology cut using this controller's assignment store and exact live leader.
     /// No candidate runtime is authorized.
     ///
