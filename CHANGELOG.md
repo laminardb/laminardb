@@ -31,9 +31,9 @@ of 0.47.0, which cannot read all of its state. The state continues.
   0.47.0 too. `CREATE STREAM totals AS SELECT * FROM laminar_process('events')` creates every output of
   a registered function, which starts empty at the checkpoint of the change, and `DROP STREAM totals`
   drops them with the state. On one node a reload adds and removes `[[process_function]]` sections, and
-  so does a start with `config_topology = "migrate"`. In a cluster, first restart the nodes one at a
-  time with the new section. `GET /api/v1/process-functions` has `running`, which is false for a
-  function that the pipeline does not hold. See
+  so does a start with `config_topology = "migrate"`, except under exactly-once delivery. In a cluster,
+  first restart the nodes one at a time with the new section. `GET /api/v1/process-functions` has
+  `running`, which is false for a function that the pipeline does not hold. See
   [adding and dropping a function](python/laminardb_process/README.md#adding-and-dropping-a-function).
 - Process functions, in Rust: a function can be registered beside a running pipeline that keeps a
   local catalog. `LaminarDB::unregister_process_function` forgets one that does not run,
@@ -96,7 +96,8 @@ of 0.47.0, which cannot read all of its state. The state continues.
   writes, with three exceptions: that of a function with timers by the wall clock or a `state_ttl`, that
   of a key while such rows wait, and in a cluster that of a key that moved to a node with a lower
   watermark, until the node has caught up. To go back to it, let a checkpoint complete after the
-  catch-up before you stop the pipeline.
+  catch-up before you stop the pipeline. On one node there is no way back to 0.47.0 over a checkpoint
+  directory in which a topology change has added or dropped a function.
 - Process functions: a manifest with named outputs, dead letters, added state columns, timers by the
   wall clock or a `state_ttl` has version 3, which 0.47.0 does not read. Every other manifest keeps
   version 2 and its digest, and the worker protocol is the same. On one node a later version can add,

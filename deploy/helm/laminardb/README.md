@@ -409,7 +409,8 @@ A cluster that has taken a checkpoint gets a new function in two steps. Add the 
 `processFunctions`, without `sourceSql` and without sinks that read the output, and let `helm upgrade`
 restart the pods one at a time. Then create its stream and its sinks with one request to
 `POST /api/v1/sql`. A single node with `config_topology = "migrate"` under `[server]` in its
-`laminardb.configOverride` does both in one restart. See
+`laminardb.configOverride` does both in one restart. Under exactly-once delivery that start is refused,
+because a stopped pipeline cannot migrate there: give the node a new checkpoint location. See
 [adding and dropping a function](../../../python/laminardb_process/README.md#adding-and-dropping-a-function),
 [changing a handler](../../../python/laminardb_process/README.md#changing-a-handler) for what may
 change, and [running the worker](../../../python/laminardb_process/README.md#running-the-worker) for

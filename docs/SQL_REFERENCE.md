@@ -295,6 +295,9 @@ that the server's configuration names. After that, a topology change adds and dr
 
 ```sql
 CREATE STREAM activity AS SELECT * FROM laminar_process('events');
+```
+
+```sql
 DROP STREAM activity;
 ```
 
@@ -302,7 +305,7 @@ DROP STREAM activity;
 outputs, and the function starts empty at the checkpoint of the change. It takes no other columns,
 filter or clause. `DROP STREAM` drops all the outputs with the state, and is refused while something
 still reads one of them. One change can create a function with its readers, or drop them together, but it
-cannot drop a function and create it again: do that in two changes. In a cluster every node needs the
+cannot both create and drop a function: do that in two changes. In a cluster every node needs the
 function first. See
 [adding and dropping a function](../python/laminardb_process/README.md#adding-and-dropping-a-function).
 

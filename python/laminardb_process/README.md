@@ -533,8 +533,8 @@ columns, timers by the wall clock or a `state_ttl` has version 3, which release 
 On one node, a new version may add, change or remove a named output or the dead letters, as long as no
 sink, view or query reads that output. To start reading an output that the new version adds, start
 the new version first, and then add the sink or the view in a topology change. With `config_topology =
-"migrate"` a server does both in one start. To change or remove an output that something reads, drop
-its readers in a topology change first.
+"migrate"` a server does both in one start, except under exactly-once delivery. To change or remove an
+output that something reads, drop its readers in a topology change first.
 
 In a cluster, the named outputs and whether the function writes dead letters must stay the same.
 
@@ -567,9 +567,9 @@ In a cluster, add a function in two steps:
    CREATE SINK totals_out FROM totals INTO KAFKA (...);
    ```
 
-   A node without the function withdraws the change after about 30 seconds, and nothing changes.
-   `withdrawal` in `GET /api/v1/cluster/topology/operations/{operation_id}` names the node and its
-   error.
+   The request fails if the leader lacks the function. Another node that lacks it withdraws the
+   change after about 30 seconds, and nothing changes. `withdrawal` in
+   `GET /api/v1/cluster/topology/operations/{operation_id}` then names the node and its error.
 
 To drop it, send `DROP SINK totals_out; DROP STREAM totals`. Then remove the section from every node,
 again with one restart at a time. To replace a function by one with another key or other schemas, give
