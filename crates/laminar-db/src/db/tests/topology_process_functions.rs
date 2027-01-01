@@ -16,24 +16,25 @@ fn sink(name: &str, input: &str) -> String {
 
 /// A sealed catalog in which [`Triage`] runs over the accounts of `trades`.
 async fn cluster_with_function() -> Fixture {
+    cluster_with_function_over("trades", &[]).await
+}
+
+/// The same with a function that reads `input`, one of `streams` or `trades`.
+async fn cluster_with_function_over(input: &str, streams: &[&str]) -> Fixture {
     let (authority, process, _) = preparation_authority().await;
     let mut fixture = Fixture::unsealed(authority, HARNESS_DELIVERY).await;
     fixture.process_lease = Some(process);
     let db = &fixture.db;
-    db.register_native_process_function(
-        "activity",
-        "trades",
-        triage_descriptor(),
-        Arc::new(Triage),
-    )
-    .await
-    .unwrap();
+    db.register_native_process_function("activity", input, triage_descriptor(), Arc::new(Triage))
+        .await
+        .unwrap();
     let mut catalog = vec![
         "CREATE SOURCE trades (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
          ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
          FROM \"planning-accounts\" ('topic' = 'old')"
             .into(),
     ];
+    catalog.extend(streams.iter().map(ToString::to_string));
     catalog.extend(db.process_function_bootstrap_sql("activity").unwrap());
     catalog.push(sink("totals", "activity"));
     db.execute_cluster_bootstrap_batch(&catalog).await.unwrap();
@@ -169,5 +170,17 @@ async fn topology_changes_leave_the_function_and_its_source_as_they_are() {
             ("activity_dead_letter", "activity", None),
         ]
     );
+    fixture.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stream_cannot_read_the_function_that_reads_it() {
+    let large = "CREATE STREAM large AS SELECT account, amount, ts FROM trades WHERE amount > 10";
+    let fixture = Box::pin(cluster_with_function_over("large", &[large])).await;
+    for output in ["activity", "activity_alerts"] {
+        let change = format!("CREATE OR REPLACE STREAM large AS SELECT * FROM {output}");
+        let error = fixture.validate(&[change]).await.unwrap_err().to_string();
+        assert!(error.contains("through a cycle"), "{output}: {error}");
+    }
     fixture.db.shutdown().await.unwrap();
 }

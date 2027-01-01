@@ -9,7 +9,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_expr::{Expr, Join, LogicalPlan, Projection};
 use laminar_sql::parser::EmitClause;
 use laminar_sql::translator::{JoinOperatorConfig, StreamJoinConfig, TemporalJoinTranslatorConfig};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::event_time::{
     interval_join_event_time, row_transform_event_time, union_event_time, window_event_time,
@@ -41,7 +41,7 @@ pub(crate) async fn derive(
         streams: BTreeMap::new(),
         declared: declared.clone(),
     };
-    for registration in dependency_order(streams)? {
+    for registration in dependency_order(streams, &declared.function_inputs)? {
         let logical = logical_plans.get(&registration.name);
         let stream = plan_stream(
             ctx,
@@ -59,20 +59,25 @@ pub(crate) async fn derive(
     Ok(plan)
 }
 
-/// Kahn's order over stream-to-stream reads, ties broken by name.
-pub(super) fn dependency_order(
-    streams: &HashMap<String, StreamRegistration>,
-) -> Result<Vec<&StreamRegistration>, ExchangePlanError> {
-    let mut upstreams: BTreeMap<&str, BTreeSet<String>> = streams
-        .values()
-        .map(|registration| {
-            let reads = crate::sql_analysis::extract_table_references(&registration.query_sql)
-                .into_iter()
-                .filter(|input| streams.contains_key(input))
-                .collect();
-            (registration.name.as_str(), reads)
-        })
-        .collect();
+/// Kahn's order over the reads of streams and process functions, ties broken by name.
+pub(super) fn dependency_order<'a>(
+    streams: &'a HashMap<String, StreamRegistration>,
+    function_inputs: &FxHashMap<String, String>,
+) -> Result<Vec<&'a StreamRegistration>, ExchangePlanError> {
+    let has_inputs =
+        |name: &String| streams.contains_key(name) || function_inputs.contains_key(name);
+    let stream_reads = streams.values().map(|registration| {
+        let reads = crate::sql_analysis::extract_table_references(&registration.query_sql);
+        (registration.name.as_str(), BTreeSet::from_iter(reads))
+    });
+    let function_reads = function_inputs
+        .iter()
+        .map(|(output, input)| (output.as_str(), BTreeSet::from([input.clone()])));
+    let mut upstreams: BTreeMap<&str, BTreeSet<String>> =
+        function_reads.chain(stream_reads).collect();
+    for reads in upstreams.values_mut() {
+        reads.retain(has_inputs);
+    }
     let mut order = Vec::with_capacity(streams.len());
     // Each pass removes at least one stream or fails.
     while !upstreams.is_empty() {
@@ -88,7 +93,7 @@ pub(super) fn dependency_order(
         }
         for name in &ready {
             upstreams.remove(name);
-            order.push(&streams[*name]);
+            order.extend(streams.get(*name));
         }
         for reads in upstreams.values_mut() {
             reads.retain(|input| !ready.contains(&input.as_str()));
