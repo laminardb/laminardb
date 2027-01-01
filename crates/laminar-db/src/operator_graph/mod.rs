@@ -466,6 +466,12 @@ pub(crate) trait GraphOperator: Send {
         input
     }
 
+    /// Continue an input port from the cut of a key move on every channel, and send this node's
+    /// frontier again: the output that feeds the port may continue from a lower watermark. Every
+    /// operator that closes state by its input's watermark needs this.
+    #[cfg(feature = "cluster")]
+    fn restart_port(&mut self, _port: usize) {}
+
     /// Safe output frontier reconstructed from retained checkpoint work. Restore uses this seed
     /// before any cycle runs; returning a value asserts that the durable cut had reached it.
     #[cfg(feature = "cluster")]
@@ -1192,6 +1198,9 @@ pub(crate) struct OperatorGraph {
     event_time_forwards: FxHashSet<String>,
     #[cfg(feature = "cluster")]
     event_time_chains: Vec<input_admission::SourceFrontierChain>,
+    // Whether the nearest stage at or above a node is a process function.
+    #[cfg(feature = "cluster")]
+    follows_function: Vec<bool>,
     #[cfg(feature = "cluster")]
     remote_exchange_depth: u64,
     // One immutable assignment transition, consumed only after complete lifecycle success.
@@ -1272,6 +1281,8 @@ impl OperatorGraph {
             event_time_forwards: FxHashSet::default(),
             #[cfg(feature = "cluster")]
             event_time_chains: Vec::new(),
+            #[cfg(feature = "cluster")]
+            follows_function: Vec::new(),
             #[cfg(feature = "cluster")]
             remote_exchange_depth: 0,
             #[cfg(feature = "cluster")]

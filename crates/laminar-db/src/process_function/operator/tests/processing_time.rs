@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use super::*;
 use crate::process_function::operator::clock::WallClock;
 
-fn of_both_clocks(limits: ProcessFunctionLimits) -> ProcessFunctionDescriptor {
+pub(super) fn of_both_clocks(limits: ProcessFunctionLimits) -> ProcessFunctionDescriptor {
     ProcessFunctionDescriptor {
         timer_names: vec!["tick".into()],
         processing_time_timer_names: vec!["retry".into(), "report".into()],
@@ -15,7 +15,7 @@ fn of_both_clocks(limits: ProcessFunctionLimits) -> ProcessFunctionDescriptor {
 }
 
 /// The operators under test, each with its clock.
-async fn each_at(
+pub(super) async fn each_at(
     binding: ProcessFunctionDescriptor,
     timers: fn(&Activation) -> Vec<(&'static str, TimerOperation)>,
     now_us: i64,

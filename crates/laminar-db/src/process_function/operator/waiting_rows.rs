@@ -153,20 +153,31 @@ impl ProcessFunctionOperator {
 
     /// Whether some key can have due event-time timers or waiting rows.
     fn may_block_rows(&self) -> bool {
-        self.waiting_bytes != 0 || self.next_due_event_timer().is_some()
+        let reached_us = self.highest_key_watermark_us();
+        self.waiting_bytes != 0 || self.first_event_timer_by(reached_us).is_some()
     }
 
-    /// Whether a key has due event-time timers or waiting rows, which go before its new rows and its
-    /// processing-time timers.
-    pub(super) fn has_event_time_work(&self, key: &[u8]) -> bool {
-        // PERF: hash the key only while some key has such work.
-        if !self.may_block_rows() {
-            return false;
-        }
-        let VnodeKeys { state, waiting } = &self.vnodes[self.vnode_for(key)];
+    /// Whether a key has event-time timers or waiting rows that go before its new rows.
+    fn blocks_rows(&self, key: &[u8]) -> bool {
+        let vnode = self.vnode_for(key);
+        let VnodeKeys { state, waiting, .. } = &self.vnodes[vnode];
         let timers = state.get(key).map(|state| &state.timers);
         waiting.contains_key(key)
-            || timers.is_some_and(|timers| has_event_timer_by(timers, self.watermark_us))
+            || timers.is_some_and(|timers| has_event_timer_by(timers, self.key_watermark_us(vnode)))
+    }
+
+    /// Whether a key has due event-time timers or ready rows, which go before its processing-time
+    /// timers. Those of a key that is ahead do not wait until this node has caught up.
+    pub(super) fn has_due_event_time_work(&self, key: &[u8]) -> bool {
+        // PERF: hash the key only while some key has such work.
+        if !self.has_due_work() {
+            return false;
+        }
+        let VnodeKeys { state, waiting, .. } = &self.vnodes[self.vnode_for(key)];
+        let timers = &state.get(key).unwrap_or(&NO_STATE).timers;
+        let next_row = waiting.get(key).and_then(VecDeque::front);
+        has_event_timer_by(timers, self.watermark_us)
+            || next_row.is_some_and(|row| !has_event_timer_by(timers, row.behind_us))
     }
 
     /// Update the index of ready keys for a key whose timers become `timers`.
@@ -197,7 +208,7 @@ impl ProcessFunctionOperator {
         let waits = step
             .keys
             .iter()
-            .map(|key| Some(self.has_event_time_work(key.data())))
+            .map(|key| Some(self.blocks_rows(key.data())))
             .collect::<BooleanArray>();
         if waits.true_count() == 0 {
             return Ok(Some(step));
@@ -209,7 +220,7 @@ impl ProcessFunctionOperator {
         let rest = not(&waits)
             .and_then(|applies| filter_record_batch(&step.rows, &applies))
             .map_err(|error| input_error(&error))?;
-        self.step_rows(rest, step.watermark_us).map(Some)
+        self.step_rows(rest, step.waited_behind_us).map(Some)
     }
 
     fn keep_waiting(&mut self, step: &StepRows, waits: &BooleanArray) -> Result<(), DbError> {
@@ -217,15 +228,15 @@ impl ProcessFunctionOperator {
         let rows = filter_record_batch(&step.rows, waits)
             .and_then(|rows| self.input_codec.encode(&rows))
             .map_err(|error| input_error(&error))?;
-        self.arrivals.add(self.watermark_us, waits.true_count());
         for (key, columns) in keys.zip(&rows) {
             let key = key.data();
+            let vnode = self.vnode_for(key);
             let row = WaitingRow {
-                behind_us: self.watermark_us,
+                behind_us: self.key_watermark_us(vnode),
                 columns: columns.data().to_vec(),
             };
+            self.arrivals.add(row.behind_us, 1);
             self.waiting_bytes += self.waiting_row_charge(&row);
-            let vnode = self.vnode_for(key);
             let waiting = &mut self.vnodes[vnode].waiting;
             if let Some(rows) = waiting.get_mut(key) {
                 rows.push_back(row);
@@ -243,7 +254,7 @@ impl ProcessFunctionOperator {
         if self.defers_due_work() {
             return Ok(None);
         }
-        // One step has one watermark, which bounds the timers that its rows set.
+        // Rows that waited share one watermark in a step. It bounds the timers that they set.
         let Some(watermark_us) = self.ready_keys.first().map(|ready| ready.behind_us) else {
             return Ok(None);
         };
@@ -263,7 +274,7 @@ impl ProcessFunctionOperator {
             .input_codec
             .columns(released.iter().map(|row| row.columns.as_slice()))
             .map_err(|error| input_error(&error))?;
-        self.step_rows(rows, watermark_us).map(Some)
+        self.step_rows(rows, Some(watermark_us)).map(Some)
     }
 
     /// Take the rows of one key that arrived behind the same watermark. Returns `false` when they

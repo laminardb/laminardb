@@ -43,7 +43,7 @@ impl EachActivation for RunningTotal {
     }
 }
 
-async fn register_running_total(
+pub(crate) async fn register_running_total(
     db: &LaminarDB,
     output: &str,
     input: &str,

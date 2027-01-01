@@ -173,7 +173,9 @@ impl Fixture {
     }
 
     fn graph(&self, binding: ProcessFunctionDescriptor, handler: ProcessHandler) -> OperatorGraph {
-        let mut graph = OperatorGraph::new(laminar_sql::create_session_context());
+        let context = laminar_sql::create_session_context();
+        laminar_sql::register_streaming_functions(&context);
+        let mut graph = OperatorGraph::new(context);
         graph.set_query_budget_ns(5_000_000_000);
         graph.set_key_group_count(KeyGroupCount::try_from(4_u16).unwrap());
         graph.set_pipeline_identity(PipelineIdentity::empty());

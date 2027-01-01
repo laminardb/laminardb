@@ -2199,7 +2199,7 @@ fn a_process_function_reads_what_the_configuration_defines() {
     let second_over_events = function("second", "events", "");
     const FROM_SQL: &str = "sql = 'CREATE STREAM positive AS SELECT * FROM events'\n";
     const SINK: &str = "[[sink]]\nname = 'out'\npipeline = 'second'\nconnector = 'kafka'\n";
-    let cases: [(ServerMode, &[&str], Option<&str>); 14] = [
+    let cases: [(ServerMode, &[&str], Option<&str>); 17] = [
         (
             ServerMode::Single,
             &[EVENTS, POSITIVE, &function("first", "positive", "")],
@@ -2302,12 +2302,39 @@ fn a_process_function_reads_what_the_configuration_defines() {
                 &function("first", "events", ""),
                 &second_over_events,
             ],
-            Some("duplicate process source: 'events'"),
+            None,
         ),
         (
             ServerMode::Cluster,
-            &[EVENTS, POSITIVE, &function("first", "positive", "")],
-            Some("in a cluster 'positive' must be a [[source]]"),
+            &[
+                EVENTS,
+                POSITIVE,
+                SINK,
+                &function("first", "positive", ""),
+                &function("second", "first", ""),
+            ],
+            None,
+        ),
+        (
+            ServerMode::Cluster,
+            &[FROM_SQL, EVENTS, &function("first", "positive", "")],
+            None,
+        ),
+        (
+            ServerMode::Cluster,
+            &[
+                FROM_SQL,
+                EVENTS,
+                SINK,
+                &function("first", "positive", ""),
+                &function("second", "first", ""),
+            ],
+            Some("sink 'out' reads 'second', whose process function waits for a stream of `sql`"),
+        ),
+        (
+            ServerMode::Cluster,
+            &[EVENTS, &function("first", "positive", "")],
+            Some("process output 'first': nothing defines its source 'positive'"),
         ),
     ];
     for (mode, sections, refusal) in cases {

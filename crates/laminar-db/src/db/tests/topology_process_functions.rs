@@ -16,24 +16,25 @@ fn sink(name: &str, input: &str) -> String {
 
 /// A sealed catalog in which [`Triage`] runs over the accounts of `trades`.
 async fn cluster_with_function() -> Fixture {
+    cluster_with_function_over("trades", &[]).await
+}
+
+/// The same with a function that reads `input`, one of `streams` or `trades`.
+async fn cluster_with_function_over(input: &str, streams: &[&str]) -> Fixture {
     let (authority, process, _) = preparation_authority().await;
     let mut fixture = Fixture::unsealed(authority, HARNESS_DELIVERY).await;
     fixture.process_lease = Some(process);
     let db = &fixture.db;
-    db.register_native_process_function(
-        "activity",
-        "trades",
-        triage_descriptor(),
-        Arc::new(Triage),
-    )
-    .await
-    .unwrap();
+    db.register_native_process_function("activity", input, triage_descriptor(), Arc::new(Triage))
+        .await
+        .unwrap();
     let mut catalog = vec![
         "CREATE SOURCE trades (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
          ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
          FROM \"planning-accounts\" ('topic' = 'old')"
             .into(),
     ];
+    catalog.extend(streams.iter().map(ToString::to_string));
     catalog.extend(db.process_function_bootstrap_sql("activity").unwrap());
     catalog.push(sink("totals", "activity"));
     db.execute_cluster_bootstrap_batch(&catalog).await.unwrap();
@@ -63,6 +64,11 @@ async fn topology_migration_keeps_the_state_of_a_process_function() {
              FROM activity_alerts GROUP BY account EMIT CHANGES"
                 .into(),
             sink("alert_counts_out", "alert_counts"),
+            "CREATE STREAM totals_per_second AS SELECT account, COUNT(*) AS totals \
+             FROM activity GROUP BY account, TUMBLE(ts, INTERVAL '1' SECOND) \
+             EMIT ON WINDOW CLOSE"
+                .into(),
+            sink("windows", "totals_per_second"),
         ],
     );
     Box::pin(fixture.db.submit_cluster_topology_change(&addition))
@@ -91,6 +97,10 @@ async fn topology_migration_keeps_the_state_of_a_process_function() {
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert_eq!(alerts[0]["account"].as_string::<i32>().value(0), "b");
     assert_eq!(alerts[0]["alerts"].as_primitive::<Int64Type>().value(0), 1);
+    wait_until(|| !received(&probe, "windows").is_empty()).await;
+    let windows = received(&probe, "windows");
+    assert_eq!(windows[0]["account"].as_string::<i32>().value(0), "b");
+    assert_eq!(windows[0]["totals"].as_primitive::<Int64Type>().value(0), 1);
     let metrics = fixture.db.engine_metrics().unwrap();
     let counters = metrics.flow.process.counters("activity");
     assert_eq!(counters.skipped_records.get(), 1);
@@ -101,6 +111,28 @@ async fn topology_migration_keeps_the_state_of_a_process_function() {
     super::super::recovery::released(&fixture).await;
     deliver(&probe, ("a", 1, 12 * SECOND_US), 5);
     wait_until(|| totals(&received(&probe, "totals")).last() == Some(&113)).await;
+    Box::pin(fixture.db.shutdown()).await.unwrap();
+}
+
+/// Every node stops between the commit of a change and the first checkpoint of its target.
+#[tokio::test]
+async fn a_committed_target_with_a_process_function_cold_starts_before_its_first_checkpoint() {
+    let fixture = Box::pin(cluster_with_function()).await;
+    let probe = Box::pin(start_parent(&fixture)).await;
+    deliver(&probe, ("a", 100, 1_000), 0);
+    wait_until(|| totals(&received(&probe, "totals")) == [100]).await;
+    assert!(Box::pin(fixture.db.checkpoint()).await.unwrap().success);
+    let addition = request(1702, vec![sink("letters", "activity_dead_letter")]);
+    Box::pin(fixture.db.submit_cluster_topology_change(&addition))
+        .await
+        .unwrap();
+    active(&fixture, addition.operation_id).await;
+
+    let prior_starts = probe.starts.lock().len();
+    super::super::recovery::cold_start_committed_target(&fixture, &probe, prior_starts).await;
+    super::super::recovery::released(&fixture).await;
+    deliver(&probe, ("a", 7, 2_000), 1);
+    wait_until(|| totals(&received(&probe, "totals")) == [100, 107]).await;
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }
 
@@ -138,5 +170,17 @@ async fn topology_changes_leave_the_function_and_its_source_as_they_are() {
             ("activity_dead_letter", "activity", None),
         ]
     );
+    fixture.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stream_cannot_read_the_function_that_reads_it() {
+    let large = "CREATE STREAM large AS SELECT account, amount, ts FROM trades WHERE amount > 10";
+    let fixture = Box::pin(cluster_with_function_over("large", &[large])).await;
+    for output in ["activity", "activity_alerts"] {
+        let change = format!("CREATE OR REPLACE STREAM large AS SELECT * FROM {output}");
+        let error = fixture.validate(&[change]).await.unwrap_err().to_string();
+        assert!(error.contains("through a cycle"), "{output}: {error}");
+    }
     fixture.db.shutdown().await.unwrap();
 }

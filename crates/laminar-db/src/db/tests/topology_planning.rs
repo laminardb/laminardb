@@ -64,7 +64,8 @@ async fn a_catalog_that_lacks_a_process_output_is_not_sealed() {
     )
     .await
     .unwrap();
-    let mut complete = vec![process_source("events")];
+    let source = [process_source("events")];
+    let mut complete = source.to_vec();
     complete.extend(db.process_function_bootstrap_sql("activity").unwrap());
     let alerts = complete
         .iter()
@@ -88,8 +89,21 @@ async fn a_catalog_that_lacks_a_process_output_is_not_sealed() {
     let refused = db.execute_cluster_bootstrap_batch(&removed_later).await;
     let error = refused.unwrap_err().to_string();
     assert!(error.contains("publishes 'activity_removed'"), "{error}");
+    let other_source = [process_source("other")];
+    let refused = db.execute_cluster_bootstrap_batch(&other_source).await;
+    let error = refused.unwrap_err().to_string();
+    assert!(
+        error.contains("'activity' reads 'events', which the catalog"),
+        "{error}"
+    );
     assert!(authority.manifest_store.load().await.unwrap().is_none());
-    db.execute_cluster_bootstrap_batch(&complete).await.unwrap();
+    db.execute_cluster_bootstrap_batch(&source).await.unwrap();
+    let sealed = authority.manifest_store.load().await.unwrap().unwrap();
+    let definitions = sealed.entries.iter().map(|entry| entry.ddl.as_str());
+    assert_eq!(definitions.collect::<Vec<_>>(), complete);
+    for unchanged in [&complete[..], &source] {
+        db.execute_cluster_bootstrap_batch(unchanged).await.unwrap();
+    }
     db.shutdown().await.unwrap();
 }
 
@@ -202,12 +216,10 @@ async fn cluster_admits_a_process_function_over_kafka_before_broker_io() {
     base.shutdown().await.unwrap();
 }
 
-/// When keys move to a node, the watermark of its process output can go back. Only a consumer that
-/// orders by that event time would drop rows as late.
-#[tokio::test]
-async fn no_cluster_query_orders_by_the_event_time_of_process_output() {
+/// A cluster catalog with the sources `events`, `other_events` and `versions`, whose watermarks trail
+/// by a second.
+async fn catalog_for_process_functions() -> (Arc<LaminarDB>, LaminarDB) {
     use crate::process_function::cluster_recovery_tests::source::{register, SourceProbe, SOURCE};
-    use crate::process_function::named_output_tests::{triage_descriptor, Triage};
 
     let base = LaminarDB::builder()
         .delivery_guarantee(laminar_connectors::connector::DeliveryGuarantee::AtLeastOnce)
@@ -222,15 +234,6 @@ async fn no_cluster_query_orders_by_the_event_time_of_process_output() {
         .unwrap();
     let mut candidate = base.isolated_topology_catalog().unwrap();
     candidate.topology_planning_ownership_scope = Some(true);
-    candidate
-        .register_native_process_function(
-            "activity",
-            "events",
-            triage_descriptor(),
-            Arc::new(Triage),
-        )
-        .await
-        .unwrap();
     let source = |name: &str| {
         format!(
             "CREATE SOURCE {name} (account VARCHAR NOT NULL, amount BIGINT NOT NULL, \
@@ -238,36 +241,58 @@ async fn no_cluster_query_orders_by_the_event_time_of_process_output() {
              FROM \"{SOURCE}\""
         )
     };
-    let sources = [
+    for sql in [
         source("events"),
         source("other_events"),
         source("versions").replace("WATERMARK", "PRIMARY KEY (account), WATERMARK"),
-    ];
-    let process = candidate
-        .process_function_bootstrap_sql("activity")
-        .unwrap();
-    let forwarded = "CREATE STREAM forwarded AS SELECT account, ts FROM activity".into();
-    for sql in sources.into_iter().chain(process).chain([forwarded]) {
+    ] {
         bootstrap(&candidate, &sql).await.unwrap();
     }
+    (base, candidate)
+}
+
+/// Enter the outputs of a registered function in the catalog.
+async fn bootstrap_function(candidate: &LaminarDB, output: &str) -> Result<(), DbError> {
+    for sql in candidate.process_function_bootstrap_sql(output).unwrap() {
+        bootstrap(candidate, &sql).await?;
+    }
+    Ok(())
+}
+
+fn per_minute(input: &str) -> String {
+    format!(
+        "SELECT account, COUNT(*) AS rows FROM {input} \
+         GROUP BY account, TUMBLE(ts, INTERVAL '1' MINUTE) EMIT ON WINDOW CLOSE"
+    )
+}
+
+#[tokio::test]
+async fn cluster_queries_order_by_the_event_time_of_process_output() {
+    use crate::process_function::named_output_tests::{triage_descriptor, Triage};
+
+    let (base, candidate) = catalog_for_process_functions().await;
+    let handler = Arc::new(Triage);
+    candidate
+        .register_native_process_function("activity", "events", triage_descriptor(), handler)
+        .await
+        .unwrap();
+    bootstrap_function(&candidate, "activity").await.unwrap();
+    let forwarded = "CREATE STREAM forwarded AS SELECT account, ts FROM activity";
+    bootstrap(&candidate, forwarded).await.unwrap();
     for input in [
         "other_events",
         "activity",
         "activity_alerts",
-        "activity_dead_letter",
         "forwarded",
+        "activity_dead_letter",
     ] {
-        let is_source = input == "other_events";
+        let is_dead_letter = input == "activity_dead_letter";
         let event_time = candidate.input_event_time(input).await.unwrap();
-        assert_eq!(event_time.is_some(), is_source, "{input}: {event_time:?}");
-        for (kind, query) in [
-            (
-                "window",
-                format!(
-                    "SELECT account, COUNT(*) AS rows FROM {input} \
-                     GROUP BY account, TUMBLE(ts, INTERVAL '1' MINUTE) EMIT ON WINDOW CLOSE"
-                ),
-            ),
+        let bound = event_time.map(|event_time| event_time.max_out_of_orderness);
+        let of_events = Some(std::time::Duration::from_secs(1));
+        assert_eq!(bound, (!is_dead_letter).then_some(of_events), "{input}");
+        for (kind, query, is_admitted) in [
+            ("window", per_minute(input), !is_dead_letter),
             (
                 "interval_join",
                 format!(
@@ -275,6 +300,7 @@ async fn no_cluster_query_orders_by_the_event_time_of_process_output() {
                      FROM events e JOIN {input} i ON e.account = i.account \
                      AND i.ts BETWEEN e.ts AND e.ts + INTERVAL '1' MINUTE"
                 ),
+                !is_dead_letter,
             ),
             (
                 "temporal_join",
@@ -283,15 +309,13 @@ async fn no_cluster_query_orders_by_the_event_time_of_process_output() {
                      FROM {input} i JOIN versions FOR SYSTEM_TIME AS OF i.ts AS v \
                      ON i.account = v.account"
                 ),
+                input == "other_events",
             ),
         ] {
-            let created = bootstrap(
-                &candidate,
-                &format!("CREATE STREAM {kind}_{input} AS {query}"),
-            )
-            .await;
-            if is_source {
-                created.unwrap_or_else(|error| panic!("{kind} over a source: {error}"));
+            let sql = format!("CREATE STREAM {kind}_{input} AS {query}");
+            let created = bootstrap(&candidate, &sql).await;
+            if is_admitted {
+                created.unwrap_or_else(|error| panic!("{kind} over {input}: {error}"));
                 continue;
             }
             let error = created.err().map(|error| error.to_string());
@@ -302,7 +326,89 @@ async fn no_cluster_query_orders_by_the_event_time_of_process_output() {
                 "{kind} over {input}: {error:?}"
             );
         }
+        let sql = format!(
+            "CREATE MATERIALIZED VIEW latest_{input} AS SELECT account, ts FROM {input} \
+             WITH (retention = '1 minute')"
+        );
+        let created = bootstrap(&candidate, &sql).await;
+        assert_eq!(created.is_ok(), !is_dead_letter, "{input}: {created:?}");
     }
+    candidate.shutdown().await.unwrap();
+    base.shutdown().await.unwrap();
+}
+
+enum TestStream {
+    FunctionOver(&'static str),
+    Query(String),
+}
+
+#[tokio::test]
+async fn cluster_functions_read_streams_and_share_a_source() {
+    use TestStream::{FunctionOver, Query};
+
+    use crate::process_function::stream_input_tests::register_running_total;
+
+    let (base, candidate) = catalog_for_process_functions().await;
+    let columns = "SELECT account, amount, ts FROM";
+    for (stream, definition) in [
+        ("totals", FunctionOver("events")),
+        ("other_totals", FunctionOver("events")),
+        ("of_totals", FunctionOver("totals")),
+        ("large", Query(format!("{columns} totals WHERE amount > 9"))),
+        ("of_large", FunctionOver("large")),
+        (
+            "all_totals",
+            Query(format!("{columns} totals UNION ALL {columns} other_totals")),
+        ),
+        ("of_all_totals", FunctionOver("all_totals")),
+        ("totals_per_minute", Query(per_minute("all_totals"))),
+    ] {
+        let created = match definition {
+            FunctionOver(input) => {
+                register_running_total(&candidate, stream, input, 0)
+                    .await
+                    .unwrap();
+                bootstrap_function(&candidate, stream).await
+            }
+            Query(query) => {
+                let sql = format!("CREATE STREAM {stream} AS {query}");
+                bootstrap(&candidate, &sql).await.map(|_| ())
+            }
+        };
+        created.unwrap_or_else(|error| panic!("{stream}: {error}"));
+    }
+    let mixed = format!("CREATE STREAM mixed AS {columns} totals UNION ALL {columns} events");
+    let error = bootstrap(&candidate, &mixed).await.unwrap_err().to_string();
+    assert!(error.contains("a UNION ALL whose every branch"), "{error}");
+    candidate.shutdown().await.unwrap();
+    base.shutdown().await.unwrap();
+}
+
+/// The first function reads a source, which does not count.
+#[tokio::test]
+async fn a_cluster_function_over_a_stream_counts_as_a_remote_exchange() {
+    use crate::process_function::stream_input_tests::register_running_total;
+
+    let (base, candidate) = catalog_for_process_functions().await;
+    let chain = ["events", "first", "second", "third", "fourth", "fifth"];
+    let mut refused = None;
+    for pair in chain.windows(2) {
+        register_running_total(&candidate, pair[1], pair[0], 0)
+            .await
+            .unwrap();
+        if let Err(error) = bootstrap_function(&candidate, pair[1]).await {
+            refused = Some((pair[1], error.to_string()));
+        }
+    }
+    let (function, error) = refused.unwrap();
+    assert_eq!(function, "fifth");
+    assert!(error.contains("crosses 4 remote exchanges"), "{error}");
+    let counts = "CREATE STREAM counts AS SELECT account, COUNT(*) AS n FROM fourth \
+                  GROUP BY account EMIT CHANGES";
+    let error = bootstrap(&candidate, counts).await.unwrap_err().to_string();
+    assert!(error.contains("crosses 4 remote exchanges"), "{error}");
+    let counts = counts.replace("fourth", "third");
+    bootstrap(&candidate, &counts).await.unwrap();
     candidate.shutdown().await.unwrap();
     base.shutdown().await.unwrap();
 }

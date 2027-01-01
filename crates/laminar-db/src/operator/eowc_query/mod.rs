@@ -3315,6 +3315,24 @@ impl GraphOperator for EowcQueryOperator {
     }
 
     #[cfg(feature = "cluster")]
+    fn restart_port(&mut self, _port: usize) {
+        let (Some(scope), Some(assignment)) = (&self.cluster_scope, &self.cluster_assignment)
+        else {
+            return;
+        };
+        if !assignment.owners().contains(&scope.self_id) {
+            return;
+        }
+        self.effective_frontier.idle = false;
+        self.local_frontier = self.effective_frontier;
+        for channel in self.peer_channels.values_mut() {
+            channel.applied = self.effective_frontier;
+            channel.accepted = self.effective_frontier;
+        }
+        self.last_broadcast = InputFrontier::default();
+    }
+
+    #[cfg(feature = "cluster")]
     fn finish_vnode_transition(&mut self) {
         match self.vnode_transition_cleanup.take() {
             Some(CoreWindowTransitionCleanup::Aborted(prepared)) => drop(prepared),

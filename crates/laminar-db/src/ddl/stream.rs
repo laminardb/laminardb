@@ -182,7 +182,7 @@ impl LaminarDB {
         let name_str = canonical_object_name(name)?;
         reject_reserved_namespace(&name_str)?;
         reject_stage_reads(query_sql)?;
-        if let Some(result) = self.create_bound_process_stream(sql, &name_str)? {
+        if let Some(result) = self.create_bound_process_stream(sql, &name_str).await? {
             return Ok(result);
         }
         let split = self.split_stream_query(&name_str, query_sql)?;
@@ -526,7 +526,7 @@ impl LaminarDB {
             &self.static_table_names(),
             &ordered.joins,
             &changelog_sources,
-            &self.declared_event_times(),
+            &self.declared_inputs(),
         )
         .await
     }

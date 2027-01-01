@@ -4,6 +4,7 @@
 
 mod changelog_sources;
 mod cluster;
+mod functions;
 mod oracle;
 mod source;
 mod tests;
@@ -143,7 +144,7 @@ impl Case {
         let polled = Arc::new(AtomicU64::new(0));
         let db = embedded_db(&self.sources, &polled, directory.path()).await?;
         for statement in self.ddl() {
-            if let Err(error) = db.execute(&statement).await {
+            if let Err(error) = functions::define(&db, &statement).await {
                 let _ = db.shutdown().await;
                 return Ok(Err(error.to_string()));
             }

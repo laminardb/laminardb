@@ -30,20 +30,19 @@ impl ProcessFunctionRegistration {
             output.name
         ))
     }
+
+    /// The statement that defines the main output, then one for each other output.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn catalog_statements(&self) -> Result<Vec<String>, DbError> {
+        let outputs = self.output_streams();
+        outputs.map(|output| self.stream_ddl(&output)).collect()
+    }
 }
 
 impl LaminarDB {
-    /// Return the canonical DDL of a registered cluster process binding: a statement for the main
-    /// output, then one for each other output. Include all of them in
-    /// [`Self::execute_cluster_bootstrap_batch`], after the source and before their consumers.
-    /// Every node must register the same handler before it bootstraps or replays that catalog: nodes
-    /// with different handlers refuse to exchange rows. After every node has stopped, all of them
-    /// may register a new handler version over the same state and outputs. SQL never loads code.
-    ///
-    /// # Errors
-    /// Rejects an unknown binding.
-    #[cfg(feature = "cluster")]
-    pub fn process_function_bootstrap_sql(
+    /// The statements that a bootstrap adds for a registered function.
+    #[cfg(all(test, feature = "cluster"))]
+    pub(crate) fn process_function_bootstrap_sql(
         &self,
         output_name: &str,
     ) -> Result<Vec<String>, DbError> {
@@ -52,13 +51,10 @@ impl LaminarDB {
             .process_functions()
             .get(output_name)
             .ok_or_else(|| DbError::InvalidOperation("process binding does not exist".into()))?;
-        let outputs = registration.output_streams();
-        outputs
-            .map(|output| registration.stream_ddl(&output))
-            .collect()
+        registration.catalog_statements()
     }
 
-    pub(crate) fn create_bound_process_stream(
+    pub(crate) async fn create_bound_process_stream(
         &self,
         sql: &str,
         stream: &str,
@@ -102,8 +98,17 @@ impl LaminarDB {
                 registration.output_name
             )));
         }
-        self.admit_process_source(&registration)?;
-        self.publish_process_streams(&registration.output_name, &[output])?;
+        let event_time = self.admit_process_input(&registration).await?;
+        #[cfg(feature = "cluster")]
+        if stream == registration.output_name {
+            self.validate_cluster_process_depth(stream, &registration.input_name)
+                .await?;
+        }
+        self.publish_process_streams(
+            &registration.output_name,
+            &[output],
+            event_time.max_out_of_orderness,
+        )?;
         Ok(Some(ExecuteResult::Ddl(DdlInfo {
             statement_type: "CREATE STREAM".into(),
             object_name: stream.into(),
@@ -168,6 +173,7 @@ mod tests {
         for changed in [&other_schema, dead_letters] {
             let error = db
                 .create_bound_process_stream(changed, "activity_alerts")
+                .await
                 .unwrap_err();
             assert!(
                 error.to_string().contains("differs from the catalog"),
@@ -190,83 +196,6 @@ mod tests {
             "{error}"
         );
         db.shutdown().await.unwrap();
-    }
-
-    /// Nothing in a cluster orders by the event time of a function's output, whose watermark can go
-    /// back when a key moves.
-    #[tokio::test]
-    async fn an_output_carries_no_event_time_and_a_function_reads_no_stream() {
-        const EVENTS: &str = "CREATE SOURCE events (account VARCHAR NOT NULL, amount BIGINT \
-             NOT NULL, ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts - INTERVAL '0' SECOND) \
-             FROM GENERATOR ()";
-        const COPY: &str = "CREATE STREAM copy AS SELECT account, total, ts FROM activity";
-        let per_second = |input: &str| {
-            format!(
-                "CREATE STREAM refused AS SELECT account, COUNT(*) AS n FROM {input} \
-                 GROUP BY account, tumble(ts, INTERVAL '1' SECOND) EMIT ON WINDOW CLOSE"
-            )
-        };
-        let joined = |input: &str| {
-            format!(
-                "CREATE STREAM refused AS SELECT a.account AS account, a.ts AS ts \
-                 FROM {input} a JOIN events e ON a.account = e.account \
-                 AND e.ts BETWEEN a.ts AND a.ts + INTERVAL '1' SECOND"
-            )
-        };
-        let view = |input: &str| {
-            format!(
-                "CREATE MATERIALIZED VIEW refused AS SELECT account, total, ts FROM {input} \
-                 WITH (retention = '1 minute')"
-            )
-        };
-        for (statement, reason) in [
-            (
-                per_second("activity"),
-                "requires a bounded event-time watermark",
-            ),
-            (
-                per_second("copy"),
-                "requires a bounded event-time watermark",
-            ),
-            (
-                joined("activity"),
-                "'activity' must carry an event-time watermark",
-            ),
-            (joined("copy"), "'copy' must carry an event-time watermark"),
-            (view("activity"), "has no event-time column"),
-            (view("copy"), "has no event-time column"),
-        ] {
-            let error = bootstrap(&[EVENTS, "activity", COPY, &statement]).await;
-            assert!(error.contains(reason), "{statement}: {error}");
-        }
-        let error = bootstrap(&[EVENTS, "activity", COPY, "over_copy"]).await;
-        let reason = "'over_copy' reads 'copy', which is not a source";
-        assert!(error.contains(reason), "{error}");
-    }
-
-    /// Why the catalog of a cluster refuses one of `entries`, statements or names of functions.
-    async fn bootstrap(entries: &[&str]) -> String {
-        let db = database().await;
-        for (output, input) in [("activity", "events"), ("over_copy", "copy")] {
-            let handler = Arc::new(AccountActivity);
-            db.register_native_process_function(output, input, descriptor(), handler)
-                .await
-                .unwrap();
-        }
-        for entry in entries {
-            let statements = match db.process_function_bootstrap_sql(entry) {
-                Ok(outputs) => outputs,
-                Err(_) => vec![(*entry).to_owned()],
-            };
-            for statement in statements {
-                let created = crate::db::CATALOG_MANIFEST_REPLAY
-                    .scope((), db.execute_single_already_gated(&statement));
-                if let Err(error) = created.await {
-                    return error.to_string();
-                }
-            }
-        }
-        panic!("the cluster accepts {entries:?}");
     }
 
     #[tokio::test]
@@ -296,6 +225,7 @@ mod tests {
         ] {
             assert!(db
                 .create_bound_process_stream(&changed, "activity")
+                .await
                 .unwrap_err()
                 .to_string()
                 .contains("differs from the catalog of the cluster"));

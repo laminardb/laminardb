@@ -48,6 +48,9 @@ impl KeyState {
 pub(super) struct VnodeKeys {
     pub(super) state: FxHashMap<Vec<u8>, KeyState>,
     pub(super) waiting: VnodeWaitingRows,
+    /// The watermark that the keys had reached before a move after which their node continues from a
+    /// lower one.
+    pub(super) watermark_us: Option<i64>,
 }
 
 impl VnodeKeys {

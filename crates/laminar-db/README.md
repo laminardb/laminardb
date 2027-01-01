@@ -125,9 +125,8 @@ schema. A function that is registered for the stream `activity` publishes its na
 the stream `activity_alerts`, which sinks, views, queries and subscriptions read like any other. The
 streams of a function are created and dropped with its main one.
 
-Outside a cluster a function can stand anywhere in a pipeline: it can read a stream or the output of
-another function, and windows, interval joins, `UNION ALL` and views can order by the event time of
-its outputs. [Process functions in a pipeline](../../docs/SQL_REFERENCE.md#process-functions-in-a-pipeline)
+A function can stand anywhere in a pipeline: it can read a stream or the output of another function,
+and windows, interval joins, `UNION ALL` and views can order by the event time of its outputs. [Process functions in a pipeline](../../docs/SQL_REFERENCE.md#process-functions-in-a-pipeline)
 has the rules. The input schema must have the columns of the stream in their order. Declare a column
 nullable where the stream's column is nullable.
 
@@ -216,7 +215,8 @@ later version may add, change or remove the TTL.
 The watermark of a function in a cluster is the lowest of all nodes that read the source. A node whose
 partitions are all idle does not hold it back. When keys move between running nodes, the function
 continues from the lowest watermark of the nodes that held them, so that no row becomes late by the
-move.
+move. A row that was late for its key before stays late, so it does not miss state that `state_ttl` has
+removed.
 
 Local subscriptions use in-memory replay history. Cluster subscriptions expose committed output
 for materialised views and, partition-ordered, for certified non-windowed keyed aggregates.
