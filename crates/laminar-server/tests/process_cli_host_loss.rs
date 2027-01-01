@@ -4,6 +4,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -263,8 +264,15 @@ fn kill_host(host: &mut Child, root: &Path) -> Result<()> {
     anyhow::bail!("the Python worker outlived its server")
 }
 
+/// A free port outside the ephemeral ranges. The server takes seconds to bind its port, and until
+/// then the system could give one from those ranges to another process.
 fn free_port() -> Result<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    (0..10_000)
+        .map(|_| std::process::id() + NEXT.fetch_add(1, Ordering::Relaxed))
+        .map(|candidate| 20_000 + (candidate % 10_000) as u16)
+        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .context("no free port from 20000 to 29999")
 }
 
 /// Run `scenario` against a server on `port`, and `stop` the server afterwards.
