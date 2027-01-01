@@ -1,4 +1,5 @@
-use super::topology_preparation::{identity, prepare_all, processes, two_process_fixture};
+use super::super::topology_withdrawal::withdrawal_path;
+use super::topology_preparation::{certify, identity, prepare_all, processes, two_process_fixture};
 use super::*;
 use crate::cluster::control::topology::{
     TopologyAbortReason, TopologyAdmissionPhase, TopologyAdmissionPlan, TopologyAdmissionStatus,
@@ -19,7 +20,10 @@ struct Change {
 
 impl Change {
     async fn admitted() -> Self {
-        let authority = store(30_000);
+        Self::admitted_by(store(30_000)).await
+    }
+
+    async fn admitted_by(authority: LeaderLeaseStore) -> Self {
         let (lease, assignments, plan, target) = two_process_fixture(&authority).await;
         let admitted = authority
             .admit_topology_plan(&lease.proof(), &assignments, &plan, &target)
@@ -124,6 +128,38 @@ async fn a_long_reason_is_cut_between_characters() {
         .unwrap();
     let stored = change.authority.topology_withdrawal(&withdrawn).await;
     assert_eq!(stored.unwrap().unwrap().reason, "€".repeat(1_365));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reason_that_cannot_be_written_delays_the_withdrawal_only_once() {
+    let same_change = Change::admitted().await.admitted;
+    let (stalling, authority) = blocking_store_at(30_000, withdrawal_path(&same_change));
+    let change = Change::admitted_by(Arc::into_inner(authority).unwrap()).await;
+    let process = change.process(1).await;
+
+    let certified_meanwhile = async {
+        stalling.entered.acquire().await.unwrap().forget();
+        certify(
+            &change.authority,
+            &change.assignments,
+            &change.plan,
+            &change.admitted,
+            change.plan.assignment.participants[0],
+        )
+        .await
+    };
+    let started = tokio::time::Instant::now();
+    let (withdrawn, _) = tokio::join!(change.withdraw(process, REASON), certified_meanwhile);
+    let withdrawn = withdrawn.unwrap();
+    assert_eq!(
+        withdrawn.phase,
+        TopologyAdmissionPhase::Aborted {
+            reason: TopologyAbortReason::Requested
+        }
+    );
+    assert_eq!(started.elapsed().as_secs(), 5);
+    let stored = change.authority.topology_withdrawal(&withdrawn).await;
+    assert_eq!(stored.unwrap(), None);
 }
 
 #[tokio::test]

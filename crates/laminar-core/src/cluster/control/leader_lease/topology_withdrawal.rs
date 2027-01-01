@@ -15,12 +15,16 @@ const MAX_REASON_BYTES: usize = 4 * 1024;
 const REASON_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The journal forgets finished changes, so another change can get the same operation ID.
-fn withdrawal_path(operation: &TopologyAdmissionStatus) -> OsPath {
+pub(super) fn withdrawal_path(operation: &TopologyAdmissionStatus) -> OsPath {
     OsPath::from(format!(
         "control/topology-withdrawals/v1/{}-{}.json",
         operation.operation_id.get(),
         operation.admitted_sequence
     ))
+}
+
+fn reason_timed_out() -> LeaseError {
+    LeaseError::Io(format!("no answer within {REASON_TIMEOUT:?}"))
 }
 
 impl LeaderLeaseStore {
@@ -42,7 +46,7 @@ impl LeaderLeaseStore {
     ) -> Result<TopologyAdmissionStatus, TopologyError> {
         expected_plan.validate()?;
         tokio::time::timeout(CONTROL_TIMEOUT, async {
-            for _ in 0..MAX_ADMISSION_ATTEMPTS {
+            for attempt in 0..MAX_ADMISSION_ATTEMPTS {
                 let current = self.load_record().await?.ok_or(TopologyError::Fenced)?;
                 let index = current
                     .topology_operations
@@ -73,12 +77,15 @@ impl LeaderLeaseStore {
                         "a process that certified the change cannot withdraw it".into(),
                     ));
                 }
-                if let Err(error) = self
-                    .store_topology_withdrawal(operation, identity.participant.node_id, reason)
-                    .await
-                {
-                    tracing::warn!(operation = %operation_id.get(), %error,
-                        "could not store why this node withdraws the topology change");
+                // Only once: repeated stalls of this write would use up the time for the append.
+                if attempt == 0 {
+                    if let Err(error) = self
+                        .store_topology_withdrawal(operation, identity.participant.node_id, reason)
+                        .await
+                    {
+                        tracing::warn!(operation = %operation_id.get(), %error,
+                            "could not store why this node withdraws the topology change");
+                    }
                 }
                 let appended = self
                     .append_topology_transition(&current, index, |next, _| {
@@ -110,12 +117,11 @@ impl LeaderLeaseStore {
         };
         let bytes = serde_json::to_vec(&withdrawal)
             .map_err(|error| TopologyError::Invalid(error.to_string()))?;
-        self.store
-            .put(
-                &withdrawal_path(operation),
-                PutPayload::from(Bytes::from(bytes)),
-            )
+        let path = withdrawal_path(operation);
+        let write = self.store.put(&path, PutPayload::from(Bytes::from(bytes)));
+        tokio::time::timeout(REASON_TIMEOUT, write)
             .await
+            .map_err(|_| reason_timed_out())?
             .map_err(|error| LeaseError::Io(error.to_string()))?;
         Ok(())
     }
@@ -150,6 +156,6 @@ impl LeaderLeaseStore {
                 .map_err(|error| TopologyError::Invalid(error.to_string()))
         })
         .await
-        .map_err(|_| LeaseError::Io(format!("no answer within {REASON_TIMEOUT:?}")))?
+        .map_err(|_| reason_timed_out())?
     }
 }

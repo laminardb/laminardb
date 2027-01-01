@@ -189,11 +189,11 @@ can use its target before it accepts the request, and then every node does befor
   accept an exactly-once MongoDB sink.
 - If the leader's check fails, the request is refused with `LDB-6066` and nothing changes.
 - If another node cannot use the target, or cannot plan the change, for example because an environment
-  variable is missing there, it tries again for up to 30 seconds and then withdraws the change. The
-  operation ends as `aborted`, and the pipeline goes on without a restart. No checkpoint commits while
-  the change is open. `GET /api/v1/cluster/topology/operations/{id}` names the node and its error in
-  `withdrawal`. Correct the cause and send the change again; an operation then needs a new
-  `operation_id`.
+  variable is missing there, it tries again for up to 30 seconds and then withdraws the change. It does
+  not start a check that would outlast that time, so a slow one gets fewer tries. The operation ends as
+  `aborted`, and the pipeline goes on without a restart. No checkpoint commits while the change is
+  open. `GET /api/v1/cluster/topology/operations/{id}` names the node and its error in `withdrawal`.
+  Correct the cause and send the change again; an operation then needs a new `operation_id`.
 - If a node stops before the change commits, the operation ends as `aborted` too, and the cluster
   recovers from its last checkpoint, as it does when a node stops at any other time.
 - Kafka: the output topic must exist, with at least `partition.count` partitions if that is set. For

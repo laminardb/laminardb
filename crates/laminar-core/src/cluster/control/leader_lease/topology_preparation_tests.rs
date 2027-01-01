@@ -158,27 +158,36 @@ pub(super) async fn prepare_all(
     plan: &TopologyAdmissionPlan,
     operation: &TopologyAdmissionStatus,
 ) -> TopologyAdmissionStatus {
+    let mut status = operation.clone();
+    for participant in &plan.assignment.participants {
+        status = certify(authority, assignments, plan, operation, *participant).await;
+    }
+    status
+}
+
+pub(super) async fn certify(
+    authority: &LeaderLeaseStore,
+    assignments: &AssignmentSnapshotStore,
+    plan: &TopologyAdmissionPlan,
+    operation: &TopologyAdmissionStatus,
+    participant: crate::checkpoint::CheckpointParticipant,
+) -> TopologyAdmissionStatus {
     let descriptor = authority
         .load_topology_compatibility(plan.compatibility.as_ref().unwrap())
         .await
         .unwrap();
-    let mut status = operation.clone();
-    for participant in &plan.assignment.participants {
-        let identity = identity(authority, *participant).await;
-        status = authority
-            .certify_topology_participant(
-                assignments,
-                &processes(authority),
-                plan.operation_id,
-                &operation.plan,
-                identity,
-                TOPOLOGY_PREPARATION_PROTOCOL_VERSION,
-                &descriptor,
-            )
-            .await
-            .unwrap();
-    }
-    status
+    authority
+        .certify_topology_participant(
+            assignments,
+            &processes(authority),
+            plan.operation_id,
+            &operation.plan,
+            identity(authority, participant).await,
+            TOPOLOGY_PREPARATION_PROTOCOL_VERSION,
+            &descriptor,
+        )
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
