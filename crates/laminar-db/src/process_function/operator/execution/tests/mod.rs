@@ -188,6 +188,7 @@ impl Fixture {
                 input_name: "events".into(),
                 descriptor: binding,
                 handler: Some(handler),
+                catalog_generation: 1,
             })
             .unwrap();
         graph

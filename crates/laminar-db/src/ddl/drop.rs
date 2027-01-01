@@ -217,7 +217,7 @@ impl LaminarDB {
     }
 
     /// The streams besides the main one of the process function that publishes `name`.
-    fn process_side_outputs(&self, name: &str) -> Vec<String> {
+    pub(crate) fn process_side_outputs(&self, name: &str) -> Vec<String> {
         let manager = self.connector_manager.lock();
         let outputs = manager
             .process_function_publishing(name)
@@ -300,7 +300,9 @@ impl LaminarDB {
         let Some(CatalogDropTarget { name, .. }) = function else {
             return Ok(());
         };
-        if self.migrated_database_checkpoint.is_some() {
+        if self.migrated_database_checkpoint.is_some()
+            || crate::db::catalog_manifest_replay_active()
+        {
             return Ok(());
         }
         if self.recovers_from_checkpoints() {
@@ -408,7 +410,8 @@ impl LaminarDB {
                 manager.process_function_publishing(&target.name).is_some()
             };
             self.rollback_catalog_create(&target.name, target.kind, context)?;
-            if publishing {
+            // A cluster node offers a function until it is unregistered.
+            if publishing && !crate::db::catalog_manifest_replay_active() {
                 self.connector_manager
                     .lock()
                     .unregister_process_function(&target.name);

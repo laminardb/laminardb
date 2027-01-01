@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_core::cluster::control::{
-    CatalogManifest, CatalogManifestStore, CatalogObjectKind, TopologyCatalogState, TopologyError,
+    CatalogManifest, CatalogManifestEntry, CatalogManifestStore, CatalogObjectKind,
+    TopologyCatalogState, TopologyError,
 };
 use laminar_core::schema_binding::SchemaBinding;
 use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 
 use super::{DbError, DbState, LaminarDB};
+use crate::process_function::defines_process_stream;
 
 pub(super) fn parse_one_change(sql: &str) -> Result<StreamingStatement, DbError> {
     let statement = parse_single(sql)?;
@@ -46,6 +48,19 @@ fn parse_single(sql: &str) -> Result<StreamingStatement, DbError> {
     parsed
         .pop()
         .ok_or_else(|| TopologyError::Invalid("empty validation entry".into()).into())
+}
+
+/// The entries of `manifest` that define anything but an output of a process function.
+pub(super) fn entries_without_process_streams(
+    manifest: &CatalogManifest,
+) -> Result<Vec<&CatalogManifestEntry>, DbError> {
+    let mut entries = Vec::with_capacity(manifest.entries.len());
+    for entry in &manifest.entries {
+        if !defines_process_stream(&parse_single(&entry.ddl)?)? {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
 }
 
 pub(super) fn statement_identity(
@@ -117,24 +132,39 @@ pub(super) async fn apply_statement(
 fn validate_recreation(
     candidate: &LaminarDB,
     parent: &CatalogManifest,
-    name: &str,
-    kind: CatalogObjectKind,
+    created: &CreatedObject,
 ) -> Result<(), DbError> {
-    let keeps_kind = parent
+    let CreatedObject {
+        name,
+        kind,
+        statement,
+        ..
+    } = created;
+    let dropped = parent
         .entries
         .iter()
-        .any(|entry| entry.canonical_name == name && entry.kind == kind);
-    let refusal = match kind {
-        _ if !keeps_kind => "recreation must retain the catalog kind".into(),
+        .find(|entry| entry.canonical_name == *name && entry.kind == *kind);
+    let refusal = match (dropped, kind) {
+        (None, _) => "recreation must retain the catalog kind".into(),
+        (Some(dropped), CatalogObjectKind::Stream)
+            if defines_process_stream(statement)?
+                || defines_process_stream(&parse_single(&dropped.ddl)?)? =>
+        {
+            format!(
+                "'{name}', an output of a process function, cannot be dropped and recreated in one \
+                 migration; drop it in one migration and create it in a later one, which starts it \
+                 empty"
+            )
+        }
         // A cut keys a view's committed frontier and log by name, so a view recreated in the same
         // migration would continue the dropped view's.
-        CatalogObjectKind::MaterializedView => format!(
+        (Some(_), CatalogObjectKind::MaterializedView) => format!(
             "materialized view '{name}' cannot be dropped and recreated in one migration; drop it \
              in one migration and create it in a later one"
         ),
         // The recreated sink's first commit would look in its own destination for the cut that the
         // dropped sink published under the same name.
-        CatalogObjectKind::Sink
+        (Some(_), CatalogObjectKind::Sink)
             if candidate.config.delivery_guarantee == DeliveryGuarantee::ExactlyOnce =>
         {
             format!(
@@ -198,6 +228,168 @@ async fn apply_migrated_definition(
         .cloned())
 }
 
+/// An object that a statement of a migration creates or replaces.
+struct CreatedObject {
+    sql: String,
+    statement: StreamingStatement,
+    name: String,
+    kind: CatalogObjectKind,
+}
+
+impl CreatedObject {
+    /// What `statement` creates: one object, or every output of a process function.
+    fn all_of(
+        candidate: &LaminarDB,
+        sql: &str,
+        statement: StreamingStatement,
+    ) -> Result<Vec<Self>, DbError> {
+        let Some(function) = candidate.process_function_created_by(&statement)? else {
+            return Ok(vec![Self::of(candidate, sql, statement)?]);
+        };
+        let outputs = function.catalog_statements()?.into_iter();
+        outputs
+            .map(|sql| Self::of(candidate, &sql, parse_single(&sql)?))
+            .collect()
+    }
+
+    fn of(
+        candidate: &LaminarDB,
+        sql: &str,
+        statement: StreamingStatement,
+    ) -> Result<Self, DbError> {
+        let (name, kind, _) = statement_identity(candidate, sql, &statement)?;
+        Ok(Self {
+            sql: sql.to_owned(),
+            statement,
+            name,
+            kind,
+        })
+    }
+}
+
+/// The catalog of `candidate` while the statements of a migration change it.
+struct ChangingCatalog<'a> {
+    candidate: &'a LaminarDB,
+    parent: &'a CatalogManifest,
+    retired_generations: &'a BTreeMap<String, u64>,
+    /// The schemas to use instead of resolving them again.
+    resolved: Option<&'a CatalogManifest>,
+    entries: Vec<CatalogManifestEntry>,
+    dropped: BTreeSet<String>,
+    created_or_replaced: BTreeSet<String>,
+    added: usize,
+}
+
+impl ChangingCatalog<'_> {
+    /// Drop an object, and with the main output of a process function its other ones.
+    async fn drop_object(
+        &mut self,
+        sql: &str,
+        statement: &StreamingStatement,
+    ) -> Result<(), DbError> {
+        let (name, kind, operation) = statement_identity(self.candidate, sql, statement)?;
+        if self.dropped.contains(&name) || self.created_or_replaced.contains(&name) {
+            return Err(TopologyError::Unsupported(format!(
+                "'{name}' may be dropped only once, before its optional recreation"
+            ))
+            .into());
+        }
+        let is_dropped =
+            |entry: &CatalogManifestEntry| entry.canonical_name == name && entry.kind == kind;
+        if !self.entries.iter().any(is_dropped) {
+            return Err(TopologyError::Unsupported(format!(
+                "{operation} '{name}' requires an existing parent object of the same kind; a missing name cannot establish a migration cut"
+            ))
+            .into());
+        }
+        let mut dropped = self.candidate.process_side_outputs(&name);
+        apply_statement(self.candidate, sql, statement, &name).await?;
+        dropped.push(name);
+        self.entries
+            .retain(|entry| !dropped.contains(&entry.canonical_name));
+        self.dropped.extend(dropped);
+        Ok(())
+    }
+
+    async fn create_or_replace(&mut self, object: CreatedObject) -> Result<(), DbError> {
+        if !self.created_or_replaced.insert(object.name.clone()) {
+            return Err(TopologyError::Unsupported(format!(
+                "'{}' may be created or replaced only once in one migration",
+                object.name
+            ))
+            .into());
+        }
+        let mut entries = self.entries.iter();
+        match entries.position(|entry| entry.canonical_name == object.name) {
+            Some(index) => self.replace(index, object).await,
+            None => self.create(object).await,
+        }
+    }
+
+    async fn replace(&mut self, index: usize, object: CreatedObject) -> Result<(), DbError> {
+        let CreatedObject {
+            sql,
+            statement,
+            name,
+            kind,
+        } = object;
+        if !is_replacement(&statement) || self.entries[index].kind != kind {
+            return Err(TopologyError::Unsupported(format!(
+                "'{name}' already exists; use CREATE OR REPLACE to preserve compatible state, or ordered DROP/CREATE for an explicit future-only reset (an exactly-once sink under a new name)"
+            )).into());
+        }
+        validate_replacement(self.candidate, &name)?;
+        // This private catalog has no actors. The final compiler must prove preservation,
+        // including every dependent's unchanged contract, before any admission can occur.
+        self.candidate
+            .rollback_catalog_create(&name, kind, "isolated topology replacement")?;
+        self.entries[index].schema_binding =
+            apply_migrated_definition(self.candidate, &sql, &statement, &name, self.resolved)
+                .await?;
+        self.entries[index].ddl = create_definition(&sql, &statement)?;
+        Ok(())
+    }
+
+    async fn create(&mut self, object: CreatedObject) -> Result<(), DbError> {
+        if self.dropped.contains(&object.name) {
+            validate_recreation(self.candidate, self.parent, &object)?;
+        }
+        self.added += 1;
+        if self.parent.entries.len() + self.added > super::planning::MAX_VALIDATION_OBJECTS {
+            return Err(TopologyError::Unsupported(
+                "candidate exceeds the 256 object mapping bound".into(),
+            )
+            .into());
+        }
+        let CreatedObject {
+            sql,
+            statement,
+            name,
+            kind,
+        } = object;
+        let mut parent = self.parent.entries.iter();
+        let previous_generation = parent
+            .find(|entry| entry.canonical_name == name)
+            .map(|entry| entry.catalog_generation)
+            .or_else(|| self.retired_generations.get(&name).copied());
+        let catalog_generation = previous_generation
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or_else(|| TopologyError::Invalid("catalog incarnation exhausted".into()))?;
+        let schema_binding =
+            apply_migrated_definition(self.candidate, &sql, &statement, &name, self.resolved)
+                .await?;
+        self.entries.push(CatalogManifestEntry {
+            schema_binding,
+            canonical_name: name,
+            kind,
+            catalog_generation,
+            ddl: create_definition(&sql, &statement)?,
+        });
+        Ok(())
+    }
+}
+
 pub(super) async fn apply_catalog_changes(
     candidate: &LaminarDB,
     parent: &CatalogManifest,
@@ -205,14 +397,18 @@ pub(super) async fn apply_catalog_changes(
     retired_generations: &BTreeMap<String, u64>,
     resolved: Option<&CatalogManifest>,
 ) -> Result<CatalogManifest, DbError> {
-    let mut entries = parent.entries.clone();
-    let mut changed = BTreeSet::new();
-    let mut dropped = BTreeSet::new();
-    let mut created = BTreeSet::new();
-    let mut new_objects = 0;
+    let mut catalog = ChangingCatalog {
+        candidate,
+        parent,
+        retired_generations,
+        resolved,
+        entries: parent.entries.clone(),
+        dropped: BTreeSet::new(),
+        created_or_replaced: BTreeSet::new(),
+        added: 0,
+    };
     for sql in statements {
         let statement = parse_one_change(sql)?;
-        let (name, kind, operation) = statement_identity(candidate, sql, &statement)?;
         if matches!(
             statement,
             StreamingStatement::DropSource { .. }
@@ -220,83 +416,14 @@ pub(super) async fn apply_catalog_changes(
                 | StreamingStatement::DropMaterializedView { .. }
                 | StreamingStatement::DropSink { .. }
         ) {
-            if !changed.insert(name.clone()) {
-                return Err(TopologyError::Unsupported(format!(
-                    "'{name}' may be dropped only once, before its optional recreation"
-                ))
-                .into());
-            }
-            let index = entries
-                .iter()
-                .position(|entry| entry.canonical_name == name && entry.kind == kind)
-                .ok_or_else(|| {
-                    TopologyError::Unsupported(format!(
-                        "{operation} '{name}' requires an existing parent object of the same kind; a missing name cannot establish a migration cut"
-                    ))
-                })?;
-            apply_statement(candidate, sql, &statement, &name).await?;
-            entries.remove(index);
-            dropped.insert(name);
-            continue;
-        }
-        if !created.insert(name.clone()) {
-            return Err(TopologyError::Unsupported(format!(
-                "'{name}' may be created or replaced only once in one migration"
-            ))
-            .into());
-        }
-        let replacing = is_replacement(&statement);
-        if let Some(index) = entries
-            .iter()
-            .position(|entry| entry.canonical_name == name)
-        {
-            if !replacing || !changed.insert(name.clone()) || entries[index].kind != kind {
-                return Err(TopologyError::Unsupported(format!(
-                    "'{name}' already exists; use CREATE OR REPLACE to preserve compatible state, or ordered DROP/CREATE for an explicit future-only reset (an exactly-once sink under a new name)"
-                )).into());
-            }
-            validate_replacement(candidate, &name)?;
-            // This private catalog has no actors. The final compiler must prove preservation,
-            // including every dependent's unchanged contract, before any admission can occur.
-            candidate.rollback_catalog_create(&name, kind, "isolated topology replacement")?;
-            entries[index].schema_binding =
-                apply_migrated_definition(candidate, sql, &statement, &name, resolved).await?;
-            entries[index].ddl = create_definition(sql, &statement)?;
+            catalog.drop_object(sql, &statement).await?;
         } else {
-            changed.insert(name.clone());
-            let previous_generation = parent
-                .entries
-                .iter()
-                .find(|entry| entry.canonical_name == name)
-                .map(|entry| entry.catalog_generation)
-                .or_else(|| retired_generations.get(&name).copied());
-            let generation = previous_generation.map_or(Ok(1), |generation| {
-                generation
-                    .checked_add(1)
-                    .ok_or_else(|| TopologyError::Invalid("catalog incarnation exhausted".into()))
-            })?;
-            if dropped.contains(&name) {
-                validate_recreation(candidate, parent, &name, kind)?;
+            for object in CreatedObject::all_of(candidate, sql, statement)? {
+                catalog.create_or_replace(object).await?;
             }
-            new_objects += 1;
-            if parent.entries.len() + new_objects > super::planning::MAX_VALIDATION_OBJECTS {
-                return Err(TopologyError::Unsupported(
-                    "candidate exceeds the 256 object mapping bound".into(),
-                )
-                .into());
-            }
-            let schema_binding =
-                apply_migrated_definition(candidate, sql, &statement, &name, resolved).await?;
-            entries.push(laminar_core::cluster::control::CatalogManifestEntry {
-                schema_binding,
-                canonical_name: name,
-                kind,
-                catalog_generation: generation,
-                ddl: create_definition(sql, &statement)?,
-            });
         }
     }
-    let target = CatalogManifest::new(entries).map_err(TopologyError::from)?;
+    let target = CatalogManifest::new(catalog.entries).map_err(TopologyError::from)?;
     candidate.reconcile_catalog_manifest_inventory(&target)?;
     Ok(target)
 }

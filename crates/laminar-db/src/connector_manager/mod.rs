@@ -391,6 +391,7 @@ impl ConnectorManager {
                         })
                         .or_else(|| self.sinks.get(name).map(|sink| sink.catalog_generation))
                         .or_else(|| self.tables.get(name).map(|table| table.catalog_generation))
+                        .or_else(|| self.process_stream_generation(name))
                         .unwrap_or(1);
                     (name.clone(), ddl.clone(), generation)
                 })
@@ -460,11 +461,7 @@ impl ConnectorManager {
             if entry.kind == CatalogObjectKind::Stream
                 && self.process_function_of(&entry.canonical_name).is_some()
             {
-                if entry.catalog_generation != 1 {
-                    return Err(DbError::Checkpoint(
-                        "process binding catalog generation is immutable".into(),
-                    ));
-                }
+                self.set_process_stream_generation(entry);
                 continue;
             }
             // Programmatic sources live in the catalog bridge rather than connector registrations.

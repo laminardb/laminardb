@@ -19,9 +19,11 @@ impl LaminarDB {
     /// Resolve, validate and durably seal the complete startup catalog before activation.
     /// Existing sealed catalogs accept their unchanged original definitions without discovery.
     /// The outputs of registered process functions need no definition: the engine adds the missing
-    /// ones, those of a function directly after its input. Every node must register the same handlers
-    /// before it calls this: nodes with different handlers refuse to exchange rows. After every node
-    /// has stopped, all of them may register a new handler version over the same state and outputs.
+    /// ones, those of a function directly after its input. Once the catalog is sealed it decides
+    /// which functions run, and each of those must be registered before this call. A registered
+    /// function that it lacks is only offered, for a later `CREATE STREAM`. Nodes with different
+    /// handlers for a function that runs refuse to exchange rows: after every node has stopped, all
+    /// of them may register a new handler version over the same state and outputs.
     ///
     /// # Errors
     /// Rejects divergent definitions, unsupported plans, stale leader authority and failed sealing.
@@ -43,6 +45,7 @@ impl LaminarDB {
                 .validate_sealed_topology_bootstrap(&manifest, &parsed)
                 .await;
         }
+        let parsed = with_process_outputs(self, parsed)?;
         let store = self.catalog_manifest_store.lock().clone().ok_or_else(|| {
             DbError::Pipeline("cluster catalog manifest store is not configured".into())
         })?;
@@ -210,9 +213,19 @@ fn parse_bootstrap(db: &LaminarDB, sql: &[String]) -> Result<Vec<BootstrapEntry>
     let sql = sql
         .iter()
         .flat_map(|batch| crate::sql_utils::split_statements(batch));
-    let mut pending: Vec<_> = sql
+    let entries = sql
         .map(|sql| parse_bootstrap_entry(db, sql))
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
+    require_distinct_names(&entries)?;
+    Ok(entries)
+}
+
+/// `entries` with the outputs of the registered functions that they lack, those of a function right
+/// after its input.
+fn with_process_outputs(
+    db: &LaminarDB,
+    entries: Vec<BootstrapEntry>,
+) -> Result<Vec<BootstrapEntry>, DbError> {
     let mut functions = {
         let manager = db.connector_manager.lock();
         let functions = manager.registered_process_functions().cloned();
@@ -220,24 +233,14 @@ fn parse_bootstrap(db: &LaminarDB, sql: &[String]) -> Result<Vec<BootstrapEntry>
             .map(|function| (function.output_name.clone(), function))
             .collect::<BTreeMap<_, _>>()
     };
-    for (_, _, name, _) in &pending {
+    for (_, _, name, _) in &entries {
         functions.remove(name);
     }
+    let mut pending = entries;
     pending.reverse();
     let mut entries = Vec::new();
-    let mut names = HashSet::new();
     while let Some(entry) = pending.pop() {
         let (_, _, name, _) = &entry;
-        if !names.insert(name.clone()) {
-            return Err(DbError::InvalidOperation(format!(
-                "cluster bootstrap defines '{name}' more than once"
-            )));
-        }
-        if entries.len() >= 4096 {
-            return Err(DbError::InvalidOperation(
-                "catalog bootstrap exceeds 4096 parsed entries".into(),
-            ));
-        }
         let readers = functions.extract_if(.., |_, function| function.input_name == *name);
         let mut outputs = Vec::new();
         for (_, function) in readers {
@@ -254,7 +257,23 @@ fn parse_bootstrap(db: &LaminarDB, sql: &[String]) -> Result<Vec<BootstrapEntry>
             function.input_name
         )));
     }
+    require_distinct_names(&entries)?;
     Ok(entries)
+}
+
+fn require_distinct_names(entries: &[BootstrapEntry]) -> Result<(), DbError> {
+    if entries.len() > 4096 {
+        return Err(DbError::InvalidOperation(
+            "catalog bootstrap exceeds 4096 parsed entries".into(),
+        ));
+    }
+    let mut names = HashSet::new();
+    match entries.iter().find(|(_, _, name, _)| !names.insert(name)) {
+        Some((_, _, name, _)) => Err(DbError::InvalidOperation(format!(
+            "cluster bootstrap defines '{name}' more than once"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn parse_bootstrap_entry(db: &LaminarDB, sql: &str) -> Result<BootstrapEntry, DbError> {

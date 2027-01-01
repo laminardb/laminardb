@@ -5,6 +5,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use laminar_core::catalog::CatalogManifestEntry;
+
 use super::ConnectorManager;
 use crate::exchange_plan::{EventTime, EventTimeOrigin};
 use crate::process_function::{OutputStream, ProcessFunctionRegistration};
@@ -29,6 +31,8 @@ pub(super) struct ProcessStream {
     main_output: String,
     /// The bound of the watermark of the function's input, `None` when that has none.
     max_out_of_orderness: Option<Duration>,
+    /// Which creation of the stream the catalog holds.
+    catalog_generation: u64,
 }
 
 impl ConnectorManager {
@@ -186,6 +190,7 @@ impl ConnectorManager {
         let process_stream = ProcessStream {
             main_output: main_output.into(),
             max_out_of_orderness,
+            catalog_generation: 1,
         };
         self.process_streams.insert(stream.into(), process_stream);
     }
@@ -236,6 +241,21 @@ impl ConnectorManager {
             return Some(main_output.to_owned());
         }
         self.process_function_input(stream).map(str::to_owned)
+    }
+
+    pub(super) fn process_stream_generation(&self, stream: &str) -> Option<u64> {
+        let process_stream = self.process_streams.get(stream)?;
+        Some(process_stream.catalog_generation)
+    }
+
+    pub(super) fn set_process_stream_generation(&mut self, entry: &CatalogManifestEntry) {
+        let name = &entry.canonical_name;
+        if let Some(stream) = self.process_streams.get_mut(name) {
+            stream.catalog_generation = entry.catalog_generation;
+        }
+        if let Some(function) = self.process_functions.get_mut(name) {
+            function.registration.catalog_generation = entry.catalog_generation;
+        }
     }
 
     /// The input of the process function that publishes `stream`.

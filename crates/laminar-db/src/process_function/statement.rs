@@ -136,6 +136,7 @@ impl ProcessFunctionRegistration {
             input_name: created.argument,
             descriptor,
             handler: None,
+            catalog_generation: 1,
         }))
     }
 

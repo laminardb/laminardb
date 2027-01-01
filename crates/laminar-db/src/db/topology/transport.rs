@@ -74,7 +74,10 @@ impl LaminarDB {
         Ok(())
     }
 
-    fn shuffle_identity(&self, identity: &PipelineIdentity) -> Result<PipelineIdentity, DbError> {
+    pub(in crate::db) fn shuffle_identity(
+        &self,
+        identity: &PipelineIdentity,
+    ) -> Result<PipelineIdentity, DbError> {
         let handlers = {
             let manager = self.connector_manager.lock();
             let mut functions = manager.running_process_functions().peekable();

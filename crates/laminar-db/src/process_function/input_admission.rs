@@ -162,10 +162,10 @@ impl LaminarDB {
         Ok(())
     }
 
-    /// Require that the catalog of the cluster defines every output of every function.
+    /// Require that the catalog of the cluster defines every output of every function that runs.
     pub(crate) fn require_cataloged_process_outputs(&self) -> Result<(), DbError> {
         let manager = self.connector_manager.lock();
-        let functions = manager.registered_process_functions();
+        let functions = manager.running_process_functions();
         let missing = functions
             .flat_map(|function| {
                 let streams = function.output_streams();
@@ -176,8 +176,7 @@ impl LaminarDB {
         match missing {
             Some((stream, function)) => Err(DbError::Unsupported(format!(
                 "the catalog of the cluster lacks output '{stream}' of process function \
-                 '{function}': its first start must define every output, and a new output needs a \
-                 new checkpoint location"
+                 '{function}': a function keeps the outputs that it was created with"
             ))),
             None => Ok(()),
         }

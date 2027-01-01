@@ -18,7 +18,7 @@ use super::{
     Discovery, DiscoveryError, NodeId, NodeInfo, NodeMetadata, NodeState, CLUSTER_PROTOCOL_VERSION,
 };
 
-const MAX_METADATA_TAGS: usize = 32;
+const MAX_METADATA_TAGS: usize = 40;
 const MAX_METADATA_TAG_KEY_BYTES: usize = 128;
 const MAX_METADATA_TAG_VALUE_BYTES: usize = 1_024;
 const MAX_METADATA_TAGS_ENCODED_BYTES: usize = 8 * 1_024;

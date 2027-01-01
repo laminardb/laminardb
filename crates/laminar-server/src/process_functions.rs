@@ -9,6 +9,8 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
+#[cfg(feature = "cluster")]
+use laminar_db::process_function::manifests_sha256;
 use laminar_db::process_function::remote::{
     read_manifest, LocalPythonWorker, LocalPythonWorkerConfig, RemoteProcessClient,
 };
@@ -196,8 +198,8 @@ impl ProcessWorkers {
                     let Err(error) = self.withdraw(&output).await else {
                         continue;
                     };
-                    // A statement may have created it meanwhile.
-                    if self.is_running(&output) {
+                    // A statement creates it, or may do so, when it stays registered.
+                    if self.is_offered(&output) {
                         return output;
                     }
                     warn!(%output, %error, "withdrew a process function that does not run, because \
@@ -214,6 +216,12 @@ impl ProcessWorkers {
             worker.wait_until_given_up().map(|()| output)
         });
         given_up.collect()
+    }
+
+    fn is_offered(&self, output: &str) -> bool {
+        let functions = self.db.process_functions();
+        let mut functions = functions.iter();
+        functions.any(|function| function.output_name == output)
     }
 
     fn is_running(&self, output: &str) -> bool {
@@ -237,32 +245,31 @@ impl ProcessWorkers {
     }
 }
 
-/// Digest of the configured manifests, which bind the handlers. Every node of a cluster must have
-/// the same one.
+/// Digests of the configured manifests, which bind the handlers, by the main output of the function.
+/// The nodes of a cluster that offer a function must have the same one.
 #[cfg(feature = "cluster")]
-pub(crate) fn manifests_sha256(
+pub(crate) fn manifest_digests(
     config: &ServerConfig,
     config_path: &Path,
-) -> Result<Option<String>, ServerError> {
+) -> Result<BTreeMap<String, String>, ServerError> {
     if config.process_functions.is_empty() {
-        return Ok(None);
+        return Ok(BTreeMap::new());
     }
     let config_dir = config_directory(config_path)?;
-    let mut descriptors = Vec::with_capacity(config.process_functions.len());
-    for entry in &config.process_functions {
-        let descriptor =
-            read_manifest(&resolve(&config_dir, &entry.manifest)).map_err(|error| {
-                ServerError::Build(format!("process output '{}': {error}", entry.output))
-            })?;
-        descriptors.push((entry.output.as_str(), descriptor));
-    }
-    laminar_db::process_function::manifests_sha256(
-        descriptors
-            .iter()
-            .map(|(output, descriptor)| (*output, descriptor)),
-    )
-    .map(Some)
-    .map_err(|error| ServerError::Build(error.to_string()))
+    let digest = |function: &ProcessFunctionConfig| {
+        let descriptor = read_manifest(&resolve(&config_dir, &function.manifest))?;
+        manifests_sha256([(function.output.as_str(), &descriptor)])
+    };
+    let functions = config.process_functions.iter();
+    functions
+        .map(|function| match digest(function) {
+            Ok(digest) => Ok((function.output.clone(), digest)),
+            Err(error) => Err(ServerError::Build(format!(
+                "process output '{}': {error}",
+                function.output
+            ))),
+        })
+        .collect()
 }
 
 fn config_directory(config_path: &Path) -> Result<PathBuf, ServerError> {

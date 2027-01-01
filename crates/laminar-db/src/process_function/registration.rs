@@ -150,6 +150,7 @@ impl LaminarDB {
             input_name: source_name.into(),
             descriptor,
             handler: Some(handler),
+            catalog_generation: 1,
         };
         self.require_new_stream_names(&registration)?;
         self.connector_manager
@@ -200,10 +201,17 @@ impl LaminarDB {
     /// To end one that runs, drop its main output first.
     ///
     /// # Errors
-    /// Refuses a function that runs, and an output that no registered function has as its main one.
+    /// Refuses a function that runs, an output that no registered function has as its main one, and
+    /// every function of a cluster whose topology changes, because the change may run it.
     pub async fn unregister_process_function(&self, output_name: &str) -> Result<(), DbError> {
         let _creation = self.schema_creation_lock.lock().await;
         let _topology = self.topology_ddl_lock.write().await;
+        #[cfg(feature = "cluster")]
+        if self.topology_change_is_unsettled().await? {
+            return Err(DbError::InvalidOperation(format!(
+                "process function '{output_name}' cannot be unregistered while the topology changes"
+            )));
+        }
         let mut manager = self.connector_manager.lock();
         if manager.registered_process_function(output_name).is_none() {
             return Err(DbError::InvalidOperation(format!(

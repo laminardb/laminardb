@@ -231,6 +231,9 @@ pub(crate) struct ProcessFunctionRegistration {
     /// `None` for a function that only the catalog holds. A topology change can drop it, and
     /// nothing can run it.
     pub(crate) handler: Option<ProcessHandler>,
+    /// Which creation of its main output the catalog holds. It tells a function that was created
+    /// again from the one that was dropped.
+    pub(crate) catalog_generation: u64,
 }
 
 #[derive(Clone)]

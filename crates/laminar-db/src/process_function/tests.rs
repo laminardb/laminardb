@@ -550,6 +550,7 @@ pub(crate) fn build_graph(
             input_name: "events".into(),
             descriptor,
             handler: Some(ProcessHandler::Native(handler)),
+            catalog_generation: 1,
         })
         .unwrap();
     graph
@@ -880,6 +881,7 @@ async fn same_function_identity_in_two_pipelines_has_independent_state() {
             input_name: "events".into(),
             descriptor: second,
             handler: Some(ProcessHandler::Native(Arc::new(AccountActivity))),
+            catalog_generation: 1,
         })
         .unwrap();
     let mut graph = graph.initialize_managed_state().await.unwrap();
@@ -2793,6 +2795,7 @@ pub(crate) mod remote_pipeline {
                 input_name: "events".into(),
                 descriptor: binding,
                 handler: Some(ProcessHandler::Remote(client)),
+                catalog_generation: 1,
             })
             .unwrap();
         graph
@@ -3473,6 +3476,7 @@ def handle(call):
                     input_name: source.into(),
                     descriptor: binding.clone(),
                     handler: Some(ProcessHandler::Remote(Arc::clone(&client))),
+                    catalog_generation: 1,
                 })
                 .unwrap();
         }
