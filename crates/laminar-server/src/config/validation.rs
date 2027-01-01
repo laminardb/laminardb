@@ -195,10 +195,12 @@ fn validate_process_input(
     if let Some(source_sql) = &entry.source_sql {
         return validate_source_sql(source, source_sql);
     }
-    // The engine reads the statements of `sql`, and refuses to start without the input.
+    // The engine reads the statements of `sql` and the catalog of a cluster, which changes while it
+    // runs, and refuses to start without the input.
     if is_section(config, source)
         || !process_functions_of(config, source).is_empty()
         || config.sql.is_some()
+        || config.server.mode == ServerMode::Cluster
     {
         Ok(())
     } else {

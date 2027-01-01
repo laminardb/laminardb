@@ -89,8 +89,7 @@ pub(super) async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> im
 }
 
 pub(super) async fn handle_reload(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // Acquire concurrency guard
-    let _guard = match state.reload_guard.try_acquire() {
+    let guard = match state.reload_guard.try_acquire() {
         Some(g) => g,
         None => {
             return error_response(StatusCode::CONFLICT, "a reload is already in progress")
@@ -126,10 +125,32 @@ pub(super) async fn handle_reload(State(state): State<Arc<AppState>>) -> impl In
         .into_response();
     }
 
-    let reload =
-        reload::apply_config_reload(&state.db, &state.current_config, new_config, &diff).await;
-    state.server_metrics.reload_total.inc();
-    reload.log("Configuration reload");
+    // A client that disconnects must not leave the reload half done.
+    let reload = tokio::spawn(async move {
+        let _guard = guard;
+        let reload = reload::apply_config_reload(
+            &state.db,
+            &state.current_config,
+            new_config,
+            &diff,
+            #[cfg(feature = "process-remote")]
+            state.process_workers.as_deref(),
+        )
+        .await;
+        state.server_metrics.reload_total.inc();
+        reload.log("Configuration reload");
+        reload
+    });
+    let reload = match reload.await {
+        Ok(reload) => reload,
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the reload ended early: {error}"),
+            )
+            .into_response();
+        }
+    };
     let status = match reload.status {
         ReloadStatus::Applied => StatusCode::OK,
         ReloadStatus::PartiallyApplied => StatusCode::MULTI_STATUS,

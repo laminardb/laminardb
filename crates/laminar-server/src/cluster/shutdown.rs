@@ -23,6 +23,8 @@ use super::discovery::{announce_node_state_with_bound, stop_discovery_with_bound
 
 use super::leases::LeaderLeaseRuntime;
 use super::{ClusterHandle, ClusterStartupError, CLUSTER_TASK_SHUTDOWN_TIMEOUT};
+#[cfg(feature = "process-remote")]
+use crate::process_functions::ProcessWorkers;
 
 /// How long a draining node sees no peer to take its vnodes before it stops waiting. A peer that
 /// only missed heartbeats is back within it.
@@ -43,10 +45,15 @@ pub(super) async fn wait_for_cluster_shutdown_trigger(
     leader_lease: &LeaderLeaseRuntime,
     api_handle: &tokio::task::JoinHandle<()>,
     rebalance_tasks: &[tokio::task::JoinHandle<()>],
-    #[cfg(feature = "process-remote")] workers: &[crate::process_functions::ProcessWorker],
+    #[cfg(feature = "process-remote")] workers: Option<&ProcessWorkers>,
 ) -> Result<ClusterShutdownTrigger, ClusterStartupError> {
     #[cfg(feature = "process-remote")]
-    let worker_given_up = crate::process_functions::wait_until_given_up(workers);
+    let worker_given_up = async {
+        match workers {
+            Some(workers) => workers.wait_until_given_up().await,
+            None => std::future::pending().await,
+        }
+    };
     #[cfg(not(feature = "process-remote"))]
     let worker_given_up = std::future::pending::<String>();
     tokio::select! {
@@ -248,7 +255,7 @@ impl ClusterHandle {
             &self.api_handle,
             &self.rebalance_tasks,
             #[cfg(feature = "process-remote")]
-            &self.process_workers,
+            self.process_workers.as_ref(),
         )
         .await?;
         let runtime_failure = match shutdown_trigger {
@@ -604,18 +611,21 @@ async fn teardown_runtime_and_database(
     };
     handle.db_shutdown_complete = shutdown_result.is_ok();
     #[cfg(feature = "process-remote")]
-    let shutdown_result =
-        match crate::process_functions::shutdown(std::mem::take(&mut handle.process_workers)).await
-        {
-            Ok(()) => shutdown_result,
-            Err(cleanup) => {
-                let message = match shutdown_result {
-                    Ok(()) => format!("process worker cleanup: {cleanup}"),
-                    Err(primary) => format!("{primary}; process worker cleanup: {cleanup}"),
-                };
-                Err(laminar_db::DbError::Pipeline(message))
-            }
-        };
+    let worker_shutdown = match &handle.process_workers {
+        Some(workers) => workers.shutdown().await,
+        None => Ok(()),
+    };
+    #[cfg(feature = "process-remote")]
+    let shutdown_result = match worker_shutdown {
+        Ok(()) => shutdown_result,
+        Err(cleanup) => {
+            let message = match shutdown_result {
+                Ok(()) => format!("process worker cleanup: {cleanup}"),
+                Err(primary) => format!("{primary}; process worker cleanup: {cleanup}"),
+            };
+            Err(laminar_db::DbError::Pipeline(message))
+        }
+    };
 
     // A graceful stop lets checkpoint tails settle before withdrawing discovery. Terminal
     // lease loss does the reverse: stop all external admission and advertisement first.

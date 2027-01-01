@@ -3,11 +3,17 @@
 //! Each must define the same object as the catalog's entry of that name, in the latest version
 //! or in the bootstrap; layout and `IF NOT EXISTS` do not matter. A definition the latest version
 //! holds installs that version's entries up to it, in catalog order, so whatever an application
-//! registers between statements is there when needed. The start then requires the definitions
-//! to be all of one version, in any order, and installs the rest of the latest.
+//! registers between statements is there when needed. The registered process functions that come
+//! next in the catalog are installed with it, so their outputs are there before the start. The
+//! start then requires the definitions to be all of one version, in any order, and installs the
+//! rest of the latest.
+
+use std::collections::BTreeSet;
 
 use futures::FutureExt;
-use laminar_core::catalog::{CatalogManifestEntry, CatalogObjectKind, LocalTopologyCatalog};
+use laminar_core::catalog::{
+    CatalogManifestEntry, CatalogObjectKind, LocalTopologyCatalog, LocalTopologyVersion,
+};
 use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 
 use super::LocalCatalog;
@@ -16,6 +22,7 @@ use crate::ddl::catalog::committed_topology_error;
 use crate::ddl::schema_resolution::RESOLVED_SCHEMA;
 use crate::error::DbError;
 use crate::handle::{DdlInfo, ExecuteResult};
+use crate::process_function::{defines_process_stream, definition_without_contract};
 use crate::recovery_manager::{checkpoint_error, START_OVER};
 
 /// The definitions a process whose checkpoint has committed issued before its first start.
@@ -44,11 +51,15 @@ impl CatalogDefinition {
                 let definition = Self {
                     canonical_name,
                     kind,
-                    statement: statement.clone().into_definition(),
+                    statement: definition_without_contract(statement.clone()),
                 };
                 (definition, statement_type)
             },
         ))
+    }
+
+    pub(super) fn creates_process_function(&self) -> bool {
+        matches!(defines_process_stream(&self.statement), Ok(true))
     }
 
     pub(super) fn defines(&self, entry: &CatalogManifestEntry) -> bool {
@@ -59,11 +70,7 @@ impl CatalogDefinition {
             return false;
         };
         statements.len() == 1
-            && statements
-                .pop()
-                .map(StreamingStatement::into_definition)
-                .as_ref()
-                == Some(&self.statement)
+            && statements.pop().map(definition_without_contract).as_ref() == Some(&self.statement)
     }
 }
 
@@ -78,7 +85,8 @@ pub(crate) enum Restated {
 
 /// Where a restated definition stands in the catalog.
 enum CatalogMatch {
-    /// The latest version's entries the process has not installed yet, up to this definition.
+    /// The latest version's entries the process has not installed yet, up to this definition and
+    /// the registered functions right after it.
     Install(Vec<CatalogManifestEntry>),
     /// Already installed, or held only by a bootstrap entry that a later version dropped.
     Acknowledge,
@@ -103,11 +111,12 @@ impl Restatement {
         &self.catalog
     }
 
-    fn find(&self, definition: &CatalogDefinition) -> CatalogMatch {
+    fn find(&self, definition: &CatalogDefinition, registered: &BTreeSet<String>) -> CatalogMatch {
         let latest = &self.catalog.latest.entries;
         match latest.iter().position(|entry| definition.defines(entry)) {
             Some(index) if index >= self.installed => {
-                CatalogMatch::Install(latest[self.installed..=index].to_vec())
+                let functions = self.functions_from(index + 1, registered);
+                CatalogMatch::Install([&latest[self.installed..=index], functions].concat())
             }
             Some(_) => CatalogMatch::Acknowledge,
             None if self
@@ -127,6 +136,20 @@ impl Restatement {
         }
     }
 
+    /// The entries from `start` on, up to the first that is not one of the `registered` functions.
+    fn functions_from(
+        &self,
+        start: usize,
+        registered: &BTreeSet<String>,
+    ) -> &[CatalogManifestEntry] {
+        let entries = &self.catalog.latest.entries[start..];
+        let functions = entries.iter().map(|entry| &entry.canonical_name);
+        let functions = functions.take_while(|name| {
+            registered.contains(*name) && self.catalog.latest.names_function(name)
+        });
+        &entries[..functions.count()]
+    }
+
     fn accept(&mut self, definition: CatalogDefinition, newly_installed: usize) {
         self.installed += newly_installed;
         if !self
@@ -139,21 +162,31 @@ impl Restatement {
     }
 
     fn restates_one_version(&self) -> bool {
-        defines_exactly(&self.definitions, &self.catalog.latest.entries)
-            || defines_exactly(&self.definitions, &self.catalog.bootstrap.entries)
+        self.restates(&self.catalog.latest) || self.restates(&self.catalog.bootstrap)
+    }
+
+    /// Whether the definitions are those of `version`. They can leave out its process functions,
+    /// which the process registers.
+    fn restates(&self, version: &LocalTopologyVersion) -> bool {
+        let is_left_out = |name: &str| {
+            let mut definitions = self.definitions.iter();
+            version.names_function(name) && !definitions.any(|known| known.canonical_name == name)
+        };
+        let entries = version.entries.iter();
+        let stated = entries.filter(|entry| !is_left_out(&entry.canonical_name));
+        defines_exactly(&self.definitions, &stated.collect::<Vec<_>>())
     }
 }
 
 /// Whether `definitions`, one per object, define exactly the objects of `entries`.
 pub(super) fn defines_exactly(
     definitions: &[impl std::borrow::Borrow<CatalogDefinition>],
-    entries: &[CatalogManifestEntry],
+    entries: &[impl std::borrow::Borrow<CatalogManifestEntry>],
 ) -> bool {
-    entries.len() == definitions.len()
+    definitions.len() == entries.len()
         && entries.iter().all(|entry| {
-            definitions
-                .iter()
-                .any(|known| known.borrow().defines(entry))
+            let mut definitions = definitions.iter().map(std::borrow::Borrow::borrow);
+            definitions.any(|definition| definition.defines(entry.borrow()))
         })
 }
 
@@ -166,13 +199,15 @@ impl LaminarDB {
         statement: &StreamingStatement,
     ) -> Result<Option<ExecuteResult>, DbError> {
         self.read_local_catalog().await?;
+        let registered = self.registered_functions();
         let restated = {
             let state = self.local_catalog.lock();
             let LocalCatalog::Restating(restatement) = &*state else {
                 return Ok(None);
             };
             CatalogDefinition::of(statement)?.map(|(definition, statement_type)| {
-                (restatement.find(&definition), definition, statement_type)
+                let found = restatement.find(&definition, &registered);
+                (found, definition, statement_type)
             })
         };
         let Some((found, definition, statement_type)) = restated else {
@@ -182,21 +217,13 @@ impl LaminarDB {
                 Err(committed_topology_error("topology DDL"))
             };
         };
-        let (result, newly_installed) = match found {
+        let newly_installed = match found {
             CatalogMatch::Install(entries) => {
                 let _topology = self.topology_ddl_lock.write().await;
-                (self.install_local_entries(&entries).await?, entries.len())
+                self.install_local_entries(&entries).await?;
+                entries.len()
             }
-            CatalogMatch::Acknowledge => {
-                let acknowledged = ExecuteResult::Ddl(DdlInfo {
-                    statement_type: statement_type.to_string(),
-                    object_name: definition.canonical_name.clone(),
-                    #[cfg(feature = "cluster")]
-                    topology_operation: None,
-                    applied: false,
-                });
-                (acknowledged, 0)
-            }
+            CatalogMatch::Acknowledge => 0,
             CatalogMatch::Differs { is_known_name } => {
                 let relation = if is_known_name {
                     "differs from the definition"
@@ -210,10 +237,36 @@ impl LaminarDB {
                 )));
             }
         };
+        let result = ExecuteResult::Ddl(DdlInfo {
+            statement_type: statement_type.to_string(),
+            object_name: definition.canonical_name.clone(),
+            #[cfg(feature = "cluster")]
+            topology_operation: None,
+            applied: newly_installed > 0,
+        });
         if let LocalCatalog::Restating(restatement) = &mut *self.local_catalog.lock() {
             restatement.accept(definition, newly_installed);
         }
         Ok(Some(result))
+    }
+
+    /// Install the registered functions that come next in the catalog that a restart restates.
+    /// Callers hold the topology lock.
+    pub(crate) async fn install_restated_functions(&self) -> Result<(), DbError> {
+        let registered = self.registered_functions();
+        let functions = {
+            let state = self.local_catalog.lock();
+            let LocalCatalog::Restating(restatement) = &*state else {
+                return Ok(());
+            };
+            let functions = restatement.functions_from(restatement.installed, &registered);
+            functions.to_vec()
+        };
+        self.install_local_entries(&functions).await?;
+        if let LocalCatalog::Restating(restatement) = &mut *self.local_catalog.lock() {
+            restatement.installed += functions.len();
+        }
+        Ok(())
     }
 
     /// Install the rest of the latest version once a checkpoint has committed. The definitions
@@ -242,6 +295,9 @@ impl LaminarDB {
             }
             (restatement.installed, restatement.catalog.clone())
         };
+        if matches!(restated, Restated::OneVersionOrNone) {
+            self.register_recorded_functions(&catalog.latest)?;
+        }
         self.install_remaining_entries(&catalog.latest.entries, installed)
             .await?;
         *self.local_catalog.lock() = LocalCatalog::Bound(catalog);
@@ -255,9 +311,7 @@ impl LaminarDB {
         entries: &[CatalogManifestEntry],
         installed: usize,
     ) -> Result<(), DbError> {
-        if installed < entries.len() {
-            self.install_local_entries(&entries[installed..]).await?;
-        }
+        self.install_local_entries(&entries[installed..]).await?;
         self.connector_manager
             .lock()
             .apply_catalog_generations(entries)?;
@@ -270,13 +324,9 @@ impl LaminarDB {
     }
 
     /// Create `entries` in order with their recorded contracts, removing them all again if one
-    /// fails. Returns the last one's result.
-    async fn install_local_entries(
-        &self,
-        entries: &[CatalogManifestEntry],
-    ) -> Result<ExecuteResult, DbError> {
+    /// fails.
+    async fn install_local_entries(&self, entries: &[CatalogManifestEntry]) -> Result<(), DbError> {
         let mut guard = CatalogBootstrapGuard::new(self);
-        let mut last = None;
         for entry in entries {
             let result = CATALOG_MANIFEST_REPLAY
                 .scope(
@@ -295,9 +345,8 @@ impl LaminarDB {
                 )));
             }
             guard.record(entry.canonical_name.clone(), entry.kind);
-            last = Some(result);
         }
         guard.sealed();
-        last.ok_or_else(|| DbError::Checkpoint("no local catalog entries to install".into()))
+        Ok(())
     }
 }

@@ -76,8 +76,8 @@ impl OperatorGraph {
     }
 
     /// The first operator of `objects` whose state cannot start empty at a cut, with its
-    /// implementation: one that retains state outside the managed SQL aggregate, window and view
-    /// result contracts. A lookup enrichment's state is only the input it has received and not
+    /// implementation: one that retains state outside the managed SQL aggregate, window, process
+    /// function and view result contracts. A lookup enrichment's state is only the input it has received and not
     /// yet enriched, which an operator added at the cut has none of.
     pub(crate) fn operator_unable_to_start_empty<'a>(
         &'a self,
@@ -96,6 +96,7 @@ impl OperatorGraph {
                         Some(
                             ManagedStateContract::SqlAggregateV1
                                 | ManagedStateContract::CoreWindowV1
+                                | ManagedStateContract::ProcessFunctionV1
                                 | ManagedStateContract::ViewResultV1
                         )
                     )

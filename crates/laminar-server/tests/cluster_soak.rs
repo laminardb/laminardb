@@ -179,6 +179,9 @@ mod postgres_upsert_copy_source;
 #[cfg(all(feature = "kafka", feature = "process-remote"))]
 #[path = "cluster_soak/process_function.rs"]
 mod process_function;
+#[cfg(all(feature = "kafka", feature = "process-remote"))]
+#[path = "cluster_soak/process_function_lifecycle.rs"]
+mod process_function_lifecycle;
 #[cfg(all(feature = "kafka", feature = "rabbitmq"))]
 #[path = "cluster_soak/rabbitmq_source.rs"]
 mod rabbitmq_source;

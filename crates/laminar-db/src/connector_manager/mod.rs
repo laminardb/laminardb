@@ -4,13 +4,15 @@
 //! them into live connector instances when `start()` is called.
 #![allow(clippy::disallowed_types)] // cold path
 
+mod process_functions;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Duration;
 
 use laminar_connectors::config::ConnectorConfig;
 
+pub(crate) use self::process_functions::FunctionStart;
+use self::process_functions::{ProcessStream, RegisteredFunction};
 use crate::error::DbError;
-use crate::exchange_plan::{EventTime, EventTimeOrigin};
 
 #[derive(Debug, Clone)]
 pub(crate) struct SourceRegistration {
@@ -272,19 +274,12 @@ pub(crate) fn build_table_config(reg: &TableRegistration) -> Result<ConnectorCon
     Ok(config)
 }
 
-/// A stream that the catalog holds for a process function.
-struct ProcessStream {
-    main_output: String,
-    /// The bound of the watermark of the function's input, `None` when that has none.
-    max_out_of_orderness: Option<Duration>,
-}
-
 /// Accumulates DDL registrations; pipeline lifecycle reads them at start.
 pub struct ConnectorManager {
     sources: HashMap<String, SourceRegistration>,
     sinks: HashMap<String, SinkRegistration>,
     streams: HashMap<String, StreamRegistration>,
-    process_functions: BTreeMap<String, crate::process_function::ProcessFunctionRegistration>,
+    process_functions: BTreeMap<String, RegisteredFunction>,
     /// Streams of process functions that the catalog holds.
     process_streams: HashMap<String, ProcessStream>,
     tables: HashMap<String, TableRegistration>,
@@ -389,6 +384,7 @@ impl ConnectorManager {
                         })
                         .or_else(|| self.sinks.get(name).map(|sink| sink.catalog_generation))
                         .or_else(|| self.tables.get(name).map(|table| table.catalog_generation))
+                        .or_else(|| self.process_stream_generation(name))
                         .unwrap_or(1);
                     (name.clone(), ddl.clone(), generation)
                 })
@@ -406,113 +402,6 @@ impl ConnectorManager {
 
     pub fn register_stream(&mut self, reg: StreamRegistration) {
         self.streams.insert(reg.name.clone(), reg);
-    }
-
-    pub(crate) fn register_process_function(
-        &mut self,
-        registration: crate::process_function::ProcessFunctionRegistration,
-    ) {
-        self.process_functions
-            .insert(registration.output_name.clone(), registration);
-    }
-
-    /// Register the functions of `live`, whose definitions this database compiles.
-    pub(crate) fn copy_process_functions(&mut self, live: &Self) {
-        self.process_functions.clone_from(&live.process_functions);
-    }
-
-    /// Enter a stream of the function `main_output`, whose input has a watermark that trails its
-    /// rows by at most `max_out_of_orderness`.
-    pub(crate) fn register_process_stream(
-        &mut self,
-        stream: &str,
-        main_output: &str,
-        max_out_of_orderness: Option<Duration>,
-    ) {
-        let process_stream = ProcessStream {
-            main_output: main_output.into(),
-            max_out_of_orderness,
-        };
-        self.process_streams.insert(stream.into(), process_stream);
-    }
-
-    /// The streams of process functions that the catalog holds.
-    pub(crate) fn process_stream_names(&self) -> impl Iterator<Item = &String> {
-        self.process_streams.keys()
-    }
-
-    /// The main output of the process function that publishes `stream`.
-    pub(crate) fn process_function_of(&self, stream: &str) -> Option<&str> {
-        let process_stream = self.process_streams.get(stream)?;
-        Some(&process_stream.main_output)
-    }
-
-    /// The process function whose main output is the stream `name`. A function that waits for its
-    /// source publishes nothing, and another object can have that name.
-    pub(crate) fn process_function_publishing(
-        &self,
-        name: &str,
-    ) -> Option<&crate::process_function::ProcessFunctionRegistration> {
-        self.process_function_of(name)
-            .filter(|main_output| *main_output == name)
-            .and_then(|main_output| self.process_functions.get(main_output))
-    }
-
-    /// The functions whose input the catalog does not hold yet.
-    pub(crate) fn waiting_process_functions(
-        &self,
-    ) -> impl Iterator<Item = &crate::process_function::ProcessFunctionRegistration> {
-        let functions = self.process_functions.values();
-        functions.filter(|function| {
-            self.process_function_publishing(&function.output_name)
-                .is_none()
-        })
-    }
-
-    /// The streams that the catalog holds of the function whose main output is `main_output`.
-    pub(crate) fn published_process_streams(&self, main_output: &str) -> Vec<String> {
-        let published = self.process_streams.iter();
-        published
-            .filter(|(_, stream)| stream.main_output == main_output)
-            .map(|(stream, _)| stream.clone())
-            .collect()
-    }
-
-    /// The output of a process function that the catalog holds as `stream`.
-    pub(crate) fn process_output(
-        &self,
-        stream: &str,
-    ) -> Option<crate::process_function::OutputStream> {
-        let main_output = self.process_function_of(stream)?;
-        let mut outputs = self.process_functions.get(main_output)?.output_streams();
-        outputs.find(|output| output.name == stream)
-    }
-
-    /// The event time that an output of a process function carries. Dead letters carry none.
-    pub(crate) fn process_event_time(&self, stream: &str) -> Option<EventTime> {
-        Some(EventTime {
-            column: self.process_output(stream)?.event_time_column?,
-            max_out_of_orderness: self.process_streams.get(stream)?.max_out_of_orderness,
-            origin: EventTimeOrigin::ProcessFunction,
-        })
-    }
-
-    /// What a stream of a process function reads: the function's input, for the main output, or the
-    /// main output, for each other one.
-    pub(crate) fn process_stream_input(&self, stream: &str) -> Option<String> {
-        let main_output = self.process_function_of(stream)?;
-        if stream != main_output {
-            return Some(main_output.to_owned());
-        }
-        self.process_function_input(stream).map(str::to_owned)
-    }
-
-    /// The input of the process function that publishes `stream`.
-    pub(crate) fn process_function_input(&self, stream: &str) -> Option<&str> {
-        let function = self
-            .process_functions
-            .get(self.process_function_of(stream)?)?;
-        Some(&function.input_name)
     }
 
     /// The sources whose rows reach `input`, itself a source or a stream, and the tables that the
@@ -565,11 +454,7 @@ impl ConnectorManager {
             if entry.kind == CatalogObjectKind::Stream
                 && self.process_function_of(&entry.canonical_name).is_some()
             {
-                if entry.catalog_generation != 1 {
-                    return Err(DbError::Checkpoint(
-                        "process binding catalog generation is immutable".into(),
-                    ));
-                }
+                self.set_process_stream_generation(entry);
                 continue;
             }
             // Programmatic sources live in the catalog bridge rather than connector registrations.
@@ -665,11 +550,6 @@ impl ConnectorManager {
         sql || process
     }
 
-    /// Forget the function whose main output is `main_output`, which was dropped.
-    pub(crate) fn unregister_process_function(&mut self, main_output: &str) {
-        self.process_functions.remove(main_output);
-    }
-
     pub fn register_table(&mut self, reg: TableRegistration) {
         self.tables.insert(reg.name.clone(), reg);
     }
@@ -701,12 +581,6 @@ impl ConnectorManager {
 
     pub fn streams(&self) -> &HashMap<String, StreamRegistration> {
         &self.streams
-    }
-
-    pub(crate) fn process_functions(
-        &self,
-    ) -> &BTreeMap<String, crate::process_function::ProcessFunctionRegistration> {
-        &self.process_functions
     }
 }
 

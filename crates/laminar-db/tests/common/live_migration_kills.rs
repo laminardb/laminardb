@@ -70,12 +70,22 @@ fn has_open_sink_epoch(storage: &Path) -> bool {
         .is_some_and(|slot| slot["state"]["status"] == "open")
 }
 
+/// The child's migration, once a catalog version after the first records it. A version that only
+/// names the process functions can come before that one.
+fn recorded_migration(storage: &Path) -> Option<serde_json::Value> {
+    (2..)
+        .take_while(|&sequence| version_path(storage, sequence).exists())
+        .map(|sequence| version(storage, sequence)["migration"].take())
+        .find(|migration| !migration.is_null())
+}
+
 /// Whether the migrated pipeline has committed a checkpoint, once the migration's catalog version
 /// exists: the latest commit is no longer the parent cut it records.
 fn has_target_committed(storage: &Path) -> bool {
-    decision_head(storage).is_some_and(|head| {
-        head["latest_commit"]["committed_checkpoint"]
-            != version(storage, 2)["migration"]["crossing"]["parent_cut"]
+    recorded_migration(storage).is_some_and(|migration| {
+        decision_head(storage).is_some_and(|head| {
+            head["latest_commit"]["committed_checkpoint"] != migration["crossing"]["parent_cut"]
+        })
     })
 }
 
@@ -114,7 +124,7 @@ pub async fn kill_live_migrating_child(
             (CHILD_MARKER, marker.as_os_str()),
         ],
     );
-    let recorded = version_path(storage, 2);
+    let is_recorded = || recorded_migration(storage).is_some();
     let deadline = tokio::time::Instant::now() + KILL_DEADLINE;
     loop {
         child.assert_running();
@@ -123,12 +133,12 @@ pub async fn kill_live_migrating_child(
         let is_reached = match kill_point {
             LiveKillPoint::Started => marker.exists(),
             LiveKillPoint::CheckpointTaken => has_committed_since_marker(storage, &marker),
-            LiveKillPoint::Recorded => recorded.exists(),
+            LiveKillPoint::Recorded => is_recorded(),
             LiveKillPoint::TargetStarted => started_marker(&marker).exists(),
             LiveKillPoint::TargetAttemptOpen => {
-                recorded.exists() && has_open_sink_epoch(storage) && !has_target_committed(storage)
+                is_recorded() && has_open_sink_epoch(storage) && !has_target_committed(storage)
             }
-            LiveKillPoint::TargetCommitted => recorded.exists() && has_target_committed(storage),
+            LiveKillPoint::TargetCommitted => has_target_committed(storage),
         };
         if is_reached {
             break;
@@ -140,7 +150,7 @@ pub async fn kill_live_migrating_child(
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     drop(child);
-    recorded.exists()
+    is_recorded()
 }
 
 /// The file the child creates once the migrated pipeline has started.

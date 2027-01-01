@@ -1,5 +1,6 @@
 //! A Python worker that this process starts, watches and restarts.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,8 +123,8 @@ impl LocalPythonWorker {
 
     /// Wait until the supervisor has given up on the worker, and no process is left.
     /// A caller that still owns the worker should treat this as a terminal event.
-    pub async fn wait_for_exit(&self) {
-        self.exited.cancelled().await;
+    pub fn wait_for_exit(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.exited.clone().cancelled_owned()
     }
 
     /// Stop the worker and wait for process exit after the database pipeline has stopped.

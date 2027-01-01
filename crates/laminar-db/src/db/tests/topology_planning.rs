@@ -88,7 +88,7 @@ async fn a_catalog_that_lacks_a_process_output_is_not_sealed() {
     removed_later.push(complete[alerts].replace("activity_alerts", "activity_removed"));
     let refused = db.execute_cluster_bootstrap_batch(&removed_later).await;
     let error = refused.unwrap_err().to_string();
-    assert!(error.contains("publishes 'activity_removed'"), "{error}");
+    assert!(error.contains("names 'activity_removed'"), "{error}");
     let other_source = [process_source("other")];
     let refused = db.execute_cluster_bootstrap_batch(&other_source).await;
     let error = refused.unwrap_err().to_string();
@@ -145,14 +145,17 @@ async fn isolated_catalog_resolves_installed_process_outputs_for_sink_admission(
         .unwrap();
     assert_eq!(definitions.len(), streams.len());
     for (stream, definition) in streams.into_iter().zip(definitions) {
-        let admitted = candidate
-            .admit_registered_pipeline(crate::db::RuntimeMode::Cluster)
-            .await;
-        let error = admitted.err().map(|error| error.to_string()).unwrap();
-        assert!(
-            error.contains("the catalog of the cluster lacks output"),
-            "without {stream}: {error}"
-        );
+        // Without its main output, the function is only offered.
+        if stream != "activity" {
+            let admitted = candidate
+                .admit_registered_pipeline(crate::db::RuntimeMode::Cluster)
+                .await;
+            let error = admitted.err().map(|error| error.to_string()).unwrap();
+            assert!(
+                error.contains("the catalog of the cluster lacks output"),
+                "without {stream}: {error}"
+            );
+        }
         bootstrap(&candidate, &definition).await.unwrap();
         let sink = format!(
             "CREATE SINK {stream}_sink FROM {stream} INTO KAFKA \

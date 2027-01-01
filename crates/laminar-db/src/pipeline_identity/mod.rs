@@ -96,6 +96,9 @@ struct CanonicalStream {
 #[derive(Serialize)]
 struct CanonicalProcess {
     output_name: String,
+    /// COMPAT: absent for a function that was never dropped, whose identity stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_generation: Option<u64>,
     source_name: String,
     state_contract_sha256: String,
     /// The contract of each output besides the main one that a stream or a sink reads, by stream
@@ -432,6 +435,8 @@ fn canonical_processes(
         .map(|registration| {
             Ok(CanonicalProcess {
                 output_name: registration.output_name.clone(),
+                catalog_generation: Some(registration.catalog_generation)
+                    .filter(|generation| *generation != 1),
                 source_name: registration.input_name.clone(),
                 state_contract_sha256: registration.descriptor.state_contract_sha256()?,
                 read_side_outputs: registration

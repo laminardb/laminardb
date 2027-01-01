@@ -2334,7 +2334,7 @@ fn a_process_function_reads_what_the_configuration_defines() {
         (
             ServerMode::Cluster,
             &[EVENTS, &function("first", "positive", "")],
-            Some("process output 'first': nothing defines its source 'positive'"),
+            None,
         ),
     ];
     for (mode, sections, refusal) in cases {

@@ -367,6 +367,24 @@ fn metadata_tags_are_bounded_before_gossip_publication() {
     assert!(GossipDiscovery::local_kvs(&info).is_err());
 }
 
+/// As many functions as a server may configure, each with the longest name of a stream.
+#[test]
+fn metadata_tags_hold_the_manifest_digest_of_every_process_function() {
+    let mut info = GossipDiscoveryConfig::default().local_node;
+    info.metadata.tags = (0..32)
+        .map(|index| {
+            let output = format!("{index:0>128}");
+            let digest = "d".repeat(64);
+            (format!("laminardb.process-manifest.{output}"), digest)
+        })
+        .collect();
+    info.metadata.tags.insert(
+        PROCESS_INCARNATION_TAG.into(),
+        uuid::Uuid::from_u128(7).to_string(),
+    );
+    GossipDiscovery::local_kvs(&info).unwrap();
+}
+
 #[test]
 fn oversized_remote_metadata_tags_reject_peer_identity() {
     let encoded = serde_json::to_string(

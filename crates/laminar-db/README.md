@@ -125,6 +125,15 @@ schema. A function that is registered for the stream `activity` publishes its na
 the stream `activity_alerts`, which sinks, views, queries and subscriptions read like any other. The
 streams of a function are created and dropped with its main one.
 
+Before the first checkpoint, a function that is registered runs. Once one has committed, registering a
+function only offers it, and a topology change decides:
+`CREATE STREAM activity AS SELECT * FROM laminar_process('events')` starts it empty at the checkpoint
+of the change, and `DROP STREAM activity` drops it with its state. Register a new function also beside
+the running pipeline, then run the statement with `LaminarDB::migrate_topology` or `execute`. Register
+every function that runs before each `start()`. `LaminarDB::process_functions` tells which run, and
+`unregister_process_function` forgets one that does not. In a cluster, register the function on every
+node before `execute_cluster_bootstrap_batch`, one node after another, and then run the statement.
+
 A function can stand anywhere in a pipeline: it can read a stream or the output of another function,
 and windows, interval joins, `UNION ALL` and views can order by the event time of its outputs. [Process functions in a pipeline](../../docs/SQL_REFERENCE.md#process-functions-in-a-pipeline)
 has the rules. The input schema must have the columns of the stream in their order. Declare a column
@@ -136,14 +145,14 @@ Kafka or `FILES`. `ExactlyOnce` also needs a source and sinks that are certified
 [delivery guarantees](../../docs/DELIVERY_GUARANTEES.md) lists. A source that the application pushes
 rows into works only with `BestEffort`. In a cluster
 each node runs the function for the keys it owns, over any such source that a cluster can place, and
-every node must register the same handler with the same limits. To change them, stop every node and
+every node that registers a function must register the same handler with the same limits. To change them, stop every node and
 start them all with the new version, which continues the state.
 
 A later version may add nullable columns at the end of the state schema: list them in
 `added_state_columns`, and they are null in state that an earlier version saved. On one node it may
 also change the outputs that nothing reads. A topology change beside a function
 (`LaminarDB::migrate_topology`, or DDL on a running pipeline) keeps its state and timers, in every
-mode. It cannot drop the function or its source.
+mode.
 
 After a crash the function's state and timers are restored and the input after the checkpoint is
 replayed. With `AtLeastOnce` an output row can then be published again, and a handler that reads a

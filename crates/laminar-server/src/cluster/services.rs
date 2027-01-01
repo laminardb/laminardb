@@ -54,6 +54,8 @@ pub(super) async fn start_cluster_http_api_before_activation(
         config_path,
         config,
         serving_gate,
+        #[cfg(feature = "process-remote")]
+        None,
         Some(cluster),
     )
     .await

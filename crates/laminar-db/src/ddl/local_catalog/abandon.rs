@@ -63,7 +63,13 @@ impl LaminarDB {
         };
         let mut change = CatalogChange::begin(self);
         let version = log
-            .append(Some(&catalog.latest), parent.entries, bootstrap, None)
+            .append(
+                Some(&catalog.latest),
+                parent.entries,
+                parent.process_functions,
+                bootstrap,
+                None,
+            )
             .await
             .map_err(|error| change.fail(&error))?;
         let installed = catalog.latest.entries.clone();

@@ -7,12 +7,17 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use futures::FutureExt as _;
 use serde::Serialize;
 use tracing::{info, warn};
 
 use laminar_db::{DbError, LaminarDB, ObjectChange, TopologyDeclaration, TopologyMigrationReceipt};
 
-use crate::config::{LookupConfig, PipelineConfig, ServerConfig, SinkConfig, SourceConfig};
+use crate::config::{
+    LookupConfig, PipelineConfig, ProcessFunctionConfig, ServerConfig, SinkConfig, SourceConfig,
+};
+#[cfg(feature = "process-remote")]
+use crate::process_functions::ProcessWorkers;
 use crate::server;
 
 #[derive(Debug, Default)]
@@ -32,6 +37,11 @@ pub struct ConfigDiff {
     pub sinks_added: Vec<SinkConfig>,
     pub sinks_removed: Vec<SinkConfig>,
     pub sinks_changed: Vec<SinkConfig>,
+
+    pub process_functions_added: Vec<ProcessFunctionConfig>,
+    pub process_functions_removed: Vec<ProcessFunctionConfig>,
+    /// These wait for a restart.
+    pub process_functions_changed: Vec<ProcessFunctionConfig>,
 
     /// The `sql` field changed; only a declared topology applies it live.
     pub is_sql_changed: bool,
@@ -53,7 +63,13 @@ impl ConfigDiff {
             && self.sinks_added.is_empty()
             && self.sinks_removed.is_empty()
             && self.sinks_changed.is_empty()
+            && !self.are_process_functions_added_or_removed()
             && !self.is_sql_changed
+    }
+
+    /// Only a declared topology adds and removes process functions live.
+    fn are_process_functions_added_or_removed(&self) -> bool {
+        !self.process_functions_added.is_empty() || !self.process_functions_removed.is_empty()
     }
 }
 
@@ -69,8 +85,8 @@ pub struct ReloadResult {
 }
 
 impl ReloadResult {
-    /// The result of applying a diff statement by statement, which leaves the `sql` field for a
-    /// restart.
+    /// The result of applying a diff statement by statement, which leaves the `sql` field and the
+    /// process functions for a restart.
     fn from_statements(
         applied: Vec<ReloadOp>,
         failed: Vec<ReloadFailure>,
@@ -79,6 +95,11 @@ impl ReloadResult {
         let mut warnings = diff.warnings.clone();
         if diff.is_sql_changed {
             warnings.push("sql field changed — requires restart".to_string());
+        }
+        if diff.are_process_functions_added_or_removed() {
+            warnings.push(
+                "[[process_function]] sections added or removed — requires restart".to_string(),
+            );
         }
         Self {
             success: failed.is_empty(),
@@ -114,6 +135,19 @@ pub(crate) struct AppliedReload {
 }
 
 impl AppliedReload {
+    fn refused(error: &dyn std::fmt::Display, diff: &ConfigDiff) -> Self {
+        Self {
+            result: ReloadResult {
+                success: false,
+                applied: Vec::new(),
+                failed: vec![topology_failure(error)],
+                warnings: diff.warnings.clone(),
+                topology_migration: None,
+            },
+            status: ReloadStatus::Refused,
+        }
+    }
+
     /// Log how the reload `trigger` started ended, and its warnings.
     pub(crate) fn log(&self, trigger: &str) {
         let result = &self.result;
@@ -198,6 +232,15 @@ pub fn diff_configs(old: &ServerConfig, new: &ServerConfig) -> ConfigDiff {
         &mut diff.sinks_changed,
     );
 
+    diff_named_section(
+        &old.process_functions,
+        &new.process_functions,
+        |function| &function.output,
+        &mut diff.process_functions_added,
+        &mut diff.process_functions_removed,
+        &mut diff.process_functions_changed,
+    );
+
     // Non-reloadable section warnings
     if old.server != new.server {
         diff.warnings
@@ -218,9 +261,11 @@ pub fn diff_configs(old: &ServerConfig, new: &ServerConfig) -> ConfigDiff {
         diff.warnings
             .push("[supervision] section changed — requires restart".to_string());
     }
-    if old.process_functions != new.process_functions {
-        diff.warnings
-            .push("[[process_function]] sections changed — requires restart".to_string());
+    for function in &diff.process_functions_changed {
+        diff.warnings.push(format!(
+            "[[process_function]] section of output '{}' changed — requires restart",
+            function.output
+        ));
     }
     if old.node_id != new.node_id {
         diff.warnings
@@ -240,7 +285,7 @@ pub fn diff_configs(old: &ServerConfig, new: &ServerConfig) -> ConfigDiff {
     diff
 }
 
-/// Commit only the configuration sections supported by live reload.
+/// Commit the configuration sections that a reload applies in every mode.
 pub(crate) fn commit_reloadable_config(current: &mut ServerConfig, new: ServerConfig) {
     current.sources = new.sources;
     current.lookups = new.lookups;
@@ -248,32 +293,95 @@ pub(crate) fn commit_reloadable_config(current: &mut ServerConfig, new: ServerCo
     current.sinks = new.sinks;
 }
 
+/// The configuration that a declared topology runs after `current`: `new` with the sections that
+/// wait for a restart as they are.
+fn declared_config(current: &ServerConfig, new: ServerConfig) -> ServerConfig {
+    let mut declared = current.clone();
+    declared.sql.clone_from(&new.sql);
+    declared.process_functions = new
+        .process_functions
+        .iter()
+        .map(|function| {
+            let mut running = current.process_functions.iter();
+            let running = running.find(|running| running.output == function.output);
+            running.unwrap_or(function).clone()
+        })
+        .collect();
+    commit_reloadable_config(&mut declared, new);
+    declared
+}
+
 /// Apply `diff`, the change from `current` to `new_config`, and commit what it applied to
 /// `current`: as the declared topology of a checkpointed database, which also applies the `sql`
-/// field, or otherwise statement by statement. The process functions stay as they are.
+/// field and adds and removes process functions, or otherwise statement by statement.
 pub(crate) async fn apply_config_reload(
     db: &Arc<LaminarDB>,
     current: &parking_lot::RwLock<ServerConfig>,
     new_config: ServerConfig,
     diff: &ConfigDiff,
+    #[cfg(feature = "process-remote")] workers: Option<&ProcessWorkers>,
 ) -> AppliedReload {
-    if diff.is_empty() {
+    let has_catalog = if diff.is_empty() {
+        Ok(false)
+    } else {
+        db.has_topology_catalog().await
+    };
+    let is_declared = match has_catalog {
+        Ok(has_catalog) => has_catalog,
+        Err(error) => return AppliedReload::refused(&error, diff),
+    };
+    if !is_declared {
         return apply_statements(db, current, new_config, diff).await;
     }
-    let mut declared = current.read().clone();
-    declared.sql.clone_from(&new_config.sql);
-    commit_reloadable_config(&mut declared, new_config.clone());
-    let declaration = match server::config_declaration(&declared) {
-        Ok(sql) => db.declare_topology(&sql).await,
+    let declared = declared_config(&current.read(), new_config);
+    #[cfg(feature = "process-remote")]
+    if let Some(workers) = workers {
+        if let Err(error) = workers.offer(&diff.process_functions_added).await {
+            return AppliedReload::refused(&error, diff);
+        }
+    }
+    let applied = declare_config(db, &declared, diff).await;
+    let is_committed = matches!(
+        applied.status,
+        ReloadStatus::Applied | ReloadStatus::NotStarted
+    );
+    if is_committed {
+        *current.write() = declared;
+    }
+    #[cfg(feature = "process-remote")]
+    if let Some(workers) = workers.filter(|_| applied.status != ReloadStatus::Terminal) {
+        let ended = if is_committed {
+            &diff.process_functions_removed
+        } else {
+            &diff.process_functions_added
+        };
+        for function in ended {
+            if let Err(error) = workers.withdraw(&function.output).await {
+                warn!(output = %function.output, %error, "process function did not end cleanly");
+            }
+        }
+    }
+    applied
+}
+
+/// Migrate the topology to the one that `declared` defines.
+async fn declare_config(
+    db: &Arc<LaminarDB>,
+    declared: &ServerConfig,
+    diff: &ConfigDiff,
+) -> AppliedReload {
+    let declaration = match server::config_declaration(declared) {
+        Ok(sql) => db.declare_topology_with_process_functions(&sql).await,
         Err(error) => Err(DbError::Config(error.to_string())),
     };
     let (status, receipt, failed) = match declaration {
-        Ok(TopologyDeclaration::Uncataloged) => {
-            return apply_statements(db, current, new_config, diff).await
-        }
         Ok(TopologyDeclaration::Unchanged) => (ReloadStatus::Applied, None, Vec::new()),
         Ok(TopologyDeclaration::Migrated(receipt)) => {
             (ReloadStatus::Applied, Some(receipt), Vec::new())
+        }
+        Ok(TopologyDeclaration::Uncataloged) => {
+            let error = DbError::InvalidOperation("the topology catalog is not there".into());
+            return AppliedReload::refused(&error, diff);
         }
         Err(DbError::TopologyMigrationNotStarted { receipt, source }) => (
             ReloadStatus::NotStarted,
@@ -283,11 +391,8 @@ pub(crate) async fn apply_config_reload(
         Err(error @ DbError::PipelineTerminal(_)) => {
             (ReloadStatus::Terminal, None, vec![topology_failure(&error)])
         }
-        Err(error) => (ReloadStatus::Refused, None, vec![topology_failure(&error)]),
+        Err(error) => return AppliedReload::refused(&error, diff),
     };
-    if matches!(status, ReloadStatus::Applied | ReloadStatus::NotStarted) {
-        *current.write() = declared;
-    }
     AppliedReload {
         result: ReloadResult {
             success: status == ReloadStatus::Applied,
@@ -539,7 +644,9 @@ async fn exec_ddl(
     applied: &mut Vec<ReloadOp>,
     failed: &mut Vec<ReloadFailure>,
 ) {
-    match db.execute_statement_by_statement(ddl).await {
+    // Boxed: the type of its future is too deep for the compiler to check inside a task.
+    let executed = db.execute_statement_by_statement(ddl).boxed();
+    match executed.await {
         Ok(_) => {
             info!("{action} {object_type}: {name}");
             applied.push(ReloadOp {

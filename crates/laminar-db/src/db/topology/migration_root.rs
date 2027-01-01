@@ -1,7 +1,6 @@
 //! DB-owned exact-cut metadata staging for the future migration driver.
 
 use super::{DbError, LaminarDB, TopologyAdmissionStatus, TopologyOperationId};
-use laminar_core::checkpoint::ObjectStoreCheckpointStore;
 use laminar_core::cluster::control::topology::{
     ClusterTopologyObjectPlan, ClusterTopologyObjectTransition,
 };
@@ -30,7 +29,9 @@ impl LaminarDB {
     ) -> Result<TopologyAdmissionStatus, DbError> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             self.ensure_topology_root_available()?;
-            let _compiler = self.topology_validation_lock.try_lock()
+            let _compiler = self
+                .topology_validation_lock
+                .try_lock()
                 .map_err(|_| TopologyError::PlanningBusy)?;
             let controller = self.cluster_controller.lock().clone().ok_or_else(|| {
                 TopologyError::Protocol("root staging requires the configured controller".into())
@@ -45,23 +46,19 @@ impl LaminarDB {
             let backing = self.checkpoint_object_store()?.ok_or_else(|| {
                 TopologyError::Protocol("root staging requires checkpoint storage".into())
             })?;
-            let max_bytes = self
-                .config
-                .checkpoint
-                .as_ref()
-                .and_then(|c| c.max_node_data_bytes)
-                .unwrap_or(laminar_core::checkpoint::checkpoint_store::DEFAULT_MAX_CHECKPOINT_NODE_DATA_BYTES);
-            let store = ObjectStoreCheckpointStore::new(backing, "")
-                .with_key_group_count(self.checkpoint_key_groups())
-                .with_max_node_data_bytes(max_bytes)?;
+            let store = self.checkpoint_store_in(backing)?;
             let status = controller
                 .stage_topology_migration_root_with_initialization(
-                    &store, operation_id, &operation.plan,
+                    &store,
+                    operation_id,
+                    &operation.plan,
                     |target, descriptor| async move {
-                        self.initialize_new_sources(&target, &descriptor).await.map_err(|error| match error {
-                            DbError::Topology(error) => error,
-                            error => TopologyError::Invalid(error.to_string()),
-                        })
+                        self.initialize_new_sources(&target, &descriptor)
+                            .await
+                            .map_err(|error| match error {
+                                DbError::Topology(error) => error,
+                                error => TopologyError::Invalid(error.to_string()),
+                            })
                     },
                 )
                 .await?;

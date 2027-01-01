@@ -19,18 +19,19 @@ use laminar_connectors::connector::DeliveryGuarantee;
 use laminar_core::catalog::{
     operator_owner, stage_owner, CatalogManifestEntry, CatalogObjectKind, LocalTopologyBootstrap,
     LocalTopologyCatalog, LocalTopologyError, LocalTopologyMigration, LocalTopologyObject,
-    LocalTopologyTransition,
+    LocalTopologyTransition, LocalTopologyVersion,
 };
 use laminar_core::checkpoint::{
     CommittedCheckpointIndex, CommittedCheckpointRef, PipelineIdentity, PipelineIdentityCrossing,
 };
-use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
+use laminar_sql::parser::StreamingStatement;
 use sqlparser::ast::{ObjectType, Statement};
 
 use super::additions::refuse_unseeded_additions;
+use super::process_functions::NamedDefinitions;
 use super::{
-    catalog_error, decision_error, open_local_decisions, LocalCatalog, Restated,
-    TopologyMigrationReceipt,
+    catalog_error, decision_error, open_local_decisions, parse_one_statement, LocalCatalog,
+    Restated, TopologyMigrationReceipt,
 };
 use crate::db::{canonical_object_name, DbState, LaminarDB, RuntimeMode};
 use crate::error::DbError;
@@ -95,6 +96,7 @@ impl Drop for CatalogChange<'_> {
 /// The committed state a migration continues.
 struct MigrationParent {
     catalog: LocalTopologyCatalog,
+    definitions: NamedDefinitions,
     cut: CommittedCheckpointIndex,
     cut_ref: CommittedCheckpointRef,
 }
@@ -107,10 +109,45 @@ pub(super) enum MigrationCompilation {
     Changed(CompiledMigration),
 }
 
+/// What a migration records.
+pub(super) struct MigratedDefinitions {
+    /// The parent's definitions with its process functions named. The version before the
+    /// migration's records them if the parent's entries do not name its functions yet and the
+    /// migration changes which ones run.
+    named_parent: Option<NamedDefinitions>,
+    entries: Vec<CatalogManifestEntry>,
+    process_functions: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+impl MigratedDefinitions {
+    /// Record `target` over `parent`. The entries keep leaving out the process functions while the
+    /// ones that run stay those of `named_parent`.
+    fn new(
+        parent: &LocalTopologyVersion,
+        named_parent: NamedDefinitions,
+        target: NamedDefinitions,
+    ) -> Self {
+        let is_named = parent.process_functions.is_some();
+        let (before, after) = (&named_parent.process_functions, &target.process_functions);
+        if !is_named && before.keys().eq(after.keys()) {
+            return Self {
+                named_parent: None,
+                entries: target.without_functions(),
+                process_functions: None,
+            };
+        }
+        Self {
+            named_parent: (!is_named).then_some(named_parent),
+            entries: target.entries,
+            process_functions: Some(target.process_functions),
+        }
+    }
+}
+
 /// A migration compiled against the parent's definitions, before it is bound to the committed
 /// checkpoint it continues.
 pub(super) struct CompiledMigration {
-    entries: Vec<CatalogManifestEntry>,
+    definitions: MigratedDefinitions,
     objects: Vec<LocalTopologyObject>,
     pub(super) parent_pipeline: PipelineIdentity,
     target_pipeline: PipelineIdentity,
@@ -124,14 +161,14 @@ impl CompiledMigration {
         self,
         cut_ref: CommittedCheckpointRef,
         cut: &CommittedCheckpointIndex,
-    ) -> Result<(Vec<CatalogManifestEntry>, LocalTopologyMigration), DbError> {
+    ) -> Result<(MigratedDefinitions, LocalTopologyMigration), DbError> {
         if self.parent_pipeline != cut.pipeline_identity
             || self.parent_source_names != cut.source_names
         {
             return Err(checkpoint_error(
                 "the latest committed checkpoint was not taken with the latest catalog version, \
                  or its definitions resolve differently now; start the pipeline once, then \
-                 migrate",
+                 migrate. A process function that ran then must be registered now, also to drop it",
             ));
         }
         let migration = LocalTopologyMigration {
@@ -145,7 +182,7 @@ impl CompiledMigration {
             },
             objects: self.objects,
         };
-        Ok((self.entries, migration))
+        Ok((self.definitions, migration))
     }
 }
 
@@ -169,6 +206,12 @@ impl LaminarDB {
     /// source; with no kept source there is no committed watermark. Definitions issued before the
     /// call must restate one catalog version, or be none.
     ///
+    /// `CREATE STREAM activity AS SELECT * FROM laminar_process('events')` adds the registered
+    /// process function whose main output is `activity` and whose input is `events`, with all its
+    /// outputs. It starts empty at the checkpoint, like an added stream. `DROP STREAM activity`
+    /// drops the function with its outputs and its state. After the first such change the catalog
+    /// decides which registered functions run, and versions before 0.48 cannot read it.
+    ///
     /// A stopped pipeline's next start runs the migration, and the receipt's phase is
     /// [`TopologyMigrationPhase::Committed`](super::TopologyMigrationPhase::Committed). A running pipeline holds its periodic checkpoints,
     /// takes one, stops, records the migration and starts again from that checkpoint, and the
@@ -180,8 +223,10 @@ impl LaminarDB {
     /// # Errors
     /// Refuses, before recording anything or stopping the pipeline: a pipeline that is neither
     /// stopped nor running, a database without a committed local checkpoint, a stopped exactly-once
-    /// pipeline, custom functions or optimizer rules, dropping a process function, other
-    /// statements, an object dropped and created again, a kept object whose definition changes,
+    /// pipeline, custom functions or optimizer rules, creating a process function that is not
+    /// registered, a function registered before the start that neither the checkpoint nor the
+    /// migration runs, other statements, an object dropped and created again, a kept object whose
+    /// definition changes,
     /// adding or dropping only tables nothing loads (without a connector, or `static` lookup
     /// tables), which are not part of the pipeline, added objects whose state cannot start empty
     /// (an interval or temporal join among them), and added stateful objects that read changes made
@@ -287,15 +332,15 @@ impl LaminarDB {
         }
         let parent = self.committed_parent().await?;
         let compiled = match self
-            .compile_topology_migration(&parent.catalog.latest.entries, statements)
+            .compile_topology_migration(&parent.catalog.latest, parent.definitions, statements)
             .await?
         {
             MigrationCompilation::Unchanged(result) => return Ok(result),
             MigrationCompilation::Changed(compiled) => compiled,
         };
-        let (entries, migration) = compiled.continuing(parent.cut_ref, &parent.cut)?;
+        let (definitions, migration) = compiled.continuing(parent.cut_ref, &parent.cut)?;
         let receipt = self
-            .record_topology_migration(parent.catalog, entries, migration, bootstrap)
+            .record_topology_migration(parent.catalog, definitions, migration, bootstrap)
             .await?;
         Ok(ExecuteResult::TopologyMigration(Box::new(receipt)))
     }
@@ -305,8 +350,8 @@ impl LaminarDB {
     /// release the checkpoint namespace while the version is written.
     pub(super) async fn record_topology_migration(
         &self,
-        catalog: LocalTopologyCatalog,
-        entries: Vec<CatalogManifestEntry>,
+        mut catalog: LocalTopologyCatalog,
+        definitions: MigratedDefinitions,
         migration: LocalTopologyMigration,
         bootstrap: LocalTopologyBootstrap,
     ) -> Result<TopologyMigrationReceipt, DbError> {
@@ -316,10 +361,16 @@ impl LaminarDB {
         }
         let log = self.local_topology_log()?;
         let mut change = CatalogChange::begin(self);
+        if let Some(named) = definitions.named_parent {
+            catalog = self
+                .record_named_functions(&log, catalog, named, &mut change)
+                .await?;
+        }
         let version = log
             .append(
                 Some(&catalog.latest),
-                entries,
+                definitions.entries,
+                definitions.process_functions,
                 bootstrap,
                 Some(migration.clone()),
             )
@@ -398,8 +449,10 @@ impl LaminarDB {
                 catalog.latest.sequence
             )));
         }
+        let definitions = self.definitions_at(&catalog.latest, &cut).await?;
         Ok(MigrationParent {
             catalog,
+            definitions,
             cut,
             cut_ref,
         })
@@ -461,28 +514,29 @@ impl LaminarDB {
             .ok_or_else(unrecorded_definitions)
     }
 
-    /// Compile the parent's definitions with `statements` applied in an isolated catalog and
-    /// describe the result, refusing any change a checkpoint of the parent cannot carry.
+    /// Compile `named_parent`, the definitions of `parent`, with `statements` applied in an
+    /// isolated catalog and describe the result, refusing any change a checkpoint of the parent
+    /// cannot carry.
     pub(super) async fn compile_topology_migration(
         &self,
-        parent_entries: &[CatalogManifestEntry],
+        parent: &LocalTopologyVersion,
+        named_parent: NamedDefinitions,
         statements: &[String],
     ) -> Result<MigrationCompilation, DbError> {
         let candidate = self.isolated_local_catalog()?;
-        candidate
-            .install_remaining_entries(parent_entries, 0)
-            .await?;
+        candidate.install_named_definitions(&named_parent).await?;
         let parent_identities = candidate.local_compatibility_identities().await?;
         let mut parent_source_names = candidate.catalog.list_sources();
         parent_source_names.sort_unstable();
         let mut last = None;
         for statement in statements {
-            last = Some(candidate.execute(statement).await?);
+            let statement = candidate.catalog_statement(statement)?;
+            last = Some(candidate.execute(&statement).await?);
         }
         let entries = candidate.catalog_ddl_inventory()?;
         let target = candidate.compile_local_topology().await?;
         if target.identities.pipeline == parent_identities.pipeline {
-            refuse_catalog_only_changes(parent_entries, &entries)?;
+            refuse_catalog_only_changes(&named_parent.entries, &entries)?;
             return last.map(MigrationCompilation::Unchanged).ok_or_else(|| {
                 DbError::InvalidOperation("the migration has no statements".into())
             });
@@ -503,32 +557,54 @@ impl LaminarDB {
         }
         let mut target_source_names = candidate.catalog.list_sources();
         target_source_names.sort_unstable();
-        let objects = classify_objects(
-            parent_entries,
+        let target_functions = candidate.running_functions();
+        let mut objects = classify_objects(
+            &named_parent.entries,
             &parent_identities,
             &entries,
             &target.identities,
         )?;
+        let definitions =
+            MigratedDefinitions::new(parent, named_parent, candidate.named_definitions()?);
+        let started_by_input = if definitions.process_functions.is_some() {
+            BTreeSet::new()
+        } else {
+            self.refuse_functions_beside_the_catalog(&target_functions)?;
+            objects.retain(|object| !target_functions.contains(&object.name));
+            target_functions
+        };
         let target_pipeline = target.identities.pipeline.clone();
         refuse_unseeded_additions(&candidate, target, &objects).await?;
-
-        // The next start installs these entries alone: they must compile to the same target.
-        let reopened = self.isolated_local_catalog()?;
-        reopened.install_remaining_entries(&entries, 0).await?;
-        if reopened.local_compatibility_identities().await?.pipeline != target_pipeline {
-            return Err(DbError::Checkpoint(
-                "the migrated definitions do not install to the pipeline they were compiled to"
-                    .into(),
-            ));
-        }
+        self.require_reopening_as(&target_pipeline, &definitions.entries, &started_by_input)
+            .await?;
         Ok(MigrationCompilation::Changed(CompiledMigration {
-            entries,
+            definitions,
             objects,
             parent_pipeline: parent_identities.pipeline,
             target_pipeline,
             parent_source_names,
             target_source_names,
         }))
+    }
+
+    /// Require that `entries`, which the next start installs alone, compile to `pipeline` with the
+    /// functions `started_by_input`.
+    async fn require_reopening_as(
+        &self,
+        pipeline: &PipelineIdentity,
+        entries: &[CatalogManifestEntry],
+        started_by_input: &BTreeSet<String>,
+    ) -> Result<(), DbError> {
+        let reopened = self.isolated_local_catalog()?;
+        reopened.start_functions_with_input(started_by_input);
+        reopened.install_remaining_entries(entries, 0).await?;
+        if reopened.local_compatibility_identities().await?.pipeline != *pipeline {
+            return Err(DbError::Checkpoint(
+                "the migrated definitions do not install to the pipeline they were compiled to"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Bring the installed catalog from `installed` to `catalog`'s latest version and bind it. A
@@ -539,6 +615,7 @@ impl LaminarDB {
         installed: &[CatalogManifestEntry],
         catalog: LocalTopologyCatalog,
     ) -> Result<(), DbError> {
+        self.register_recorded_functions(&catalog.latest)?;
         let recorded = &catalog.latest.entries;
         // Entries stay installed while they are a prefix of the recorded order; the rest are
         // created again in that order, so the installed order matches the catalog's.
@@ -570,6 +647,7 @@ impl LaminarDB {
                 &error,
             ));
         }
+        self.forget_dropped_recorded_functions();
         *self.local_catalog.lock() = LocalCatalog::Bound(catalog);
         Ok(())
     }
@@ -590,12 +668,7 @@ pub(super) fn migration_statements(statements: &[&str]) -> Result<Vec<String>, D
     }
     let mut dropped = BTreeSet::new();
     for statement in statements {
-        let parsed = parse_streaming_sql(statement)?;
-        let [parsed] = parsed.as_slice() else {
-            return Err(DbError::InvalidOperation(format!(
-                "'{statement}' is not one statement"
-            )));
-        };
+        let parsed = &parse_one_statement(statement)?;
         if let Some(key) = crate::db::sensitive_catalog_property(parsed) {
             return Err(DbError::Config(format!(
                 "a migrated definition cannot contain secret '{key}'; use an environment reference"

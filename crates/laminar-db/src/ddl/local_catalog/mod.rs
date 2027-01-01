@@ -12,14 +12,18 @@ mod additions;
 mod declaration;
 mod live_migration;
 mod migration;
+mod process_functions;
 mod receipt;
 mod restatement;
+
+use std::collections::BTreeSet;
 
 use laminar_core::catalog::{
     LocalTopologyBootstrap, LocalTopologyCatalog, LocalTopologyLog, LocalTopologyMigration,
 };
-use laminar_core::checkpoint::RecordedIdentityCrossings;
+use laminar_core::checkpoint::{CommittedCheckpointIndex, RecordedIdentityCrossings};
 use laminar_core::checkpoint_decision::{CheckpointDecisionStore, CheckpointOutcome};
+use laminar_sql::parser::{parse_streaming_sql, StreamingStatement};
 
 pub use declaration::TopologyDeclaration;
 pub(crate) use live_migration::LiveMigrationControl;
@@ -73,6 +77,9 @@ impl LaminarDB {
             None => LocalCatalog::OutOfScope,
         };
         *self.local_catalog.lock() = state;
+        if self.restated_catalog_names_functions() {
+            self.start_functions_with_input(&BTreeSet::new());
+        }
         Ok(())
     }
 
@@ -158,7 +165,7 @@ impl LaminarDB {
         {
             return Ok(());
         }
-        log.append(latest.as_ref(), entries, bootstrap, None)
+        log.append(latest.as_ref(), entries, None, bootstrap, None)
             .await
             .map(drop)
             .map_err(|error| catalog_error(&error))
@@ -177,12 +184,37 @@ fn open_local_decisions(root: &std::path::Path) -> Result<CheckpointDecisionStor
         .map_err(|error| decision_error("open the local checkpoint decisions", &error))
 }
 
+fn parse_one_statement(sql: &str) -> Result<StreamingStatement, DbError> {
+    let mut statements = parse_streaming_sql(sql)?;
+    match statements.pop() {
+        Some(statement) if statements.is_empty() => Ok(statement),
+        _ => Err(DbError::InvalidOperation(format!(
+            "'{sql}' is not one statement"
+        ))),
+    }
+}
+
 async fn latest_committed_outcome(
     root: &std::path::Path,
 ) -> Result<Option<CheckpointOutcome>, DbError> {
     open_local_decisions(root)?
         .latest_committed_outcome()
         .await
+        .map_err(|error| decision_error("read the latest committed checkpoint", &error))
+}
+
+/// The latest committed checkpoint in `root`, also while a later attempt is left unsettled.
+async fn latest_committed_cut(
+    root: &std::path::Path,
+) -> Result<Option<CommittedCheckpointIndex>, DbError> {
+    let outcome = latest_committed_outcome(root).await?;
+    let Some(cut) = outcome.and_then(|outcome| outcome.committed_checkpoint) else {
+        return Ok(None);
+    };
+    let cut = open_local_decisions(root)?
+        .load_committed_checkpoint(&cut)
+        .await;
+    cut.map(Some)
         .map_err(|error| decision_error("read the latest committed checkpoint", &error))
 }
 

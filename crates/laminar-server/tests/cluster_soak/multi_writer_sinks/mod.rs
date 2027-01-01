@@ -866,7 +866,7 @@ fn operation_path(operation: TopologyOperationId) -> String {
 }
 
 /// One topology operation's durable status, read through `node`'s public API.
-fn operation_status(
+pub(super) fn operation_status(
     node: &Node,
     operation: TopologyOperationId,
 ) -> Option<TopologyAdmissionStatus> {
@@ -934,7 +934,7 @@ pub(super) fn migrate_topology(
 }
 
 /// Have the cluster admit `statements` as a change of the topology `parent`.
-fn admit_migration(
+pub(super) fn admit_migration(
     nodes: &mut [Node],
     live: &mut dyn FnMut(),
     parent: TopologyVersion,

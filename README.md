@@ -526,10 +526,11 @@ encrypted, so keep the cluster on a private network. Read the
 
 ### Change a running cluster's topology
 
-A migration adds, drops or replaces sources, streams, views and sinks, and keeps the progress of
-everything else. Reset an incompatible object with an ordered `DROP` and `CREATE` in the same
-request, dependents first; a reset object processes only new input. Recreate an exactly-once sink
-under a new name. A new Kafka source needs `'startup.mode' = 'earliest'` or `'latest'`, and the
+A migration adds, drops or replaces sources, streams, views and sinks, adds or drops process
+functions, and keeps the progress of everything else. Reset an incompatible object with an ordered
+`DROP` and `CREATE` in the same request, dependents first; a reset object processes only new input.
+Drop a process function and create it again in two requests. Recreate an exactly-once sink under a
+new name. A new Kafka source needs `'startup.mode' = 'earliest'` or `'latest'`, and the
 topics of a new Kafka sink must exist. A new Delta Lake, Iceberg, PostgreSQL or MongoDB sink can
 create its table with `auto.create` (PostgreSQL: `auto.create.table`). If a node cannot use
 the target of a new sink, the change is refused or aborted, and the cluster goes on without the

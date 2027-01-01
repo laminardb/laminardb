@@ -452,7 +452,7 @@ async fn delivery_across_failures_requires_a_connector_source() {
 }
 
 #[tokio::test]
-async fn registration_after_a_committed_checkpoint_is_refused() {
+async fn a_function_registered_after_a_committed_checkpoint_does_not_run() {
     let directory = tempfile::tempdir().unwrap();
     let db = LaminarDB::builder()
         .storage_dir(directory.path())
@@ -470,16 +470,13 @@ async fn registration_after_a_committed_checkpoint_is_refused() {
     assert!(db.checkpoint().await.unwrap().success);
     db.stop_pipeline().await.unwrap();
 
-    let error = db
-        .register_native_process_function(
-            "activity",
-            "events",
-            descriptor(),
-            Arc::new(AccountActivity),
-        )
+    let handler = Arc::new(AccountActivity);
+    db.register_native_process_function("activity", "events", descriptor(), handler)
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("LDB-6043"), "{error}");
+        .unwrap();
+    db.start().await.unwrap();
+    assert_eq!(db.process_functions().len(), 1);
+    assert!(db.streams().is_empty());
     db.shutdown().await.unwrap();
 }
 
@@ -552,7 +549,8 @@ pub(crate) fn build_graph(
             output_name: "activity".into(),
             input_name: "events".into(),
             descriptor,
-            handler: ProcessHandler::Native(handler),
+            handler: Some(ProcessHandler::Native(handler)),
+            catalog_generation: 1,
         })
         .unwrap();
     graph
@@ -882,7 +880,8 @@ async fn same_function_identity_in_two_pipelines_has_independent_state() {
             output_name: "other_activity".into(),
             input_name: "events".into(),
             descriptor: second,
-            handler: ProcessHandler::Native(Arc::new(AccountActivity)),
+            handler: Some(ProcessHandler::Native(Arc::new(AccountActivity))),
+            catalog_generation: 1,
         })
         .unwrap();
     let mut graph = graph.initialize_managed_state().await.unwrap();
@@ -2795,7 +2794,8 @@ pub(crate) mod remote_pipeline {
                 output_name: "activity".into(),
                 input_name: "events".into(),
                 descriptor: binding,
-                handler: ProcessHandler::Remote(client),
+                handler: Some(ProcessHandler::Remote(client)),
+                catalog_generation: 1,
             })
             .unwrap();
         graph
@@ -3475,7 +3475,8 @@ def handle(call):
                     output_name: output.into(),
                     input_name: source.into(),
                     descriptor: binding.clone(),
-                    handler: ProcessHandler::Remote(Arc::clone(&client)),
+                    handler: Some(ProcessHandler::Remote(Arc::clone(&client))),
+                    catalog_generation: 1,
                 })
                 .unwrap();
         }

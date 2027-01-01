@@ -59,14 +59,20 @@ fn config_definitions(config: &ServerConfig) -> Result<Vec<ConfigDefinition>, Se
     Ok(definitions)
 }
 
-/// The configuration's definitions as one script, the topology it declares.
+/// The configuration's definitions as one script, the topology it declares. The statements that
+/// create its process functions are part of it.
 pub(crate) fn config_declaration(config: &ServerConfig) -> Result<String, ServerError> {
-    Ok(config_definitions(config)?
-        .into_iter()
-        .map(|definition| definition.sql)
-        .collect::<Vec<_>>()
-        // A trailing line comment must not swallow the separator.
-        .join("\n;\n"))
+    let definitions = config_definitions(config)?.into_iter();
+    let functions = config.process_functions.iter().map(|function| {
+        format!(
+            "CREATE STREAM {} AS SELECT * FROM laminar_process('{}')",
+            function.output, function.source
+        )
+    });
+    let statements = definitions.map(|definition| definition.sql);
+    let statements = statements.chain(functions).collect::<Vec<_>>();
+    // A trailing line comment must not swallow the separator.
+    Ok(statements.join("\n;\n"))
 }
 
 /// Apply the configuration's definitions before the first start. With `config_topology =
@@ -78,7 +84,7 @@ pub(crate) async fn apply_config_topology(
 ) -> Result<(), ServerError> {
     if config.server.config_topology == ConfigTopology::Migrate {
         let declaration = db
-            .declare_topology(&config_declaration(config)?)
+            .declare_topology_with_process_functions(&config_declaration(config)?)
             .await
             .map_err(|source| ServerError::Ddl {
                 section: "server.config_topology".into(),

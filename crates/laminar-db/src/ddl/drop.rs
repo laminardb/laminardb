@@ -217,7 +217,7 @@ impl LaminarDB {
     }
 
     /// The streams besides the main one of the process function that publishes `name`.
-    fn process_side_outputs(&self, name: &str) -> Vec<String> {
+    pub(crate) fn process_side_outputs(&self, name: &str) -> Vec<String> {
         let manager = self.connector_manager.lock();
         let outputs = manager
             .process_function_publishing(name)
@@ -239,7 +239,7 @@ impl LaminarDB {
                     names.insert(stream_name.clone());
                 }
             }
-            for registration in manager.process_functions().values() {
+            for registration in manager.running_process_functions() {
                 if dropped.contains(&registration.input_name) {
                     names.insert(registration.output_name.clone());
                 }
@@ -285,8 +285,8 @@ impl LaminarDB {
         Ok(targets)
     }
 
-    /// A process function can be dropped only while the pipeline is stopped, and only while no
-    /// checkpoint holds its state.
+    /// While checkpoints hold its state, only a topology change drops a process function. Before
+    /// that it can be dropped while the pipeline is stopped.
     fn ensure_process_functions_droppable(
         &self,
         dropped: &[CatalogDropTarget],
@@ -300,10 +300,13 @@ impl LaminarDB {
         let Some(CatalogDropTarget { name, .. }) = function else {
             return Ok(());
         };
+        if self.applies_topology_change() {
+            return Ok(());
+        }
         if self.recovers_from_checkpoints() {
             return Err(DbError::Unsupported(format!(
-                "process function '{name}' cannot be dropped while checkpoints hold its state; \
-                 that needs a new checkpoint location"
+                "process function '{name}' cannot be dropped while checkpoints hold its state, \
+                 except by a topology change"
             )));
         }
         self.ensure_offline_topology_ddl_allowed("DROP PROCESS STREAM")
@@ -405,7 +408,8 @@ impl LaminarDB {
                 manager.process_function_publishing(&target.name).is_some()
             };
             self.rollback_catalog_create(&target.name, target.kind, context)?;
-            if publishing {
+            // A cluster node offers a function until it is unregistered.
+            if publishing && !crate::db::catalog_manifest_replay_active() {
                 self.connector_manager
                     .lock()
                     .unregister_process_function(&target.name);

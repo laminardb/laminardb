@@ -3,7 +3,7 @@
 use super::source_nodes::SourcePassthrough;
 use super::{Arc, DbError, GraphEdge, OperatorGraph};
 use crate::process_function::{
-    DeadLetterOperator, DeadLetters, LateRowPolicy, ProcessFunctionRegistration,
+    DeadLetterOperator, DeadLetters, LateRowPolicy, ProcessFunctionRegistration, ProcessHandler,
 };
 
 impl OperatorGraph {
@@ -14,8 +14,15 @@ impl OperatorGraph {
         let wake = self
             .work_arrival_wake()
             .unwrap_or_else(|| Arc::clone(self.process_work_wake.insert(Arc::default())));
-        let mut operator = match &registration.handler {
-            crate::process_function::ProcessHandler::Native(handler) => {
+        let handler = registration.handler.as_ref().ok_or_else(|| {
+            DbError::InvalidOperation(format!(
+                "the catalog holds process function '{}', which is not registered: register it, or \
+                 drop it in a topology change",
+                registration.output_name
+            ))
+        })?;
+        let mut operator = match handler {
+            ProcessHandler::Native(handler) => {
                 crate::process_function::ProcessFunctionOperator::new(
                     registration.descriptor.clone(),
                     Arc::clone(handler),
@@ -23,7 +30,7 @@ impl OperatorGraph {
                 )?
             }
             #[cfg(feature = "process-remote")]
-            crate::process_function::ProcessHandler::Remote(client) => {
+            ProcessHandler::Remote(client) => {
                 let runtime = self.main_runtime_handle.clone().ok_or_else(|| {
                     DbError::Config("process worker requires a main runtime handle".into())
                 })?;
@@ -40,7 +47,7 @@ impl OperatorGraph {
         if let Some(prom) = &self.prom {
             operator.set_counters(prom.flow.process.counters(&registration.output_name));
             #[cfg(feature = "process-remote")]
-            if let crate::process_function::ProcessHandler::Remote(client) = &registration.handler {
+            if let ProcessHandler::Remote(client) = handler {
                 let worker = &prom.flow.process_worker;
                 operator.set_call_metrics(worker.calls(&registration.output_name));
                 client.count_restarts_for(

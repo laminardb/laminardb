@@ -155,7 +155,7 @@ impl LaminarDB {
 
     /// Whether the statement leaves the catalog as it is: `IF NOT EXISTS` naming an object that
     /// exists, or `IF EXISTS` naming none that does.
-    pub(super) fn leaves_catalog_unchanged(
+    pub(crate) fn leaves_catalog_unchanged(
         &self,
         statement: &StreamingStatement,
     ) -> Result<bool, DbError> {

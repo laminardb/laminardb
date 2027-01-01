@@ -57,7 +57,7 @@ impl LaminarDB {
     /// Peers refuse shuffle handshakes from a process bound to another pipeline identity, so
     /// processes built from different binaries or catalogs never exchange frames. The identity does
     /// not cover the handlers of process functions, whose state outlives them, so the binding adds
-    /// their manifests. Startup binds the identity it computed before the graph sends.
+    /// the manifests of those that run. Startup binds the identity it computed before the graph sends.
     pub(crate) fn bind_shuffle_pipeline_identity(
         &self,
         identity: &PipelineIdentity,
@@ -74,16 +74,20 @@ impl LaminarDB {
         Ok(())
     }
 
-    fn shuffle_identity(&self, identity: &PipelineIdentity) -> Result<PipelineIdentity, DbError> {
-        let functions = self.process_functions();
-        if functions.is_empty() {
-            return Ok(identity.clone());
-        }
-        let handlers = manifests_sha256(
-            functions
-                .iter()
-                .map(|function| (function.output_name.as_str(), &function.descriptor)),
-        )?;
+    pub(in crate::db) fn shuffle_identity(
+        &self,
+        identity: &PipelineIdentity,
+    ) -> Result<PipelineIdentity, DbError> {
+        let handlers = {
+            let manager = self.connector_manager.lock();
+            let mut functions = manager.running_process_functions().peekable();
+            if functions.peek().is_none() {
+                return Ok(identity.clone());
+            }
+            manifests_sha256(
+                functions.map(|function| (function.output_name.as_str(), &function.descriptor)),
+            )?
+        };
         Ok(PipelineIdentity {
             sha256: compatibility_digest(&(
                 "laminardb-shuffle-identity-v1",

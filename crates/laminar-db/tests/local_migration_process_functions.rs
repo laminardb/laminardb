@@ -2,8 +2,10 @@
 //! goes on with its state and timers: every row gets the next number of its account, before and
 //! after the migration, and each account's timer, set before it, fires once at the end. The sink
 //! that the migration keeps commits each output row once, and the ones that it removes and adds
-//! split them. This holds across a `kill -9` at any point of the migration, while the parent process
-//! keeps writing the files that the source reads.
+//! split them. The migration also drops a function and adds another one, which starts empty: their
+//! sinks split the rows at the checkpoint that the migration continues. This holds across a
+//! `kill -9` at any point of the migration, while the parent process keeps writing the files that
+//! the source reads.
 
 #![cfg(all(feature = "files", feature = "delta-lake"))]
 
@@ -298,26 +300,39 @@ fn parent(storage: &Path) -> Vec<String> {
         sink("kept", "numbered", storage),
         sink("removed", "numbered", storage),
         sink("closed", "numbered_closed", storage),
+        sink("left", "leaving", storage),
     ]
 }
 
+/// Replaces a sink of the function that stays, drops `leaving` and creates `joining`.
 fn migration(storage: &Path) -> String {
-    format!(
-        "DROP SINK removed; {}; {}",
+    [
+        "DROP SINK removed".to_owned(),
         sink("added", "numbered", storage),
-        sink("late", "numbered_dead_letter", storage)
-    )
+        sink("late", "numbered_dead_letter", storage),
+        "DROP STREAM leaving CASCADE".to_owned(),
+        "CREATE STREAM joining AS SELECT * FROM laminar_process('events')".to_owned(),
+        sink("joined", "joining", storage),
+    ]
+    .join(";")
 }
 
-/// Opens the database in `storage`, and registers the function before it runs `ddl`.
-async fn open_with_function(storage: &Path, ddl: &[String]) -> Arc<LaminarDB> {
-    let db = open(storage, DeliveryGuarantee::ExactlyOnce, &[] as &[&str]).await;
-    db.register_native_process_function("numbered", "events", descriptor(), Arc::new(Numbered))
+async fn register(db: &LaminarDB, function: &str) {
+    db.register_native_process_function(function, "events", descriptor(), Arc::new(Numbered))
         .await
-        .expect("register");
-    for statement in ddl {
-        db.execute(statement).await.expect(statement);
+        .expect(function);
+}
+
+/// Starts the database in `storage` with `functions` over the parent's definitions.
+async fn start_with(storage: &Path, functions: [&str; 2]) -> Arc<LaminarDB> {
+    let db = open(storage, DeliveryGuarantee::ExactlyOnce, &[] as &[&str]).await;
+    for function in functions {
+        register(&db, function).await;
     }
+    for statement in parent(storage) {
+        db.execute(&statement).await.expect(&statement);
+    }
+    db.start().await.expect("start");
     db
 }
 
@@ -381,9 +396,25 @@ async fn assert_state_went_on(db: &LaminarDB, storage: &Path, written: i64) {
         );
     }
     assert!(!removed.is_empty() && !added.is_empty());
+    let left = numbers(storage, "left").await;
+    let joined = numbers(storage, "joined").await;
+    let first_joined = joined.keys().map(|(_, id)| *id).min().unwrap();
+    assert!(!left.is_empty());
+    for id in 0..written {
+        let key = (format!("a{}", id % ACCOUNTS), id);
+        let (sink, ran_since) = if id < first_joined {
+            (&left, 0)
+        } else {
+            (&joined, first_joined)
+        };
+        let earlier = (ran_since..=id).filter(|other| other % ACCOUNTS == id % ACCOUNTS);
+        let number = vec![i64::try_from(earlier.count()).unwrap()];
+        assert_eq!(sink.get(&key), Some(&number), "row {id} at {first_joined}");
+    }
     let closing_row = 1;
     assert_eq!(kept.len() as i64, written + closing_row);
     assert_eq!((removed.len() + added.len()) as i64, written + closing_row);
+    assert_eq!((left.len() + joined.len()) as i64, written + closing_row);
     let closed = numbers(storage, "closed").await;
     for account in 0..ACCOUNTS {
         let rows = (0..written).filter(|id| id % ACCOUNTS == account).count();
@@ -395,23 +426,12 @@ async fn assert_state_went_on(db: &LaminarDB, storage: &Path, written: i64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_running_pipeline_migrates_and_its_function_goes_on() {
+async fn a_running_pipeline_replaces_a_function_and_the_other_goes_on() {
     let mut run = Run::start();
     let storage = run.storage.path();
-    let db = open_with_function(storage, &parent(storage)).await;
-    db.start().await.expect("start");
-    checkpoint_until(&db, storage, "kept", PARENT_ROWS).await;
-    let error = db
-        .execute("DROP STREAM numbered CASCADE")
-        .await
-        .expect_err("a function's state cannot leave its checkpoint");
-    assert!(
-        error
-            .to_string()
-            .contains("process function 'numbered' cannot be dropped"),
-        "{error}"
-    );
-
+    let db = start_with(storage, ["numbered", "leaving"]).await;
+    checkpoint_until(&db, storage, "left", PARENT_ROWS).await;
+    register(&db, "joining").await;
     db.execute(&migration(storage)).await.expect("migrate");
     let written = run.writer.finish().await;
     assert_state_went_on(&db, storage, written).await;
@@ -424,9 +444,9 @@ async fn live_migrating_process_function_child() {
     let Some((storage, marker)) = live_child_paths() else {
         return;
     };
-    let db = open_with_function(&storage, &parent(&storage)).await;
-    db.start().await.expect("start");
-    checkpoint_until(&db, &storage, "kept", PARENT_ROWS).await;
+    let db = start_with(&storage, ["numbered", "leaving"]).await;
+    checkpoint_until(&db, &storage, "left", PARENT_ROWS).await;
+    register(&db, "joining").await;
     migrate_until_killed(&db, &storage, &marker, &migration(&storage)).await;
 }
 
@@ -434,11 +454,14 @@ async fn assert_a_kill_loses_no_state(kill_point: LiveKillPoint) {
     let mut run = kill_live_migration_in(CHILD_TEST, kill_point, Run::start).await;
     let storage = run.storage.path();
     await_namespace_released(storage).await;
-    let db = open_with_function(storage, &parent(storage)).await;
-    db.start().await.expect("start after the kill");
-    if !kill_point.is_after_recording() {
+    let db = if kill_point.is_after_recording() {
+        start_with(storage, ["numbered", "joining"]).await
+    } else {
+        let db = start_with(storage, ["numbered", "leaving"]).await;
+        register(&db, "joining").await;
         db.execute(&migration(storage)).await.expect("migrate");
-    }
+        db
+    };
     let written = run.writer.finish().await;
     assert_state_went_on(&db, storage, written).await;
     db.shutdown().await.expect("shutdown");
