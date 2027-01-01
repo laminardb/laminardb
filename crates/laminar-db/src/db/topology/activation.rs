@@ -272,15 +272,7 @@ impl LaminarDB {
         }
         self.ensure_topology_installation_current(&fresh)?;
         self.ensure_topology_runtime_ready(&fresh).await?;
-        let sinks = self.owned_sink_handles.lock().clone();
-        for sink in &sinks {
-            sink.sync_until(deadline).await.map_err(|error| {
-                DbError::Connector(format!(
-                    "topology readiness for sink '{}': {error}",
-                    sink.name()
-                ))
-            })?;
-        }
+        self.sync_topology_sinks(deadline).await?;
         let sender = self
             .shuffle_sender
             .lock()

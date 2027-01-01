@@ -195,7 +195,9 @@ can use its target before it accepts the request, and then every node does befor
   open. `GET /api/v1/cluster/topology/operations/{id}` names the node and its error in `withdrawal`.
   Correct the cause and send the change again; an operation then needs a new `operation_id`.
 - If a node stops before the change commits, the operation ends as `aborted` too, and the cluster
-  recovers from its last checkpoint, as it does when a node stops at any other time.
+  recovers from its last checkpoint, as it does when a node stops at any other time. Once every node
+  has prepared the new topology, the change can still commit first. The cluster then waits for that
+  node: start it again with the same `node_id`.
 - Kafka: the output topic must exist, with at least `partition.count` partitions if that is set. For
   exactly-once, the `commit.topic` must exist too, with the `cleanup.policy` exactly `compact`.
 - Delta Lake, Iceberg, PostgreSQL and MongoDB: the table or collection must exist, or the sink must
