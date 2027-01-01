@@ -116,21 +116,13 @@ impl ConnectorManager {
         functions.filter(|function| !self.runs_process_function(&function.output_name))
     }
 
-    /// The registered functions among `main_outputs` that read the object `input`, any output of
-    /// it if it is a function, or an output of a function found so. Each stands after the one that
-    /// it reads.
+    /// The registered functions among `main_outputs` that read one of the objects `inputs`, or an
+    /// output of a function found so. Each stands after the one that it reads.
     pub(crate) fn process_functions_over(
         &self,
-        input: &str,
+        mut inputs: Vec<String>,
         main_outputs: &BTreeSet<String>,
     ) -> Vec<&ProcessFunctionRegistration> {
-        let streams_of = |function: &ProcessFunctionRegistration| {
-            let outputs = function.output_streams();
-            outputs.map(|output| output.name).collect::<Vec<_>>()
-        };
-        let mut inputs = self
-            .registered_process_function(input)
-            .map_or_else(|| vec![input.to_owned()], streams_of);
         let named = main_outputs.iter();
         let named = named.filter_map(|name| self.registered_process_function(name));
         let mut others = named.collect::<Vec<_>>();
@@ -139,7 +131,7 @@ impl ConnectorManager {
             // Each is found once, since an output of one that does not run can have the name of an
             // object that it reads through others.
             for function in others.extract_if(.., |function| function.input_name == input) {
-                inputs.extend(streams_of(function));
+                inputs.extend(function.output_names());
                 functions.push(function);
             }
         }

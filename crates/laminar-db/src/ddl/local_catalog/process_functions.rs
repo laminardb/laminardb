@@ -185,7 +185,8 @@ impl LaminarDB {
         };
         for entry in &parent.entries {
             named.entries.push(entry.clone());
-            for function in manager.process_functions_over(&entry.canonical_name, functions) {
+            let input = vec![entry.canonical_name.clone()];
+            for function in manager.process_functions_over(input, functions) {
                 let name = &function.output_name;
                 named.entries.push(CatalogManifestEntry {
                     schema_binding: None,

@@ -14,7 +14,6 @@ use laminar_db::process_function::manifests_sha256;
 use laminar_db::process_function::remote::{
     read_manifest, LocalPythonWorker, LocalPythonWorkerConfig, RemoteProcessClient,
 };
-use laminar_db::process_function::ProcessFunctionInfo;
 use laminar_db::{DbError, LaminarDB};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +28,8 @@ use crate::server::ServerError;
 /// How long a cluster node waits for a worker that it does not run. Every node recovers again and
 /// again meanwhile, but a new worker may start slowly: the Helm chart gives it two minutes.
 const EXTERNAL_WORKER_OUTAGE_LIMIT: Duration = Duration::from_secs(180);
+
+const WITHDRAWAL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) enum ProcessWorker {
     /// This server runs it.
@@ -162,9 +163,16 @@ impl ProcessWorkers {
         Ok(())
     }
 
-    /// Forget a function that does not run, and stop its worker.
+    /// Forget a function that does not run, and stop its worker. A `DROP STREAM` on one node has
+    /// already forgotten the function, but not its worker.
     pub(crate) async fn withdraw(&self, output: &str) -> Result<(), DbError> {
-        self.db.unregister_process_function(output).await?;
+        let offered = self.db.process_functions();
+        if offered
+            .iter()
+            .any(|function| function.output_name == output)
+        {
+            self.db.unregister_process_function(output).await?;
+        }
         let worker = self.workers.lock().remove(output);
         self.changed.notify_waiters();
         match worker {
@@ -191,32 +199,39 @@ impl ProcessWorkers {
             changed.as_mut().enable();
             let mut given_up = self.given_up_workers();
             tokio::select! {
-                () = changed => {}
-                Some(output) = given_up.next() => {
-                    if !self.has_given_up_worker(&output) {
-                        continue;
+                () = changed => continue,
+                Some(_) = given_up.next() => {}
+            }
+            // In this order: a reload never replaces the worker of a function that runs, and it can
+            // have replaced any other one by now.
+            let functions = self.db.process_functions();
+            let outputs = self.outputs_with_given_up_worker();
+            let mut running = functions.into_iter().filter(|function| function.is_running);
+            if let Some(function) = running.find(|function| outputs.contains(&function.output_name))
+            {
+                return function.output_name;
+            }
+            for output in outputs {
+                match self.withdraw(&output).await {
+                    Ok(()) => warn!(%output, "withdrew a process function that does not run, \
+                        because its worker does not stay up"),
+                    Err(error) => {
+                        warn!(%output, %error, "could not withdraw a process function that does \
+                            not run, although its worker does not stay up");
+                        // An open topology change may create it, or its worker did not end cleanly.
+                        tokio::time::sleep(WITHDRAWAL_RETRY_INTERVAL).await;
                     }
-                    if self.offered(&output).is_some_and(|function| function.is_running) {
-                        return output;
-                    }
-                    let withdrawn = self.withdraw(&output).await;
-                    // It stays registered while a topology change may create it.
-                    if self.offered(&output).is_some() {
-                        return output;
-                    }
-                    warn!(%output, error = withdrawn.err().map(tracing::field::display),
-                        "withdrew a process function that does not run, because its worker does \
-                        not stay up");
                 }
             }
         }
     }
 
-    /// A reload can replace a worker that was given up before anything takes notice.
-    fn has_given_up_worker(&self, output: &str) -> bool {
+    fn outputs_with_given_up_worker(&self) -> Vec<String> {
         let workers = self.workers.lock();
-        let worker = workers.get(output);
-        worker.is_some_and(|worker| worker.wait_until_given_up().now_or_never().is_some())
+        let given_up = workers
+            .iter()
+            .filter(|(_, worker)| worker.wait_until_given_up().now_or_never().is_some());
+        given_up.map(|(output, _)| output.clone()).collect()
     }
 
     fn given_up_workers(&self) -> FuturesUnordered<impl Future<Output = String>> {
@@ -226,11 +241,6 @@ impl ProcessWorkers {
             worker.wait_until_given_up().map(|()| output)
         });
         given_up.collect()
-    }
-
-    fn offered(&self, output: &str) -> Option<ProcessFunctionInfo> {
-        let mut functions = self.db.process_functions().into_iter();
-        functions.find(|function| function.output_name == output)
     }
 
     /// Stop all workers, once the pipeline has stopped.
@@ -437,6 +447,19 @@ mod tests {
         (workers, stop.drop_guard())
     }
 
+    async fn assert_withdrawn(workers: &ProcessWorkers) {
+        let withdrawn = async {
+            while !workers.workers.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let withdrawn = tokio::time::timeout(Duration::from_secs(10), withdrawn);
+        tokio::select! {
+            output = workers.wait_until_given_up() => panic!("'{output}' does not run"),
+            withdrawn = withdrawn => withdrawn.unwrap(),
+        }
+    }
+
     #[tokio::test]
     async fn a_new_wait_does_not_restart_the_outage_of_an_external_worker() {
         const OUTAGE_LIMIT: Duration = Duration::from_millis(100);
@@ -469,17 +492,48 @@ mod tests {
         let db = LaminarDB::open().unwrap();
         let (workers, worker) = offered(&db, Duration::ZERO).await;
         drop(worker);
-        let withdrawn = async {
-            while !db.process_functions().is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        let withdrawn = tokio::time::timeout(Duration::from_secs(10), withdrawn);
-        tokio::select! {
-            output = workers.wait_until_given_up() => panic!("'{output}' does not run"),
-            withdrawn = withdrawn => withdrawn.unwrap(),
-        }
-        assert!(workers.workers.lock().is_empty());
+        assert_withdrawn(&workers).await;
+        assert!(db.process_functions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_function_leaves_no_worker_that_is_given_up() {
+        let db = LaminarDB::open().unwrap();
+        let (workers, worker) = offered(&db, Duration::ZERO).await;
+        db.execute(
+            "CREATE SOURCE events (key VARCHAR NOT NULL, amount BIGINT NOT NULL, \
+             ts TIMESTAMP NOT NULL, WATERMARK FOR ts AS ts)",
+        )
+        .await
+        .unwrap();
+        db.execute("DROP STREAM activity").await.unwrap();
+        assert!(db.process_functions().is_empty());
+        drop(worker);
+        assert_withdrawn(&workers).await;
+    }
+
+    /// The function waits for its withdrawal as long as it is refused, as it is while a topology
+    /// change is open.
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn a_refused_withdrawal_ends_nothing_and_is_tried_again() {
+        use object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStoreExt as _};
+
+        let objects = Arc::new(InMemory::new());
+        let (db, _authority) = crate::server::tests::catalog_test_db(objects.clone()).await;
+        let head = ObjectPath::from("control/leader-lease-head/v1.json");
+        let readable = objects.get(&head).await.unwrap().bytes().await.unwrap();
+        objects.put(&head, "unreadable".into()).await.unwrap();
+        let (workers, worker) = offered(&db, Duration::ZERO).await;
+        drop(worker);
+        let refused = WITHDRAWAL_RETRY_INTERVAL * 3 / 2;
+        let ended = tokio::time::timeout(refused, workers.wait_until_given_up()).await;
+        assert!(ended.is_err(), "{ended:?}");
+        assert_eq!(db.process_functions().len(), 1);
+
+        objects.put(&head, readable.into()).await.unwrap();
+        assert_withdrawn(&workers).await;
+        assert!(db.process_functions().is_empty());
     }
 
     #[tokio::test]

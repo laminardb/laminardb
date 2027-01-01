@@ -726,4 +726,4 @@ pub enum ServerError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

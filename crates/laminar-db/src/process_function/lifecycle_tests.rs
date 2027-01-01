@@ -458,6 +458,34 @@ async fn a_declared_function_can_read_one_that_the_declaration_leaves_out() {
     db.shutdown().await.unwrap();
 }
 
+/// The stream `offer` has the name of a registered function that does not run, and `offer_alerts` the
+/// name of its other output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_function_reads_a_stream_named_like_an_output_that_is_only_offered() {
+    let projection =
+        |name| format!("CREATE STREAM {name} AS SELECT account, amount, ts FROM events");
+    let directory = tempfile::tempdir().unwrap();
+    let probe = rows(&[60]);
+    let db = registered(directory.path(), &probe, &[]).await;
+    db.execute(EVENTS).await.unwrap();
+    db.start().await.unwrap();
+    assert!(db.checkpoint().await.unwrap().success);
+    register_triage(&db, "offer", "events").await.unwrap();
+    db.execute(&projection("offer")).await.unwrap();
+    register_running_total(&db, "total", "offer_alerts", 1_000_000)
+        .await
+        .unwrap();
+    let definitions = format!(
+        "{EVENTS}; {}; {};
+         CREATE STREAM total AS SELECT * FROM laminar_process('offer_alerts')",
+        projection("offer"),
+        projection("offer_alerts"),
+    );
+    db.declare_topology(&definitions).await.unwrap();
+    assert_eq!(stream_names(&db), ["offer", "offer_alerts", "total"]);
+    db.shutdown().await.unwrap();
+}
+
 /// `circle` would publish a stream with the name of the one that the function it reads is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declared_function_cannot_publish_a_stream_that_exists() {

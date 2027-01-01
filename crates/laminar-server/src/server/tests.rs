@@ -1199,7 +1199,7 @@ fn make_source(name: &str, connector: &str) -> SourceConfig {
 }
 
 #[cfg(feature = "cluster")]
-async fn catalog_test_db(
+pub(crate) async fn catalog_test_db(
     object_store: Arc<dyn object_store::ObjectStore>,
 ) -> (
     Arc<LaminarDB>,

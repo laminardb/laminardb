@@ -96,6 +96,10 @@ impl ProcessFunctionRegistration {
         };
         std::iter::once(main).chain(self.side_outputs())
     }
+
+    pub(crate) fn output_names(&self) -> impl Iterator<Item = String> + '_ {
+        self.output_streams().map(|output| output.name)
+    }
 }
 
 pub(super) fn validate_names(descriptor: &ProcessFunctionDescriptor) -> Result<(), DbError> {

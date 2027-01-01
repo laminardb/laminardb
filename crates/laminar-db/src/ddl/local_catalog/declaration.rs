@@ -23,6 +23,7 @@ use crate::connector_manager::ConnectorManager;
 use crate::db::{DbState, LaminarDB, RuntimeMode};
 use crate::error::DbError;
 use crate::handle::ExecuteResult;
+use crate::process_function::defines_process_stream;
 
 /// What declaring a topology did.
 #[derive(Debug)]
@@ -367,7 +368,7 @@ fn plan_declaration(
         .filter(|declared| !latest.contains_key(declared.definition.canonical_name.as_str()))
         .collect::<Vec<_>>();
     let mut statements = Vec::from_iter(dropped.into_iter().rev().map(drop_statement));
-    statements.extend(create_statements(&kept, created, &manager.lock()));
+    statements.extend(create_statements(&kept, created, &manager.lock())?);
     let statements = statements.iter().map(String::as_str).collect::<Vec<_>>();
     Ok(DeclarationPlan::Migrate(migration_statements(&statements)?))
 }
@@ -378,7 +379,7 @@ fn create_statements(
     kept: &[&CatalogManifestEntry],
     created: Vec<&DeclaredDefinition>,
     manager: &ConnectorManager,
-) -> Vec<String> {
+) -> Result<Vec<String>, DbError> {
     let (functions, others) = created
         .into_iter()
         .partition::<Vec<_>, _>(|declared| declared.definition.creates_process_function());
@@ -387,23 +388,41 @@ fn create_statements(
         .map(|function| (function.definition.canonical_name.clone(), &function.sql))
         .collect::<BTreeMap<_, _>>();
     let names = functions.keys().cloned().collect::<BTreeSet<_>>();
-    let mut functions_over = |name: &str| {
-        let functions_over = manager.process_functions_over(name, &names).into_iter();
+    let mut functions_over = |inputs: Vec<String>| {
+        let functions_over = manager.process_functions_over(inputs, &names).into_iter();
         functions_over
             .filter_map(|function| functions.remove(&function.output_name))
             .collect::<Vec<_>>()
     };
-    let mut statements = kept
-        .iter()
-        .flat_map(|entry| functions_over(&entry.canonical_name))
-        .collect::<Vec<_>>();
+    let mut statements = Vec::new();
+    for entry in kept {
+        statements.extend(functions_over(published_names(entry, manager)?));
+    }
     for declared in others {
         statements.push(&declared.sql);
-        statements.extend(functions_over(&declared.definition.canonical_name));
+        let name = declared.definition.canonical_name.clone();
+        statements.extend(functions_over(vec![name]));
     }
     // The migration refuses these: they are not registered, or read what nothing declares.
     statements.extend(functions.into_values());
-    statements.into_iter().cloned().collect()
+    Ok(statements.into_iter().cloned().collect())
+}
+
+/// The names under which `entry` can be read. The entry of a process function stands for all its
+/// outputs.
+fn published_names(
+    entry: &CatalogManifestEntry,
+    manager: &ConnectorManager,
+) -> Result<Vec<String>, DbError> {
+    let name = &entry.canonical_name;
+    let is_function = defines_process_stream(&parse_one_statement(&entry.ddl)?)?;
+    let function = manager
+        .registered_process_function(name)
+        .filter(|_| is_function);
+    Ok(function.map_or_else(
+        || vec![name.clone()],
+        |function| function.output_names().collect(),
+    ))
 }
 
 /// Refuse a declaration that would undo a change a migration made after the bootstrap: each
