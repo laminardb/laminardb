@@ -567,8 +567,9 @@ In a cluster, add a function in two steps:
    CREATE SINK totals_out FROM totals INTO KAFKA (...);
    ```
 
-   The change is aborted after 3 minutes, and nothing changes, if a node has no such function or has
-   it with another manifest.
+   A node without the function withdraws the change after about 30 seconds, and nothing changes.
+   `withdrawal` in `GET /api/v1/cluster/topology/operations/{operation_id}` names the node and its
+   error.
 
 To drop it, send `DROP SINK totals_out; DROP STREAM totals`. Then remove the section from every node,
 again with one restart at a time. To replace a function by one with another key or other schemas, give

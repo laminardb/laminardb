@@ -140,16 +140,22 @@ async fn a_node_withdraws_a_change_that_it_compiles_differently() {
 
 #[tokio::test(start_paused = true)]
 async fn a_node_withdraws_a_change_that_it_cannot_compile() {
-    let mut node = Node::new().await;
-    let admitted = node
-        .admit_edited(|descriptor| descriptor.statements = sink_into("${UNSET_ON_THIS_NODE}"))
-        .await;
-    let (status, elapsed) = node.settle(&admitted).await;
-    assert_eq!(status.phase, WITHDRAWN);
-    assert!((20..=30).contains(&elapsed), "{elapsed}");
-    let reason = node.withdrawal_reason(&status).await;
-    assert!(reason.contains("UNSET_ON_THIS_NODE"), "{reason}");
-    node.assert_parent_goes_on().await;
+    let function = "CREATE STREAM activity AS SELECT * FROM laminar_process('events')";
+    for (statements, reason) in [
+        (sink_into("${UNSET_ON_THIS_NODE}"), "UNSET_ON_THIS_NODE"),
+        (vec![function.into()], "no process function"),
+    ] {
+        let mut node = Node::new().await;
+        let admitted = node
+            .admit_edited(|descriptor| descriptor.statements = statements)
+            .await;
+        let (status, elapsed) = node.settle(&admitted).await;
+        assert_eq!(status.phase, WITHDRAWN);
+        assert!((20..=30).contains(&elapsed), "{elapsed}");
+        let withdrawn = node.withdrawal_reason(&status).await;
+        assert!(withdrawn.contains(reason), "{withdrawn}");
+        node.assert_parent_goes_on().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
