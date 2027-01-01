@@ -440,6 +440,52 @@ async fn topology_install_runtime_owned_deadline_cleans_up_without_losing_commit
 }
 
 #[tokio::test]
+async fn topology_install_runtime_waits_for_a_sink_task_that_has_not_run_yet() {
+    let (fixture, _, _probe) = activation::installed().await;
+    let binding = fixture
+        .db
+        .installed_topology_runtime
+        .lock()
+        .clone()
+        .unwrap();
+    let (events, _receiver) =
+        laminar_core::streaming::channel::channel(crate::sink_task::SINK_EVENT_CHANNEL_CAPACITY);
+    // This test's runtime has one thread, so the new task cannot run before the test waits for it.
+    let waiting = crate::sink_task::SinkTaskHandle::spawn(crate::sink_task::SinkTaskConfig {
+        name: "waiting-sink".into(),
+        sink_id: Arc::from("waiting-sink"),
+        connector: Box::new(laminar_connectors::testing::MockSinkConnector::new()),
+        contract: SinkContract::new(
+            SinkConsistency::DurableAtLeastOnce,
+            SinkTopology::MultiWriter,
+            SinkInputMode::AppendOnly,
+        ),
+        requires_recovery_on_error: true,
+        channel_capacity: crate::sink_task::DEFAULT_CHANNEL_CAPACITY,
+        flush_interval: crate::sink_task::DEFAULT_FLUSH_INTERVAL,
+        write_timeout: Duration::from_secs(30),
+        event_tx: events,
+        terminal_tasks: None,
+        process_authority: Some(Arc::clone(&fixture.authority.controller)),
+    });
+    let launched = std::mem::replace(&mut fixture.db.owned_sink_handles.lock()[0], waiting);
+    assert!(matches!(
+        fixture
+            .db
+            .ensure_topology_runtime_live(&binding.input, None)
+            .await,
+        Err(DbError::Topology(TopologyError::Fenced))
+    ));
+    fixture
+        .db
+        .ensure_launched_topology_runtime_live(&binding.input, None, Duration::from_secs(30))
+        .await
+        .unwrap();
+    fixture.db.owned_sink_handles.lock()[0] = launched;
+    fixture.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn topology_install_runtime_process_loss_during_start_never_publishes_readiness() {
     let (fixture, committed) = committed_fixture().await;
     let file = namespace_lock(&fixture.db);

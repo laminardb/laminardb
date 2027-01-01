@@ -752,15 +752,14 @@ impl LaminarDB {
         #[cfg(feature = "cluster")]
         if let Some(metadata) = topology_metadata {
             self.validate_topology_runtime_metadata(&metadata).await?;
-            self.ensure_topology_runtime_live(
+            let recovery = metadata.recovery.as_ref();
+            self.ensure_launched_topology_runtime_live(
                 &metadata.input,
-                metadata
-                    .recovery
-                    .as_ref()
-                    .map(|recovery| recovery.selection.as_ref()),
+                recovery.map(|recovery| recovery.selection.as_ref()),
+                pipeline_checkpoint_timeout,
             )
             .await?;
-            if let Some(recovery) = &metadata.recovery {
+            if let Some(recovery) = recovery {
                 self.ensure_topology_recovery_runtime_held(&recovery.start)?;
             } else {
                 self.ensure_topology_runtime_held()?;
