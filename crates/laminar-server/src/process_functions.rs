@@ -218,8 +218,10 @@ impl ProcessWorkers {
                     Err(error) => {
                         warn!(%output, %error, "could not withdraw a process function that does \
                             not run, although its worker does not stay up");
-                        // An open topology change may create it, or its worker did not end cleanly.
+                        // An open topology change refuses every function and may start any of them,
+                        // so look at those that run before the next attempt.
                         tokio::time::sleep(WITHDRAWAL_RETRY_INTERVAL).await;
+                        break;
                     }
                 }
             }
