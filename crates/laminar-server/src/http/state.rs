@@ -14,6 +14,8 @@ use laminar_db::LaminarDB;
 
 use crate::config::ServerConfig;
 use crate::metrics::ServerMetrics;
+#[cfg(feature = "process-remote")]
+use crate::process_functions::ProcessWorkers;
 use crate::reload::ReloadGuard;
 
 #[cfg(feature = "cluster")]
@@ -63,6 +65,10 @@ pub struct AppState {
     pub(crate) diagnostic_reads: DiagnosticReadGate,
     pub(crate) ws_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) serving_gate: Arc<ServingGate>,
+    /// What a reload adds process functions to and removes them from. `None` in a cluster, whose
+    /// reload leaves them alone.
+    #[cfg(feature = "process-remote")]
+    pub(crate) process_workers: Option<Arc<ProcessWorkers>>,
     /// Cluster control-plane handles (cluster mode only). `None` in
     /// single-node mode; the cluster endpoints 404 when absent.
     #[cfg(feature = "cluster")]

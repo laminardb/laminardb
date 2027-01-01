@@ -761,10 +761,12 @@ jobs:
             visibility_slo_mode: certify
             services: seaweedfs
           - label: Cluster ALO Python process function (gossip)
-            # The second soak has every node's worker behind a Unix socket, run by the test.
+            # The second soak has every node's worker behind a Unix socket, run by the test. The third
+            # adds, drops and adds again a function in a running cluster.
             test: >-
               process_function::three_node_process_function_kill9_soak
               process_function::three_node_sidecar_process_function_kill9_soak
+              process_function_lifecycle::three_node_process_function_lifecycle_soak
             features: cluster,aws,kafka,process-remote
             candidate: "true"
             delivery: alo
@@ -782,7 +784,9 @@ jobs:
             visibility_slo_mode: certify
             services: seaweedfs redpanda
           - label: Cluster EO Python process function (gossip)
-            test: process_function::three_node_exactly_once_process_function_kill9_soak
+            test: >-
+              process_function::three_node_exactly_once_process_function_kill9_soak
+              process_function_lifecycle::three_node_exactly_once_process_function_lifecycle_soak
             features: cluster,aws,kafka,process-remote
             candidate: "true"
             delivery: eo

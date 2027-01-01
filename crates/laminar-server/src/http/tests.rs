@@ -444,6 +444,8 @@ fn test_state_with_db_and_gate(
         diagnostic_reads: DiagnosticReadGate::new(),
         ws_slots: ws_connection_slots(),
         serving_gate,
+        #[cfg(feature = "process-remote")]
+        process_workers: None,
         #[cfg(feature = "cluster")]
         cluster: None,
     })
@@ -493,6 +495,8 @@ fn test_state_with_db_and_config(
         diagnostic_reads: DiagnosticReadGate::new(),
         ws_slots: ws_connection_slots(),
         serving_gate: ready_serving_gate(),
+        #[cfg(feature = "process-remote")]
+        process_workers: None,
         #[cfg(feature = "cluster")]
         cluster: None,
     })
@@ -543,6 +547,8 @@ fn test_state_with_auth_and_gate(
         diagnostic_reads: DiagnosticReadGate::new(),
         ws_slots: ws_connection_slots(),
         serving_gate,
+        #[cfg(feature = "process-remote")]
+        process_workers: None,
         #[cfg(feature = "cluster")]
         cluster: None,
     })

@@ -242,6 +242,8 @@ async fn cancelling_http_start_does_not_detach_the_listener() {
         PathBuf::from("unused.toml"),
         config,
         Arc::new(http::ServingGate::starting()),
+        #[cfg(feature = "process-remote")]
+        None,
         #[cfg(feature = "cluster")]
         None,
     )
@@ -293,7 +295,11 @@ async fn dropping_single_server_handle_fences_and_aborts_owned_tasks() {
         runtime: ServerRuntime::Single(SingleServerRuntime {
             db: Arc::clone(&db),
             #[cfg(feature = "process-remote")]
-            process_workers: vec![],
+            process_workers: Arc::new(ProcessWorkers::new(
+                Arc::clone(&db),
+                PathBuf::new(),
+                ServerMode::Single,
+            )),
             db_shutdown_complete: false,
             serving_gate: Arc::clone(&serving_gate),
             api_handle,
@@ -405,7 +411,7 @@ def exit_on_signal():
 
         let handle = run_server(config, config_path.clone()).await.unwrap();
         let runtime = single_node_runtime(&handle);
-        let given_up = crate::process_functions::wait_until_given_up(&runtime.process_workers);
+        let given_up = runtime.process_workers.wait_until_given_up();
         assert_eq!(given_up.now_or_never(), None);
         let gate = Arc::clone(&runtime.serving_gate);
         let db = Arc::clone(&runtime.db);
@@ -685,7 +691,7 @@ async fn a_reload_and_a_start_that_migrate_keep_the_state_of_a_process_function(
     // A changed function waits for a restart, and does not hold back the rest of the reload.
     reloaded.process_functions[0].source_sql = Some("CREATE SOURCE events (key VARCHAR)".into());
     let diff = diff_configs(&config, &reloaded);
-    let applied = apply_config_reload(&db, &current, reloaded, &diff).await;
+    let applied = apply_config_reload(&db, &current, reloaded, &diff, None).await;
     let failed = &applied.result.failed;
     assert_eq!(applied.status, ReloadStatus::Applied, "{failed:?}");
     assert!(applied.result.topology_migration.is_some());
@@ -707,6 +713,119 @@ async fn a_reload_and_a_start_that_migrate_keep_the_state_of_a_process_function(
     db.shutdown().await.unwrap();
 }
 
+/// The `events` of the configured functions as a `[[source]]` section.
+#[cfg(all(feature = "process-remote", feature = "files"))]
+fn events_source(root: &std::path::Path) -> crate::config::SourceConfig {
+    let input = root.join("input").display().to_string().replace('\\', "/");
+    toml::from_str(&format!(
+        r#"
+name = "events"
+connector = "files"
+format = "json"
+schema = [
+    {{ name = "key", type = "VARCHAR", nullable = false }},
+    {{ name = "amount", type = "BIGINT", nullable = false }},
+    {{ name = "ts", type = "TIMESTAMP", nullable = false }},
+]
+properties = {{ path = "{input}", glob_pattern = "*.json", stabilisation_delay = "100ms" }}
+watermark = {{ column = "ts", max_out_of_orderness = "0s" }}
+"#
+    ))
+    .unwrap()
+}
+
+#[cfg(all(feature = "process-remote", feature = "files"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_and_a_start_that_migrate_add_and_drop_process_functions() {
+    use crate::reload::{apply_config_reload, diff_configs, ReloadStatus};
+
+    let Some(python) = std::env::var_os("LAMINAR_PROCESS_PYTHON") else {
+        return;
+    };
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let config_path = repository.join("examples/process_python/server.toml");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut original = file_process_server_config(root, &repository, python.into());
+    original.sources = vec![events_source(root)];
+    original.process_functions[0].source_sql = None;
+    let activity = original.process_functions[0].clone();
+    let joining = crate::config::ProcessFunctionConfig {
+        output: "joining".into(),
+        ..activity.clone()
+    };
+    let joined = crate::config::SinkConfig {
+        pipeline: "joining".into(),
+        ..files_sink(root, "joined")
+    };
+
+    let server = run_server(original.clone(), config_path.clone())
+        .await
+        .unwrap();
+    let db = single_node_database(&server);
+    let workers = &single_node_runtime(&server).process_workers;
+    let current = parking_lot::RwLock::new(original.clone());
+    let reload = |new: ServerConfig| async {
+        let diff = diff_configs(&current.read(), &new);
+        apply_config_reload(&db, &current, new, &diff, Some(workers)).await
+    };
+    let running = || {
+        let functions = db.process_functions().into_iter();
+        functions
+            .map(|function| (function.output_name, function.is_running))
+            .collect::<Vec<_>>()
+    };
+    publish_process_file(root, "first.json", 60, 100_000).unwrap();
+    wait_for_process_sink(&root.join("output"), &[60]).await;
+    assert!(db.checkpoint().await.unwrap().success);
+
+    let mut added = original.clone();
+    added.process_functions.insert(0, joining.clone());
+    added.sinks.push(joined.clone());
+    let mut without_manifest = added.clone();
+    without_manifest.process_functions[0].manifest = "absent.json".into();
+    let mut with_other_sink = added.clone();
+    with_other_sink.sinks[0].pipeline = "joining".into();
+    for refused in [without_manifest, with_other_sink] {
+        let reload = reload(refused).await;
+        assert_eq!(reload.status, ReloadStatus::Refused);
+        assert_eq!(running(), [("activity".to_owned(), true)]);
+        assert_eq!(*current.read(), original);
+    }
+
+    let applied = reload(added).await;
+    let failed = &applied.result.failed;
+    assert_eq!(applied.status, ReloadStatus::Applied, "{failed:?}");
+    publish_process_file(root, "second.json", 50, 100_050).unwrap();
+    wait_for_process_sink(&root.join("output"), &[60, 110]).await;
+    wait_for_process_sink(&root.join("joined"), &[50]).await;
+    assert!(db.checkpoint().await.unwrap().success);
+
+    let mut removed = original.clone();
+    removed.process_functions = vec![joining];
+    removed.sinks = vec![joined];
+    let applied = reload(removed).await;
+    let failed = &applied.result.failed;
+    assert_eq!(applied.status, ReloadStatus::Applied, "{failed:?}");
+    assert_eq!(running(), [("joining".to_owned(), true)]);
+    publish_process_file(root, "third.json", 1, 100_100).unwrap();
+    wait_for_process_sink(&root.join("joined"), &[50, 51]).await;
+    assert!(db.checkpoint().await.unwrap().success);
+    db.shutdown().await.unwrap();
+    drop((server, db));
+
+    let mut restarted = original;
+    restarted.server.config_topology = crate::config::ConfigTopology::Migrate;
+    restarted.sinks = vec![files_sink(root, "restarted")];
+    let server = run_server(restarted, config_path).await.unwrap();
+    let db = single_node_database(&server);
+    publish_process_file(root, "fourth.json", 7, 100_150).unwrap();
+    wait_for_process_sink(&root.join("restarted"), &[7]).await;
+    assert_eq!(db.process_functions().len(), 1);
+    assert_eq!(process_sink_totals(&root.join("output")), [60, 110]);
+    db.shutdown().await.unwrap();
+}
+
 /// The second function reads the output of the first through a pipeline, and the first a pipeline
 /// over a `[[source]]`.
 #[cfg(all(feature = "process-remote", feature = "files"))]
@@ -720,21 +839,8 @@ async fn configured_functions_read_pipelines_and_continue_after_a_restart() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let mut config = file_process_server_config(root, &repository, python.into());
-    let input = root.join("input").display().to_string().replace('\\', "/");
-    let sections = format!(
+    let sections: ServerConfig = toml::from_str(
         r#"
-[[source]]
-name = "events"
-connector = "files"
-format = "json"
-schema = [
-    {{ name = "key", type = "VARCHAR", nullable = false }},
-    {{ name = "amount", type = "BIGINT", nullable = false }},
-    {{ name = "ts", type = "TIMESTAMP", nullable = false }},
-]
-properties = {{ path = "{input}", glob_pattern = "*.json", stabilisation_delay = "100ms" }}
-watermark = {{ column = "ts", max_out_of_orderness = "0s" }}
-
 [[pipeline]]
 name = "positive"
 sql = "SELECT * FROM events WHERE amount > 0"
@@ -742,10 +848,10 @@ sql = "SELECT * FROM events WHERE amount > 0"
 [[pipeline]]
 name = "totals"
 sql = "SELECT key, total AS amount, ts FROM activity"
-"#
-    );
-    let sections: ServerConfig = toml::from_str(&sections).unwrap();
-    config.sources = sections.sources;
+"#,
+    )
+    .unwrap();
+    config.sources = vec![events_source(root)];
     config.pipelines = sections.pipelines;
     let first = &mut config.process_functions[0];
     first.source = "positive".into();
@@ -1093,7 +1199,7 @@ fn make_source(name: &str, connector: &str) -> SourceConfig {
 }
 
 #[cfg(feature = "cluster")]
-async fn catalog_test_db(
+pub(crate) async fn catalog_test_db(
     object_store: Arc<dyn object_store::ObjectStore>,
 ) -> (
     Arc<LaminarDB>,

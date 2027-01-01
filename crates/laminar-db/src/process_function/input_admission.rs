@@ -92,17 +92,18 @@ impl LaminarDB {
         Ok(event_time)
     }
 
-    /// Check the registered functions as a start does: each of them has its input, and the sources
-    /// below it can serve the delivery guarantee.
+    /// Check the functions as a start does: none waits for an input that nothing creates, and the
+    /// sources below those that run can serve the delivery guarantee.
     pub(crate) fn admit_registered_process_functions(&self) -> Result<(), DbError> {
         if self.is_cluster_runtime() {
             self.require_cataloged_process_outputs()?;
         }
         let kinds = self.catalog_namespace.lock().clone();
-        let (functions, waiting) = {
+        let waiting = self.functions_waiting_for_input();
+        let running = {
             let manager = self.connector_manager.lock();
-            let waiting = manager.waiting_process_functions().cloned();
-            (manager.process_functions().clone(), Vec::from_iter(waiting))
+            let running = manager.running_process_functions();
+            running.cloned().collect::<Vec<_>>()
         };
         for function in &waiting {
             if kinds.contains_key(&function.input_name) {
@@ -121,7 +122,7 @@ impl LaminarDB {
                 inputs.join(", ")
             )));
         }
-        self.admit_sources_below(functions.values())
+        self.admit_sources_below(&running)
     }
 
     /// Require that every source whose rows reach one of `functions` can serve the delivery
@@ -161,10 +162,10 @@ impl LaminarDB {
         Ok(())
     }
 
-    /// Require that the catalog of the cluster defines every output of every function.
+    /// Require that the catalog of the cluster defines every output of every function that runs.
     pub(crate) fn require_cataloged_process_outputs(&self) -> Result<(), DbError> {
         let manager = self.connector_manager.lock();
-        let functions = manager.process_functions().values();
+        let functions = manager.running_process_functions();
         let missing = functions
             .flat_map(|function| {
                 let streams = function.output_streams();
@@ -175,8 +176,7 @@ impl LaminarDB {
         match missing {
             Some((stream, function)) => Err(DbError::Unsupported(format!(
                 "the catalog of the cluster lacks output '{stream}' of process function \
-                 '{function}': its first start must define every output, and a new output needs a \
-                 new checkpoint location"
+                 '{function}': a function keeps the outputs that it was created with"
             ))),
             None => Ok(()),
         }

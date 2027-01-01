@@ -38,7 +38,7 @@ impl SingleServerRuntime {
         let termination = {
             tokio::select! {
                 result = wait_for_termination_signal() => result.map(|()| None),
-                function = crate::process_functions::wait_until_given_up(&self.process_workers) => Ok(Some(function)),
+                function = self.process_workers.wait_until_given_up() => Ok(Some(function)),
             }
         };
         #[cfg(not(feature = "process-remote"))]
@@ -83,8 +83,7 @@ impl SingleServerRuntime {
         let shutdown_result = self.db.shutdown().await;
         self.db_shutdown_complete = shutdown_result.is_ok();
         #[cfg(feature = "process-remote")]
-        let worker_shutdown =
-            crate::process_functions::shutdown(std::mem::take(&mut self.process_workers)).await;
+        let worker_shutdown = self.process_workers.shutdown().await;
         let mut shutdown_errors = Vec::new();
         if let Err(error) = shutdown_result {
             shutdown_errors.push(format!("database: {error}"));

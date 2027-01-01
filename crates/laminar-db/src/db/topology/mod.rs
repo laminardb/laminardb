@@ -1,8 +1,8 @@
 //! Durable topology status, admission and exact committed runtime lifecycle.
 
 use laminar_core::cluster::control::{
-    ClusterController, TopologyAdmissionStatus, TopologyCatalogState, TopologyJournalUsage,
-    TopologyOperationId, TopologyVersion, TopologyWithdrawal,
+    CatalogManifest, ClusterController, TopologyAdmissionStatus, TopologyCatalogState,
+    TopologyJournalUsage, TopologyOperationId, TopologyVersion, TopologyWithdrawal,
 };
 use std::sync::atomic::Ordering;
 
@@ -255,7 +255,7 @@ impl LaminarDB {
 impl LaminarDB {
     pub(super) async fn validate_sealed_topology_bootstrap(
         &self,
-        manifest: &laminar_core::cluster::control::CatalogManifest,
+        manifest: &CatalogManifest,
         parsed: &[(
             String,
             laminar_sql::parser::StreamingStatement,
@@ -263,16 +263,31 @@ impl LaminarDB {
             laminar_core::cluster::control::CatalogObjectKind,
         )],
     ) -> Result<Vec<crate::handle::ExecuteResult>, DbError> {
-        let matches = |catalog: &laminar_core::cluster::control::CatalogManifest| {
-            parsed.len() == catalog.entries.len()
-                && parsed
-                    .iter()
-                    .zip(&catalog.entries)
-                    .all(|((ddl, _, name, kind), entry)| {
-                        ddl == &entry.ddl && name == &entry.canonical_name && kind == &entry.kind
-                    })
+        // The configuration need not name the outputs of process functions, and can name them in any
+        // order. The replay has compared the functions that run with the registered ones.
+        let mut configured = Vec::with_capacity(parsed.len());
+        let mut configured_outputs = Vec::new();
+        for entry in parsed {
+            if crate::process_function::defines_process_stream(&entry.1)? {
+                configured_outputs.push(entry);
+            } else {
+                configured.push(entry);
+            }
+        }
+        let matches = |catalog: &CatalogManifest| -> Result<bool, DbError> {
+            for (ddl, statement, _, _) in &configured_outputs {
+                if !catalog_changes::holds_process_stream(catalog, ddl, statement)? {
+                    return Ok(false);
+                }
+            }
+            let sealed = catalog_changes::entries_without_process_streams(catalog)?;
+            let mut pairs = configured.iter().zip(&sealed);
+            Ok(configured.len() == sealed.len()
+                && pairs.all(|((ddl, _, name, kind), entry)| {
+                    ddl == &entry.ddl && name == &entry.canonical_name && kind == &entry.kind
+                }))
         };
-        if !matches(manifest) {
+        if !matches(manifest)? {
             let store = self.catalog_manifest_store.lock().clone().ok_or_else(|| {
                 DbError::Pipeline("cluster catalog manifest store is not configured".into())
             })?;
@@ -283,7 +298,7 @@ impl LaminarDB {
                         .map_err(laminar_core::cluster::control::TopologyError::from)?,
                 )
                 .await?;
-            if !original.as_ref().is_some_and(matches) {
+            if !original.as_ref().map_or(Ok(false), matches)? {
                 return Err(DbError::Pipeline(format!(
                     "configured cluster catalog must exactly match the complete ordered sealed inventory or its original sealed bootstrap (configured entries: {}, sealed entries: {})",
                     parsed.len(), manifest.entries.len()

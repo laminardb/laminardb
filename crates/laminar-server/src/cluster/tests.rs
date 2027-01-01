@@ -471,7 +471,7 @@ async fn terminal_process_signal_preempts_the_os_shutdown_wait() {
             &api_handle,
             &[],
             #[cfg(feature = "process-remote")]
-            &[],
+            None,
         ),
     )
     .await
@@ -499,7 +499,7 @@ async fn exited_http_api_triggers_cluster_runtime_shutdown() {
             &api_handle,
             &[],
             #[cfg(feature = "process-remote")]
-            &[],
+            None,
         ),
     )
     .await
@@ -527,7 +527,7 @@ async fn exited_leader_lease_manager_triggers_cluster_runtime_shutdown() {
             &api_handle,
             &[],
             #[cfg(feature = "process-remote")]
-            &[],
+            None,
         ),
     )
     .await
@@ -556,7 +556,7 @@ async fn exited_rebalance_task_triggers_cluster_runtime_shutdown() {
             &api_handle,
             &rebalance_tasks,
             #[cfg(feature = "process-remote")]
-            &[],
+            None,
         ),
     )
     .await
@@ -589,7 +589,7 @@ async fn shutdown_trigger_prefers_process_lease_loss_when_every_trigger_is_ready
             &api_handle,
             &rebalance_tasks,
             #[cfg(feature = "process-remote")]
-            &[],
+            None,
         ),
     )
     .await
@@ -936,7 +936,7 @@ async fn test_cluster_handle(drain_timeout: std::time::Duration) -> TestClusterH
         rebalance_tasks: vec![rebalance_task],
         rebalance_shutdown: tokio_util::sync::CancellationToken::new(),
         #[cfg(feature = "process-remote")]
-        process_workers: Vec::new(),
+        process_workers: None,
     };
     TestClusterHandle {
         handle,

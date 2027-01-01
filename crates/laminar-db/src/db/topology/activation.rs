@@ -31,15 +31,24 @@ impl LaminarDB {
     /// its target unreleased, or the authority head blocks a drain. An unreadable authority does
     /// not block.
     pub async fn topology_change_blocks_drain(&self) -> bool {
-        if self.topology_cut_hold.load(Ordering::Acquire)
-            || self.held_topology_runtime_operation().is_some()
-        {
-            return true;
+        self.topology_change_is_unsettled().await.unwrap_or(false)
+    }
+
+    /// Whether a topology change is being prepared, or its target has not committed a checkpoint.
+    pub(crate) async fn topology_change_is_unsettled(&self) -> Result<bool, TopologyError> {
+        if self.holds_topology_change() {
+            return Ok(true);
         }
         let Some(store) = self.catalog_manifest_store.lock().clone() else {
-            return false;
+            return Ok(false);
         };
-        store.topology_change_blocks_drain().await.unwrap_or(false)
+        store.topology_change_blocks_drain().await
+    }
+
+    /// Whether this process holds the cut of a topology change, or runs its target unreleased.
+    pub(crate) fn holds_topology_change(&self) -> bool {
+        self.topology_cut_hold.load(Ordering::Acquire)
+            || self.held_topology_runtime_operation().is_some()
     }
 
     /// Operation whose installed runtime still holds intake: never released, or recovered but

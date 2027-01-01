@@ -62,6 +62,12 @@ impl Probe {
         ))
     }
 
+    /// A source that can replay `rows`, each of them a batch.
+    pub(super) fn with_rows(rows: &[(&str, i64, i64)]) -> Arc<Self> {
+        let batches = rows.iter().map(|row| input_batch(&[*row])).collect();
+        Arc::new(Self::with_batches(SourceConsistency::Replayable, batches))
+    }
+
     pub(super) fn with_batches(
         consistency: SourceConsistency,
         batches: Vec<arrow::array::RecordBatch>,
@@ -254,16 +260,21 @@ pub(super) async fn next_total(portal: &mut SubscriptionPortal) -> i64 {
 }
 
 pub(super) async fn register(db: &LaminarDB, probe: &Arc<Probe>) -> Result<(), DbError> {
-    db.register_native_process_function(
-        "activity",
-        "events",
-        binding(),
-        Arc::new(Sum {
-            probe: Arc::clone(probe),
-            factor: 1,
-        }),
-    )
-    .await
+    register_sum(db, probe, "activity").await
+}
+
+/// Register a function that publishes the running total of each account as `output`.
+pub(super) async fn register_sum(
+    db: &LaminarDB,
+    probe: &Arc<Probe>,
+    output: &str,
+) -> Result<(), DbError> {
+    let handler = Arc::new(Sum {
+        probe: Arc::clone(probe),
+        factor: 1,
+    });
+    db.register_native_process_function(output, "events", binding(), handler)
+        .await
 }
 
 #[tokio::test]

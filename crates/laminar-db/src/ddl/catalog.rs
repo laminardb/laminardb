@@ -534,8 +534,8 @@ impl LaminarDB {
     fn cleanup_catalog_object(&self, name: &str, kind: CatalogObjectKind) -> Result<(), DbError> {
         let feeds_functions = matches!(kind, CatalogObjectKind::Source | CatalogObjectKind::Stream);
         if feeds_functions && !self.is_cluster_runtime() {
-            // Its functions stay registered, and are published again with it.
-            for stream in self.published_process_streams_of(name) {
+            // The functions stay registered, and can be published again.
+            for stream in self.process_streams_dropped_with(name) {
                 self.cleanup_catalog_object(&stream, CatalogObjectKind::Stream)?;
             }
         }
@@ -829,17 +829,22 @@ impl LaminarDB {
                 Err(active_checkpointed_topology_error(operation))
             }
             DbState::Created | DbState::Stopped => {
-                let committed = self.local_catalog_is_bound()
-                    || self.coordinator.lock().await.as_ref().is_some_and(
-                        crate::checkpoint_coordinator::CheckpointCoordinator::may_have_committed_in_process,
-                    );
-                if committed {
+                if self.local_checkpoint_may_have_committed().await {
                     Err(committed_topology_error(operation))
                 } else {
                     Ok(())
                 }
             }
         }
+    }
+
+    /// Whether this process installed the catalog of a committed checkpoint, or may have committed
+    /// one itself.
+    pub(crate) async fn local_checkpoint_may_have_committed(&self) -> bool {
+        self.local_catalog_is_bound()
+            || self.coordinator.lock().await.as_ref().is_some_and(
+                crate::checkpoint_coordinator::CheckpointCoordinator::may_have_committed_in_process,
+            )
     }
 }
 

@@ -21,6 +21,8 @@ use crate::http;
 #[cfg(feature = "cluster")]
 use crate::http::ClusterComponents;
 use crate::metrics::ServerMetrics;
+#[cfg(feature = "process-remote")]
+use crate::process_functions::ProcessWorkers;
 use crate::reload::ReloadGuard;
 
 mod config_topology;
@@ -47,7 +49,7 @@ enum ServerRuntime {
 struct SingleServerRuntime {
     db: Arc<LaminarDB>,
     #[cfg(feature = "process-remote")]
-    process_workers: Vec<crate::process_functions::ProcessWorker>,
+    process_workers: Arc<ProcessWorkers>,
     db_shutdown_complete: bool,
     serving_gate: Arc<http::ServingGate>,
     api_handle: tokio::task::JoinHandle<()>,
@@ -123,7 +125,7 @@ fn validate_server_startup(config: &ServerConfig) -> Result<(), ServerError> {
 
 async fn cleanup_failed_single_start(
     db: &LaminarDB,
-    #[cfg(feature = "process-remote")] workers: Vec<crate::process_functions::ProcessWorker>,
+    #[cfg(feature = "process-remote")] workers: &ProcessWorkers,
     primary: ServerError,
 ) -> ServerError {
     let mut cleanup = Vec::new();
@@ -131,7 +133,7 @@ async fn cleanup_failed_single_start(
         cleanup.push(format!("database: {error}"));
     }
     #[cfg(feature = "process-remote")]
-    if let Err(error) = crate::process_functions::shutdown(workers).await {
+    if let Err(error) = workers.shutdown().await {
         cleanup.push(format!("process workers: {error}"));
     }
     if cleanup.is_empty() {
@@ -179,17 +181,21 @@ pub async fn run_server(
     let registry = single_database::install_metrics(&db, &config)?;
 
     #[cfg(feature = "process-remote")]
-    let process_workers = match crate::process_functions::install(&db, &config, &config_path).await
-    {
-        Ok(workers) => workers,
-        Err(error) => return Err(cleanup_failed_single_start(&db, Vec::new(), error).await),
-    };
+    let process_workers = Arc::new(ProcessWorkers::new(
+        Arc::clone(&db),
+        config_path.clone(),
+        config.server.mode,
+    ));
+    #[cfg(feature = "process-remote")]
+    if let Err(error) = process_workers.offer(&config.process_functions).await {
+        return Err(cleanup_failed_single_start(&db, &process_workers, error).await);
+    }
 
     if let Err(error) = config_topology::apply_config_topology(&db, &config).await {
         return Err(cleanup_failed_single_start(
             &db,
             #[cfg(feature = "process-remote")]
-            process_workers,
+            &process_workers,
             error,
         )
         .await);
@@ -199,7 +205,7 @@ pub async fn run_server(
         return Err(cleanup_failed_single_start(
             &db,
             #[cfg(feature = "process-remote")]
-            process_workers,
+            &process_workers,
             ServerError::Start(error.to_string()),
         )
         .await);
@@ -212,6 +218,8 @@ pub async fn run_server(
         registry,
         config_path.clone(),
         config,
+        #[cfg(feature = "process-remote")]
+        Some(Arc::clone(&process_workers)),
         // Single-node server mode has no cluster control plane.
         #[cfg(feature = "cluster")]
         None,
@@ -223,7 +231,7 @@ pub async fn run_server(
             return Err(cleanup_failed_single_start(
                 &db,
                 #[cfg(feature = "process-remote")]
-                process_workers,
+                &process_workers,
                 error,
             )
             .await);
@@ -248,7 +256,7 @@ pub async fn run_server(
                 return Err(cleanup_failed_single_start(
                     &db,
                     #[cfg(feature = "process-remote")]
-                    process_workers,
+                    &process_workers,
                     e,
                 )
                 .await);
@@ -355,6 +363,7 @@ pub(crate) async fn start_http_api(
     registry: Arc<prometheus::Registry>,
     config_path: PathBuf,
     config: ServerConfig,
+    #[cfg(feature = "process-remote")] process_workers: Option<Arc<ProcessWorkers>>,
     #[cfg(feature = "cluster")] cluster: Option<ClusterComponents>,
 ) -> Result<(Arc<http::AppState>, tokio::task::JoinHandle<()>), ServerError> {
     let serving_gate = Arc::new(http::ServingGate::starting());
@@ -375,6 +384,8 @@ pub(crate) async fn start_http_api(
         config_path,
         config,
         serving_gate,
+        #[cfg(feature = "process-remote")]
+        process_workers,
         #[cfg(feature = "cluster")]
         cluster,
     )
@@ -446,6 +457,7 @@ pub(crate) async fn prepare_http_api(
     config_path: PathBuf,
     config: ServerConfig,
     serving_gate: Arc<http::ServingGate>,
+    #[cfg(feature = "process-remote")] process_workers: Option<Arc<ProcessWorkers>>,
     #[cfg(feature = "cluster")] cluster: Option<ClusterComponents>,
 ) -> Result<PreparedHttpApi, ServerError> {
     let bind = config.server.bind.clone();
@@ -465,6 +477,8 @@ pub(crate) async fn prepare_http_api(
         diagnostic_reads: http::DiagnosticReadGate::new(),
         ws_slots: http::ws_connection_slots(),
         serving_gate,
+        #[cfg(feature = "process-remote")]
+        process_workers,
         #[cfg(feature = "cluster")]
         cluster,
     });
@@ -712,4 +726,4 @@ pub enum ServerError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

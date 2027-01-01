@@ -68,7 +68,7 @@ async fn identity_and_output_schemas(db: &LaminarDB) -> Value {
             manager.sources().values(),
             manager.sinks().values(),
             manager.streams().values(),
-            manager.process_functions().values(),
+            manager.running_process_functions(),
             manager.tables().values(),
         ),
         &outputs.exchange_plan,

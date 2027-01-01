@@ -260,7 +260,7 @@ pub(super) async fn subscribe(db: &LaminarDB, stream: &str) -> SubscriptionPorta
         .unwrap()
 }
 
-fn stream_names(db: &LaminarDB) -> Vec<String> {
+pub(super) fn stream_names(db: &LaminarDB) -> Vec<String> {
     let mut names = Vec::from_iter(db.streams().into_iter().map(|stream| stream.name));
     names.sort();
     names

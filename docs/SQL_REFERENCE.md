@@ -290,6 +290,25 @@ joins, `UNION ALL`, views with a time-based retention and other functions read i
 source. The stream of dead letters carries none: its rows are not in event-time order, and a window
 over it is rejected.
 
+A pipeline without checkpoints, or before its first one, runs every function that is registered, or
+that the server's configuration names. After that, a topology change adds and drops them:
+
+```sql
+CREATE STREAM activity AS SELECT * FROM laminar_process('events');
+```
+
+```sql
+DROP STREAM activity;
+```
+
+`CREATE STREAM` names the main output and the input of a registered function. It creates all its
+outputs, and the function starts empty at the checkpoint of the change. It takes no other columns,
+filter or clause. `DROP STREAM` drops all the outputs with the state, and is refused while something
+still reads one of them. One change can create a function with its readers, or drop them together, but it
+cannot both create and drop a function: do that in two changes. In a cluster every node needs the
+function first. See
+[adding and dropping a function](../python/laminardb_process/README.md#adding-and-dropping-a-function).
+
 In a cluster a window over an output needs a source with a bounded watermark below the function, as a
 window over that source does. A node that reads no rows does not count as idle for the readers of a
 function, so a window over it closes once the function's watermark has passed the window on every

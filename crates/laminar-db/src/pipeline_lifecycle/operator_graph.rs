@@ -212,9 +212,8 @@ impl LaminarDB {
         graph: &mut crate::operator_graph::OperatorGraph,
         stream_regs: &HashMap<String, crate::connector_manager::StreamRegistration>,
     ) -> Result<(), DbError> {
-        let registrations = self.connector_manager.lock().process_functions().clone();
-        for registration in registrations.values() {
-            graph.add_process_function(registration)?;
+        for function in self.connector_manager.lock().running_process_functions() {
+            graph.add_process_function(function)?;
         }
 
         let mut ordered_streams: Vec<_> = stream_regs.values().collect();

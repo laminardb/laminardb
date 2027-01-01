@@ -16,6 +16,7 @@
 //!   which races database shutdown against the process terminal token with a
 //!   terminal bias.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,13 +91,13 @@ pub(super) struct PreparedClusterBootstrap {
     pub(super) advertise_host: String,
     pub(super) key_groups: laminar_core::state::vnode::KeyGroupCount,
     pub(super) shuffle_send_stall_timeout: Option<Duration>,
-    pub(super) process_manifests_sha256: Option<String>,
+    pub(super) process_manifest_digests: BTreeMap<String, String>,
 }
 
 fn prepare_cluster_bootstrap(
     config: &ServerConfig,
     cluster_cfg: &ClusterConfig,
-    process_manifests_sha256: Option<String>,
+    process_manifest_digests: BTreeMap<String, String>,
 ) -> Result<PreparedClusterBootstrap, ClusterStartupError> {
     config
         .server
@@ -180,7 +181,7 @@ fn prepare_cluster_bootstrap(
         advertise_host,
         key_groups,
         shuffle_send_stall_timeout: config.server.shuffle_send_stall_timeout,
-        process_manifests_sha256,
+        process_manifest_digests,
     })
 }
 
@@ -390,7 +391,7 @@ async fn bind_shuffle_and_local_node(
         http_port,
         bind_host,
         advertise_host,
-        process_manifests_sha256,
+        process_manifest_digests,
         ..
     } = prepared;
     let bind_host = bind_host.clone();
@@ -435,9 +436,7 @@ async fn bind_shuffle_and_local_node(
         PROCESS_INCARNATION_TAG.to_string(),
         process_incarnation.to_string(),
     );
-    if let Some(digest) = process_manifests_sha256 {
-        process_handlers::advertise(&mut local_node, digest);
-    }
+    process_handlers::advertise(&mut local_node, process_manifest_digests);
 
     // 1. Start discovery layer
     info!(
@@ -633,37 +632,39 @@ pub async fn start_cluster(
     config_path: PathBuf,
 ) -> Result<ClusterHandle, ClusterStartupError> {
     #[cfg(feature = "process-remote")]
-    let process_manifests_sha256 =
-        crate::process_functions::manifests_sha256(&config, &config_path)
+    let process_manifest_digests =
+        crate::process_functions::manifest_digests(&config, &config_path)
             .map_err(|error| ClusterStartupError::EngineConstruction(error.to_string()))?;
     #[cfg(not(feature = "process-remote"))]
-    let process_manifests_sha256 = None;
-    let prepared = prepare_cluster_bootstrap(&config, &cluster_cfg, process_manifests_sha256)?;
+    let process_manifest_digests = BTreeMap::new();
+    let prepared = prepare_cluster_bootstrap(&config, &cluster_cfg, process_manifest_digests)?;
     let mut identity = acquire_cluster_identity(&config, &cluster_cfg, prepared.node_id).await?;
     let mut formed = form_cluster_discovery(&cluster_cfg, &prepared, &mut identity).await?;
     let runtime =
         construct_cluster_runtime(&config, &cluster_cfg, &prepared, &mut identity, &mut formed)
             .await?;
     #[cfg(feature = "process-remote")]
-    let workers = match crate::process_functions::install(&runtime.db, &config, &config_path).await
-    {
-        Ok(workers) => workers,
-        Err(primary) => {
-            let mut message = primary.to_string();
-            identity.process_lease.fence_authority();
-            runtime.db.fence_cluster_startup();
-            runtime.db.revoke_cluster_authority();
-            if let Err(error) = runtime.db.shutdown().await {
-                message.push_str(&format!("; database cleanup: {error}"));
-            }
-            if !stop_discovery_with_bound(&mut formed.discovery).await {
-                message.push_str("; discovery cleanup did not complete");
-            }
-            return Err(ClusterStartupError::EngineConstruction(message));
-        }
-    };
+    let workers = crate::process_functions::ProcessWorkers::new(
+        Arc::clone(&runtime.db),
+        config_path.clone(),
+        config.server.mode,
+    );
     #[cfg(feature = "process-remote")]
-    let worker_given_up = crate::process_functions::wait_until_given_up(&workers).boxed();
+    if let Err(primary) = workers.offer(&config.process_functions).await {
+        let mut message = primary.to_string();
+        identity.process_lease.fence_authority();
+        runtime.db.fence_cluster_startup();
+        runtime.db.revoke_cluster_authority();
+        if let Err(error) = runtime.db.shutdown().await {
+            message.push_str(&format!("; database cleanup: {error}"));
+        }
+        if !stop_discovery_with_bound(&mut formed.discovery).await {
+            message.push_str("; discovery cleanup did not complete");
+        }
+        return Err(ClusterStartupError::EngineConstruction(message));
+    }
+    #[cfg(feature = "process-remote")]
+    let worker_given_up = workers.wait_until_any_given_up().boxed();
     #[cfg(not(feature = "process-remote"))]
     let worker_given_up = std::future::pending().boxed();
     let started = async {
@@ -690,10 +691,10 @@ pub async fn start_cluster(
     #[cfg(feature = "process-remote")]
     return match started {
         Ok(mut handle) => {
-            handle.process_workers = workers;
+            handle.process_workers = Some(workers);
             Ok(handle)
         }
-        Err(primary) => match crate::process_functions::shutdown(workers).await {
+        Err(primary) => match workers.shutdown().await {
             Ok(()) => Err(primary),
             Err(cleanup) => Err(ClusterStartupError::EngineConstruction(format!(
                 "{primary}; process worker cleanup: {cleanup}"

@@ -544,6 +544,6 @@ pub(super) async fn open_cluster_serving(
         rebalance_tasks: rebalance.tasks,
         rebalance_shutdown: rebalance.shutdown,
         #[cfg(feature = "process-remote")]
-        process_workers: Vec::new(),
+        process_workers: None,
     })
 }

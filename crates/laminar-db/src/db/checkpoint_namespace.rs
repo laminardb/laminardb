@@ -3,6 +3,8 @@
 use super::{LaminarDB, RuntimeMode};
 use crate::error::DbError;
 use laminar_connectors::storage::StorageProvider;
+use laminar_core::checkpoint::checkpoint_store::DEFAULT_MAX_CHECKPOINT_NODE_DATA_BYTES;
+use laminar_core::checkpoint::{CheckpointStoreError, ObjectStoreCheckpointStore};
 use laminar_core::streaming::StreamCheckpointConfig;
 
 impl LaminarDB {
@@ -128,9 +130,26 @@ impl LaminarDB {
             .or(self.migrated_database_checkpoint.as_ref())
     }
 
+    /// The checkpoints that this database keeps in `objects`, under its limits.
+    pub(crate) fn checkpoint_store_in(
+        &self,
+        objects: std::sync::Arc<dyn object_store::ObjectStore>,
+    ) -> Result<ObjectStoreCheckpointStore, CheckpointStoreError> {
+        let checkpoint = self.config.checkpoint.as_ref();
+        let limit = checkpoint.and_then(|checkpoint| checkpoint.max_node_data_bytes);
+        ObjectStoreCheckpointStore::new(objects, "")
+            .with_key_group_count(self.checkpoint_key_groups())
+            .with_max_node_data_bytes(limit.unwrap_or(DEFAULT_MAX_CHECKPOINT_NODE_DATA_BYTES))
+    }
+
     /// Whether the topology this database admits recovers from checkpoints.
     pub(crate) fn recovers_from_checkpoints(&self) -> bool {
         self.recovery_checkpoint().is_some()
+    }
+
+    /// Whether a topology change, or the catalog of a cluster, is creating and dropping objects here.
+    pub(crate) fn applies_topology_change(&self) -> bool {
+        super::catalog_manifest_replay_active() || self.migrated_database_checkpoint.is_some()
     }
 
     /// Whether the application registered functions or optimizer rules an isolated catalog

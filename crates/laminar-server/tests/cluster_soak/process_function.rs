@@ -81,7 +81,7 @@ const SILENT_PARTITION: i32 = 0;
 const ONE_ROW: i64 = 1 << 40;
 const TICK_MS: i64 = 1_000;
 /// Covers the disorder between partitions that are read again after a fault.
-const WATERMARK_DELAY_MS: i64 = 60_000;
+pub(super) const WATERMARK_DELAY_MS: i64 = 60_000;
 /// How far the closing rows take the watermark past the last row.
 const CLOSING_GAP_MS: i64 = 30_000;
 const SINK: &str = "ticks_out";
@@ -94,7 +94,7 @@ const SIDECAR_RESTART_DELAY: Duration = Duration::from_secs(1);
 /// How long a node waits for its sidecar before it gives up.
 const SIDECAR_OUTAGE_LIMIT: Duration = Duration::from_secs(180);
 /// Its rows only take the watermark past every other row.
-const CLOSING_ACCOUNT: &str = "closing";
+pub(super) const CLOSING_ACCOUNT: &str = "closing";
 const LATE_ROWS: i64 = 100;
 /// Grows on every node whose function publishes.
 const EVENTS_EMITTED: &str = "laminardb_events_emitted_total";
@@ -219,31 +219,19 @@ fn process_function_soak(delivery: JoinDelivery, start_workers: impl FnOnce(&Pat
     );
     executable.describe();
     let settings = SoakSettings::from_environment(delivery);
-    let brokers = std::env::var("LAMINAR_SOAK_KAFKA_SOURCE_BROKERS")
-        .expect("the process function soak requires LAMINAR_SOAK_KAFKA_SOURCE_BROKERS");
     let run_id = soak_run_id();
-    let topics = Topics {
-        input: format!("soak-process-in-{run_id}"),
-        output: format!("soak-process-out-{run_id}"),
-        delivery,
-        input_partitions: cluster_kafka_partition_count(),
-        brokers,
-    };
+    let topics = Topics::with_input(delivery, &run_id);
     assert!(
         topics.input_partitions > 1,
         "one input partition goes silent, so the soak needs at least two"
     );
-    kafka_create_topic(&topics.brokers, &topics.input, topics.input_partitions);
     let mut outputs = vec![topics.output.clone(), topics.gained()];
     if topics.has_side_outputs() {
         outputs.extend([topics.samples(), topics.dead_letters(), topics.reports()]);
     }
     outputs.extend(LATER_OUTPUTS.map(|output| topics.later(output)));
     for output in &outputs {
-        kafka_create_topic(&topics.brokers, output, OUTPUT_PARTITIONS);
-        if delivery == JoinDelivery::ExactlyOnce {
-            kafka_create_compacted_topic(&topics.brokers, &commit_topic(output), 1);
-        }
+        topics.create_output(output);
     }
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -540,20 +528,12 @@ fn gain_a_sink(
     let recoveries = per_node(nodes, RECOVERIES);
     let topic = topics.gained();
     let gained = TickReader::spawn(&topics.brokers, &topic);
-    let brokers = &topics.brokers;
-    let into = match topics.delivery {
-        JoinDelivery::AtLeastOnce => {
-            format!("INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}')")
-        }
-        JoinDelivery::ExactlyOnce => exactly_once_into_sql(brokers, &topic),
-    };
-    let sink = format!("CREATE SINK gained_out FROM account_ticks {into} FORMAT JSON");
     let cut = migrate_topology(
         nodes,
         &mut || writer.assert_running(),
         settings,
         TopologyVersion::BASELINE,
-        vec![sink],
+        vec![topics.sink_sql("gained_out", "account_ticks", &topic)],
     );
     // Rows carry the time at which they were sent, so the watermark was behind this at the cut.
     let watermark_ms = Utc::now().timestamp_millis() - WATERMARK_DELAY_MS;
@@ -763,7 +743,7 @@ fn upgrade_the_handler(
     require_failed_start(
         &mut nodes[upgraded],
         settings,
-        "the process function manifests of this node",
+        "process function 'account_ticks' of this node",
     );
     let mut survived = latest;
     for progress in ["when a node with another handler was refused", "after it"] {
@@ -818,7 +798,7 @@ fn require_failed_start(node: &mut Node, settings: &SoakSettings, reason: &str) 
 }
 
 /// Stop a node with SIGTERM and require a clean exit.
-fn terminate(node: &mut Node, settings: &SoakSettings) {
+pub(super) fn terminate(node: &mut Node, settings: &SoakSettings) {
     signal(node.child.as_ref().expect("the server runs").id(), "TERM");
     let status = wait_for_exit(node, settings.recovery_ceiling);
     assert!(status.success(), "node {} left with {status}", node.id);
@@ -875,7 +855,7 @@ fn processes(options: &[&str], manifest: &Path) -> Vec<u32> {
         .collect()
 }
 
-enum Workers {
+pub(super) enum Workers {
     /// Each server runs its own.
     Supervised,
     /// They run beside the servers, one for each node.
@@ -903,7 +883,7 @@ impl Workers {
     }
 
     /// The worker's part of the process function's configuration. `NODE_ID` stands for the node.
-    fn settings(&self, manifest: &Path) -> String {
+    pub(super) fn settings(&self, manifest: &Path) -> String {
         match self {
             Self::Supervised => format!(
                 "handler_file = \"{}\"\npython = \"{}\"\npython_paths = [\"{}\"]",
@@ -927,7 +907,7 @@ impl Workers {
     }
 }
 
-struct Sidecar {
+pub(super) struct Sidecar {
     command: Command,
     child: Child,
 }
@@ -963,15 +943,37 @@ fn python_sdk() -> PathBuf {
 }
 
 #[derive(Clone)]
-struct Topics {
-    brokers: String,
-    input: String,
-    output: String,
-    delivery: JoinDelivery,
-    input_partitions: i32,
+pub(super) struct Topics {
+    pub(super) brokers: String,
+    pub(super) input: String,
+    pub(super) output: String,
+    pub(super) delivery: JoinDelivery,
+    pub(super) input_partitions: i32,
 }
 
 impl Topics {
+    /// Create the input topic of a run.
+    pub(super) fn with_input(delivery: JoinDelivery, run_id: &str) -> Self {
+        let brokers = std::env::var("LAMINAR_SOAK_KAFKA_SOURCE_BROKERS")
+            .expect("the process function soaks require LAMINAR_SOAK_KAFKA_SOURCE_BROKERS");
+        let topics = Self {
+            input: format!("soak-process-in-{run_id}"),
+            output: format!("soak-process-out-{run_id}"),
+            delivery,
+            input_partitions: cluster_kafka_partition_count(),
+            brokers,
+        };
+        kafka_create_topic(&topics.brokers, &topics.input, topics.input_partitions);
+        topics
+    }
+
+    pub(super) fn create_output(&self, topic: &str) {
+        kafka_create_topic(&self.brokers, topic, OUTPUT_PARTITIONS);
+        if self.delivery == JoinDelivery::ExactlyOnce {
+            kafka_create_compacted_topic(&self.brokers, &commit_topic(topic), 1);
+        }
+    }
+
     /// The at-least-once soaks keep the manifest of a function with one output.
     fn has_side_outputs(&self) -> bool {
         self.delivery == JoinDelivery::ExactlyOnce
@@ -998,7 +1000,7 @@ impl Topics {
         format!("{}-gained", self.output)
     }
 
-    fn later(&self, output: &str) -> String {
+    pub(super) fn later(&self, output: &str) -> String {
         format!("{}-{output}", self.output)
     }
 
@@ -1014,8 +1016,20 @@ impl Topics {
         format!("{}-reports", self.output)
     }
 
+    /// The statement that creates a sink from `stream` into `topic`.
+    pub(super) fn sink_sql(&self, name: &str, stream: &str, topic: &str) -> String {
+        let brokers = &self.brokers;
+        let into = match self.delivery {
+            JoinDelivery::AtLeastOnce => {
+                format!("INTO KAFKA ('bootstrap.servers' = '{brokers}', 'topic' = '{topic}')")
+            }
+            JoinDelivery::ExactlyOnce => exactly_once_into_sql(brokers, topic),
+        };
+        format!("CREATE SINK {name} FROM {stream} {into} FORMAT JSON")
+    }
+
     /// The section of a sink from `stream` into `topic`.
-    fn sink(&self, name: &str, stream: &str, topic: &str) -> String {
+    pub(super) fn sink(&self, name: &str, stream: &str, topic: &str) -> String {
         let exactly_once = match self.delivery {
             JoinDelivery::AtLeastOnce => String::new(),
             JoinDelivery::ExactlyOnce => exactly_once_properties(topic),
@@ -1079,13 +1093,22 @@ topic = "{topic}"
 
     /// The text in `column` and the id of each row of a side output.
     fn sorted_rows(&self, topic: &str, column: &str) -> Vec<(String, i64)> {
+        let rows = self.rows(topic).into_iter();
+        let rows = rows.map(|row| {
+            let text = row[column].as_str().unwrap_or("sample");
+            (text.to_owned(), row["id"].as_i64().expect("an id"))
+        });
+        let mut rows = rows.collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The rows of `topic` until now.
+    pub(super) fn rows(&self, topic: &str) -> Vec<serde_json::Value> {
         let mut rows = Vec::new();
         read_output(&self.brokers, topic, &AtomicBool::new(true), |payload| {
-            let row: serde_json::Value = serde_json::from_slice(payload).expect("a JSON row");
-            let text = row[column].as_str().unwrap_or("sample");
-            rows.push((text.to_owned(), row["id"].as_i64().expect("an id")));
+            rows.push(serde_json::from_slice(payload).expect("a JSON row"));
         });
-        rows.sort_unstable();
         rows
     }
 }
@@ -1153,7 +1176,16 @@ fn write_handler(
         descriptor.record_error_policy = RecordErrorPolicy::DeadLetter;
         descriptor.late_row_policy = LateRowPolicy::DeadLetter;
     }
-    let manifest = dir.join(name).with_extension("json");
+    write_function(dir, handler, &descriptor)
+}
+
+/// Write the files of a function under its id, and return the manifest's path.
+pub(super) fn write_function(
+    dir: &Path,
+    handler: &str,
+    descriptor: &ProcessFunctionDescriptor,
+) -> PathBuf {
+    let manifest = dir.join(&descriptor.function_id).with_extension("json");
     std::fs::write(manifest.with_extension("py"), handler).expect("write the handler");
     let json = descriptor.to_manifest_json().expect("a valid manifest");
     std::fs::write(&manifest, json).expect("write the manifest");
@@ -1207,8 +1239,8 @@ fn input_row(account: &str, id: i64, at_ms: i64) -> String {
 }
 
 /// What the function must end up with.
-struct Written {
-    rows: i64,
+pub(super) struct Written {
+    pub(super) rows: i64,
     /// Of the rows that the handler does not refuse.
     totals: BTreeMap<String, i64>,
     /// The time in the first row of each account.
@@ -1224,7 +1256,7 @@ impl Written {
 }
 
 /// Rows round-robin over the partitions: one of each account on each partition at once, then paced.
-struct AccountWriter {
+pub(super) struct AccountWriter {
     topics: Topics,
     silent: Arc<AtomicBool>,
     started_ms: i64,
@@ -1232,7 +1264,7 @@ struct AccountWriter {
 }
 
 impl AccountWriter {
-    fn spawn(topics: &Topics, rps: u64) -> Self {
+    pub(super) fn spawn(topics: &Topics, rps: u64) -> Self {
         let silent = Arc::new(AtomicBool::new(false));
         let (is_silent, partitions) = (Arc::clone(&silent), topics.input_partitions);
         let (brokers, input) = (topics.brokers.clone(), topics.input.clone());
@@ -1264,7 +1296,7 @@ impl AccountWriter {
         }
     }
 
-    fn assert_running(&mut self) {
+    pub(super) fn assert_running(&mut self) {
         self.rows.assert_running();
     }
 
@@ -1285,7 +1317,7 @@ impl AccountWriter {
     }
 
     /// Stop the rows and take the watermark past the last one on every partition.
-    fn close(self) -> Written {
+    pub(super) fn close(self) -> Written {
         let rows = i64::try_from(self.rows.stop()).expect("the row count fits i64");
         let closed_at_ms = Utc::now().timestamp_millis() + CLOSING_GAP_MS;
         let row = input_row(CLOSING_ACCOUNT, 0, closed_at_ms + WATERMARK_DELAY_MS);

@@ -577,9 +577,7 @@ async fn delivery_across_failures_requires_every_source_below_to_replay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_migration_beside_a_chain_keeps_the_state_of_every_function() {
     let directory = tempfile::tempdir().unwrap();
-    let batches = [("a", 2, 100_000), ("a", 3, 200_000), ("a", 4, 300_000)];
-    let batches = batches.map(|row| input_batch(&[row])).to_vec();
-    let probe = Arc::new(Probe::with_batches(SourceConsistency::Replayable, batches));
+    let probe = Probe::with_rows(&[("a", 2, 100_000), ("a", 3, 200_000), ("a", 4, 300_000)]);
     let parent = async || {
         let delivery = DeliveryGuarantee::AtLeastOnce;
         let db = database_without_source(directory.path(), &probe, delivery).await;
@@ -603,13 +601,8 @@ async fn a_migration_beside_a_chain_keeps_the_state_of_every_function() {
     assert_eq!(next_total(&mut second).await, 2);
     assert!(db.checkpoint().await.unwrap().success);
 
-    for change in ["DROP STREAM positive", "DROP STREAM positive CASCADE"] {
-        let refused = db.execute(change).await.unwrap_err().to_string();
-        assert!(
-            refused.contains("cannot be dropped while checkpoints"),
-            "{change}: {refused}"
-        );
-    }
+    let refused = db.execute("DROP STREAM positive").await.unwrap_err();
+    assert!(refused.to_string().contains("use CASCADE"), "{refused}");
     db.execute("CREATE STREAM copy AS SELECT * FROM second")
         .await
         .unwrap();
