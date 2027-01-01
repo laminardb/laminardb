@@ -263,7 +263,7 @@ Use `/ready` for readiness and alerting, and `GET /api/v1/pipeline/status` for t
 | `GET /api/v1/sources`, `/sinks`, `/streams`, `/streams/{name}`, `/mvs` | The catalogue. |
 | `GET /api/v1/connectors` | Every connector in this build with its options, defaults and descriptions. |
 | `GET /api/v1/graph` | Lineage: nodes and edges between sources, streams, process functions and sinks. |
-| `GET /api/v1/process-functions` | Process functions bound at startup. |
+| `GET /api/v1/process-functions` | The process functions of this node, and whether the pipeline runs them. |
 | `POST /api/v1/checkpoint` | Take a checkpoint now. |
 | `GET /api/v1/cluster/checkpoints` | Checkpoint status (in both modes, despite the path). |
 | `POST /api/v1/reload` | Re-read the configuration file; see [hot reload](#hot-reload). |
@@ -287,8 +287,9 @@ read the operation's status and retry with the same `operation_id`.
 
 The server watches its configuration file (unless `LAMINAR_DISABLE_FILE_WATCH` is set) and reloads
 on `POST /api/v1/reload`. Only `[[source]]`, `[[lookup]]`, `[[pipeline]]`, `[[sink]]` and `sql`
-apply without a restart; a change to `[server]`, `[checkpoint]`, `[discovery]`, `[supervision]`,
-`[[process_function]]`, `node_id`, `[ai]` or `[models]` is reported as needing one.
+apply without a restart, and on a single node with a committed local checkpoint an added or removed
+`[[process_function]]`. A change to `[server]`, `[checkpoint]`, `[discovery]`, `[supervision]`,
+`node_id`, `[ai]` or `[models]`, or within a `[[process_function]]`, is reported as needing one.
 
 | Situation | What a reload does | Status |
 |---|---|---|

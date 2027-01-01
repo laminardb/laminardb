@@ -31,7 +31,7 @@ changes them with a topology migration (an exactly-once one only while its pipel
 `CREATE` and `DROP` statements sent to `execute` or `POST /api/v1/sql`; a single-node server's
 reload, and a start with `[server] config_topology = "migrate"`, migrate to the configuration. Kept
 objects keep their state and source positions, and their delivery guarantee does not change; process
-functions keep their state and timers; added sources start from their configured initial position,
+functions keep their state and timers, and an added one starts empty at the checkpoint; added sources start from their configured initial position,
 so they may read history from before the checkpoint, and their rows older than the kept sources'
 committed watermark are late (with no kept source there is no committed watermark); added streams, views and sinks start empty at the checkpoint, except that
 a view reading a kept changelog aggregate or changelog view starts from its rows there and then
@@ -263,6 +263,17 @@ topics and also freezes a leader that is about to publish a checkpoint. The main
 output of every row and every tick once. A second topic must hold every sampled row once, a third every
 row that the handler refused and every late row, and a fourth the last total of each account, which a
 timer by the wall clock reports, and no total twice. Its state has a TTL that is longer than the run.
+
+`three_node_process_function_lifecycle_soak` and its exactly-once twin start a cluster without a
+function. While rows arrive, the nodes restart one after another with a function in their
+configuration, one topology change creates it with a window over it, and the leader and a follower are
+hard-killed inside a checkpoint. A second change drops both, and a third one creates them again with
+new topics. Every node is killed after that change has committed and before it takes effect. Each time,
+the function must take over at one point of every partition, miss no row after it, and number the rows
+of each account from one on. The windows must count each of its rows. A projection beside it must
+forward the whole input. Exactly-once, no topic may hold a row twice.
+`crates/laminar-db/tests/local_migration_process_functions.rs` adds and drops a function on one node
+and kills the process on both sides of the record of the change.
 
 ## Evidence for cluster at-least-once sinks
 

@@ -319,16 +319,23 @@ async fn a_cluster_that_added_a_function_cold_starts_before_its_first_checkpoint
     Box::pin(fixture.db.shutdown()).await.unwrap();
 }
 
+fn names_with(
+    plan: &ClusterTopologyValidation,
+    transition: ClusterTopologyObjectTransition,
+) -> Vec<&str> {
+    let objects = plan.objects.iter();
+    objects
+        .filter(|object| object.transition == transition)
+        .map(|object| object.name.as_str())
+        .collect()
+}
+
 #[tokio::test]
 async fn a_change_creates_and_drops_a_process_function_whole() {
     let offering = Box::pin(cluster_that_offers_function()).await;
     let plan = offering.validate(&[CREATE_ACTIVITY.into()]).await.unwrap();
-    let added = plan
-        .objects
-        .iter()
-        .filter(|object| object.transition == ClusterTopologyObjectTransition::AddFutureOnly);
     assert_eq!(
-        added.map(|object| object.name.as_str()).collect::<Vec<_>>(),
+        names_with(&plan, ClusterTopologyObjectTransition::AddFutureOnly),
         ["activity", "activity_alerts", "activity_dead_letter"]
     );
     for (change, reason) in [
@@ -349,14 +356,8 @@ async fn a_change_creates_and_drops_a_process_function_whole() {
     let running = Box::pin(cluster_with_function()).await;
     let removal = ["DROP SINK totals".into(), "DROP STREAM activity".into()];
     let plan = running.validate(&removal).await.unwrap();
-    let removed = plan
-        .objects
-        .iter()
-        .filter(|object| object.transition == ClusterTopologyObjectTransition::Remove);
     assert_eq!(
-        removed
-            .map(|object| object.name.as_str())
-            .collect::<Vec<_>>(),
+        names_with(&plan, ClusterTopologyObjectTransition::Remove),
         [
             "activity",
             "activity_alerts",
@@ -369,6 +370,30 @@ async fn a_change_creates_and_drops_a_process_function_whole() {
     let error = running.validate(&recreation).await.unwrap_err().to_string();
     assert!(error.contains("dropped and recreated in one"), "{error}");
     running.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_change_creates_a_process_function_with_its_source() {
+    let fixture = unsealed_node().await;
+    let db = &fixture.db;
+    let catalog = [TRADES.replace("SOURCE trades", "SOURCE orders")];
+    db.execute_cluster_bootstrap_batch(&catalog).await.unwrap();
+    register_triage(db).await;
+    let totals = sink("totals", "activity");
+    let trades = TRADES.replace("'topic' = 'old'", "'topic' = 'new', 'start' = 'latest'");
+    let creation = [trades, CREATE_ACTIVITY.into(), totals];
+    let plan = fixture.validate(&creation).await.unwrap();
+    assert_eq!(
+        names_with(&plan, ClusterTopologyObjectTransition::AddFutureOnly),
+        [
+            "activity",
+            "activity_alerts",
+            "activity_dead_letter",
+            "totals",
+            "trades"
+        ]
+    );
+    db.shutdown().await.unwrap();
 }
 
 /// What the nodes compare before they exchange rows, and what a checkpoint is bound to.

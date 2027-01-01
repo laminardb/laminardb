@@ -495,8 +495,8 @@ The manifest holds the SHA-256 of the handler file, so run `laminardb-process bu
 or the worker does not start.
 
 Stop the pipeline, deploy the new files and start it again. In a cluster, stop every node before the
-first one starts with the new files: a node does not start beside nodes that run another handler or
-manifest. The new version continues the state and the timers of the last checkpoint. The function id,
+first one starts with the new files: a node does not start beside nodes that have another handler or
+manifest for the function. The new version continues the state and the timers of the last checkpoint. The function id,
 `pipeline_state_id`, key, event-time columns and the input, output and state schemas must stay the
 same. To change one of them, start with a new checkpoint location.
 
@@ -541,8 +541,41 @@ In a cluster, the named outputs and whether the function writes dead letters mus
 ### Changing the rest of the pipeline
 
 Sources, views and sinks beside a function can be added and dropped while the pipeline runs, on one
-node and in a cluster. The function keeps its state and its timers. What it reads and its outputs
-cannot be dropped.
+node and in a cluster. The function keeps its state and its timers.
+
+## Adding and dropping a function
+
+Before the first checkpoint of a pipeline, every function in the configuration runs. After that, a
+topology change adds or drops one while the pipeline runs. An added function starts empty at the
+checkpoint of the change, and so reads no earlier rows. A dropped one loses its state and its timers
+for good: created again later, it starts empty.
+
+On one node, add the `[[process_function]]` section and the sinks that read it, or remove them, and
+[reload](https://laminardb.io/docs/#hot-reload) the configuration. The server starts or stops the
+worker.
+
+In a cluster, add a function in two steps:
+
+1. Put the files and the section on every node, without `source_sql` and without sinks that read the
+   output, and restart the nodes one at a time. Each node now offers the function, and
+   `GET /api/v1/process-functions` shows it with `"running": false`.
+2. Send the change to `POST /api/v1/sql` of any node, as one script. Put a `CREATE SOURCE` first if the
+   source is new too:
+
+   ```sql
+   CREATE STREAM totals AS SELECT * FROM laminar_process('events');
+   CREATE SINK totals_out FROM totals INTO KAFKA (...);
+   ```
+
+   The change is aborted after 3 minutes, and nothing changes, if a node has no such function or has
+   it with another manifest.
+
+To drop it, send `DROP SINK totals_out; DROP STREAM totals`. Then remove the section from every node,
+again with one restart at a time. To replace a function by one with another key or other schemas, give
+the new one another output name, or drop the old one in a change of its own first.
+
+A worker that is lost for good ends a cluster node only while its function runs. The node stops
+offering a function that does not.
 
 ## Working on this package
 

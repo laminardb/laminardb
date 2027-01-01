@@ -413,7 +413,8 @@ Binds a source or a stream to a Python process function with engine-owned keyed 
 most 32 entries. At-least-once needs connector sources that can be replayed, such as Kafka, and
 exactly-once also sources and sinks that are certified for it. In a cluster every node needs the
 same entry and runs the function for the keys it owns. A topology change beside a function keeps its
-state and timers, but cannot drop the function or what it reads.
+state and timers. Once the pipeline has a checkpoint, a topology change also
+[adds and drops functions](https://github.com/laminardb/laminardb/blob/main/python/laminardb_process/README.md#adding-and-dropping-a-function).
 The server runs the Python worker and restarts it (`handler_file`), or connects to one that you run
 and restart beside it (`endpoint`). It sends the calls of a lost worker to the next one.
 

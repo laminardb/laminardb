@@ -401,9 +401,16 @@ the output `activity` it needs `manifest = "activity.manifest.json"` and
 of the worker's container, which `helm template` shows.
 
 To deploy another handler, manifest or worker image, stop every server pod first: a server refuses a
-worker with another manifest, and cluster nodes with different functions do not run together. Follow
-the full stop under [upgrading a cluster](#upgrading-a-cluster), and pass the new files in its last
-step. The function continues from the last checkpoint. See
+worker with another manifest, and cluster nodes with different handlers for one function do not run
+together. Follow the full stop under [upgrading a cluster](#upgrading-a-cluster), and pass the new files
+in its last step. The function continues from the last checkpoint.
+
+A cluster that has taken a checkpoint gets a new function in two steps. Add the entry to
+`processFunctions`, without `sourceSql` and without sinks that read the output, and let `helm upgrade`
+restart the pods one at a time. Then create its stream and its sinks with one request to
+`POST /api/v1/sql`. A single node with `config_topology = "migrate"` under `[server]` in its
+`laminardb.configOverride` does both in one restart. See
+[adding and dropping a function](../../../python/laminardb_process/README.md#adding-and-dropping-a-function),
 [changing a handler](../../../python/laminardb_process/README.md#changing-a-handler) for what may
 change, and [running the worker](../../../python/laminardb_process/README.md#running-the-worker) for
 its behaviour and metrics.

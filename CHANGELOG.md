@@ -26,7 +26,19 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Process functions: a topology change keeps the state and the timers of every function, on one node
   and in a cluster. Sources, views and sinks beside a function can be added and dropped while the
   pipeline runs, and a single-node server with `config_topology = "migrate"` can start with
-  `[[process_function]]` sections. Such a change cannot drop a function or the source that it reads.
+  `[[process_function]]` sections.
+- Process functions: a topology change adds and drops them, in every mode and over the checkpoints of
+  0.47.0 too. `CREATE STREAM totals AS SELECT * FROM laminar_process('events')` creates every output of
+  a registered function, which starts empty at the checkpoint of the change, and `DROP STREAM totals`
+  drops them with the state. On one node a reload adds and removes `[[process_function]]` sections, and
+  so does a start with `config_topology = "migrate"`. In a cluster, first restart the nodes one at a
+  time with the new section. `GET /api/v1/process-functions` has `running`, which is false for a
+  function that the pipeline does not hold. See
+  [adding and dropping a function](python/laminardb_process/README.md#adding-and-dropping-a-function).
+- Process functions, in Rust: a function can be registered beside a running pipeline that keeps a
+  local catalog. `LaminarDB::unregister_process_function` forgets one that does not run,
+  `LaminarDB::declare_topology_with_process_functions` declares a topology with its functions, and
+  `LaminarDB::has_topology_catalog` says whether a declaration would migrate.
 - Process functions: a later version can add columns at the end of `state_schema`. It names them in
   `added_state_columns`, and they are null in the state that an earlier version saved.
 - Process functions: a function can read a stream as well as a source, in every mode: a projection, a
@@ -93,9 +105,13 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Process functions, in Rust: `ProcessFunctionDescriptor` has `named_outputs`, `late_row_policy`,
   `added_state_columns`, `processing_time_timer_names` and `state_ttl`, `ProcessChanges` has
   `named_outputs`, `KeyedRows` and `DueTimers` have `processing_time_us`, `DueTimers` has
-  `watermark_us`, and `ProcessFunctionInfo` has `side_output_names`. A function can be registered before
-  its source is created. `LaminarDB::process_function_bootstrap_sql` is gone:
+  `watermark_us`, and `ProcessFunctionInfo` has `side_output_names` and `is_running`. A function can be
+  registered before its source is created. `LocalPythonWorker::wait_for_exit` returns a future that does
+  not borrow the worker. `LaminarDB::process_function_bootstrap_sql` is gone:
   `execute_cluster_bootstrap_batch` adds these statements itself.
+- Cluster: a node starts beside others that do not have all of its `[[process_function]]` sections, and
+  a function that only some nodes have does not run. Two nodes still refuse each other when they have
+  different handlers or manifests for one function.
 - Process functions: in every mode, state or rows that the engine cannot prepare for a call to a worker
   stop the pipeline, as they do with a native handler.
 - SQL: on one node, `CREATE` refuses a window with `EMIT ON WINDOW CLOSE` or `EMIT FINAL` over a column
