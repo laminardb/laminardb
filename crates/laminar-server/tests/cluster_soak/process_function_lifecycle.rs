@@ -198,6 +198,12 @@ fn lifecycle_soak(delivery: JoinDelivery) {
     let ended = first.require_rows(&topics);
     second.wait_for_the_last_rows(&topics, written.rows, window);
     let resumed = second.require_rows(&topics);
+    for (partition, run) in &ended {
+        assert!(
+            before_second[partition] > run.last,
+            "the cluster had handled no row of partition {partition} without the function"
+        );
+    }
     for (runs, before) in [(&ended, before_first), (&resumed, before_second)] {
         for (partition, last) in before {
             let first = runs[&partition].first;
