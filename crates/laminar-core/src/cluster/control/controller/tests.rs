@@ -2591,10 +2591,11 @@ async fn local_process_authority_evidence_is_exact_compact_and_round_trips() {
     assert_eq!(identity.process_term, evidence.process_term);
 
     let transition = controller.process_authority_transition.lock();
-    let error = controller
-        .try_live_local_process_authority_identity()
-        .expect_err("the nonblocking sampler must not wait behind an authority transition");
-    assert!(error.contains("transition is in progress"), "{error}");
+    assert_eq!(
+        controller.try_live_local_process_authority_identity(),
+        Ok(identity),
+        "an authority transition must not hide a live identity"
+    );
     drop(transition);
 
     let encoded = serde_json::to_vec(&evidence).unwrap();

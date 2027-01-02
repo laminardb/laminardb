@@ -211,21 +211,26 @@ impl ClusterController {
 
     /// Try to capture this process's live local identity without waiting or performing I/O.
     ///
-    /// The process-authority transition lock is acquired with `try_lock`; checkpoint timing
-    /// instrumentation can therefore fail closed instead of extending the measured pause. The
-    /// lease is checked before and after the atomic identity load.
+    /// The lease is checked before and after the atomic identity load.
     ///
     /// # Errors
-    /// Returns an error when an authority transition is in progress, the local lease is not live,
-    /// or the installed process identity is non-canonical.
+    /// Returns an error when the local lease is not live or the installed process identity is
+    /// non-canonical.
     pub fn try_live_local_process_authority_identity(
         &self,
     ) -> Result<LocalProcessAuthorityIdentity, String> {
-        let _transition = self
-            .process_authority_transition
-            .try_lock()
-            .ok_or_else(|| "local process authority transition is in progress".to_string())?;
-        self.capture_live_local_process_authority_locked()
+        // Fencing ends the lease first, so a lease that is live after the load proves the identity.
+        if !self.recovery_process_lease_is_live() {
+            return Err("local process lease authority is not live".into());
+        }
+        let publisher = self.recovery_fault_publisher()?;
+        if !self.recovery_process_lease_is_live() {
+            return Err("local process lease authority changed while sampling identity".into());
+        }
+        Ok(LocalProcessAuthorityIdentity {
+            participant: publisher.participant,
+            process_term: publisher.process_term,
+        })
     }
 
     /// Read this process's exact local assignment evidence with one bounded checked-KV operation.
@@ -251,7 +256,7 @@ impl ClusterController {
         &self,
     ) -> Result<LocalProcessAuthorityEvidence, LocalProcessAuthorityEvidenceError> {
         let before = self
-            .capture_live_local_process_authority()
+            .try_live_local_process_authority_identity()
             .map_err(LocalProcessAuthorityEvidenceError::Unavailable)?;
         let node = NodeId(before.participant.node_id);
         let adopted_raw = self
@@ -260,7 +265,7 @@ impl ClusterController {
             .map_err(LocalProcessAuthorityEvidenceError::Unavailable)?;
 
         let after_read = self
-            .capture_live_local_process_authority()
+            .try_live_local_process_authority_identity()
             .map_err(LocalProcessAuthorityEvidenceError::Unavailable)?;
         if after_read != before {
             return Err(LocalProcessAuthorityEvidenceError::Unavailable(
@@ -296,7 +301,7 @@ impl ClusterController {
         };
 
         let after = self
-            .capture_live_local_process_authority()
+            .try_live_local_process_authority_identity()
             .map_err(LocalProcessAuthorityEvidenceError::Unavailable)?;
         if after != before {
             return Err(LocalProcessAuthorityEvidenceError::Unavailable(
