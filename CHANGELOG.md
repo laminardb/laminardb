@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cluster: a node no longer takes itself for fenced when two of its threads read its identity at the
+  same moment. That could fail a step of a topology change, or fault the pipeline and start a recovery.
+- Cluster: a topology change that adds a source can be requested again with the same `operation_id`
+  after the cluster has trimmed the first request from its history. It could fail at every attempt
+  until it ended after three minutes.
+
 ## [0.48.0]
 
 Upgrading a cluster: nodes can be replaced one at a time, unless the cluster runs a process function.

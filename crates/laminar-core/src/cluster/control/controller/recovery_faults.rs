@@ -48,29 +48,6 @@ impl ClusterController {
         Ok(publisher)
     }
 
-    pub(super) fn capture_live_local_process_authority(
-        &self,
-    ) -> Result<LocalProcessAuthorityIdentity, String> {
-        let _transition = self.process_authority_transition.lock();
-        self.capture_live_local_process_authority_locked()
-    }
-
-    pub(super) fn capture_live_local_process_authority_locked(
-        &self,
-    ) -> Result<LocalProcessAuthorityIdentity, String> {
-        if !self.recovery_process_lease_is_live() {
-            return Err("local process lease authority is not live".into());
-        }
-        let publisher = self.recovery_fault_publisher()?;
-        if !self.recovery_process_lease_is_live() {
-            return Err("local process lease authority changed while sampling identity".into());
-        }
-        Ok(LocalProcessAuthorityIdentity {
-            participant: publisher.participant,
-            process_term: publisher.process_term,
-        })
-    }
-
     pub(super) async fn recovery_fault_publisher_is_current(
         &self,
         publisher: RecoveryFaultPublisher,

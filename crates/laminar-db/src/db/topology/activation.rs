@@ -205,23 +205,21 @@ impl LaminarDB {
             .try_lock_owned()
             .map_err(|_| TopologyError::Contended)?;
         let owner = Arc::clone(self);
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        // This bounded control-path owner retains the DB and its executor until completion. The
+        // observer owns only the response; disconnect cannot drop a sink/authority write future.
+        // The permit is free once the task has ended, so the caller can ask for the next phase.
         let task = executor.spawn(async move {
             let _permit = permit;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
-            let result = tokio::time::timeout_at(
+            tokio::time::timeout_at(
                 deadline,
                 owner.activate_installed_topology(operation, action, deadline),
             )
             .await
             .map_err(|_| DbError::from(TopologyError::Contended))
-            .and_then(std::convert::identity);
-            let _ = result_tx.send(result);
+            .and_then(std::convert::identity)
         });
-        // This bounded control-path owner retains the DB and its executor until completion. The
-        // observer owns only the response; disconnect cannot drop a sink/authority write future.
-        drop(task);
-        result_rx.await.map_err(|_| DbError::Pipeline("owned topology activation task exited without its result; reread the operation and retry".into()))?
+        task.await.map_err(|_| DbError::Pipeline("owned topology activation task exited without its result; reread the operation and retry".into()))?
     }
 
     async fn activate_installed_topology(

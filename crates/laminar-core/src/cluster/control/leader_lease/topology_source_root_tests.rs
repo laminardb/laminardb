@@ -1,6 +1,7 @@
 //! Initialization at the real authority/create-only boundaries, using the existing cut fixture.
 
 use super::*;
+use crate::cluster::control::leader_lease::topology_migration_root::source_root_slot;
 use crate::cluster::control::TopologySourceInitialization;
 use std::sync::atomic::AtomicUsize;
 
@@ -59,14 +60,6 @@ pub(super) fn position(
     }
 }
 
-fn slot(operation: &TopologyAdmissionStatus) -> OsPath {
-    OsPath::from(format!(
-        "control/topology-source-root-staging/v1/{}/{}.json",
-        operation.operation_id.get(),
-        operation.plan.sha256
-    ))
-}
-
 #[tokio::test]
 async fn topology_initialization_root_seals_complete_new_source_once_without_changing_the_parent() {
     let authority = store(30_000);
@@ -120,7 +113,7 @@ async fn topology_initialization_root_seals_complete_new_source_once_without_cha
     // After publication the authoritative content body is independent of the staging slot.
     authority
         .store
-        .delete(&slot(&fixture.operation))
+        .delete(&source_root_slot(&fixture.operation))
         .await
         .unwrap();
     let aborted = authority
@@ -146,7 +139,7 @@ async fn topology_initialization_cancel_after_source_seal_retries_without_resolv
     let (raw, authority) = delayed_response_with_inner(
         30_000,
         backing.store.clone(),
-        slot(&fixture.operation),
+        source_root_slot(&fixture.operation),
         true,
     );
     let calls = Arc::new(AtomicUsize::new(0));
@@ -189,7 +182,10 @@ async fn topology_initialization_cancel_after_source_seal_retries_without_resolv
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(raw.put_count(&slot(&expected_operation), "create"), 1);
+    assert_eq!(
+        raw.put_count(&source_root_slot(&expected_operation), "create"),
+        1
+    );
     assert_eq!(
         retry.status_sequence,
         expected_operation.status_sequence + 1
@@ -212,7 +208,7 @@ async fn topology_initialization_lost_source_seal_response_and_concurrent_cursor
     let (raw, authority) = delayed_response_with_inner(
         30_000,
         backing.store.clone(),
-        slot(&fixture.operation),
+        source_root_slot(&fixture.operation),
         true,
     );
     let expected = position(&fixture.descriptor, 91);
@@ -231,7 +227,10 @@ async fn topology_initialization_lost_source_seal_response_and_concurrent_cursor
     };
     let (first, second_status) = tokio::join!(first, second_call);
     assert_eq!(first.unwrap(), second_status);
-    assert_eq!(raw.put_count(&slot(&fixture.operation), "create"), 1);
+    assert_eq!(
+        raw.put_count(&source_root_slot(&fixture.operation), "create"),
+        1
+    );
     assert_eq!(
         authority
             .topology_migration_root(second_status.operation_id)
@@ -295,7 +294,10 @@ async fn topology_initialization_missing_incomplete_owned_or_mismatched_position
             .is_err());
         assert_eq!(authority.load().await.unwrap(), before);
         assert!(matches!(
-            authority.store.get(&slot(&fixture.operation)).await,
+            authority
+                .store
+                .get(&source_root_slot(&fixture.operation))
+                .await,
             Err(object_store::Error::NotFound { .. })
         ));
     }
@@ -311,6 +313,33 @@ async fn topology_initialization_missing_incomplete_owned_or_mismatched_position
 }
 
 #[tokio::test]
+async fn topology_initialization_ignores_the_slot_of_an_earlier_admission_of_the_request() {
+    let authority = store(30_000);
+    let fixture = fixture_with_sources(&authority, true).await;
+    let mut earlier = fixture.operation.clone();
+    earlier.admitted_sequence -= 1;
+    authority
+        .store
+        .put(
+            &source_root_slot(&earlier),
+            PutPayload::from_static(b"the root of another cut"),
+        )
+        .await
+        .unwrap();
+    let expected = position(&fixture.descriptor, 91);
+    let status = fixture
+        .initialized(&authority, |_, _| async { Ok(vec![expected.clone()]) })
+        .await
+        .unwrap();
+    let root = authority
+        .topology_migration_root(status.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.source_initializations, [expected]);
+}
+
+#[tokio::test]
 async fn topology_initialization_corrupt_or_oversized_slot_fails_before_connector_resolution() {
     let authority = store(30_000);
     let fixture = fixture_with_sources(&authority, true).await;
@@ -322,7 +351,10 @@ async fn topology_initialization_corrupt_or_oversized_slot_fails_before_connecto
     ] {
         authority
             .store
-            .put(&slot(&fixture.operation), PutPayload::from(bytes))
+            .put(
+                &source_root_slot(&fixture.operation),
+                PutPayload::from(bytes),
+            )
             .await
             .unwrap();
         assert!(fixture

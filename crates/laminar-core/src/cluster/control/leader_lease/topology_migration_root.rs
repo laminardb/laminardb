@@ -30,11 +30,12 @@ fn root_path(reference: &TopologyMigrationRootRef) -> OsPath {
 // a disconnect before the shared append. A replacement leader aborts this pre-commit operation;
 // it cannot use the slot to commit or run a target. Existing artifact cleanup never sweeps this
 // control prefix. Root publication retains the content-addressed body independently of the slot.
-fn source_root_slot(operation: &TopologyAdmissionStatus) -> OsPath {
+// The journal forgets finished changes, so the same request can be admitted again with another cut.
+pub(super) fn source_root_slot(operation: &TopologyAdmissionStatus) -> OsPath {
     OsPath::from(format!(
-        "control/topology-source-root-staging/v1/{}/{}.json",
+        "control/topology-source-root-staging/v1/{}-{}.json",
         operation.operation_id.get(),
-        operation.plan.sha256,
+        operation.admitted_sequence,
     ))
 }
 
