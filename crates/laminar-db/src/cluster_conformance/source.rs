@@ -2,8 +2,9 @@
 //! a queue the engine runs on the owner of its home vnode.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{BinaryArray, Int64Array, RecordBatch, UInt32Array};
 use arrow_schema::SchemaRef;
@@ -22,6 +23,8 @@ use parking_lot::Mutex;
 
 /// Generator rate in generated fixtures; the rows' `ts_ms` is `seq * 1000 / rate`.
 pub(super) const GENERATED_ROWS_PER_SECOND: i64 = 1_000_000;
+
+const SLOW_READ: Duration = Duration::from_millis(20);
 
 /// How a fixture source's rows reach the database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,12 +155,46 @@ pub(super) struct Queue {
     consumers: u64,
 }
 
-/// Register every fixture source for one node; `polled` counts batches that node delivered, and
-/// the node delivers no more than `allowance` of them.
+/// How much, and how fast, the fixture sources of each node deliver.
+pub(super) struct Delivery {
+    /// Batches each node may deliver.
+    allowance: AtomicU64,
+    /// Hold each read open for a while. A checkpoint requested meanwhile waits for the read, so it
+    /// follows that batch directly and meets its rows on their way.
+    pub slow_reads: AtomicBool,
+}
+
+impl Delivery {
+    pub fn unlimited() -> Arc<Self> {
+        Arc::new(Self {
+            allowance: AtomicU64::new(u64::MAX),
+            slow_reads: AtomicBool::new(false),
+        })
+    }
+
+    /// Let each node deliver `batches` in all.
+    pub fn allow(&self, batches: u64) {
+        self.allowance.store(batches, Ordering::Release);
+    }
+
+    /// Whether a node that has delivered `polled` batches may deliver another; waits out a slow
+    /// read first.
+    async fn open_read(&self, polled: &AtomicU64) -> bool {
+        if polled.load(Ordering::Acquire) >= self.allowance.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.slow_reads.load(Ordering::Acquire) {
+            tokio::time::sleep(SLOW_READ).await;
+        }
+        true
+    }
+}
+
+/// Register every fixture source for one node; `polled` counts batches that node delivered.
 pub(super) fn register(
     sources: Vec<FixtureSource>,
     polled: Arc<AtomicU64>,
-    allowance: Arc<AtomicU64>,
+    delivery: Arc<Delivery>,
     queues: Arc<Queues>,
 ) -> impl FnOnce(&ConnectorRegistry) -> Result<(), ConnectorError> + Send + 'static {
     move |registry| {
@@ -167,7 +204,7 @@ pub(super) fn register(
         {
             let name = source.connector_type();
             let polled = Arc::clone(&polled);
-            let allowance = Arc::clone(&allowance);
+            let delivery = Arc::clone(&delivery);
             let queue = queues.0.get(source.name).cloned();
             registry.register_source(
                 &name,
@@ -182,7 +219,7 @@ pub(super) fn register(
                     config_keys: Vec::new(),
                 },
                 Arc::new(move |_| {
-                    let (polled, allowance) = (Arc::clone(&polled), Arc::clone(&allowance));
+                    let (polled, delivery) = (Arc::clone(&polled), Arc::clone(&delivery));
                     if let (Some(queue), FixtureKind::Queue { commit, rows }) =
                         (&queue, source.kind)
                     {
@@ -198,7 +235,7 @@ pub(super) fn register(
                             committed: 0,
                             unacked: VecDeque::new(),
                             polled,
-                            allowance,
+                            delivery,
                         }));
                     }
                     Ok(Box::new(PartitionedSource {
@@ -209,7 +246,7 @@ pub(super) fn register(
                         next: 0,
                         assignment: 0,
                         polled,
-                        allowance,
+                        delivery,
                     }))
                 }),
             )?;
@@ -236,7 +273,7 @@ struct QueueSource {
     /// Deliveries not yet acknowledged, as `(tag, batch)`, oldest first.
     unacked: VecDeque<(u64, usize)>,
     polled: Arc<AtomicU64>,
-    allowance: Arc<AtomicU64>,
+    delivery: Arc<Delivery>,
 }
 
 #[async_trait]
@@ -276,7 +313,7 @@ impl SourceConnector for QueueSource {
     }
 
     async fn poll_batch(&mut self, _: usize) -> Result<Option<SourceBatch>, ConnectorError> {
-        if self.polled.load(Ordering::Acquire) >= self.allowance.load(Ordering::Acquire) {
+        if !self.delivery.open_read(&self.polled).await {
             return Ok(None);
         }
         if self.commit == QueueCommit::UnitOfWork
@@ -418,7 +455,7 @@ struct PartitionedSource {
     next: usize,
     assignment: u64,
     polled: Arc<AtomicU64>,
-    allowance: Arc<AtomicU64>,
+    delivery: Arc<Delivery>,
 }
 
 fn channel(partition: usize) -> Vec<u8> {
@@ -462,7 +499,7 @@ impl SourceConnector for PartitionedSource {
     }
 
     async fn poll_batch(&mut self, _: usize) -> Result<Option<SourceBatch>, ConnectorError> {
-        if self.polled.load(Ordering::Acquire) >= self.allowance.load(Ordering::Acquire) {
+        if !self.delivery.open_read(&self.polled).await {
             return Ok(None);
         }
         for offset in 0..self.owned.len() {

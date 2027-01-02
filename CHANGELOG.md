@@ -149,8 +149,9 @@ of 0.47.0, which cannot read all of its state. The state continues.
 - Cluster: a topology change that one node cannot make ends after about 30 seconds and restarts
   nothing. The node cannot use the target of a new sink, for example, or lacks an environment
   variable. Such a change held back every checkpoint for three minutes, and then every node recovered.
-- Cluster: a node that stops while a topology change is uncommitted is replaced as at any other time,
-  which aborts the change. The cluster waited for three minutes first.
+- Cluster: a node that stops before a topology change commits is replaced as at any other time, which
+  aborts the change. The cluster waited for three minutes first. If the change still commits before the
+  replacement, the cluster waits for that node.
 - A window, a join or an event-time timer that only an idle source held back goes on as soon as
   `source_idle_timeout` has passed. Without another row it could wait for ever, for example a window
   over a `UNION ALL` of two sources.

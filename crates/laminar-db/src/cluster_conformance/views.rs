@@ -63,7 +63,7 @@ impl ViewCase {
     /// Every node reads every view at the cut committed after the sources delivered, each read
     /// equals batch SQL over the complete input, and a live read of a view is refused.
     async fn check_cluster_reads(&self, cluster: &Cluster) -> Result<(), String> {
-        cluster.allowance.store(0, Ordering::Release);
+        cluster.delivery.allow(0);
         cluster
             .activate()
             .await
@@ -79,7 +79,7 @@ impl ViewCase {
         // Subscribers attach before any input, a second cut holds part of it, and the last all.
         self.cluster_checkpoint(cluster).await?;
         let mut subscriptions = self.subscribe(cluster, SubscribeStart::Tail).await?;
-        cluster.allowance.store(1, Ordering::Release);
+        cluster.delivery.allow(1);
         super::wait_until(DEADLINE, || delivered() >= 1)
             .await
             .map_err(|()| format!("{}: cluster sources did not deliver", self.name))?;
@@ -92,7 +92,7 @@ impl ViewCase {
                 .into_iter()
                 .take(1),
         );
-        cluster.allowance.store(u64::MAX, Ordering::Release);
+        cluster.delivery.allow(u64::MAX);
         super::wait_until(DEADLINE, || delivered() >= total)
             .await
             .map_err(|()| format!("{}: cluster sources did not deliver", self.name))?;
@@ -854,7 +854,7 @@ async fn append_view_subscription_receives_each_row_once_across_merges() {
     else {
         panic!("the append view is admitted in cluster");
     };
-    cluster.allowance.store(0, Ordering::Release);
+    cluster.delivery.allow(0);
     cluster.activate().await.unwrap();
     case.cluster_checkpoint(&cluster).await.unwrap();
     let mut subscriptions = case
@@ -870,13 +870,13 @@ async fn append_view_subscription_receives_each_row_once_across_merges() {
     };
     // More checkpoints with new rows than one compaction block holds segments.
     for step in 1..=12 {
-        cluster.allowance.store(step, Ordering::Release);
+        cluster.delivery.allow(step);
         super::wait_until(DEADLINE, || delivered() >= step * NODES)
             .await
             .unwrap();
         case.cluster_checkpoint(&cluster).await.unwrap();
     }
-    cluster.allowance.store(u64::MAX, Ordering::Release);
+    cluster.delivery.allow(u64::MAX);
     let total: u64 = case.sources.iter().map(FixtureSource::batch_count).sum();
     super::wait_until(DEADLINE, || delivered() >= total)
         .await
