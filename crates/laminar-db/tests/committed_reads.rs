@@ -207,7 +207,12 @@ async fn an_epoch_retention_retired_is_refused() {
             .query_committed("SELECT k FROM tail", CommittedRead::Exact(first))
             .await
         {
-            Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            // Retention that starts during a read keeps its epoch, and runs again only after the
+            // next checkpoint.
+            Ok(_) => {
+                checkpoint(&db).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             Err(other) => {
                 error = Some(committed_error(Err(other)));
                 break;
